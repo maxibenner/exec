@@ -50,6 +50,9 @@ import Foundation
                 }),
                 ("Sidebar context clicks cover parents without stealing child menus", {
                     try await SidebarContextMenuTests().parentAndChildHitTargetsStayScoped()
+                }),
+                ("Window geometry observes only the visible normal main window", {
+                    try await MainWindowGeometryTests().observesOnlyVisibleNormalMainWindow()
                 })
             ]
             let checks = allChecks.filter { matchesFilter($0.0) }
@@ -209,7 +212,6 @@ import Foundation
             ("Window placement round-trips without toolbar height drift", { try MainWindowGeometryTests().roundTripsWithoutChromeDrift() }),
             ("Window placement adapts to changed and missing displays", { try MainWindowGeometryTests().adaptsToDisplayChanges() }),
             ("Window placement ignores invalid preferences", { try MainWindowGeometryTests().rejectsInvalidPreferences() }),
-            ("Window geometry observes only the visible normal main window", { try await MainWindowGeometryTests().observesOnlyVisibleNormalMainWindow() }),
             ("Descriptive shell titles preserve commands and persisted preferences", { try ToolPresentationTests().descriptiveShellTitlesPreserveCommandAndResults() }),
             ("Tool summaries describe inputs and preserve results", { try ToolPresentationTests().describesInputsAndPreservesResults() }),
             ("Tool presentation preserves failures and unknown arguments", { try ToolPresentationTests().handlesFailuresAndUnknownArgumentsHonestly() }),
