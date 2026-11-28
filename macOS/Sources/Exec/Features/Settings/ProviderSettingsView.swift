@@ -11,6 +11,7 @@ struct ProviderSettingsView: View {
     private var available: [ProviderConnection] { store.connections.filter { $0.account == nil } }
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         VStack(alignment: .leading, spacing: 8) {
             Group {
                 if connected.isEmpty {
@@ -20,8 +21,8 @@ struct ProviderSettingsView: View {
                     providerList
                 }
             }
-            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
-            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .background(.background.secondary, in: shape)
+            .clipShape(shape)
             providerControls
                 .padding(.horizontal, 12)
             Spacer(minLength: 0)
