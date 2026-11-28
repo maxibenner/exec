@@ -71,6 +71,7 @@ struct ComposerEventTests {
         let transport = FakeAgentTransport()
         let suite = "ComposerEventTests.\(UUID().uuidString)"
         let preferences: UserDefaults
+        let provider: AgentAccounts
         let library: ChatLibrary
         let model: Model
         let presentation = TranscriptState()
@@ -79,11 +80,15 @@ struct ComposerEventTests {
         let other = NSTextField(string: "Real blur target")
         private var eventNumber = 0
 
-        init() throws {
+        init(models: [ChatModel] = [], operation: String = "completed") throws {
             preferences = UserDefaults(suiteName: suite)!
-            library = ChatLibrary(provider: AgentAccounts(api: AgentAPI(transport: transport)), preferences: preferences)
+            if !models.isEmpty {
+                preferences.set(try JSONEncoder().encode(models), forKey: "chat.modelCatalog")
+            }
+            provider = AgentAccounts(api: AgentAPI(transport: transport))
+            library = ChatLibrary(provider: provider, preferences: preferences)
             let panel = ChatPanel(library: library, conversation: library.current)
-            try panel.current.apply(AgentIntegrationTests.fixture(state: "completed", result: true).decoded(AgentSnapshot.self))
+            try panel.current.apply(AgentIntegrationTests.fixture(state: operation, result: true).decoded(AgentSnapshot.self))
             panel.draft = ComposerEventTests.draft
             model = Model(panel: panel)
             host = NSHostingView(rootView: Host(model: model, presentation: presentation))
@@ -121,11 +126,11 @@ struct ComposerEventTests {
         }
 
         func findEditor(_ root: NSView) -> ComposerTextInput.EditorScrollView? {
-            if let view = root as? ComposerTextInput.EditorScrollView { return view }
-            for child in root.subviews {
-                if let view = findEditor(child) { return view }
-            }
-            return nil
+            findSubview(ComposerTextInput.EditorScrollView.self, in: root)
+        }
+
+        private func findSubview<V: NSView>(_ type: V.Type, in root: NSView) -> V? {
+            (root as? V) ?? root.subviews.lazy.compactMap { self.findSubview(type, in: $0) }.first
         }
 
         func diagnostics(_ view: ComposerTextInput.EditorScrollView? = nil) -> String {
@@ -220,6 +225,43 @@ struct ComposerEventTests {
             try await settle()
         }
 
+        func clickFooter(_ index: Int) async throws {
+            guard let view = findSubview(ComposerCursor.CursorView.self, in: host) else {
+                throw CheckFailure(description: "Missing composer cursor overlay")
+            }
+            let buttons = view.pointerRegions.sorted { $0.minX < $1.minX }
+            try check(buttons.count == 3, "Expected three clickable footer labels")
+            let label = buttons[index]
+            let point = NSPoint(x: label.midX, y: label.midY)
+            try expect(view.cursor(at: point) === NSCursor.pointingHand)
+            try await click(view.convert(point, to: nil))
+        }
+
+        private var paletteView: ComposerPalettePointer.TrackingView? {
+            guard let view = findSubview(ComposerPalettePointer.TrackingView.self, in: host),
+                  view.window != nil, !view.isHiddenOrHasHiddenAncestor else { return nil }
+            return view
+        }
+
+        var paletteFrame: CGRect? { paletteView.map { $0.convert($0.bounds, to: nil) } }
+
+        func palettePoint(_ id: String) throws -> NSPoint {
+            guard let view = paletteView, let row = view.rows[id], !row.isEmpty else {
+                throw CheckFailure(description: "Expected option \(id) to be visible")
+            }
+            return view.convert(NSPoint(x: row.midX, y: row.midY), to: nil)
+        }
+
+        func movePointer(to point: NSPoint) async throws {
+            try await requireActiveWindow()
+            window.acceptsMouseMovedEvents = true
+            let event = NSEvent.mouseEvent(with: .mouseMoved, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 0, pressure: 0)!
+            NSApp.postEvent(event, atStart: false)
+            try await settle()
+        }
+
         func blur() async throws {
             try await click(other.convert(NSPoint(x: 40, y: 12), to: nil))
             try check(other.currentEditor() != nil, "Blur click did not start field editing")
@@ -266,6 +308,70 @@ struct ComposerEventTests {
                 throw CheckFailure(description: "Composer UI made unexpected transport requests: \(requests.map { $0.method + " " + $0.path })")
             }
         }
+    }
+
+    func footerPickersAndSlashCommandsShareMouseAndKeyboardSelection() async throws {
+        let efforts = [ChatEffort(id: "low", name: "Low"), ChatEffort(id: "medium", name: "Medium"),
+                       ChatEffort(id: "high", name: "High")]
+        let models = (1...8).map { ChatModel(id: "deepseek/test-\($0)", name: "Model \($0)", efforts: efforts, defaultEffort: "medium") }
+            + [ChatModel(id: "deepseek/test", name: "Active model", efforts: efforts, defaultEffort: "medium")]
+        let h = try Harness(models: models, operation: "running")
+        defer { h.close() }
+        try await h.transport.reply("/v1/providers", .array([.object(["id": .string("deepseek"),
+            "name": .string("Synthetic provider"), "connected": .bool(true)])]))
+        try await h.provider.refreshConnections()
+        let panel = h.model.panel
+        let draft = "Keep my draft\nExactly as written."
+        panel.draft = draft
+        try await h.settle()
+
+        // Auto uses the mode mutation directly, without touching the draft or opening a page.
+        let snapshot = try AgentIntegrationTests.fixture(state: "running", result: true)
+        guard case .object(var enabled) = snapshot, case .object(var config) = enabled["configuration"],
+              case .object(var settings) = config["settings"] else { throw CheckFailure(description: "Expected fixture settings") }
+        settings["autoApprove"] = .bool(true)
+        config["settings"] = .object(settings)
+        enabled["configuration"] = .object(config)
+        let path = AgentAPI.path(AgentIntegrationTests.conversationID)
+        try await h.blur()
+        try await h.transport.reply(path, .object(enabled))
+        try await h.clickFooter(2)
+        await panel.current.waitForPendingSave()
+        try h.check(panel.autoApproveTools && panel.draft == draft && !h.model.focused,
+                    "Auto should turn on without opening the palette or replacing the draft")
+        try await h.transport.reply(path, snapshot)
+        try await h.clickFooter(2)
+        await panel.current.waitForPendingSave()
+        try h.check(!panel.autoApproveTools && panel.draft == draft, "Auto should toggle back off")
+
+        // Open from a genuinely unfocused editor and press Return on the active model, which starts offscreen.
+        try await h.clickFooter(0)
+        try await h.type("\r", keyCode: 36)
+        try h.check(panel.selectedModel == "deepseek/test" && panel.draft == draft && h.model.focused,
+                    "The picker must start on the active model and preserve the draft")
+        try await h.clickFooter(0)
+        try await h.click(NSPoint(x: 4, y: h.palettePoint("deepseek/test").y))
+        try h.check(h.paletteFrame == nil && panel.selectedModel == "deepseek/test" && panel.draft == draft && h.model.focused,
+                    "Clicking outside should close the palette without selecting an option or blurring the editor")
+        try await h.clickFooter(0)
+        try await h.click(h.palettePoint("deepseek/test-8"))
+        try h.check(h.paletteFrame == nil && panel.selectedModel == "deepseek/test-8" && panel.draft == draft,
+                    "A mouse click must select the scrolled option, close the palette, and preserve the draft")
+
+        try await h.clickFooter(1)
+        let medium = try h.palettePoint("medium")
+        try await h.movePointer(to: medium)
+        try await h.movePointer(to: NSPoint(x: 4, y: medium.y))
+        try await h.type(String(UnicodeScalar(NSUpArrowFunctionKey)!), keyCode: 126)
+        try await h.type("\r", keyCode: 36)
+        try h.check(panel.selectedEffort == "low" && panel.draft == draft,
+                    "Up should resume from the last hovered row even after the pointer leaves")
+
+        panel.draft = "/reasoning"
+        try await h.settle()
+        try await h.type("\r", keyCode: 36)
+        try h.check(panel.selectedEffort == "low" && panel.draft.isEmpty,
+                    "A typed command should start on the active effort and consume the command")
     }
 
     func survivingEditorResumesAfterTemporaryReplacement() async throws {

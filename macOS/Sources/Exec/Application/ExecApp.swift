@@ -81,6 +81,13 @@ import SwiftUI
                             .padding(12)
                     }
                 }
+                .safeAreaInset(edge: .bottom, alignment: .trailing, spacing: 0) {
+                    if let store = startup.store, let windows = startup.windows {
+                        SidebarNewSessionButton(action: windows.newConversation)
+                            .disabled(!store.canNavigate)
+                            .padding(8)
+                    }
+                }
             } detail: {
                 if let error = startup.error {
                     VStack(spacing: 16) {
