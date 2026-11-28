@@ -94,7 +94,10 @@ import SwiftUI
         let center = NotificationCenter.default
         center.post(name: NSWindow.didResizeNotification, object: window)
         try expect(geometry.saved == nil) // Attaching cannot overwrite the saved placement with a startup frame.
-        window.orderFront(nil)
+        // Sample the active app's key window from the native AppKit event loop;
+        // WindowServer can scale inactive windows independently of AppKit animations.
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
         var visibleSamples = 0
         for _ in 0..<30 {
             try await Task.sleep(for: .milliseconds(10))

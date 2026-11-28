@@ -162,7 +162,9 @@ import Observation
             phase = "fork \(iteration)/source"
             let source = library.current
             let sourceState = windows.presentation(for: source).composerEditingState
-            try expect(source.draft.isEmpty && source.messages.count == 24)
+            guard source.draft.isEmpty, source.messages.count == messages.count else {
+                throw CheckFailure(description: "Expected an empty draft and \(messages.count) fixture messages; draft is empty: \(source.draft.isEmpty), actual messages: \(source.messages.count), original session: \(source.currentSessionID?.uuidString == fixture.roots[0]["id"].string)")
+            }
             for (text, code) in [("/", UInt16(44)), ("f", 3), ("o", 31), ("r", 15), ("k", 40)] { input.key(window, text, code) }
             try await settle()
             try expect(source.draft == "/fork")
