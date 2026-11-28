@@ -175,12 +175,14 @@ extension AgentSnapshot {
     /// Reconcile tool cards by stable message ID; pending cards never run tools locally.
     func transcript(images: [UUID: ImageAttachment], pendingIDs: inout [String: UUID]) throws -> [Message] {
         var calls: [String: ToolCall] = [:]
-        for message in messages { for call in message.calls ?? [] { calls[call.id] = try call.presentation() } }
-        // A running delegate result already occupies its tool row, but does not
-        // mean the executor has settled. Keep activity separate from row presence.
-        let represented = Set(messages.filter { $0.role == "tool" }.compactMap(\.callID))
+        var resultIndices: [String: Int] = [:]
+        for (index, message) in messages.enumerated() {
+            for call in message.calls ?? [] { calls[call.id] = try call.presentation() }
+            if message.role == "tool", let callID = message.callID { resultIndices[callID] = index }
+        }
         var result: [Message] = []
-        for message in messages {
+        var pendingAfter: [Int: [Message]] = [:]
+        for (index, message) in messages.enumerated() {
             switch message.role {
             case "user":
                 result.append(userMessage(message, images: images))
@@ -191,17 +193,22 @@ extension AgentSnapshot {
                 case "interrupted": .interrupted
                 default: .complete
                 }
-                result.append(Message(id: message.id, role: .assistant, text: message.text, status: status,
-                                      toolCalls: try (message.calls ?? []).map { try $0.presentation() }))
-                // Existing UI shows only entered/awaiting tools, not speculative future calls.
-                for call in message.calls ?? [] where !represented.contains(call.id) &&
-                    (activeToolCallID == call.id || approval?.call.id == call.id) {
+                let plan = try (message.calls ?? []).map { try $0.presentation() }
+                result.append(Message(id: message.id, role: .assistant, text: message.text, status: status, toolCalls: plan))
+                // Insert an entered/approval card after its preceding results, not before them.
+                // A running delegate result already owns its row; future calls still have no card.
+                var insertAfter = index
+                for call in plan {
+                    if let resultIndex = resultIndices[call.id] {
+                        insertAfter = max(insertAfter, resultIndex)
+                        continue
+                    }
+                    guard activeToolCallID == call.id || approval?.call.id == call.id else { continue }
                     let id = pendingIDs[call.id] ?? UUID()
                     pendingIDs[call.id] = id
-                    let toolCall = try call.presentation()
-                    result.append(Message(id: id, role: .tool, text: "",
+                    pendingAfter[insertAfter, default: []].append(Message(id: id, role: .tool, text: "",
                         status: activeToolCallID == call.id ? .streaming : .complete,
-                        pendingTool: .init(call: toolCall, isAwaitingApproval: approval?.call.id == call.id)))
+                        pendingTool: .init(call: call, isAwaitingApproval: approval?.call.id == call.id)))
                 }
             case "tool":
                 guard let callID = message.callID, let call = calls[callID] else { throw ExecError("The backend returned an unmatched tool result.") }
@@ -227,6 +234,7 @@ extension AgentSnapshot {
                                       status: running ? .streaming : .complete, toolResult: tool))
             default: throw ExecError("The backend returned an unknown message role.")
             }
+            if let pending = pendingAfter.removeValue(forKey: index) { result.append(contentsOf: pending) }
         }
         return result
     }

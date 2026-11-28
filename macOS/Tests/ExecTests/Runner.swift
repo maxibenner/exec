@@ -326,6 +326,7 @@ import Foundation
             ("Stop after dispatch reconciles once and cancels only the confirmed operation", { try await SubmissionSafetyTests().stopAfterDispatchReconcilesOnceAndCancelsOnlyConfirmedOperation() }),
             ("Uncertain configuration never retries", { try await AgentEventTests().configurationFailureDoesNotRetry() }),
             ("Agent snapshot reconciliation and approvals", { try await AgentIntegrationTests().snapshotAndApproval() }),
+            ("Tool batch cards keep order and identity from approval to result", { try AgentIntegrationTests().toolBatchOrder() }),
             ("Failed approval decisions reconcile pending state without replay", { try await ToolApprovalRecoveryTests().failedDecisionsReconcileAuthoritativelyWithoutResending() }),
             ("Live Auto keeps the composer label until the authoritative read in both directions", { try await LiveAutoModeTests().activeModeChangesWaitForSnapshotBeforeUpdatingComposerLabel() }),
             ("Live Auto preserves the pending approval", { try await LiveAutoModeTests().modeChangePreservesPendingApproval() }),

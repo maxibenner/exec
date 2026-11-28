@@ -147,6 +147,54 @@ actor FakeAgentTransport: AgentTransport {
         try expect(store.systemPrompt == "Keep this prompt")
     }
 
+    func toolBatchOrder() throws {
+        guard case .object(var fields) = try Self.fixture(state: "running", result: true),
+              let user = fields["messages"]?.array.first else {
+            throw CheckFailure(description: "Invalid tool batch fixture")
+        }
+        let ids = ["first", "second", "next", "future"]
+        let calls: [AgentJSON] = ids.map { id in
+            .object(["id": .string(id), "name": .string("read_file"),
+                     "arguments": .object(["path": .string("\(id).txt")])])
+        }
+        let plan = AgentJSON.object(["id": .string(Self.assistantID.uuidString), "role": .string("assistant"),
+                                     "text": .string(""), "status": .string("completed"), "calls": .array(calls)])
+        func result(_ call: String, outcome: String = "completed") -> AgentJSON {
+            .object(["id": .string(UUID().uuidString), "role": .string("tool"), "text": .string("Read \(call)"),
+                     "callID": .string(call), "outcome": .string(outcome)])
+        }
+        let prefix = [user, plan, result("first"), result("second")]
+        let nextResult = result("next")
+        var pendingIDs: [String: UUID] = [:]
+        func project(awaiting: Bool = false, active: Bool = false, result: AgentJSON? = nil) throws -> [Message] {
+            fields["messages"] = .array(prefix + (result.map { [$0] } ?? []))
+            fields["activeToolCallID"] = active ? .string("next") : .null
+            fields["operation"] = .object(["id": .string(Self.operationID.uuidString),
+                                          "state": .string(awaiting ? "awaiting_approval" : "running")])
+            fields["approval"] = awaiting ? .object([
+                "id": .string(Self.approvalID.uuidString), "operationID": .string(Self.operationID.uuidString),
+                "call": calls[2], "description": .string("Read sample file"), "workspace": .string("/tmp")
+            ]) : .null
+            return try AgentJSON.object(fields).decoded(AgentSnapshot.self).transcript(images: [:], pendingIDs: &pendingIDs)
+        }
+        func toolOrder(_ rows: [Message]) -> [String] {
+            rows.compactMap { $0.pendingTool?.call.id ?? $0.toolResult?.call.id }
+        }
+        let settled = try project()
+        try expect(toolOrder(settled) == ["first", "second"])
+        let awaiting = try project(awaiting: true)
+        try expect(toolOrder(awaiting) == ["first", "second", "next"])
+        try expect(awaiting.dropLast().map(\.id) == settled.map(\.id))
+        try expect(awaiting.last?.pendingTool?.isAwaitingApproval == true)
+
+        let running = try project(active: true)
+        try expect(running.map(\.id) == awaiting.map(\.id))
+        try expect(running.last?.pendingTool?.isAwaitingApproval == false && running.last?.status == .streaming)
+        let completed = try project(result: nextResult)
+        try expect(completed.map(\.id) == awaiting.map(\.id))
+        try expect(completed.last?.pendingTool == nil && completed.last?.toolResult?.outcome == "completed")
+    }
+
     func uncertainSendIsNotRetried() async throws {
         let transport = FakeAgentTransport()
         try await transport.reply("/v1/providers", .array([.object(["id": .string("deepseek"), "name": .string("DeepSeek"), "connected": .bool(true)])]))
