@@ -40,8 +40,13 @@ struct ComposerEventTests {
         var postedEventNumbers = Set<Int>()
         var deliveredDowns = 0
         var lastMouseDown = "none"
+        var postedMoveCursor: NSCursor?
 
         override func sendEvent(_ event: NSEvent) {
+            if event.type == .mouseMoved, event.eventNumber < 0 {
+                // Capture the local monitor's result before AppKit can apply its default cursor.
+                postedMoveCursor = NSCursor.current
+            }
             guard event.type == .leftMouseDown else { super.sendEvent(event); return }
             // Count our queued events, not unrelated desktop clicks received while
             // an asynchronous check is settling. Duplicate fixture events still fail.
@@ -225,7 +230,7 @@ struct ComposerEventTests {
             try await settle()
         }
 
-        private var cursorView: ComposerCursor.CursorView? { findSubview(ComposerCursor.CursorView.self, in: host) }
+        var cursorView: ComposerCursor.CursorView? { findSubview(ComposerCursor.CursorView.self, in: host) }
         var footerBounds: CGRect? { cursorView?.exclusions.last }
 
         func clickFooter(_ title: String, after preceding: [String] = []) async throws {
@@ -236,7 +241,10 @@ struct ComposerEventTests {
             let font = NSFont.preferredFont(forTextStyle: .caption1)
             func width(_ text: String) -> CGFloat { text.size(withAttributes: [.font: font]).width }
             let offset = preceding.reduce(0) { $0 + width($1) + 6 }
-            let point = NSPoint(x: footer.minX + offset + width(title) / 2, y: footer.midY)
+            // The excluded strip spans the background; labels align with the inset editor.
+            let editor = try editor()
+            let left = view.convert(editor.bounds, from: editor).minX
+            let point = NSPoint(x: left + offset + width(title) / 2, y: footer.midY)
             try expect(footer.contains(point) && view.cursor(at: point) == nil)
             try await click(view.convert(point, to: nil))
         }
@@ -257,14 +265,20 @@ struct ComposerEventTests {
             return view.convert(NSPoint(x: row.midX, y: row.midY), to: nil)
         }
 
-        func movePointer(to point: NSPoint) async throws {
+        @discardableResult func movePointer(to point: NSPoint) async throws -> NSCursor {
             try await requireActiveWindow()
             window.acceptsMouseMovedEvents = true
+            window.postedMoveCursor = nil
+            eventNumber += 1
             let event = NSEvent.mouseEvent(with: .mouseMoved, location: point, modifierFlags: [],
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                context: nil, eventNumber: 0, clickCount: 0, pressure: 0)!
+                context: nil, eventNumber: -eventNumber, clickCount: 0, pressure: 0)!
             NSApp.postEvent(event, atStart: false)
             try await settle()
+            guard let cursor = window.postedMoveCursor else {
+                throw CheckFailure(description: "Pointer move #\(eventNumber) at \(point) was not delivered\n\(diagnostics())")
+            }
+            return cursor
         }
 
         func blur() async throws {
@@ -315,6 +329,47 @@ struct ComposerEventTests {
         }
     }
 
+    private func checkPassiveFooterClicks(in h: Harness) async throws {
+        try await h.settle()
+        let editor = try h.editor()
+        guard let cursor = h.cursorView, let footer = h.footerBounds else {
+            throw CheckFailure(description: "Missing composer footer bounds")
+        }
+        let bounds = cursor.bounds
+        try await h.blur()
+        // Cover the gap between controls, the context label, and outside padding.
+        let passivePoints = [NSPoint(x: bounds.midX, y: footer.midY),
+                             NSPoint(x: bounds.maxX - 42, y: footer.midY),
+                             NSPoint(x: bounds.minX + 6, y: footer.midY),
+                             NSPoint(x: bounds.midX, y: bounds.maxY - 4)]
+        for point in passivePoints {
+            try await h.click(cursor.convert(point, to: nil))
+            try h.check(!h.model.focused && h.window.firstResponder !== editor.editor,
+                        "Passive footer click at \(point) focused the editor", view: editor)
+            try expect(cursor.cursor(at: point) == nil)
+        }
+
+        // Padded space above the footer is still an editor focus target on every side.
+        let editorBounds = cursor.convert(editor.bounds, from: editor)
+        for point in [NSPoint(x: bounds.midX, y: bounds.minY + 4),
+                      NSPoint(x: bounds.minX + 6, y: editorBounds.midY),
+                      NSPoint(x: bounds.maxX - 6, y: editorBounds.midY),
+                      NSPoint(x: bounds.midX, y: editorBounds.maxY + 4)] {
+            try expect(cursor.cursor(at: point) == .iBeam)
+            try await h.click(cursor.convert(point, to: nil))
+            try h.check(h.model.focused && h.window.firstResponder === editor.editor,
+                        "Composer padding click at \(point) did not focus the editor", view: editor)
+            try await h.blur()
+        }
+        try await h.clickEditor(editor)
+        let position = Position(editor)
+        try await h.click(cursor.convert(passivePoints[0], to: nil))
+        try h.check(h.model.focused && h.window.firstResponder === editor.editor,
+                    "Clicking a passive part of the footer interrupted editing", view: editor)
+        try position.check(editor, "Passive footer click")
+        try await h.checkNoRequests()
+    }
+
     func footerPickersAndSlashCommandsShareMouseAndKeyboardSelection() async throws {
         let efforts = [ChatEffort(id: "low", name: "Low"), ChatEffort(id: "medium", name: "Medium"),
                        ChatEffort(id: "high", name: "High")]
@@ -322,6 +377,7 @@ struct ComposerEventTests {
             + [ChatModel(id: "deepseek/test", name: "Active model", efforts: efforts, defaultEffort: "medium")]
         let h = try Harness(models: models, operation: "running")
         defer { h.close() }
+        try await checkPassiveFooterClicks(in: h)
         try await h.transport.reply("/v1/providers", .array([.object(["id": .string("deepseek"),
             "name": .string("Synthetic provider"), "connected": .bool(true)])]))
         try await h.provider.refreshConnections()
@@ -387,6 +443,18 @@ struct ComposerEventTests {
         try await h.type("\r", keyCode: 36)
         try h.check(panel.selectedEffort == "medium" && panel.draft.isEmpty,
                     "A typed command should start on the active effort and consume the command")
+
+        // Open again so the cursor check doesn't mask the default keyboard selection above.
+        panel.draft = "/reasoning"
+        try await h.settle()
+        let medium = try h.palettePoint("medium")
+        NSCursor.iBeam.set()
+        let cursor = try await h.movePointer(to: medium)
+        try h.check(cursor == .arrow && NSCursor.current == .arrow,
+                    "Hovering a slash-menu option should replace the I-beam with the arrow")
+        try await h.click(medium)
+        try h.check(h.paletteFrame == nil && panel.draft.isEmpty,
+                    "A slash-menu option should remain clickable with pointer tracking active")
     }
 
     func survivingEditorResumesAfterTemporaryReplacement() async throws {

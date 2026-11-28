@@ -119,6 +119,8 @@ import Foundation
             ("Navigation completion ignores cancellation and superseded requests", { try await NavigationCompletionTests().cancellationAndSupersessionNeverPublishSuccess() }),
             ("Only successful second top-level creation reveals the sidebar", { try await SidebarCreationTests().onlySecondTopLevelCreationRevealsAfterSuccess() }),
             ("Blank creation waits for workspace selection before revealing", { try await SidebarCreationTests().blankWorkspaceCreationRevealsOnlyAfterSelectionAndSave() }),
+            ("Providerless New Session honors the picker, disables send and recovers after model selection", { try await SidebarCreationTests().providerlessCreationAndModelRecovery() }),
+            ("Providerless New Session reuses a disconnected default model", { try await SidebarCreationTests().providerlessCreationReusesDisconnectedDefault() }),
             ("Failed creation and fork never reveal the sidebar", { try await SidebarCreationTests().failedCreationAndForkNeverReveal() }),
             ("Fork reveals only for the second top-level session", { try await SidebarCreationTests().forkRevealsOnlyForSecondTopLevelSession() }),
             ("Navigation, deletion and catalogs never reveal the sidebar", { try await SidebarCreationTests().navigationDeletionAndCatalogChangesNeverReveal() }),

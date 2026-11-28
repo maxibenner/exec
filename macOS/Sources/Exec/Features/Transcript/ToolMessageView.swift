@@ -111,7 +111,7 @@ struct ToolMessageView: View {
                     }
                 }
             }
-            .padding(.leading, 12)
+            .padding(.leading, isFileRead ? DiffCodeSurface.codeInset : 12)
             .padding(.trailing, showsCode ? 0 : 12)
             .padding(.bottom, 12)
         }

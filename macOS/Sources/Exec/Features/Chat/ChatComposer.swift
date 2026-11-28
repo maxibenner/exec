@@ -139,20 +139,25 @@ struct ChatComposer: View {
     }
 
     private var input: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let spacing: CGFloat = 10
+        func footerTop(_ controls: ComposerControlBounds.Value, in geometry: GeometryProxy) -> CGFloat {
+            guard let footer = controls.footer else { return geometry.size.height }
+            return max(0, min(geometry.size.height, geometry[footer].minY - spacing))
+        }
+        return VStack(alignment: .leading, spacing: spacing) {
             if !store.current.draftImages.isEmpty {
                 AttachmentStrip(images: store.current.draftImages) { id in
                     store.current.draftImages.removeAll { $0.id == id }
                 }
                 .disabled(!store.canNavigate)
-                .anchorPreference(key: ComposerControlBounds.self, value: .bounds) { [$0] }
+                .anchorPreference(key: ComposerControlBounds.self, value: .bounds) { .init(attachments: [$0]) }
             }
             if !store.current.draftFiles.isEmpty {
                 FileAttachmentStrip(files: store.current.draftFiles) { id in
                     store.current.draftFiles.removeAll { $0.id == id }
                 }
                 .disabled(!store.canNavigate)
-                .anchorPreference(key: ComposerControlBounds.self, value: .bounds) { [$0] }
+                .anchorPreference(key: ComposerControlBounds.self, value: .bounds) { .init(attachments: [$0]) }
             }
             ComposerTextInput(text: $store.draft, focused: $focused,
                               session: ObjectIdentifier(store.current), request: focusRequest,
@@ -190,19 +195,26 @@ struct ChatComposer: View {
             }
             .font(.caption).foregroundStyle(.secondary)
             .lineLimit(1)
-            // Leave the whole footer to the system arrow, even as Auto's label or enabled state changes.
-            .anchorPreference(key: ComposerControlBounds.self, value: .bounds) { [$0] }
+            .anchorPreference(key: ComposerControlBounds.self, value: .bounds) { .init(footer: $0) }
         }
         .padding(12)
-        .background {
-            composerBackground
-                .contentShape(composerShape).onTapGesture {
-                    guard store.canEditDraft else { return }
-                    focused = true
-                }
+        .backgroundPreferenceValue(ComposerControlBounds.self) { controls in
+            GeometryReader { geometry in
+                composerBackground
+                    .contentShape(composerShape).onTapGesture(coordinateSpace: .local) { point in
+                        // Leave the existing background in place so passive footer clicks
+                        // neither focus the editor nor pass through to the transcript.
+                        guard store.canEditDraft, point.y < footerTop(controls, in: geometry) else { return }
+                        focused = true
+                    }
+            }
         }
-        .overlayPreferenceValue(ComposerControlBounds.self) { anchors in
-            GeometryReader { geometry in ComposerCursor(exclusions: anchors.map { geometry[$0] }) }
+        .overlayPreferenceValue(ComposerControlBounds.self) { controls in
+            GeometryReader { geometry in
+                let top = footerTop(controls, in: geometry)
+                let footer = CGRect(x: 0, y: top, width: geometry.size.width, height: geometry.size.height - top)
+                ComposerCursor(exclusions: controls.attachments.map { geometry[$0] } + [footer])
+            }
         }
         .overlay {
             composerShape

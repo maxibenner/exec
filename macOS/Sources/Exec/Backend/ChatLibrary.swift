@@ -578,8 +578,8 @@ import Observation
             let checkpoint = next.didCheckpoint
             next.didCheckpoint = { [weak self, weak next] in
                 guard let self, let next else { return }
-                // A blank may wait for workspace/model selection. Only its first
-                // confirmed save is creation, not activation or a catalog refresh.
+                // Only the first confirmed save after workspace selection is creation,
+                // not activation or a catalog refresh.
                 if next.currentSessionID != nil {
                     next.didCheckpoint = checkpoint
                     // Only a confirmed creation may replace the visible conversation.
@@ -620,6 +620,9 @@ import Observation
         }
     }
 
+    // The helper requires a nonblank ID to save a session, but cannot route an empty model segment.
+    private static let unconfiguredModelID = "exec-unconfigured/"
+
     func selectWorkspace(_ url: URL, in destination: ChatStore? = nil) {
         let destination = destination ?? pendingNewConversation ?? current
         guard canModify, destination.canSelectWorkspace,
@@ -632,6 +635,11 @@ import Observation
             await destination.waitForPendingSave()
             try Task.checkCancellation()
             try destination.setInitialWorkspace(workspace)
+            if destination.selectedModel.isEmpty {
+                let model = self.newConversationModel
+                destination.selectedModel = model.isEmpty ? Self.unconfiguredModelID : model
+                destination.selectedEffort = self.effectiveDefaultEffort
+            }
             try await destination.saveIfIdle()
             try await self.refreshCatalog()
             try await self.selectCurrent()

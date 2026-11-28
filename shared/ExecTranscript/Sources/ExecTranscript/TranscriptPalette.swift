@@ -2,7 +2,7 @@
 import AppKit
 
 public enum TranscriptPalette {
-    /// Shared by deleted diff text and failed tool headers.
+    /// Background for deleted diff text.
     public static let removalBackground = NSColor(name: nil) { appearance in
         if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
             return NSColor(srgbRed: 0xF8 / 255.0, green: 0x51 / 255.0, blue: 0x49 / 255.0, alpha: 0.40)
