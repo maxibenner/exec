@@ -22,6 +22,7 @@ actor SidebarCreationTransport: AgentTransport {
     private var catalog: [AgentJSON] = []
     private var pending: CheckedContinuation<Data, Error>?
     private(set) var creationRequests = 0
+    private(set) var requestedCreationModel: String?
     var creationPending: Bool { pending != nil }
 
     func setCatalog(_ snapshots: [AgentJSON]) async throws {
@@ -33,6 +34,9 @@ actor SidebarCreationTransport: AgentTransport {
     }
     func request(_ method: String, _ path: String, body: Data?) async throws -> Data {
         if method == "POST", path == "/v1/conversations" || path.hasSuffix("/fork") {
+            if path == "/v1/conversations", let body {
+                requestedCreationModel = try JSONDecoder().decode(AgentJSON.self, from: body)["model"].string
+            }
             creationRequests += 1
             return try await withCheckedThrowingContinuation { pending = $0 }
         }
@@ -44,6 +48,15 @@ actor SidebarCreationTransport: AgentTransport {
             }
             try await setCatalog(remaining)
             return Data("{}".utf8)
+        }
+        if method == "PUT", path.hasSuffix("/model"), let body,
+           let id = path.split(separator: "/").dropLast().last,
+           let index = catalog.firstIndex(where: { $0["id"].string?.lowercased() == String(id) }),
+           case .object(var snapshot) = catalog[index] {
+            snapshot["model"] = try JSONDecoder().decode(AgentJSON.self, from: body)["model"]
+            catalog[index] = .object(snapshot)
+            try await setCatalog(catalog)
+            try await responses.reply(path, .object(snapshot))
         }
         return try await responses.request(method, path, body: body)
     }
@@ -74,12 +87,14 @@ actor SidebarCreationTransport: AgentTransport {
     let roots: [AgentJSON]
     let child: AgentJSON?
 
-    init(topLevelCount: Int = 1, selected: Bool = true, messages: [AgentJSON] = []) async throws {
+    init(topLevelCount: Int = 1, selected: Bool = true, messages: [AgentJSON] = [], cacheModels: Bool = true) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("exec-sidebar-\(UUID())")
         workspace = directory
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         preferences = UserDefaults(suiteName: suite)!
-        preferences.set(try JSONEncoder().encode([ChatModel(id: "deepseek/test", name: "Test")]), forKey: "chat.modelCatalog")
+        if cacheModels {
+            preferences.set(try JSONEncoder().encode([ChatModel(id: "deepseek/test", name: "Test")]), forKey: "chat.modelCatalog")
+        }
         let initial = (0..<topLevelCount).map { _ in Self.snapshot(workspace: directory, messages: messages) }
         roots = initial
         child = initial.first.map { Self.snapshot(workspace: directory, parent: $0["id"]) }
@@ -94,13 +109,13 @@ actor SidebarCreationTransport: AgentTransport {
         }
         try await library.refreshSharedState()
     }
-    static func snapshot(workspace: URL, parent: AgentJSON = .null, messages: [AgentJSON] = []) -> AgentJSON {
+    static func snapshot(workspace: URL, model: String = "deepseek/test", parent: AgentJSON = .null, messages: [AgentJSON] = []) -> AgentJSON {
         var metadata: [String: AgentJSON] = ["title": .string("Test session"), "manuallyNamed": .bool(false), "activityAt": .number(1000)]
         if parent.string != nil {
             metadata["parent"] = .object(["sessionId": parent, "operationId": .string(UUID().uuidString), "toolCallId": .string("delegate")])
         }
         return .object([
-            "id": .string(UUID().uuidString), "model": .string("deepseek/test"), "workspace": .string(workspace.path),
+            "id": .string(UUID().uuidString), "model": .string(model), "workspace": .string(workspace.path),
             "configuration": .object(["settings": .object(["systemPrompt": .string(""), "autoApprove": .bool(true)]),
                 "instructionsFrozen": .bool(true), "workspaceInstructions": .null]),
             "metadata": .object(metadata), "messages": .array(messages), "pendingInput": .array([]),
@@ -125,6 +140,83 @@ actor SidebarCreationTransport: AgentTransport {
 }
 
 @MainActor struct SidebarCreationTests {
+    func providerlessCreationAndModelRecovery() async throws {
+        let fixture = try await SidebarCreationFixture(topLevelCount: 0, selected: false, cacheModels: false)
+        defer { fixture.close() }
+        let library = fixture.library, transport = fixture.transport
+        try await transport.responses.reply("/v1/providers", .array([]))
+        try await library.restore()
+        let original = library.current
+        let window = NSWindow()
+        var completion: (@MainActor (URL?) -> Void)?
+        let panel = ChatPanel(library: library, conversation: original) { _, _, callback in completion = callback }
+        panel.window = window
+
+        fixture.windows.newConversation()
+        panel.chooseInitialWorkspaceIfNeeded()
+        completion?(nil)
+        let cancelledRequests = await transport.creationRequests
+        try expect(library.pendingNewConversation == nil && library.current === original && cancelledRequests == 0)
+
+        fixture.windows.newConversation()
+        panel.chooseInitialWorkspaceIfNeeded()
+        completion?(fixture.workspace)
+        try await fixture.waitForCreation()
+        try expect(library.current === original && library.sidebarSessions.isEmpty)
+        guard let model = await transport.requestedCreationModel else { throw CheckFailure(description: "Missing creation model ID") }
+        try expect(model == "exec-unconfigured/")
+        try await transport.finishCreation(SidebarCreationFixture.snapshot(workspace: fixture.workspace, model: model))
+        await library.waitForNavigation()
+
+        let saved = library.current
+        guard let id = saved.currentSessionID else { throw CheckFailure(description: "Providerless session was not saved") }
+        try expect(library.error == nil && library.sidebarSessions.map(\.id) == [id])
+        try expect(library.models.isEmpty && library.defaultModel.isEmpty)
+        let savedPanel = ChatPanel(library: library, conversation: saved)
+        try expect(savedPanel.canEditDraft && savedPanel.selectedModel.isEmpty && !savedPanel.canSend)
+        savedPanel.draft = "Keep this unsent draft"
+        savedPanel.send()
+        library.send(in: saved)
+        await saved.waitUntilIdle()
+        let sent = await transport.responses.requests.contains { $0.path.hasSuffix("/turns") }
+        try expect(!sent && savedPanel.draft == "Keep this unsent draft")
+
+        let realModel = "deepseek/test"
+        try await transport.responses.reply("/v1/providers", .array([.object([
+            "id": .string("deepseek"), "name": .string("DeepSeek"), "connected": .bool(true)
+        ])]))
+        try await transport.responses.reply("/v1/models", .array([.object(["id": .string(realModel), "name": .string("Test")])]))
+        try await saved.provider.refreshConnections()
+        library.refreshModels()
+        for _ in 0..<200 where library.models.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        try expect(library.models.map(\.id) == [realModel] && !savedPanel.canSend)
+        savedPanel.selectedModel = realModel
+        await saved.waitForPendingSave()
+        let changes = await transport.responses.requests.filter { $0.method == "PUT" && $0.path == AgentAPI.path(id, "/model") }
+        try expect(changes.count == 1 && savedPanel.canSend && saved.currentSessionID == id)
+        try expect(savedPanel.draft == "Keep this unsent draft" && saved.error == nil)
+    }
+
+    func providerlessCreationReusesDisconnectedDefault() async throws {
+        let fixture = try await SidebarCreationFixture(cacheModels: false)
+        defer { fixture.close() }
+        let library = fixture.library, original = library.current
+        original.draft = "Keep my original draft"
+        let model = "deepseek/saved"
+        let config = try JSONDecoder().decode(AgentJSON.self, from: JSONEncoder().encode(AgentLibraryConfiguration(defaultModel: model)))
+        try await fixture.transport.responses.reply("/v1/library", config)
+        try await library.refreshSharedState()
+        fixture.windows.newConversation()
+        library.selectWorkspace(fixture.workspace)
+        try await fixture.waitForCreation()
+        let requested = await fixture.transport.requestedCreationModel
+        try expect(requested == model)
+        try await fixture.transport.finishCreation(SidebarCreationFixture.snapshot(workspace: fixture.workspace, model: model))
+        await library.waitForNavigation()
+        try expect(library.error == nil && library.current.selectedModel == model && !library.current.hasUsableModel)
+        try expect(fixture.windows.sidebarRevealRequest == 1 && original.draft == "Keep my original draft")
+    }
+
     func pickerKeepsCurrentUntilCreationCompletes() async throws {
         for succeeds in [true, false] {
             let fixture = try await SidebarCreationFixture()
