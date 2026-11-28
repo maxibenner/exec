@@ -204,6 +204,37 @@ import AppKit
         try update()
     }
 
+    func measuredToolGroupIsMountedBeforePublishingFooter() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 500),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        let state = TranscriptState()
+        state.followsLatest = false
+        let view = TranscriptScrollView(state: state)
+        window.contentView = view
+        defer { view.detach(); window.contentView = nil }
+        let tools = (0..<5).map { index in
+            let call = ToolCall(id: "call-\(index)", name: "list_files", arguments: #"{"path":"."}"#)
+            return Message(role: .tool, text: "File.swift", toolResult: ToolResult(call: call, text: "File.swift"))
+        }
+        // Last-known heights survive a remount. Each formerly tall card's
+        // correction exposes the next, then the two final cards and the footer.
+        state.layout.update(messages: tools, width: 660)
+        state.layout.measure(tools.prefix(3).map { ($0.id, 1_000) })
+        view.update(messages: tools, jumpRequest: 0, bottomInset: 120, showsThinkingIndicator: true)
+        guard let footer = view.thinkingIndicatorFrame, view.contentView.bounds.contains(footer) else {
+            throw CheckFailure(description: "Expected the tool group and footer in the first viewport")
+        }
+        let cards = view.documentView!.subviews.filter { $0.frame.width == state.layout.width }
+            .sorted { $0.frame.minY < $1.frame.minY }
+        guard cards.count == tools.count else {
+            throw CheckFailure(description: "Only \(cards.count) of \(tools.count) tool headers mounted above the visible footer")
+        }
+        for (card, next) in zip(cards, cards.dropFirst()) { try expect(card.frame.maxY == next.frame.minY) }
+        try expect(cards.allSatisfy { $0.frame.height == ceil($0.fittingSize.height) })
+        try expect(footer.minY == cards.last!.frame.maxY + TranscriptLayout.spacing)
+    }
+
     func elasticScrollKeepsVisibleToolCardsWithThinkingFooter() throws {
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 500),
@@ -239,19 +270,18 @@ import AppKit
         view.refresh()
         update([first])
         try expect(lastToolRow() == nil) // The result arrives while the tail is outside overscan.
-        guard let footer = view.thinkingIndicatorFrame else {
-            throw CheckFailure(description: "Missing thinking footer after tool result")
-        }
         let height = document.bounds.height
         let bottom = height - clip.bounds.height
         clip.overflow = 8
         clip.scroll(to: NSPoint(x: 0, y: bottom + 8))
         view.refresh()
-        try expect(clip.bounds.contains(footer))
-        guard let row = lastToolRow(), let hosted = row.subviews.first else {
-            throw CheckFailure(description: "Thinking footer is visible below an unmounted tool card")
+        guard let footer = view.thinkingIndicatorFrame, clip.bounds.contains(footer),
+              let row = lastToolRow(), let hosted = row.subviews.first else {
+            throw CheckFailure(description: "Expected a visible tool card and thinking footer during bounce")
         }
         try expect(!hosted.visibleRect.isEmpty && hosted.frame.height >= 30)
+        // The bounce holds the scroll extent, not an 80pt estimate for a 40pt header.
+        try expect(footer.minY == row.frame.minY + ceil(row.fittingSize.height) + TranscriptLayout.spacing)
         try expect(clip.bounds.minY == bottom + 8 && document.bounds.height == height)
 
         // Commit new content and the footer together, not while elastic geometry is held.

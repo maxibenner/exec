@@ -278,6 +278,7 @@ import Foundation
             ("Completion preserves only identical rendering and passive hit tests are inert", { try TranscriptScrollTests().completionPreservesOnlyIdenticalRendering() }),
             ("Streaming pins every measured pass and respects manual opt-out", { try TranscriptScrollTests().pinsEveryMeasuredPassAndRespectsManualOptOut() }),
             ("Bottom following survives native geometry and rubber-band rebound", { try TranscriptScrollTests().bottomFollowSurvivesNativeGeometryAndBounce() }),
+            ("Measured tool group is mounted before publishing the thinking footer", { try TranscriptScrollTests().measuredToolGroupIsMountedBeforePublishingFooter() }),
             ("Elastic transcript keeps visible tool cards with the thinking footer", { try TranscriptScrollTests().elasticScrollKeepsVisibleToolCardsWithThinkingFooter() }),
             ("A downward boundary wheel resumes a short reserved turn", { try TranscriptScrollTests().boundaryWheelResumesShortReservedTurn() }),
             ("Header underlap preserves transcript geometry and anchors", { try TranscriptScrollTests().headerUnderlapPreservesGeometryAndAnchors() }),
