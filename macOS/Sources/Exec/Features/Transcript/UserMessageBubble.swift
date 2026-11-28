@@ -1,4 +1,3 @@
-import AppKit
 import ExecTranscript
 import SwiftUI
 
@@ -21,9 +20,10 @@ struct UserMessageBubble: View {
                 .foregroundStyle(isQueued ? Color.primary : .white)
                 .background {
                     if isQueued {
-                        shape.fill(Color(nsColor: .windowBackgroundColor))
-                            .overlay { shape.fill(ToolCardAppearance.fill) }
-                            .overlay { shape.strokeBorder(Color(nsColor: .separatorColor)) }
+                        // The queue floats over transcript rows; give the header tint its usual chat backdrop.
+                        shape.fill(ToolCardAppearance.fill)
+                            .background(.background, in: shape)
+                            .overlay { shape.strokeBorder(ToolCardAppearance.outline) }
                     } else {
                         shape.fill(AppColors.systemAccent)
                     }
