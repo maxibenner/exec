@@ -1686,7 +1686,15 @@ impl Conversation {
             if let Err(error) = &result
                 && (!cancel.is_cancelled() || *error == Error::Storage)
             {
-                s.record.operation.as_mut().unwrap().error = Some(match error { Error::Provider(_) | Error::ProviderDetailed { .. } | Error::Storage | Error::Invalid("Agent step limit reached. No further request was sent.") => error.to_string(), _ => "Provider operation failed or returned an incomplete response.".into() });
+                s.record.operation.as_mut().unwrap().error = Some(match error {
+                    Error::Provider(_)
+                    | Error::ProviderDetailed { .. }
+                    | Error::Storage
+                    | Error::Invalid("Agent step limit reached. No further request was sent.") => {
+                        error.to_string()
+                    }
+                    _ => "Provider operation failed or returned an incomplete response.".into(),
+                });
             }
             // Invalidate before mutating any incomplete historical messages/results.
             if let Some(index) = s.record.messages.iter().position(|m| {
@@ -2137,17 +2145,31 @@ impl Conversation {
                         let context = {
                             let state = self.state();
                             let record = &state.record;
-                            let owned: HashSet<_> = record.resources.iter()
+                            let owned: HashSet<_> = record
+                                .resources
+                                .iter()
                                 .filter(|r| r.kind == ResourceKind::Image)
-                                .map(|r| r.id.as_str()).collect();
-                            let available_images = record.messages.iter().flat_map(Message::images)
-                                .filter(|image| owned.contains(image.id.as_str())).cloned().collect();
+                                .map(|r| r.id.as_str())
+                                .collect();
+                            let available_images = record
+                                .messages
+                                .iter()
+                                .flat_map(Message::images)
+                                .filter(|image| owned.contains(image.id.as_str()))
+                                .cloned()
+                                .collect();
                             ToolContext {
                                 available_images,
                                 conversation_id: self.id.clone(),
                                 capture_preview: None,
                                 operation_id: record.operation.as_ref().unwrap().id.clone(),
-                                search_model: record.configuration.as_ref().unwrap().settings.search_model.clone(),
+                                search_model: record
+                                    .configuration
+                                    .as_ref()
+                                    .unwrap()
+                                    .settings
+                                    .search_model
+                                    .clone(),
                                 call_id: call.id.clone(),
                                 model: record.model.clone(),
                                 workspace: record.workspace.clone(),
@@ -2155,33 +2177,86 @@ impl Conversation {
                             }
                         };
                         if !tool.available(&context) {
-                            return Ok((ToolOutcome::NotExecuted, "Tool is currently unavailable. Nothing was executed.".into()));
+                            return Ok((
+                                ToolOutcome::NotExecuted,
+                                "Tool is currently unavailable. Nothing was executed.".into(),
+                            ));
                         }
                         let prepared = tool.prepare(call.arguments.clone(), context).await?;
                         check_cancel(cancel)?;
                         // Read once per call: updates do not resolve an approval or revoke authorization.
-                        let auto_approve = self.state().record.configuration.as_ref().unwrap().settings.auto_approve;
+                        let auto_approve = self
+                            .state()
+                            .record
+                            .configuration
+                            .as_ref()
+                            .unwrap()
+                            .settings
+                            .auto_approve;
                         let asks_approval = !auto_approve && prepared.approval().is_some();
-                        let approved = if let Some(description) = prepared.approval().filter(|_| !auto_approve) { self.ask(call,description.into(),prepared.details(),cancel).await? } else { true };
-                        check_cancel(cancel)?;
-                        if !approved { return Ok((ToolOutcome::Denied,"User denied this action. Nothing was executed.".into())); }
-                        if asks_approval { prepared.approval_granted()?; }
+                        let approved = if let Some(description) =
+                            prepared.approval().filter(|_| !auto_approve)
                         {
-                            let resources = prepared.resources(); let mut s = self.state();
-                            let mut ids: HashSet<_> = s.record.resources.iter().chain(&s.record.cleanup_resources).map(|r|r.id.clone()).collect();
-                            if s.record.resources.len()+s.record.cleanup_resources.len()+resources.len()>4096 || resources.iter().any(|r|!valid_id(&r.id)||r.call_id!=call.id||!ids.insert(r.id.clone())) { return Err(Error::Internal); }
-                            s.record.resources.extend(resources);
-                            s.record.executing_tool_id=Some(call.id.clone());
+                            self.ask(call, description.into(), prepared.details(), cancel)
+                                .await?
+                        } else {
+                            true
+                        };
+                        check_cancel(cancel)?;
+                        if !approved {
+                            return Ok((
+                                ToolOutcome::Denied,
+                                "User denied this action. Nothing was executed.".into(),
+                            ));
                         }
-                        self.checkpoint(None).await?; check_cancel(cancel)?;
+                        if asks_approval {
+                            prepared.approval_granted()?;
+                        }
+                        {
+                            let resources = prepared.resources();
+                            let mut s = self.state();
+                            let mut ids: HashSet<_> = s
+                                .record
+                                .resources
+                                .iter()
+                                .chain(&s.record.cleanup_resources)
+                                .map(|r| r.id.clone())
+                                .collect();
+                            if s.record.resources.len()
+                                + s.record.cleanup_resources.len()
+                                + resources.len()
+                                > 4096
+                                || resources.iter().any(|r| {
+                                    !valid_id(&r.id)
+                                        || r.call_id != call.id
+                                        || !ids.insert(r.id.clone())
+                                })
+                            {
+                                return Err(Error::Internal);
+                            }
+                            s.record.resources.extend(resources);
+                            s.record.executing_tool_id = Some(call.id.clone());
+                        }
+                        self.checkpoint(None).await?;
+                        check_cancel(cancel)?;
                         {
                             let mut s = self.state();
-                            started=true; s.active_tool=Some(call.id.clone());
+                            started = true;
+                            s.active_tool = Some(call.id.clone());
                         }
                         // Poll once before announcing entry: Rust async functions are lazy.
-                        let mut execution = AssertUnwindSafe(prepared.execute_output()).catch_unwind();
+                        let mut execution =
+                            AssertUnwindSafe(prepared.execute_output()).catch_unwind();
                         let first = futures_util::poll!(&mut execution);
-                        { let s=self.state(); self.emit(&s,EventKind::ToolStarted{call_id:call.id.clone()}); }
+                        {
+                            let s = self.state();
+                            self.emit(
+                                &s,
+                                EventKind::ToolStarted {
+                                    call_id: call.id.clone(),
+                                },
+                            );
+                        }
                         let result = match first {
                             Poll::Ready(result) => result,
                             Poll::Pending => loop {
@@ -2204,14 +2279,17 @@ impl Conversation {
                                     }
                                     result = &mut execution => break result,
                                 }
-                            }
+                            },
                         };
                         // A known successful effect stays completed even if cancellation
                         // raced its return. The runner stops subsequent work separately.
                         let result = result.unwrap_or(Err(Error::Internal))?;
                         details = result.details;
-                        Ok((ToolOutcome::Completed,result.text))
-                    }).catch_unwind().await.unwrap_or(Err(Error::Internal));
+                        Ok((ToolOutcome::Completed, result.text))
+                    })
+                    .catch_unwind()
+                    .await
+                    .unwrap_or(Err(Error::Internal));
                     self.state().active_tool = None;
                     match action {
                         Ok((o, t)) => {
