@@ -149,6 +149,7 @@ import AppKit
         defer { store.closePresentation() }
         func mount() -> TranscriptScrollView {
             let view = TranscriptScrollView(state: TranscriptState())
+            view.frame.size = NSSize(width: 700, height: 500)
             view.update(messages: store.messages, jumpRequest: 0, showsThinkingIndicator: store.showsThinkingIndicator)
             return view
         }

@@ -88,8 +88,8 @@ private struct VirtualTranscript: NSViewRepresentable {
     }
     private let readerScrollAction = ReaderScrollAction()
     private let content = DocumentView()
+    private var showsThinkingIndicator = false
     private var thinkingFooter: NSHostingView<WorkingIndicator>?
-    private var thinkingFooterHeight: CGFloat { thinkingFooter == nil ? 0 : 40 }
     var thinkingIndicatorFrame: CGRect? { thinkingFooter?.frame }
 
     private var trackingReaderScroll = false
@@ -98,6 +98,9 @@ private struct VirtualTranscript: NSViewRepresentable {
     private static let bottomTolerance: CGFloat = 2
     let state: TranscriptState
     private var messages: [Message] = []
+    // The clip can move independently of snapshot updates during elastic scrolling.
+    // Keep the messages that own the committed layout so newly exposed rows can mount.
+    private var renderedMessages: [Message] = []
     private var arrivingToolIDs: Set<UUID> = []
     private var streamingGrowthPending = false
     private let growthMotion = TranscriptGrowthMotion()
@@ -170,12 +173,7 @@ private struct VirtualTranscript: NSViewRepresentable {
     func update(messages: [Message], jumpRequest: Int, bottomInset: CGFloat = 0,
                 showsThinkingIndicator: Bool = false, immediateSendID: UUID? = nil) {
         guard !detached else { return }
-        if showsThinkingIndicator {
-            if thinkingFooter == nil { insertThinkingFooter() }
-        } else {
-            thinkingFooter?.removeFromSuperview()
-            thinkingFooter = nil
-        }
+        self.showsThinkingIndicator = showsThinkingIndicator
         self.bottomInset = max(0, bottomInset)
         // Blank assistant steps must not add rows or move the bottom anchor.
         // Keep terminal error labels visible even when no text arrived.
@@ -222,19 +220,29 @@ private struct VirtualTranscript: NSViewRepresentable {
         refresh()
     }
 
-    private func insertThinkingFooter() {
-        let footer = NSHostingView(rootView: WorkingIndicator())
-        let shouldFade = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        footer.alphaValue = shouldFade ? 0 : 1
-        thinkingFooter = footer
-        content.addSubview(footer)
-        refresh()
-        if shouldFade {
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.4
-                footer.animator().alphaValue = 1
+    private func updateThinkingFooter() {
+        guard showsThinkingIndicator else {
+            thinkingFooter?.removeFromSuperview()
+            thinkingFooter = nil
+            return
+        }
+        if thinkingFooter == nil {
+            let footer = NSHostingView(rootView: WorkingIndicator())
+            let shouldFade = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            footer.alphaValue = shouldFade ? 0 : 1
+            thinkingFooter = footer
+            content.addSubview(footer)
+            if shouldFade {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.4
+                    footer.animator().alphaValue = 1
+                }
             }
         }
+        // Use the same committed geometry as the message rows.
+        thinkingFooter?.frame = CGRect(x: (contentSize.width - state.layout.width) / 2,
+                                      y: state.layout.totalHeight - 8 + topInset,
+                                      width: 28, height: 16)
     }
 
     override func tile() {
@@ -574,46 +582,52 @@ private struct VirtualTranscript: NSViewRepresentable {
                 self.state.trailingInset = max(0, self.bounds.width - self.contentSize.width)
             }
         }
-        // AppKit owns rubber-banding and its spring back. Defer content geometry
-        // changes until the clip view returns in bounds, unless explicitly jumping.
+        // Preserve native rubber-banding, but still mount committed rows as the clip
+        // exposes them. The footer is not virtualized and otherwise appears alone.
+        // Treat subpixel AppKit alignment at the edge as in bounds.
         let bounds = contentView.bounds
-        if initialized, size == lastSize, topInset == renderedTopInset, !requestedScroll,
-           bounds.minY < 0 || bounds.maxY > content.bounds.height {
+        let pixel = 1 / (window?.backingScaleFactor ?? 1)
+        let isElastic = initialized && size == lastSize && topInset == renderedTopInset && !requestedScroll &&
+            (bounds.minY < -pixel || bounds.maxY > content.bounds.height + pixel)
+        if isElastic {
             cancelScrollAnimation()
             cancelGrowthMotion()
-            return
         }
         updating = true
         refreshNeeded = false
         defer { updating = false }
         let width = max(1, min(TranscriptColumn.maxWidth, size.width - 2 * TranscriptColumn.horizontalInset))
         if requestedScroll && state.followsLatest { navigationAnchor = nil }
-        if let navigationAnchor, !messages.contains(where: { $0.id == navigationAnchor.id }) {
+        if let navigationAnchor, !isElastic, !messages.contains(where: { $0.id == navigationAnchor.id }) {
             self.navigationAnchor = nil
         }
         var anchor = navigationAnchor ?? (initialized ? state.layout.anchor(at: contentView.bounds.minY) : state.anchor)
-        let reading = !state.followsLatest && navigationAnchor == nil && width != state.layout.width ? readingAnchor : nil
-        let oldHeight = state.layout.totalHeight
-        let needsRestore = !initialized || requestedScroll || size != lastSize ||
-            bottomInset != renderedBottomInset || topInset != renderedTopInset
         let pinBottom = state.followsLatest
-        renderedBottomInset = bottomInset
-        renderedTopInset = topInset
-        if messagesChanged {
-            state.layout.update(messages: messages, width: width)
-            messagesChanged = false
-        } else {
-            state.layout.resize(to: width)
+        let reading = !isElastic && !pinBottom && navigationAnchor == nil && width != state.layout.width ? readingAnchor : nil
+        if !isElastic {
+            let oldHeight = state.layout.totalHeight
+            let needsRestore = !initialized || requestedScroll || size != lastSize ||
+                bottomInset != renderedBottomInset || topInset != renderedTopInset
+            renderedBottomInset = bottomInset
+            renderedTopInset = topInset
+            if messagesChanged {
+                state.layout.update(messages: messages, width: width)
+                renderedMessages = messages
+                messagesChanged = false
+            } else {
+                state.layout.resize(to: width)
+            }
+            lastSize = size
+            setDocumentSize()
+            if pinBottom || needsRestore || oldHeight != state.layout.totalHeight || scrollAnimation != nil {
+                restore(anchor, pinBottom: pinBottom)
+            }
+            requestedScroll = false
+            initialized = true
         }
-        lastSize = size
-        setDocumentSize()
-        if pinBottom || needsRestore || oldHeight != state.layout.totalHeight || scrollAnimation != nil {
-            restore(anchor, pinBottom: pinBottom)
-        }
-        requestedScroll = false
-        initialized = true
         // Following must settle *all* measured corrections in this layout pass.
         // Manual reading retains the bounded, anchored virtualization path.
+        let messages = renderedMessages
         var changed = false
         var passes = 0
         repeat {
@@ -652,12 +666,12 @@ private struct VirtualTranscript: NSViewRepresentable {
                     row.rootView = TranscriptRow(message: message, state: state, width: width,
                                                  roundsTop: roundsTop, roundsBottom: roundsBottom)
                 }
-                if let height = row.measureHeightIfNeeded() {
+                if !isElastic, let height = row.measureHeightIfNeeded() {
                     rowMeasurementCount += 1
                     measurements.append((message.id, height))
                 }
             }
-            changed = state.layout.measure(measurements)
+            changed = !isElastic && state.layout.measure(measurements)
             if changed {
                 if !canAnimateGrowth { cancelGrowthMotion() }
                 setDocumentSize()
@@ -678,7 +692,9 @@ private struct VirtualTranscript: NSViewRepresentable {
                 }
             }
             changed = changed || refreshNeeded
-        } while changed && (pinBottom || passes < 3)
+        } while !isElastic && changed && (pinBottom || passes < 3)
+        guard !isElastic else { return }
+        updateThinkingFooter()
         // Ordinary navigation clamps to the natural bottom. A newly sent turn
         // keeps its padded top anchor even while the response area is empty.
         if state.sentMessageID == nil, navigationAnchor != nil,
@@ -704,15 +720,11 @@ private struct VirtualTranscript: NSViewRepresentable {
         } ?? 0
         // This is a minimum height, not a fixed footer: answers consume the blank
         // space, then extend naturally below the fold without moving the reader.
+        let footerHeight: CGFloat = showsThinkingIndicator ? 40 : 0
         let size = CGSize(width: contentSize.width,
                           height: max(contentSize.height + turnTop,
-                                      state.layout.totalHeight + thinkingFooterHeight + bottomInset + topInset))
+                                      state.layout.totalHeight + footerHeight + bottomInset + topInset))
         if content.frame.size != size { content.setFrameSize(size) }
-        // The layout already includes trailing message spacing. Place the indicator
-        // there, reserving its own height before the composer clearance.
-        thinkingFooter?.frame = CGRect(x: (contentSize.width - state.layout.width) / 2,
-                                      y: state.layout.totalHeight - 8 + topInset,
-                                      width: 28, height: 16)
     }
     private func restore(_ anchor: TranscriptLayout.Anchor?, pinBottom: Bool) {
         let maximum = max(0, content.bounds.height - contentView.bounds.height)

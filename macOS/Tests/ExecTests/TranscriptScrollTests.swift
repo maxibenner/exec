@@ -204,6 +204,88 @@ import AppKit
         try update()
     }
 
+    func elasticScrollKeepsVisibleToolCardsWithThinkingFooter() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 500),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        let state = TranscriptState()
+        let view = TranscriptScrollView(state: state)
+        window.contentView = view
+        defer { view.detach(); window.contentView = nil }
+        let document = view.documentView!
+        let clip = ElasticClip(frame: view.contentView.frame)
+        view.documentView = nil
+        view.contentView = clip
+        view.documentView = document
+
+        let history = (0..<50).map { Message(role: .user, text: "Fixture message \($0)") }
+        func tool(_ id: String) -> Message {
+            let call = ToolCall(id: id, name: "list_files", arguments: #"{"path":"."}"#)
+            return Message(role: .tool, text: "Fixture.swift", toolResult: ToolResult(call: call, text: "Fixture.swift"))
+        }
+        let first = tool("first")
+        let second = tool("second")
+        func update(_ tools: [Message], thinking: Bool = true) {
+            view.update(messages: history + tools, jumpRequest: 0, bottomInset: 120, showsThinkingIndicator: thinking)
+        }
+        func lastToolRow() -> NSView? {
+            guard let y = state.layout.offsets.last else { return nil }
+            return document.subviews.first { $0.frame.minY == y + view.topInset && $0.frame.width == state.layout.width }
+        }
+        update([])
+        view.layoutSubtreeIfNeeded()
+        state.followsLatest = false
+        clip.scroll(to: .zero)
+        view.refresh()
+        update([first])
+        try expect(lastToolRow() == nil) // The result arrives while the tail is outside overscan.
+        guard let footer = view.thinkingIndicatorFrame else {
+            throw CheckFailure(description: "Missing thinking footer after tool result")
+        }
+        let height = document.bounds.height
+        let bottom = height - clip.bounds.height
+        clip.overflow = 8
+        clip.scroll(to: NSPoint(x: 0, y: bottom + 8))
+        view.refresh()
+        try expect(clip.bounds.contains(footer))
+        guard let row = lastToolRow(), let hosted = row.subviews.first else {
+            throw CheckFailure(description: "Thinking footer is visible below an unmounted tool card")
+        }
+        try expect(!hosted.visibleRect.isEmpty && hosted.frame.height >= 30)
+        try expect(clip.bounds.minY == bottom + 8 && document.bounds.height == height)
+
+        // Commit new content and the footer together, not while elastic geometry is held.
+        update([first, second], thinking: false)
+        try expect(view.thinkingIndicatorFrame == footer && state.layout.ids.last == first.id)
+        // AppKit can round the edge to a device pixel. That must not strand pending layout.
+        let edgeOffset = 1 / window.backingScaleFactor
+        clip.overflow = edgeOffset
+        clip.scroll(to: NSPoint(x: 0, y: bottom + edgeOffset))
+        try expect(clip.bounds.maxY == height + edgeOffset)
+        view.refresh()
+        try expect(view.thinkingIndicatorFrame == nil && state.layout.ids.last == second.id)
+        clip.overflow = nil
+        clip.scroll(to: NSPoint(x: 0, y: document.bounds.height - clip.bounds.height))
+        update([first, second])
+        try expect(!state.followsLatest)
+        guard let row = lastToolRow(), let footer = view.thinkingIndicatorFrame else {
+            throw CheckFailure(description: "Missing settled tool card or thinking footer")
+        }
+        try expect(footer.minY == row.frame.maxY + TranscriptLayout.spacing)
+    }
+
+    // Hold the native elastic position without relying on a trackpad or scroll timing.
+    private final class ElasticClip: NSClipView {
+        var overflow: CGFloat?
+        override func constrainBoundsRect(_ proposedBounds: NSRect) -> NSRect {
+            var bounds = super.constrainBoundsRect(proposedBounds)
+            if let overflow, let documentView {
+                bounds.origin.y = documentView.bounds.height - bounds.height + overflow
+            }
+            return bounds
+        }
+    }
+
     func boundaryWheelResumesShortReservedTurn() throws {
         _ = NSApplication.shared
         let state = TranscriptState()
