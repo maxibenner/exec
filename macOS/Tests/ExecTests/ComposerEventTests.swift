@@ -225,15 +225,19 @@ struct ComposerEventTests {
             try await settle()
         }
 
-        func clickFooter(_ index: Int) async throws {
-            guard let view = findSubview(ComposerCursor.CursorView.self, in: host) else {
-                throw CheckFailure(description: "Missing composer cursor overlay")
+        private var cursorView: ComposerCursor.CursorView? { findSubview(ComposerCursor.CursorView.self, in: host) }
+        var footerBounds: CGRect? { cursorView?.exclusions.last }
+
+        func clickFooter(_ title: String, after preceding: [String] = []) async throws {
+            guard let view = cursorView, let footer = footerBounds else {
+                throw CheckFailure(description: "Missing composer footer bounds")
             }
-            let buttons = view.pointerRegions.sorted { $0.minX < $1.minX }
-            try check(buttons.count == 3, "Expected three clickable footer labels")
-            let label = buttons[index]
-            let point = NSPoint(x: label.midX, y: label.midY)
-            try expect(view.cursor(at: point) === NSCursor.pointingHand)
+            // The fixture is wide enough that none of the caption labels truncate.
+            let font = NSFont.preferredFont(forTextStyle: .caption1)
+            func width(_ text: String) -> CGFloat { text.size(withAttributes: [.font: font]).width }
+            let offset = preceding.reduce(0) { $0 + width($1) + 6 }
+            let point = NSPoint(x: footer.minX + offset + width(title) / 2, y: footer.midY)
+            try expect(footer.contains(point) && view.cursor(at: point) == nil)
             try await click(view.convert(point, to: nil))
         }
 
@@ -244,6 +248,7 @@ struct ComposerEventTests {
         }
 
         var paletteFrame: CGRect? { paletteView.map { $0.convert($0.bounds, to: nil) } }
+        var paletteOptionIDs: Set<String> { paletteView.map { Set($0.rows.keys) } ?? [] }
 
         func palettePoint(_ id: String) throws -> NSPoint {
             guard let view = paletteView, let row = view.rows[id], !row.isEmpty else {
@@ -334,43 +339,53 @@ struct ComposerEventTests {
         enabled["configuration"] = .object(config)
         let path = AgentAPI.path(AgentIntegrationTests.conversationID)
         try await h.blur()
+        let footerBounds = h.footerBounds
         try await h.transport.reply(path, .object(enabled))
-        try await h.clickFooter(2)
+        try await h.clickFooter("Auto off", after: ["Active model", "Medium"])
         await panel.current.waitForPendingSave()
-        try h.check(panel.autoApproveTools && panel.draft == draft && !h.model.focused,
+        try h.check(panel.autoApproveTools && panel.draft == draft && !h.model.focused && h.paletteFrame == nil,
                     "Auto should turn on without opening the palette or replacing the draft")
+        try h.check(h.footerBounds == footerBounds, "The system-arrow region must not change when Auto turns on")
         try await h.transport.reply(path, snapshot)
-        try await h.clickFooter(2)
+        try await h.clickFooter("Auto on", after: ["Active model", "Medium"])
         await panel.current.waitForPendingSave()
-        try h.check(!panel.autoApproveTools && panel.draft == draft, "Auto should toggle back off")
+        try h.check(!panel.autoApproveTools && panel.draft == draft && h.paletteFrame == nil, "Auto should toggle back off")
+        try h.check(h.footerBounds == footerBounds, "The system-arrow region must not change when Auto turns off")
 
         // Open from a genuinely unfocused editor and press Return on the active model, which starts offscreen.
-        try await h.clickFooter(0)
+        try await h.clickFooter("Active model")
+        try h.check(h.paletteOptionIDs == Set(models.map(\.id)), "Live model choices should only include the catalog models")
         try await h.type("\r", keyCode: 36)
         try h.check(panel.selectedModel == "deepseek/test" && panel.draft == draft && h.model.focused,
                     "The picker must start on the active model and preserve the draft")
-        try await h.clickFooter(0)
+        try await h.clickFooter("Active model")
         try await h.click(NSPoint(x: 4, y: h.palettePoint("deepseek/test").y))
         try h.check(h.paletteFrame == nil && panel.selectedModel == "deepseek/test" && panel.draft == draft && h.model.focused,
                     "Clicking outside should close the palette without selecting an option or blurring the editor")
-        try await h.clickFooter(0)
+        try await h.clickFooter("Active model")
         try await h.click(h.palettePoint("deepseek/test-8"))
         try h.check(h.paletteFrame == nil && panel.selectedModel == "deepseek/test-8" && panel.draft == draft,
                     "A mouse click must select the scrolled option, close the palette, and preserve the draft")
 
-        try await h.clickFooter(1)
-        let medium = try h.palettePoint("medium")
-        try await h.movePointer(to: medium)
-        try await h.movePointer(to: NSPoint(x: 4, y: medium.y))
+        try await h.clickFooter("Medium", after: ["Model 8"])
+        try h.check(h.paletteOptionIDs == Set(efforts.map(\.id)), "Live reasoning choices must not expose a generic Default")
+        try await h.type("\r", keyCode: 36)
+        try h.check(panel.selectedEffort == "medium" && panel.draft == draft,
+                    "The model's concrete default should be highlighted when there is no override")
+
+        try await h.clickFooter("Medium", after: ["Model 8"])
+        let high = try h.palettePoint("high")
+        try await h.movePointer(to: high)
+        try await h.movePointer(to: NSPoint(x: 4, y: high.y))
         try await h.type(String(UnicodeScalar(NSUpArrowFunctionKey)!), keyCode: 126)
         try await h.type("\r", keyCode: 36)
-        try h.check(panel.selectedEffort == "low" && panel.draft == draft,
+        try h.check(panel.selectedEffort == "medium" && panel.draft == draft,
                     "Up should resume from the last hovered row even after the pointer leaves")
 
         panel.draft = "/reasoning"
         try await h.settle()
         try await h.type("\r", keyCode: 36)
-        try h.check(panel.selectedEffort == "low" && panel.draft.isEmpty,
+        try h.check(panel.selectedEffort == "medium" && panel.draft.isEmpty,
                     "A typed command should start on the active effort and consume the command")
     }
 

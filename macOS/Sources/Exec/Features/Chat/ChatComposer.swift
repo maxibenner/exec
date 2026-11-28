@@ -40,15 +40,16 @@ struct ChatComposer: View {
         return command?.query ?? ""
     }
     private var modelName: String { store.models.first { $0.id == store.selectedModel }?.name ?? "Model unavailable" }
-    private var effortName: String {
-        let model = store.current.model
-        return model?.efforts.first { $0.id == (store.selectedEffort ?? model?.defaultEffort) }?.name ?? "Default"
+    private var efforts: [ChatEffort] { store.current.model?.efforts ?? [] }
+    private var activeEffort: ChatEffort? {
+        let id = store.selectedEffort ?? store.current.model?.defaultEffort
+        return efforts.first { $0.id == id }
     }
     private var canSelectModel: Bool {
         store.canNavigate && store.current.canRequestCommands && !store.models.isEmpty
     }
     private var canSelectEffort: Bool {
-        store.canNavigate && store.current.canRequestCommands && store.current.model?.efforts.isEmpty == false
+        store.canNavigate && store.current.canRequestCommands && !efforts.isEmpty
     }
     private var canApprove: Bool {
         store.canNavigate && store.workspace != nil && store.account != nil && store.current.canSetAutoApproveTools
@@ -58,7 +59,7 @@ struct ChatComposer: View {
         switch page {
         case nil:
             items = [Choice(id: "model", title: "model", detail: modelName, enabled: canSelectModel),
-                     Choice(id: "effort", title: "reasoning", detail: effortName, enabled: canSelectEffort),
+                     Choice(id: "effort", title: "reasoning", detail: activeEffort?.name ?? "", enabled: canSelectEffort),
                      Choice(id: "approve", title: "auto-approve", detail: store.autoApproveTools ? "On" : "Off", enabled: canApprove),
                      Choice(id: "compact", title: "compact", enabled: store.canCompact),
                      Choice(id: "fork", title: "fork", enabled: store.library.canRequestFork(store.current)),
@@ -71,8 +72,9 @@ struct ChatComposer: View {
                        selected: $0.id == store.selectedModel, enabled: canSelectModel)
             }
         case .effort:
-            items = [Choice(id: "", title: "Default", selected: store.current.selectedEffort == nil, enabled: canSelectEffort)] + (store.current.model?.efforts ?? []).map {
-                Choice(id: $0.id, title: $0.name, selected: store.current.selectedEffort == $0.id, enabled: canSelectEffort)
+            let activeID = activeEffort?.id
+            items = efforts.map {
+                Choice(id: $0.id, title: $0.name, selected: $0.id == activeID, enabled: canSelectEffort)
             }
         case .approve, .compact, .fork, .clear, .finder, .terminal:
             items = [] // Actions stay in the root command list.
@@ -143,14 +145,14 @@ struct ChatComposer: View {
                     store.current.draftImages.removeAll { $0.id == id }
                 }
                 .disabled(!store.canNavigate)
-                .anchorPreference(key: ComposerControlBounds.self, value: .bounds) { [.init(bounds: $0)] }
+                .anchorPreference(key: ComposerControlBounds.self, value: .bounds) { [$0] }
             }
             if !store.current.draftFiles.isEmpty {
                 FileAttachmentStrip(files: store.current.draftFiles) { id in
                     store.current.draftFiles.removeAll { $0.id == id }
                 }
                 .disabled(!store.canNavigate)
-                .anchorPreference(key: ComposerControlBounds.self, value: .bounds) { [.init(bounds: $0)] }
+                .anchorPreference(key: ComposerControlBounds.self, value: .bounds) { [$0] }
             }
             ComposerTextInput(text: $store.draft, focused: $focused,
                               session: ObjectIdentifier(store.current), request: focusRequest,
@@ -172,7 +174,12 @@ struct ChatComposer: View {
                         .foregroundStyle(AppColors.unavailableRed)
                 } else {
                     footerButton(modelName, label: "Model: \(modelName)", enabled: canSelectModel) { open(.model) }
-                    footerButton(effortName, label: "Reasoning: \(effortName)", enabled: canSelectEffort) { open(.effort) }
+                    if !efforts.isEmpty {
+                        let name = activeEffort?.name
+                        footerButton(name ?? "Reasoning", label: name.map { "Reasoning: \($0)" } ?? "Reasoning", enabled: canSelectEffort) {
+                            open(.effort)
+                        }
+                    }
                 }
                 let autoLabel = store.autoApproveTools ? "Auto on" : "Auto off"
                 footerButton(autoLabel, label: autoLabel, enabled: canApprove, action: toggleAutoMode)
@@ -183,6 +190,8 @@ struct ChatComposer: View {
             }
             .font(.caption).foregroundStyle(.secondary)
             .lineLimit(1)
+            // Leave the whole footer to the system arrow, even as Auto's label or enabled state changes.
+            .anchorPreference(key: ComposerControlBounds.self, value: .bounds) { [$0] }
         }
         .padding(12)
         .background {
@@ -192,11 +201,8 @@ struct ChatComposer: View {
                     focused = true
                 }
         }
-        .overlayPreferenceValue(ComposerControlBounds.self) { controls in
-            GeometryReader { geometry in
-                ComposerCursor(exclusions: controls.filter { !$0.showsPointer }.map { geometry[$0.bounds] },
-                               pointerRegions: controls.filter(\.showsPointer).map { geometry[$0.bounds] })
-            }
+        .overlayPreferenceValue(ComposerControlBounds.self) { anchors in
+            GeometryReader { geometry in ComposerCursor(exclusions: anchors.map { geometry[$0] }) }
         }
         .overlay {
             composerShape
@@ -225,7 +231,6 @@ struct ChatComposer: View {
             .focusable(false)
             .disabled(!enabled)
             .accessibilityLabel(label)
-            .anchorPreference(key: ComposerControlBounds.self, value: .bounds) { [.init(bounds: $0, showsPointer: enabled)] }
     }
 
     private var composerShape: RoundedRectangle {
@@ -392,7 +397,7 @@ struct ChatComposer: View {
         }
         switch page {
         case .model: store.selectedModel = choice.id
-        case .effort: store.selectedEffort = choice.id.isEmpty ? nil : choice.id
+        case .effort: store.selectedEffort = choice.id
         case .approve, .compact, .fork, .clear, .finder, .terminal: return
         }
         // A typed command is consumed; a picker opened from the footer isn't draft text.
