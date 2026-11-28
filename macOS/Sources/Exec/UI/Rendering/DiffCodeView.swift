@@ -53,7 +53,19 @@ struct DiffCodeView: NSViewRepresentable {
         layout.ensureLayout(for: container)
         let used = layout.usedRect(for: container)
         let inset = Self.codeInset
-        let codeWidth = ceil(used.width), codeHeight = ceil(used.height)
+        let height: CGFloat
+        if diff.endsWithBlankReadLine, layout.numberOfGlyphs > 0 {
+            // The newline carries the final row's number. Measure that label, not
+            // TextKit's empty insertion line after it; keep all selectable rows.
+            let glyph = layout.numberOfGlyphs - 1
+            let line = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+            let baseline = line.minY + layout.location(forGlyphAt: glyph).y
+            let font = DiffView.RenderedDiff.font
+            height = baseline - layout.defaultBaselineOffset(for: font) + layout.defaultLineHeight(for: font)
+        } else {
+            height = used.height
+        }
+        let codeWidth = ceil(used.width), codeHeight = ceil(height)
         let documentSize = CGSize(width: codeWidth + inset, height: codeHeight + 2 * inset)
         content.setFrameSize(documentSize)
         code.frame = NSRect(x: 0, y: inset, width: codeWidth, height: codeHeight)
