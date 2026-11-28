@@ -125,7 +125,6 @@ struct SidebarNewSessionButton: View {
             }
         }
         .buttonBorderShape(.circle)
-        .controlSize(.large)
         .tint(nil)
         .accentColor(nil)
         .help("New Session")
@@ -135,10 +134,7 @@ struct SidebarNewSessionButton: View {
         Button(action: action) {
             Label("New Session", systemImage: "plus")
                 .labelStyle(.iconOnly)
-                .font(.system(size: 17, weight: .light))
                 .foregroundStyle(.primary)
-                // With the glass style's padding, match the 36 pt sidebar toggle.
-                .frame(width: 24, height: 24)
         }
     }
 }
