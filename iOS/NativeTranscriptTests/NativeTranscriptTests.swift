@@ -239,6 +239,82 @@ import ExecRemote
         }
     }
 
+    func testToolResultsPaintThroughTheLastRowAtFirstThinkingFooter() async throws {
+        typealias Host = (window: UIWindow, table: TranscriptTableView, coordinator: NativeTranscript.Coordinator)
+        let history = snapshot(lines: 1)["messages"].array.filter { $0["role"].string == "user" }
+        func publish(_ host: Host, completed: Int, active: String? = nil, thinking: Bool = false) {
+            var messages = history
+            for (index, id) in ["Amber", "Cobalt", "Violet"].enumerated() where index < completed || id == active {
+                let call: RemoteJSON = .object(["id": .string(id), "name": .string("web_search"),
+                                                "arguments": .object(["query": .string("Ask \(id)")])])
+                messages.append(.object(["id": .string("turn-\(id)"), "role": .string("assistant"), "calls": .array([call])]))
+                if index < completed {
+                    messages.append(.object(["id": .string("result-\(id)"), "role": .string("tool"), "callID": .string(id),
+                                             "outcome": .string("completed"), "text": .string("Found \(id)"),
+                                             "details": .object(["type": .string("search"), "result": .object(["query": .string("Found \(id)")])])]))
+                }
+            }
+            let state: RemoteJSON = .object(["id": .string("fixture"), "messages": .array(messages),
+                                             "activeToolCallID": active.map(RemoteJSON.string) ?? .null])
+            host.coordinator.update(conversationID: "fixture", snapshot: state, showsThinkingIndicator: thinking,
+                                    descriptiveShellTitles: false, viewState: TranscriptViewState(generation: 0), table: host.table)
+        }
+        // Compare the text strip of the mounted cell, excluding the animated spinner.
+        // A fresh terminal cell on the same simulator is the reference, not a golden image.
+        func titlePixels(_ cell: UITableViewCell) throws -> Data {
+            let width = Int(cell.bounds.width), height = Int(cell.bounds.height)
+            guard width > 128, height > 16 else { XCTFail("Empty tool group: \(cell.bounds)"); return Data() }
+            let ctx = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
+                                              space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue))
+            ctx.setFillColor(gray: 1, alpha: 1); ctx.fill(cell.bounds)
+            ctx.translateBy(x: 0, y: CGFloat(height)); ctx.scaleBy(x: 1, y: -1)
+            cell.layer.render(in: ctx)
+            let bytes = try XCTUnwrap(ctx.data).assumingMemoryBound(to: UInt8.self)
+            // Just inside the group's 16pt sides and 6pt bottom margin: a blank band
+            // or a square cutoff would paint all three samples the same color.
+            let bottom = bytes.advanced(by: (height - 7) * width)
+            XCTAssertGreaterThan(bottom[17], bottom[width / 2]); XCTAssertGreaterThan(bottom[width - 18], bottom[width / 2])
+            var strip = Data()
+            for y in 0..<height { strip.append(bytes.advanced(by: y * width + 64), count: width - 128) }
+            return strip
+        }
+        func group(_ host: Host) throws -> UITableViewCell {
+            try XCTUnwrap(host.table.visibleCells.first { $0.reuseIdentifier == "tool" })
+        }
+        let live: Host = mount()
+        defer { live.coordinator.detach(live.table); live.window.isHidden = true }
+        live.window.overrideUserInterfaceStyle = .light
+        live.table.separatorStyle = .none
+        publish(live, completed: 0, active: "Amber"); try await settle(live.table)
+        let pending = try titlePixels(group(live))
+        publish(live, completed: 1); try await settle(live.table)
+        let result = try titlePixels(group(live))
+        XCTAssertEqual(pending.count, result.count)
+        XCTAssertNotEqual(pending, result, "The same-sized header must change from Ask Amber to Found Amber")
+
+        publish(live, completed: 1, active: "Cobalt")
+        publish(live, completed: 2, active: "Violet")
+        publish(live, completed: 3, thinking: true)
+        // Check the first sized footer, without waiting for scrolling to settle or requesting another snapshot.
+        for _ in 0..<125 {
+            if (live.table.tableFooterView?.frame.height ?? 0) > 0 { break }
+            try await Task.sleep(for: .milliseconds(8))
+        }
+        let cell = try group(live), pixels = try titlePixels(cell)
+        let footer = try XCTUnwrap(live.table.tableFooterView)
+        let dots = try XCTUnwrap(footer.subviews.first { $0.accessibilityIdentifier == "transcript-thinking" })
+        XCTAssertEqual(footer.frame.height, 36, accuracy: 0.5)
+        XCTAssertEqual(footer.frame.minY, cell.frame.maxY, accuracy: 0.5)
+        XCTAssertEqual(dots.frame.minY, 10, accuracy: 0.5)
+
+        let cold: Host = mount()
+        defer { cold.coordinator.detach(cold.table); cold.window.isHidden = true }
+        cold.window.overrideUserInterfaceStyle = .light
+        cold.table.separatorStyle = .none
+        publish(cold, completed: 3, thinking: true); try await settle(cold.table)
+        XCTAssertEqual(pixels, try titlePixels(group(cold)), "All three result headers must already be painted when thinking appears")
+    }
+
     func testThinkingLayersStayExactBlueAcrossTintAndAppearanceChanges() async throws {
         let (window, table, coordinator) = mount()
         defer { coordinator.detach(table); window.isHidden = true }
