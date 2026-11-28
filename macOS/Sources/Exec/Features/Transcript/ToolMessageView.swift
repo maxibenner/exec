@@ -44,8 +44,12 @@ struct ToolMessageView: View {
         }
     }
 
-    private func fileLink(presentation: ToolPresentation) -> ToolFileLink? {
-        guard !isRunning, let result, let root = state.workspaceRoot else { return nil }
+    private func headerLink(presentation: ToolPresentation) -> ToolHeaderLink? {
+        guard !isRunning else { return nil }
+        if call.name == "fetch_content", let address = presentation.summary, let url = WebLink.url(from: address) {
+            return ToolHeaderLink(text: address, color: AppColors.blue, url: url)
+        }
+        guard let result, let root = state.workspaceRoot else { return nil }
         let path: String?
         switch call.name {
         case "read_file":
@@ -58,7 +62,7 @@ struct ToolMessageView: View {
             return nil
         }
         guard let path, let target = ToolFileTarget(path: path) else { return nil }
-        return ToolFileLink(directory: target.directory, filename: target.filename, color: AppColors.blue) {
+        return ToolHeaderLink(prefix: target.directory, text: target.filename, color: AppColors.blue) {
             guard let url = target.openableURL(in: root), NSWorkspace.shared.open(url) else {
                 NSSound.beep()
                 return
@@ -68,11 +72,13 @@ struct ToolMessageView: View {
 
     private var card: some View {
         let presentation = ToolPresentation(call: call, result: result, descriptiveShellTitles: descriptiveShellTitles)
+        let isFileRead = call.name == "read_file" && presentation.output.hasPrefix("Revision: ")
+        let showsCode = result?.edit != nil || isFileRead
         return ToolCard(presentation: presentation, isExpanded: Binding(get: { isExpanded }, set: { value in
             state.followsLatest = false
             state.expanded[messageID] = value
             expanded = value
-        }), isRunning: isRunning, roundsTop: roundsTop, roundsBottom: roundsBottom, fileLink: fileLink(presentation: presentation)) {
+        }), isRunning: isRunning, roundsTop: roundsTop, roundsBottom: roundsBottom, headerLink: headerLink(presentation: presentation)) {
             VStack(alignment: .leading, spacing: 12) {
                 if let generated = result?.generatedImage {
                     ForEach(presentation.inputs.indices, id: \.self) { index in
@@ -98,14 +104,15 @@ struct ToolMessageView: View {
                             MarkdownView(source: presentation.output.isEmpty ? "No output" : presentation.output,
                                          cache: state.markdown)
                         }
-                    } else if call.name == "read_file", presentation.output.hasPrefix("Revision: ") {
+                    } else if isFileRead {
                         DiffView(source: presentation.output, isFileRead: true)
                     } else if result != nil, presentation.showsOutput {
                         ToolTextSection(title: presentation.outputTitle, text: presentation.output, emptyText: "No output")
                     }
                 }
             }
-            .padding(.horizontal, 12)
+            .padding(.leading, 12)
+            .padding(.trailing, showsCode ? 0 : 12)
             .padding(.bottom, 12)
         }
     }

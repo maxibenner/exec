@@ -6,13 +6,8 @@ struct WebSearchResult: Codable, Sendable, Equatable {
         let url: String
 
         var link: URL? {
-            guard url.utf8.count <= 1_024,
-                  url.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil,
-                  let components = URLComponents(string: url),
-                  ["https", "http"].contains(components.scheme?.lowercased() ?? ""),
-                  let host = components.host, !host.isEmpty,
-                  components.user == nil, components.password == nil else { return nil }
-            return components.url
+            guard url.utf8.count <= 1_024 else { return nil }
+            return WebLink.url(from: url)
         }
     }
     let query: String

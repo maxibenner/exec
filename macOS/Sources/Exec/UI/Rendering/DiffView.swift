@@ -1,4 +1,5 @@
 import AppKit
+import ExecTranscript
 import SwiftUI
 
 struct DiffView: View {
@@ -58,7 +59,6 @@ struct DiffView: View {
         static let addition = color(light: 0x1A7F37, dark: 0x3FB950)
         static let removal = color(light: 0xD1242F, dark: 0xF85149)
         private static let additionHighlight = color(light: 0xACEEBB, dark: 0x2EA043, darkAlpha: 0.40)
-        private static let removalHighlight = color(light: 0xFFCECB, dark: 0xF85149, darkAlpha: 0.40)
 
         let text: NSAttributedString
         // Keys are UTF-16 offsets in the selectable code, not in the raw patch.
@@ -121,7 +121,7 @@ struct DiffView: View {
                 ]))
                 if let span = line.emphasis {
                     styled.addAttribute(.backgroundColor,
-                                        value: line.kind == .added ? Self.additionHighlight : Self.removalHighlight,
+                                        value: line.kind == .added ? Self.additionHighlight : TranscriptPalette.removalBackground,
                                         range: NSRange(location: offset + span.location, length: span.length))
                 }
             }

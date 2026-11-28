@@ -54,11 +54,11 @@ struct DiffCodeView: NSViewRepresentable {
         let used = layout.usedRect(for: container)
         let inset = Self.codeInset
         let codeWidth = ceil(used.width), codeHeight = ceil(used.height)
-        let documentSize = CGSize(width: codeWidth + 2 * inset, height: codeHeight + 2 * inset)
+        let documentSize = CGSize(width: codeWidth + inset, height: codeHeight + 2 * inset)
         content.setFrameSize(documentSize)
-        code.frame = NSRect(x: inset, y: inset, width: codeWidth, height: codeHeight)
+        code.frame = NSRect(x: 0, y: inset, width: codeWidth, height: codeHeight)
         gutter.update(diff)
-        codeSize = CGSize(width: documentSize.width + gutter.width, height: documentSize.height)
+        codeSize = CGSize(width: gutter.width + inset + documentSize.width, height: documentSize.height)
         needsLayout = true
         invalidateIntrinsicContentSize()
     }
@@ -74,8 +74,10 @@ struct DiffCodeView: NSViewRepresentable {
         super.layout()
         let width = min(gutter.width, bounds.width)
         gutter.frame = NSRect(x: bounds.minX, y: bounds.minY, width: width, height: bounds.height)
-        scrollView.frame = NSRect(x: bounds.minX + width, y: bounds.minY,
-                                  width: bounds.width - width, height: bounds.height)
+        // Keep the gap after the gutter fixed when the code scrolls.
+        let codeLeading = min(width + Self.codeInset, bounds.width)
+        scrollView.frame = NSRect(x: bounds.minX + codeLeading, y: bounds.minY,
+                                  width: bounds.width - codeLeading, height: bounds.height)
     }
 
     private final class GutterView: NSView {
@@ -85,7 +87,7 @@ struct DiffCodeView: NSViewRepresentable {
         ]
         private let markerFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .bold)
         private let markerWidth: CGFloat = 12
-        private let spacing: CGFloat = 8
+        private let spacing = DiffCodeSurface.codeInset
         private var rows: [Int: RenderedDiff.GutterEntry] = [:]
         private(set) var width: CGFloat = 0
         weak var code: NSTextView?

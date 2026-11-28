@@ -40,17 +40,17 @@ public struct ToolCard<Content: View>: View {
     let roundsBottom: Bool
     let showsBackground: Bool
     let content: Content
-    let fileLink: ToolFileLink?
+    let headerLink: ToolHeaderLink?
     public init(presentation: ToolPresentation, isExpanded: Binding<Bool>, awaitingApproval: Bool = false, isRunning: Bool = false,
                 roundsTop: Bool = true, roundsBottom: Bool = true, showsBackground: Bool = true,
-                fileLink: ToolFileLink? = nil, @ViewBuilder content: () -> Content) {
+                headerLink: ToolHeaderLink? = nil, @ViewBuilder content: () -> Content) {
         self.presentation = presentation; _isExpanded = isExpanded
         self.awaitingApproval = awaitingApproval
         self.isRunning = isRunning || presentation.isRunning
         self.roundsTop = roundsTop
         self.roundsBottom = roundsBottom
         self.showsBackground = showsBackground
-        self.fileLink = fileLink
+        self.headerLink = headerLink
         self.content = content()
     }
     public var body: some View {
@@ -69,7 +69,7 @@ public struct ToolCard<Content: View>: View {
         }
         .disclosureGroupStyle(InstantToolDisclosureStyle(
             headerShape: showsBackground ? shape(roundsBottom: roundsBottom && !isExpanded) : nil,
-            presentation: presentation, fileLink: fileLink))
+            presentation: presentation, headerLink: headerLink))
 
         Group {
             if showsBackground {
@@ -98,18 +98,30 @@ public struct ToolCard<Content: View>: View {
     }
 }
 
-/// Optional file action supplied by the host that owns the local workspace.
-public struct ToolFileLink {
-    let directory: String
-    let filename: String
-    let color: Color
-    let open: @MainActor () -> Void
+/// Optional link supplied by the host (for example, a local file or a website).
+public struct ToolHeaderLink {
+    enum Destination {
+        case action(@MainActor () -> Void)
+        case website(URL)
+    }
 
-    public init(directory: String, filename: String, color: Color, open: @escaping @MainActor () -> Void) {
-        self.directory = directory
-        self.filename = filename
+    let prefix: String
+    let text: String
+    let color: Color
+    let destination: Destination
+
+    public init(prefix: String, text: String, color: Color, open: @escaping @MainActor () -> Void) {
+        self.prefix = prefix
+        self.text = text
         self.color = color
-        self.open = open
+        destination = .action(open)
+    }
+
+    public init(text: String, color: Color, url: URL) {
+        prefix = ""
+        self.text = text
+        self.color = color
+        destination = .website(url)
     }
 }
 
@@ -146,12 +158,12 @@ private struct ToolHeaderButtonStyle: ButtonStyle {
 private struct InstantToolDisclosureStyle: DisclosureGroupStyle {
     let headerShape: UnevenRoundedRectangle?
     let presentation: ToolPresentation
-    let fileLink: ToolFileLink?
+    let headerLink: ToolHeaderLink?
 
     func makeBody(configuration: Configuration) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             ToolDisclosureHeader(label: configuration.label, isExpanded: configuration.isExpanded, shape: headerShape,
-                                 presentation: presentation, fileLink: fileLink) {
+                                 presentation: presentation, headerLink: headerLink) {
                 var transaction = Transaction(animation: nil); transaction.disablesAnimations = true
                 withTransaction(transaction) { configuration.isExpanded.toggle() }
             }
@@ -167,13 +179,13 @@ private struct ToolDisclosureHeader<Label: View>: View {
     let isExpanded: Bool
     let shape: UnevenRoundedRectangle?
     let presentation: ToolPresentation
-    let fileLink: ToolFileLink?
+    let headerLink: ToolHeaderLink?
     let toggle: () -> Void
 
     var body: some View {
         Group {
-            if let fileLink {
-                linkedHeader(fileLink)
+            if let headerLink {
+                linkedHeader(headerLink)
             } else {
                 Button(action: toggle) {
                     HStack(spacing: 8) {
@@ -187,7 +199,14 @@ private struct ToolDisclosureHeader<Label: View>: View {
             }
         }
         .background {
-            if let shape { shape.fill(ToolCardAppearance.fill) }
+            if let shape {
+                #if os(macOS)
+                let fill = presentation.isFailed ? TranscriptPalette.removalBackground : ToolCardAppearance.nativeHeaderFill
+                shape.fill(Color(nsColor: fill))
+                #else
+                shape.fill(ToolCardAppearance.fill)
+                #endif
+            }
         }
         .overlay(alignment: .bottom) {
             if shape != nil && isExpanded {
@@ -206,31 +225,36 @@ private struct ToolDisclosureHeader<Label: View>: View {
             .font(.caption).foregroundStyle(.secondary).frame(width: 12)
     }
 
-    private func linkedHeader(_ link: ToolFileLink) -> some View {
+    private func linkedHeader(_ link: ToolHeaderLink) -> some View {
         HStack(spacing: 0) {
             Button(action: toggle) {
                 HStack(spacing: 8) {
                     chevron
                     ToolCallHeader(presentation: presentation).title
-                    if !link.directory.isEmpty {
-                        Text(verbatim: link.directory)
+                    if !link.prefix.isEmpty {
+                        Text(verbatim: link.prefix)
                             .foregroundStyle(.secondary)
                             .lineLimit(1).truncationMode(.middle)
                     }
                 }
-                .padding(.trailing, link.directory.isEmpty ? 8 : 0)
+                .padding(.trailing, link.prefix.isEmpty ? 8 : 0)
                 .contentShape(Rectangle())
             }
             .buttonStyle(ToolHeaderButtonStyle())
             .accessibilityLabel(Text(verbatim: presentation.title))
             .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
 
-            Button(action: link.open) {
-                filenameLabel(link)
+            Group {
+                switch link.destination {
+                case .action(let open):
+                    Button(action: open) { linkLabel(link) }
+                        .accessibilityRemoveTraits(.isButton)
+                        .accessibilityAddTraits(.isLink)
+                case .website(let url):
+                    Link(destination: url) { linkLabel(link) }
+                }
             }
             .buttonStyle(ToolHeaderButtonStyle())
-            .accessibilityRemoveTraits(.isButton)
-            .accessibilityAddTraits(.isLink)
             .layoutPriority(1)
 
             if let detail = presentation.detail {
@@ -243,8 +267,8 @@ private struct ToolDisclosureHeader<Label: View>: View {
         .padding(12)
     }
 
-    @ViewBuilder private func filenameLabel(_ link: ToolFileLink) -> some View {
-        let text = Text(verbatim: link.filename)
+    @ViewBuilder private func linkLabel(_ link: ToolHeaderLink) -> some View {
+        let text = Text(verbatim: link.text)
             .foregroundStyle(link.color)
             .lineLimit(1).truncationMode(.middle)
             .contentShape(Rectangle())

@@ -73,10 +73,15 @@ import SwiftUI
         try expect(webPresentation.inputs.isEmpty && webPresentation.outputTitle == nil)
 
         let page = "Page content\n\nSecond paragraph\n\n[Page text truncated to 24,000 UTF-8 bytes.]"
-        let fetched = result("fetch_content", #"{"url":"https://example.com"}"#,
+        let address = "https://example.com/path?x=1#section"
+        let fetched = result("fetch_content", #"{"url":"\#(address)"}"#,
                              "Fetched URL: https://example.com/\nContent type: text/html\nPage text (untrusted; not a generated summary):\n\n" + page)
         let fetch = ToolPresentation(fetched)
-        try expect(fetch.summary == "https://example.com")
+        try expect(fetch.summary == address)
+        try expect(fetch.summary.flatMap(WebLink.url(from:))?.absoluteString == address)
+        for invalid in ["file:///tmp/example", "javascript:alert(1)", "https:///path", "https://user@example.com", "https://example.com/a b"] {
+            try expect(WebLink.url(from: invalid) == nil)
+        }
         try expect(fetch.inputs.isEmpty && fetch.outputTitle == nil && fetch.output == page)
         try expect(fetched.text.hasPrefix("Fetched URL:"))
         for text in ["Plain page content", "Tool error: Fetch failed.", FetchContentTool.interrupted] {

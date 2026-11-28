@@ -19,9 +19,12 @@ public struct ToolPresentation: Sendable {
     public var showsOutput = true
     /// A result body can be published before the executor has settled.
     public let isRunning: Bool
+    let isFailed: Bool
 
     public init(name: String, arguments rawArguments: String, result: ToolDisplayResult? = nil, descriptiveShellTitles: Bool = false) {
+        let hasErrorText = result?.text.hasPrefix("Tool error: ") == true || result?.text.hasPrefix("Error: ") == true
         isRunning = result?.outcome == "running"
+        isFailed = result?.outcome == "failed" || (result?.outcome == nil && hasErrorText)
         struct DelegatedTask: Decodable {
             let task: String
             let title: String?
@@ -130,7 +133,7 @@ public struct ToolPresentation: Sendable {
         guard let result, !isRunning else { return }
         // Preserve terminal failures, including edits that have no saved diff.
         if result.editPath == nil, result.searchQuery == nil, detail == nil {
-            if result.text.hasPrefix("Tool error: ") || result.text.hasPrefix("Error: ") { detail = "Error" }
+            if hasErrorText { detail = "Error" }
             else if result.text.hasPrefix("User denied this ") { detail = "Denied" }
             else if result.text.hasPrefix("Interrupted.") || result.legacyInterrupted { detail = "Interrupted" }
             else if result.text.hasPrefix("Not executed:") || result.text == "Duplicate tool call ID; not executed." { detail = "Not run" }
