@@ -125,20 +125,34 @@ public struct ToolHeaderLink {
     }
 }
 
+private extension VerticalAlignment {
+    // Carry the title's baseline out of the toggle button without using the symbols' guides.
+    static let toolHeaderTextBaseline = VerticalAlignment(ToolHeaderTextBaseline.self)
+
+    private enum ToolHeaderTextBaseline: AlignmentID {
+        static func defaultValue(in dimensions: ViewDimensions) -> CGFloat {
+            dimensions[.firstTextBaseline]
+        }
+    }
+}
+
 public struct ToolCallHeader: View {
     let presentation: ToolPresentation
     public init(presentation: ToolPresentation) { self.presentation = presentation }
     public var body: some View {
         HStack(spacing: 8) {
-            title
-            if let summary = presentation.singleLineSummary {
-                Text(verbatim: summary).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                    #if os(macOS)
-                    .help(presentation.summary ?? summary)
-                    #endif
-            }
-            if let detail = presentation.detail {
-                detailLabel(detail)
+            icon
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                title
+                if let summary = presentation.singleLineSummary {
+                    Text(verbatim: summary).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        #if os(macOS)
+                        .help(presentation.summary ?? summary)
+                        #endif
+                }
+                if let detail = presentation.detail {
+                    detailLabel(detail)
+                }
             }
             Spacer(minLength: 0)
         }
@@ -152,9 +166,13 @@ public struct ToolCallHeader: View {
             .fixedSize()
     }
 
-    @ViewBuilder fileprivate var title: some View {
+    fileprivate var icon: some View {
         Image(systemName: presentation.icon).frame(width: 16)
+    }
+
+    fileprivate var title: some View {
         Text(verbatim: presentation.title).fontWeight(.medium).fixedSize()
+            .alignmentGuide(.toolHeaderTextBaseline) { $0[.firstTextBaseline] }
     }
 }
 
@@ -225,15 +243,19 @@ private struct ToolDisclosureHeader<Label: View>: View {
     }
 
     private func linkedHeader(_ link: ToolHeaderLink) -> some View {
-        HStack(spacing: 0) {
+        let header = ToolCallHeader(presentation: presentation)
+        return HStack(alignment: .toolHeaderTextBaseline, spacing: 0) {
             Button(action: toggle) {
                 HStack(spacing: 8) {
                     chevron
-                    ToolCallHeader(presentation: presentation).title
-                    if !link.prefix.isEmpty {
-                        Text(verbatim: link.prefix)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1).truncationMode(.middle)
+                    header.icon
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        header.title
+                        if !link.prefix.isEmpty {
+                            Text(verbatim: link.prefix)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1).truncationMode(.middle)
+                        }
                     }
                 }
                 .padding(.trailing, link.prefix.isEmpty ? 8 : 0)
@@ -257,7 +279,7 @@ private struct ToolDisclosureHeader<Label: View>: View {
             .layoutPriority(1)
 
             if let detail = presentation.detail {
-                ToolCallHeader(presentation: presentation).detailLabel(detail)
+                header.detailLabel(detail)
                     .padding(.leading, 8)
             }
             Spacer(minLength: 0)
@@ -271,6 +293,7 @@ private struct ToolDisclosureHeader<Label: View>: View {
             .foregroundStyle(link.color)
             .lineLimit(1).truncationMode(.middle)
             .contentShape(Rectangle())
+            .alignmentGuide(.toolHeaderTextBaseline) { $0[.firstTextBaseline] }
         #if os(macOS)
         if #available(macOS 15, *) {
             text.pointerStyle(.link)
