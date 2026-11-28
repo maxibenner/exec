@@ -12,7 +12,7 @@ struct UserMessageBubble: View {
     var queuedAction: QueuedAction?
 
     private var isQueued: Bool { queuedAction != nil }
-    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 10) }
+    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 14, style: .continuous) }
 
     var body: some View {
         HStack {

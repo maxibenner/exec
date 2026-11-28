@@ -5,6 +5,7 @@ struct ToolApprovalView: View {
     let approval: ToolApprovalState.Approval
     let executor: ToolApprovalState
     var canResolve: () -> Bool = { true }
+    private let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -33,8 +34,8 @@ struct ToolApprovalView: View {
             }
         }
         .padding(12)
-        .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Color(nsColor: .separatorColor)) }
+        .background(Color(nsColor: .windowBackgroundColor), in: shape)
+        .overlay { shape.strokeBorder(Color(nsColor: .separatorColor)).allowsHitTesting(false) }
         .frame(maxWidth: 820)
         .padding(.horizontal, 20).padding(.top, 8)
         .frame(maxWidth: .infinity)

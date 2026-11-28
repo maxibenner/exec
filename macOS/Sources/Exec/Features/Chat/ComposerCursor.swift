@@ -2,8 +2,13 @@ import AppKit
 import SwiftUI
 
 struct ComposerControlBounds: PreferenceKey {
-    static let defaultValue: [Anchor<CGRect>] = []
-    static func reduce(value: inout [Anchor<CGRect>], nextValue: () -> [Anchor<CGRect>]) {
+    struct Control {
+        let bounds: Anchor<CGRect>
+        var showsPointer = false
+    }
+
+    static let defaultValue: [Control] = []
+    static func reduce(value: inout [Control], nextValue: () -> [Control]) {
         value += nextValue()
     }
 }
@@ -11,6 +16,7 @@ struct ComposerControlBounds: PreferenceKey {
 /// Cursor-only overlay; clicks and text selection pass through to the SwiftUI controls.
 struct ComposerCursor: NSViewRepresentable {
     var exclusions: [CGRect]
+    var pointerRegions: [CGRect] = []
 
     func makeNSView(context: Context) -> CursorView { CursorView() }
     func updateNSView(_ view: CursorView, context: Context) {
@@ -18,11 +24,13 @@ struct ComposerCursor: NSViewRepresentable {
             view.exclusions = exclusions
             view.updateTrackingAreas()
         }
+        view.pointerRegions = pointerRegions
         view.window?.invalidateCursorRects(for: view)
     }
 
     final class CursorView: NSView {
         var exclusions: [CGRect] = []
+        var pointerRegions: [CGRect] = []
         override var isFlipped: Bool { true }
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
         override func updateTrackingAreas() {
@@ -37,14 +45,28 @@ struct ComposerCursor: NSViewRepresentable {
 
         // SwiftUI's hosting view can reset the cursor while crossing its padding.
         // Refresh it on movement as well as entry, without intercepting clicks.
-        override func cursorUpdate(with event: NSEvent) { NSCursor.iBeam.set() }
-        override func mouseEntered(with event: NSEvent) { NSCursor.iBeam.set() }
-        override func mouseMoved(with event: NSEvent) { NSCursor.iBeam.set() }
+        override func cursorUpdate(with event: NSEvent) { updateCursor(for: event) }
+        override func mouseEntered(with event: NSEvent) { updateCursor(for: event) }
+        override func mouseMoved(with event: NSEvent) { updateCursor(for: event) }
+
+        private func updateCursor(for event: NSEvent) {
+            cursor(at: convert(event.locationInWindow, from: nil))?.set()
+        }
+
+        func cursor(at point: CGPoint) -> NSCursor? {
+            guard bounds.contains(point), !exclusions.contains(where: { $0.contains(point) }) else { return nil }
+            return pointerRegions.contains { $0.contains(point) } ? .pointingHand : .iBeam
+        }
 
         override func resetCursorRects() {
             super.resetCursorRects()
-            for rect in ComposerCursor.regions(in: bounds, excluding: exclusions) {
+            for rect in ComposerCursor.regions(in: bounds, excluding: exclusions + pointerRegions) {
                 addCursorRect(rect, cursor: .iBeam)
+            }
+            for rect in pointerRegions {
+                for visible in ComposerCursor.regions(in: rect.intersection(bounds), excluding: exclusions) where !visible.isEmpty {
+                    addCursorRect(visible, cursor: .pointingHand)
+                }
             }
         }
     }

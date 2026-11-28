@@ -24,6 +24,8 @@ struct SessionSidebar: View {
     let delete: (SessionSummary) -> Void
     @State private var renamePrompt = SessionRenamePrompt()
     private var rowAnimation: Animation? { reduceMotion ? nil : .easeInOut(duration: 0.25) }
+    // Match the native macOS 27 sidebar selection while retaining app-owned selection.
+    private let selectionShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
     private var groups: [SidebarSessionGroup] { SidebarSessionGroup.snapshot(store) }
 
     private func activate(_ id: UUID) {
@@ -60,7 +62,7 @@ struct SessionSidebar: View {
                             .padding(.horizontal, 16)
                             .contentShape(Rectangle())
                             .background {
-                                RoundedRectangle(cornerRadius: 4)
+                                selectionShape
                                     .fill(store.sidebarSelectionID == child.id ? Color.primary.opacity(0.08) : Color.clear)
                             }
                             .padding(.horizontal, -16)
@@ -90,7 +92,7 @@ struct SessionSidebar: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .modifier(SidebarAnimatedHeight(animation: rowAnimation))
                 .listRowBackground(
-                    RoundedRectangle(cornerRadius: 6)
+                    selectionShape
                         .fill(store.sidebarSelectionID == session.id
                               ? Color.primary.opacity(0.08) : Color.clear)
                 )
@@ -108,6 +110,33 @@ struct SessionSidebar: View {
         .padding(.horizontal, 10)
         .focusable(false)
         .background(WindowReference { renamePrompt.window = $0 })
+    }
+}
+
+struct SidebarNewSessionButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        Group {
+            if #available(macOS 26.0, *) {
+                button.buttonStyle(.glass)
+            } else {
+                button.buttonStyle(.bordered)
+            }
+        }
+        .buttonBorderShape(.circle)
+        .controlSize(.large)
+        .help("New Session")
+    }
+
+    private var button: some View {
+        Button(action: action) {
+            Label("New Session", systemImage: "plus")
+                .labelStyle(.iconOnly)
+                .font(.system(size: 17, weight: .medium))
+                // With the glass style's padding, match the 36 pt sidebar toggle.
+                .frame(width: 24, height: 24)
+        }
     }
 }
 

@@ -27,6 +27,9 @@ import Foundation
                 ("Forked composers focus, select and replace through native events", {
                     try await SidebarCreationTests().forkFocusesMountedComposerAfterNavigation()
                 }),
+                ("Composer footer pickers support clicks, hover and keyboard selection", {
+                    try await ComposerEventTests().footerPickersAndSlashCommandsShareMouseAndKeyboardSelection()
+                }),
                 ("Composer survives a dismantled temporary replacement", {
                     try await ComposerEventTests().survivingEditorResumesAfterTemporaryReplacement()
                 }),

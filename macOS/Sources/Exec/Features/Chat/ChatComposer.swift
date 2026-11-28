@@ -7,9 +7,17 @@ struct ChatComposer: View {
     @Binding var focused: Bool
     var focusRequest: Int? = nil
     var editingState: ComposerEditingState?
+    var onInputHeightChange: (CGFloat) -> Void = { _ in }
+    @State private var inputHeight: CGFloat = 0
     @State private var attachmentDropTargeted = false
     @State private var dismissedDraft: String?
-    @State private var highlighted = 0
+    @State private var footerPage: ComposerCommand.Page?
+    @State private var highlight: Highlight?
+
+    private struct Highlight {
+        let id: String
+        let reveal: Bool
+    }
 
     private struct Choice: Identifiable {
         let id: String
@@ -21,10 +29,13 @@ struct ChatComposer: View {
 
     private var command: ComposerCommand? { ComposerCommand(store.draft) }
     private var paletteVisible: Bool {
-        store.canNavigate && command != nil && dismissedDraft != store.draft && focused
+        store.canNavigate && focused && (footerPage != nil || (command != nil && dismissedDraft != store.draft))
     }
-    private var page: ComposerCommand.Page? { command?.page.flatMap { $0.hasOptions ? $0 : nil } }
+    private var page: ComposerCommand.Page? {
+        footerPage ?? command?.page.flatMap { $0.hasOptions ? $0 : nil }
+    }
     private var query: String {
+        if footerPage != nil { return "" }
         if let action = command?.page, !action.hasOptions { return action.commandName }
         return command?.query ?? ""
     }
@@ -33,6 +44,12 @@ struct ChatComposer: View {
         let model = store.current.model
         return model?.efforts.first { $0.id == (store.selectedEffort ?? model?.defaultEffort) }?.name ?? "Default"
     }
+    private var canSelectModel: Bool {
+        store.canNavigate && store.current.canRequestCommands && !store.models.isEmpty
+    }
+    private var canSelectEffort: Bool {
+        store.canNavigate && store.current.canRequestCommands && store.current.model?.efforts.isEmpty == false
+    }
     private var canApprove: Bool {
         store.canNavigate && store.workspace != nil && store.account != nil && store.current.canSetAutoApproveTools
     }
@@ -40,8 +57,8 @@ struct ChatComposer: View {
         let items: [Choice]
         switch page {
         case nil:
-            items = [Choice(id: "model", title: "model", detail: modelName, enabled: store.current.canRequestCommands && !store.models.isEmpty),
-                     Choice(id: "effort", title: "reasoning", detail: effortName, enabled: store.current.canRequestCommands && store.current.model?.efforts.isEmpty == false),
+            items = [Choice(id: "model", title: "model", detail: modelName, enabled: canSelectModel),
+                     Choice(id: "effort", title: "reasoning", detail: effortName, enabled: canSelectEffort),
                      Choice(id: "approve", title: "auto-approve", detail: store.autoApproveTools ? "On" : "Off", enabled: canApprove),
                      Choice(id: "compact", title: "compact", enabled: store.canCompact),
                      Choice(id: "fork", title: "fork", enabled: store.library.canRequestFork(store.current)),
@@ -51,16 +68,14 @@ struct ChatComposer: View {
         case .model:
             items = store.models.map {
                 Choice(id: $0.id, title: $0.name, detail: store.library.modelGroups.count > 1 ? store.library.providerName(for: $0.id) : "",
-                       selected: $0.id == store.selectedModel, enabled: store.canNavigate && store.current.canRequestCommands)
+                       selected: $0.id == store.selectedModel, enabled: canSelectModel)
             }
         case .effort:
-            let available = store.canNavigate && store.current.canRequestCommands && store.current.model?.efforts.isEmpty == false
-            items = [Choice(id: "", title: "Default", selected: store.current.selectedEffort == nil, enabled: available)] + (store.current.model?.efforts ?? []).map {
-                Choice(id: $0.id, title: $0.name, selected: store.current.selectedEffort == $0.id, enabled: available)
+            items = [Choice(id: "", title: "Default", selected: store.current.selectedEffort == nil, enabled: canSelectEffort)] + (store.current.model?.efforts ?? []).map {
+                Choice(id: $0.id, title: $0.name, selected: store.current.selectedEffort == $0.id, enabled: canSelectEffort)
             }
         case .approve, .compact, .fork, .clear, .finder, .terminal:
             items = [] // Actions stay in the root command list.
-
         }
         return items.filter {
             if page == nil { return ComposerCommand.Page(rawValue: $0.id)?.matches(query) == true }
@@ -69,21 +84,28 @@ struct ChatComposer: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            input
-                .overlay(alignment: .topLeading) {
-                    if paletteVisible {
-                        palette
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.bottom, 8)
-                            .frame(height: 0, alignment: .bottom)
-                    }
-                }
-                .frame(maxWidth: 820)
-                .padding(.horizontal, 20).padding(.top, 12)
-                .frame(maxWidth: .infinity)
-                .zIndex(1)
-            Color.clear.frame(height: 20).allowsHitTesting(false)
+        let topInset: CGFloat = 12
+        ZStack(alignment: .bottom) {
+            VStack(spacing: 0) {
+                input
+                    .frame(maxWidth: 820)
+                    .padding(.horizontal, 20).padding(.top, topInset)
+                    .frame(maxWidth: .infinity)
+                Color.clear.frame(height: 20).allowsHitTesting(false)
+            }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                inputHeight = height
+                onInputHeightChange(height)
+            }
+            // Reserve real hit-test bounds above the editor. An overflowing
+            // overlay would draw here but give its clicks to the native transcript.
+            if paletteVisible, inputHeight > topInset {
+                palette
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 820)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, inputHeight - topInset + 8)
+            }
         }
         .frame(maxWidth: .infinity)
         .background {
@@ -96,7 +118,14 @@ struct ChatComposer: View {
                     .accessibilityHidden(true)
             }
         }
-        .onChange(of: store.draft) { _, _ in highlighted = 0; dismissedDraft = nil }
+        .onChange(of: store.draft) { _, _ in
+            footerPage = nil
+            highlight = nil
+            dismissedDraft = nil
+        }
+        .onChange(of: focused) { _, focused in
+            if !focused { footerPage = nil; highlight = nil }
+        }
         .onChange(of: ObjectIdentifier(store.current)) { _, _ in close() }
         .onChange(of: store.canNavigate) { _, allowed in if !allowed { close() } }
         .onKeyPress(.upArrow) { move(-1) }
@@ -114,14 +143,14 @@ struct ChatComposer: View {
                     store.current.draftImages.removeAll { $0.id == id }
                 }
                 .disabled(!store.canNavigate)
-                .anchorPreference(key: ComposerControlBounds.self, value: .bounds) { [$0] }
+                .anchorPreference(key: ComposerControlBounds.self, value: .bounds) { [.init(bounds: $0)] }
             }
             if !store.current.draftFiles.isEmpty {
                 FileAttachmentStrip(files: store.current.draftFiles) { id in
                     store.current.draftFiles.removeAll { $0.id == id }
                 }
                 .disabled(!store.canNavigate)
-                .anchorPreference(key: ComposerControlBounds.self, value: .bounds) { [$0] }
+                .anchorPreference(key: ComposerControlBounds.self, value: .bounds) { [.init(bounds: $0)] }
             }
             ComposerTextInput(text: $store.draft, focused: $focused,
                               session: ObjectIdentifier(store.current), request: focusRequest,
@@ -138,18 +167,17 @@ struct ChatComposer: View {
                 .allowsHitTesting(!store.navigating)
                 .padding(.vertical, 8)
             HStack(spacing: 6) {
-                HStack(spacing: 6) {
-                    if let reason = store.modelUnavailableReason {
-                        Text(reason).foregroundStyle(AppColors.unavailableRed)
-                    } else {
-                        Text(modelName).accessibilityLabel("Model: \(modelName)")
-                        Text(effortName).accessibilityLabel("Reasoning: \(effortName)")
-                    }
-                    Text(store.autoApproveTools ? "Auto on" : "Auto off")
-                        .foregroundStyle(store.autoApproveTools ? AppColors.systemAccent : Color.secondary)
-                        .layoutPriority(1)
+                if let reason = store.modelUnavailableReason {
+                    footerButton(reason, label: reason, enabled: canSelectModel) { open(.model) }
+                        .foregroundStyle(AppColors.unavailableRed)
+                } else {
+                    footerButton(modelName, label: "Model: \(modelName)", enabled: canSelectModel) { open(.model) }
+                    footerButton(effortName, label: "Reasoning: \(effortName)", enabled: canSelectEffort) { open(.effort) }
                 }
-                .allowsHitTesting(false)
+                let autoLabel = store.autoApproveTools ? "Auto on" : "Auto off"
+                footerButton(autoLabel, label: autoLabel, enabled: canApprove, action: toggleAutoMode)
+                    .foregroundStyle(store.autoApproveTools ? AppColors.systemAccent : Color.secondary)
+                    .layoutPriority(1)
                 Spacer(minLength: 8)
                 contextUsage
             }
@@ -164,8 +192,11 @@ struct ChatComposer: View {
                     focused = true
                 }
         }
-        .overlayPreferenceValue(ComposerControlBounds.self) { anchors in
-            GeometryReader { geometry in ComposerCursor(exclusions: anchors.map { geometry[$0] }) }
+        .overlayPreferenceValue(ComposerControlBounds.self) { controls in
+            GeometryReader { geometry in
+                ComposerCursor(exclusions: controls.filter { !$0.showsPointer }.map { geometry[$0.bounds] },
+                               pointerRegions: controls.filter(\.showsPointer).map { geometry[$0.bounds] })
+            }
         }
         .overlay {
             composerShape
@@ -185,6 +216,16 @@ struct ChatComposer: View {
                 }
                 .accessibilityHidden(true)
         }
+    }
+
+    private func footerButton(_ title: String, label: String, enabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) { Text(title).contentShape(Rectangle()) }
+            .buttonStyle(ComposerButtonStyle())
+            .focusEffectDisabled()
+            .focusable(false)
+            .disabled(!enabled)
+            .accessibilityLabel(label)
+            .anchorPreference(key: ComposerControlBounds.self, value: .bounds) { [.init(bounds: $0, showsPointer: enabled)] }
     }
 
     private var composerShape: RoundedRectangle {
@@ -208,57 +249,103 @@ struct ChatComposer: View {
     }
 
     private var palette: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(spacing: 2) {
-                        ForEach(Array(choices.enumerated()), id: \.element.id) { index, choice in
-                            Button { choose(choice) } label: {
-                                HStack(spacing: 10) {
-                                    Text(page == nil ? "/" + choice.title : choice.title)
-                                    Spacer(minLength: 4)
-                                    Text(choice.detail).foregroundStyle(.secondary).lineLimit(1)
-                                    Group {
-                                        if page == nil, ComposerCommand.Page(rawValue: choice.id)?.hasOptions == true {
-                                            Image(systemName: "chevron.right")
-                                        } else if choice.selected {
-                                            Image(systemName: "checkmark")
-                                        } else { Color.clear }
-                                    }
-                                    .frame(width: 12)
+        let choices = self.choices
+        let highlightedID = highlightedIndex(in: choices).map { choices[$0].id }
+        // Pointer movement only selects rows already in view. Don't scroll on hover.
+        let revealID = highlight?.reveal == false ? nil : highlightedID
+        // A 6 pt inset plus the 6 pt row corners keeps the curves concentric.
+        let inset: CGFloat = 6
+        let shell = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        return ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: 2) {
+                    ForEach(choices) { choice in
+                        Button { choose(choice) } label: {
+                            HStack(spacing: 10) {
+                                Text(page == nil ? "/" + choice.title : choice.title)
+                                Spacer(minLength: 4)
+                                Text(choice.detail).foregroundStyle(.secondary).lineLimit(1)
+                                Group {
+                                    if page == nil, ComposerCommand.Page(rawValue: choice.id)?.hasOptions == true {
+                                        Image(systemName: "chevron.right")
+                                    } else if choice.selected {
+                                        Image(systemName: "checkmark")
+                                    } else { Color.clear }
                                 }
-                                .padding(8).contentShape(Rectangle())
-                                .background(index == highlighted ? Color.gray.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+                                .frame(width: 12)
                             }
-                            .buttonStyle(.plain).disabled(!choice.enabled).id(index)
-                            .accessibilityAddTraits(index == highlighted ? .isSelected : [])
+                            .opacity(choice.enabled ? 1 : 0.5)
+                            .padding(8).contentShape(Rectangle())
+                            .background(choice.id == highlightedID ? Color.gray.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
                         }
+                        .buttonStyle(ComposerButtonStyle())
+                        .focusEffectDisabled()
+                        .focusable(false)
+                        .disabled(!choice.enabled)
+                        .accessibilityAddTraits(choice.id == highlightedID ? .isSelected : [])
+                        .anchorPreference(key: PaletteRowBounds.self, value: .bounds) { [choice.id: $0] }
+                        .id(choice.id)
                     }
                 }
-                .frame(height: CGFloat(max(1, min(choices.count, 6))) * 34)
-                .onChange(of: highlighted) { _, index in proxy.scrollTo(index) }
+            }
+            .frame(height: CGFloat(max(1, min(choices.count, 6))) * 34)
+            .onChange(of: revealID, initial: true) { _, id in
+                if let id { proxy.scrollTo(id) }
             }
         }
-        .padding(6).font(.callout)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 10))
-        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(.primary.opacity(0.12)) }
+        .padding(inset).font(.callout)
+        .background(.background.secondary, in: shell)
+        .backgroundPreferenceValue(PaletteRowBounds.self) { anchors in
+            GeometryReader { geometry in
+                let viewport = CGRect(origin: .zero, size: geometry.size).insetBy(dx: inset, dy: inset)
+                ComposerPalettePointer(rows: anchors.mapValues { geometry[$0].intersection(viewport) },
+                                       hover: hover, dismiss: close)
+            }
+        }
+        .overlay { shell.strokeBorder(.primary.opacity(0.12)).allowsHitTesting(false) }
         .shadow(color: .black.opacity(0.12), radius: 10, y: 3)
         .accessibilityLabel("Composer commands")
     }
 
+    private func hover(_ id: String) {
+        guard highlight?.id != id || highlight?.reveal != false else { return }
+        highlight = Highlight(id: id, reveal: false)
+    }
+
+    private func highlightedIndex(in choices: [Choice]) -> Int? {
+        choices.firstIndex { $0.id == highlight?.id } ?? choices.firstIndex(where: \.selected) ?? choices.indices.first
+    }
+
+    private func open(_ page: ComposerCommand.Page) {
+        footerPage = page
+        highlight = nil
+        focused = true
+    }
+
     private func close() {
-        dismissedDraft = store.draft; highlighted = 0
+        footerPage = nil
+        dismissedDraft = store.draft
+        highlight = nil
     }
 
     private func move(_ delta: Int) -> KeyPress.Result {
         guard paletteVisible else { return .ignored }
-        highlighted = min(max(0, highlighted + delta), max(0, choices.count - 1))
+        let choices = self.choices
+        if let index = highlightedIndex(in: choices) {
+            let next = min(max(0, index + delta), choices.count - 1)
+            highlight = Highlight(id: choices[next].id, reveal: true)
+        }
         return .handled
     }
 
     private func chooseHighlighted() {
-        guard choices.indices.contains(highlighted) else { return }
-        choose(choices[highlighted])
+        let choices = self.choices
+        if let index = highlightedIndex(in: choices) { choose(choices[index]) }
+    }
+
+    private func toggleAutoMode() {
+        guard canApprove else { return }
+        store.setAutoApproveTools(!store.autoApproveTools)
     }
 
     private func choose(_ choice: Choice) {
@@ -268,7 +355,7 @@ struct ChatComposer: View {
             switch destination {
             case .approve:
                 guard canApprove else { return }
-                store.setAutoApproveTools(!store.autoApproveTools)
+                toggleAutoMode()
                 store.draft = ""
                 close()
             case .compact:
@@ -298,7 +385,7 @@ struct ChatComposer: View {
                 store.openWorkspaceInTerminal()
             case .model, .effort:
                 store.draft = "/\(destination.commandName) "
-                highlighted = 0
+                highlight = nil
             }
             focused = true
             return
@@ -308,7 +395,20 @@ struct ChatComposer: View {
         case .effort: store.selectedEffort = choice.id.isEmpty ? nil : choice.id
         case .approve, .compact, .fork, .clear, .finder, .terminal: return
         }
-        store.draft = ""
+        // A typed command is consumed; a picker opened from the footer isn't draft text.
+        if footerPage == nil { store.draft = "" }
         close(); focused = true
     }
+}
+
+private struct PaletteRowBounds: PreferenceKey {
+    static let defaultValue: [String: Anchor<CGRect>] = [:]
+    static func reduce(value: inout [String: Anchor<CGRect>], nextValue: () -> [String: Anchor<CGRect>]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, next in next })
+    }
+}
+
+/// The palette's shared selection is the only visual interaction state.
+private struct ComposerButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { configuration.label }
 }

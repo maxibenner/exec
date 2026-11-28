@@ -11,6 +11,7 @@ struct ConversationView: View {
     @Binding var composerFocused: Bool
     @State private var errorHeight: CGFloat = 20
     @State private var composerHeight: CGFloat = 140
+    @State private var composerAccessoryHeight: CGFloat = 0
 
     init(library: ChatLibrary, conversation: ChatStore, presentation: TranscriptState,
          focused: Binding<Bool>, showsNavigationError: Bool = false,
@@ -70,7 +71,7 @@ struct ConversationView: View {
     private var conversation: some View {
         // The transcript determines the viewport. A tall queue grows above the
         // composer without making the viewport bigger than the window.
-        TranscriptView(messages: panel.current.messages, state: presentation, bottomInset: composerHeight,
+        TranscriptView(messages: panel.current.messages, state: presentation, bottomInset: composerHeight + composerAccessoryHeight,
                        showsThinkingIndicator: panel.current.showsThinkingIndicator,
                        immediateSendID: panel.current.latestImmediateSendID)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -78,32 +79,40 @@ struct ConversationView: View {
                 presentation.workspaceRoot = root
             }
             .overlay(alignment: .bottom) {
-                VStack(spacing: 0) {
-                    let destination = panel.current
-                    if !destination.queuedMessages.isEmpty {
-                        QueuedMessagesView(messages: destination.queuedMessages,
-                                           canCancel: panel.canNavigate && destination.canCancelQueuedInput) { messageID in
-                            guard panel.canNavigate, panel.current === destination, destination.canCancelQueuedInput,
-                                  destination.queuedMessages.contains(where: { $0.id == messageID }) else { return }
-                            destination.cancelQueuedInput(messageID)
-                        }
-                    }
-                    if let approval = destination.tools.pendingApproval {
-                        let executor = destination.tools
-                        ToolApprovalView(approval: approval, executor: executor,
-                                         canResolve: { panel.canNavigate && panel.current.tools === executor })
-                            .id(approval.id)
-                            .disabled(!panel.canNavigate)
-                    }
-                    if let error { errorView(error).background(.background) }
+                ZStack(alignment: .bottom) {
+                    composerAccessories
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerAccessoryHeight = $0 }
+                        .padding(.bottom, composerHeight)
                     ChatComposer(store: panel, focused: $composerFocused, focusRequest: composerFocusRequest,
-                                 editingState: presentation.composerEditingState)
+                                 editingState: presentation.composerEditingState,
+                                 onInputHeightChange: { composerHeight = $0 })
                         .disabled(panel.navigating)
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.trailing, presentation.trailingInset)
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerHeight = $0 }
             }
+    }
+
+    private var composerAccessories: some View {
+        VStack(spacing: 0) {
+            let destination = panel.current
+            if !destination.queuedMessages.isEmpty {
+                QueuedMessagesView(messages: destination.queuedMessages,
+                                   canCancel: panel.canNavigate && destination.canCancelQueuedInput) { messageID in
+                    guard panel.canNavigate, panel.current === destination, destination.canCancelQueuedInput,
+                          destination.queuedMessages.contains(where: { $0.id == messageID }) else { return }
+                    destination.cancelQueuedInput(messageID)
+                }
+            }
+            if let approval = destination.tools.pendingApproval {
+                let executor = destination.tools
+                ToolApprovalView(approval: approval, executor: executor,
+                                 canResolve: { panel.canNavigate && panel.current.tools === executor })
+                    .id(approval.id)
+                    .disabled(!panel.canNavigate)
+            }
+            if let error { errorView(error).background(.background) }
+        }
     }
 
     private func errorView(_ error: String) -> some View {
