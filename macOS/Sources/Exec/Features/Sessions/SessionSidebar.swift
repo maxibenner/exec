@@ -136,8 +136,8 @@ struct SidebarNewSessionButton: View {
             Label("New Session", systemImage: "plus")
                 .labelStyle(.iconOnly)
                 .foregroundStyle(.primary)
-                .scaleEffect(1.25)
-                // Size the glass to match the 36 pt sidebar toggle without overriding the symbol font.
+                .font(.system(size: 14.5))
+                // With the glass style’s padding, match the 36 pt sidebar toggle.
                 .frame(width: 24, height: 24)
         }
     }
