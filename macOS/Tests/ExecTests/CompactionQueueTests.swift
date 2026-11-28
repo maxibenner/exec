@@ -2,7 +2,7 @@ import Foundation
 
 private actor CompactionQueueTransport: AgentTransport {
     let requests = FakeAgentTransport()
-    private let heldSuffix: String
+    private var heldSuffix: String?
     private(set) var waiting = false
     private var release: CheckedContinuation<Void, Never>?
     private var compactionSnapshot: AgentJSON?
@@ -13,13 +13,19 @@ private actor CompactionQueueTransport: AgentTransport {
         if path.hasSuffix("/compact"), let compactionSnapshot {
             try await requests.reply(String(path.dropLast("/compact".count)), compactionSnapshot)
         }
-        if path.hasSuffix(heldSuffix) {
+        if let heldSuffix, path.hasSuffix(heldSuffix) {
             waiting = true
             await withCheckedContinuation { release = $0 }
         }
         return try await requests.request(method, path, body: body)
     }
-    func finish() { release?.resume(); release = nil }
+    func finish(thenHold suffix: String? = nil) {
+        let previous = release
+        release = nil
+        waiting = false
+        heldSuffix = suffix
+        previous?.resume()
+    }
     nonisolated func events(_ method: String, _ path: String, body: Data?) -> AsyncThrowingStream<Data, Error> {
         requests.events(method, path, body: body)
     }
@@ -185,16 +191,20 @@ private actor CompactionQueueTransport: AgentTransport {
                 try await wait { await transport.waiting }
                 panel.draft = "Send only after a confirmed save"
                 panel.send(); panel.send()
-                await transport.finish()
+                await transport.finish(thenHold: fail ? nil : "/compact")
                 if fail {
                     try await wait { store.hasUnsavedChanges && !store.busy }
                     panel.send()
                     try store.apply(snapshot("completed").decoded(AgentSnapshot.self))
                     try expect(store.hasUnsavedChanges && !store.canRequestCommands)
                 } else {
-                    try await wait { store.isCompacting }
-                    await store.waitUntilIdle()
+                    // Stage the send after the confirmed settings write but before
+                    // compaction acknowledgement, not midway through task cleanup.
+                    try await wait { await transport.waiting }
+                    let beforeReceipt = await transport.requests.requests.filter { $0.method != "GET" }
+                    try expect(beforeReceipt.map(\.path) == [path + "/settings"])
                     panel.send(); panel.send()
+                    await transport.finish()
                     await store.waitUntilIdle()
                 }
                 let writes = await transport.requests.requests.filter { $0.method != "GET" }
