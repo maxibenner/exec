@@ -257,6 +257,7 @@ import Foundation
             ("Account usage fits settings widths", { try AccountUsageLabelTests().fitsAvailableWidths() }),
             ("Composer command and path isolation", { try ComposerCommandTests().recognizesOnlyLeadingCommands() }),
             ("Composer cursor excludes controls", { try ComposerCursorTests().excludesControlsWithoutLeavingGaps() }),
+            ("Transcript cursor regions respect overlay coverage without hiding text", { try ComposerCursorTests().overlappingTranscriptPointersAreRestoredWithoutMovingTheMouse() }),
             ("Composer lifecycle restores the latest ownership and state position", { try await ComposerLifecycleTests().restoresLatestPositionOnOwnershipAndStateChanges() }),
             ("Composer lifecycle pending restores cannot overwrite native input", { try await ComposerLifecycleTests().pendingRestoresCannotOverwriteNewNativeInput() }),
             ("Composer lifecycle nonowners cannot restore or publish edits", { try await ComposerLifecycleTests().nonOwnersCannotRestoreOrPublishEditingCallbacks() }),

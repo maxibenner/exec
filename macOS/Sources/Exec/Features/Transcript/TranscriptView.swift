@@ -61,7 +61,7 @@ private struct VirtualTranscript: NSViewRepresentable {
 /// message and its pixel offset, or the bottom edge when following a response.
 /// Width reflow additionally preserves the reading character in ordinary text.
 @MainActor final class TranscriptScrollView: NSScrollView {
-    private final class DocumentView: NSView {
+    private final class DocumentView: CursorExclusionContainer {
         override var isFlipped: Bool { true }
     }
     /// Keep AppKit's actual NSScroller rendering path. Overlay-compatible
@@ -88,6 +88,9 @@ private struct VirtualTranscript: NSViewRepresentable {
     }
     private let readerScrollAction = ReaderScrollAction()
     private let content = DocumentView()
+    var cursorExclusionsInWindow: [CGRect] { content.excludedCursorRectsInWindow }
+    private weak var cursorExclusionSource: NSView?
+    private var cursorExclusionRefreshScheduled = false
     private var showsThinkingIndicator = false
     private var thinkingFooter: NSHostingView<WorkingIndicator>?
     var thinkingIndicatorFrame: CGRect? { thinkingFooter?.frame }
@@ -168,6 +171,39 @@ private struct VirtualTranscript: NSViewRepresentable {
     func updateHeaderInset(_ inset: CGFloat) {
         topInset = max(0, inset)
         if scrollerInsets.top != topInset { scrollerInsets.top = topInset }
+    }
+
+    func setCursorExclusions(_ rects: [CGRect], from source: NSView) {
+        guard !detached else { return }
+        cursorExclusionSource = source
+        guard rects != cursorExclusionsInWindow else { return }
+        content.excludedCursorRectsInWindow = rects
+        scheduleCursorExclusionRefresh()
+    }
+
+    func clearCursorExclusions(from source: NSView) {
+        guard cursorExclusionSource === source else { return }
+        cursorExclusionSource = nil
+        guard !cursorExclusionsInWindow.isEmpty else { return }
+        content.excludedCursorRectsInWindow = []
+        scheduleCursorExclusionRefresh()
+    }
+
+    private func scheduleCursorExclusionRefresh() {
+        guard !cursorExclusionRefreshScheduled else { return }
+        cursorExclusionRefreshScheduled = true
+        // SwiftUI and AppKit can move the overlay and rows in the same layout
+        // pass. Remeasure cursor registrations once both have their new frames.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.cursorExclusionRefreshScheduled = false
+            guard !self.detached, self.window != nil else { return }
+            @MainActor func refresh(_ view: NSView) {
+                (view as? CursorExclusionUpdating)?.refreshCursorExclusions()
+                for child in view.subviews { refresh(child) }
+            }
+            refresh(self.content)
+        }
     }
 
     func update(messages: [Message], jumpRequest: Int, bottomInset: CGFloat = 0,
@@ -693,6 +729,7 @@ private struct VirtualTranscript: NSViewRepresentable {
             }
             changed = changed || refreshNeeded
         } while !isElastic && changed && (pinBottom || passes < 3)
+        if !cursorExclusionsInWindow.isEmpty { scheduleCursorExclusionRefresh() }
         guard !isElastic else { return }
         updateThinkingFooter()
         // Ordinary navigation clamps to the natural bottom. A newly sent turn
@@ -784,7 +821,7 @@ private struct TranscriptRow: View {
 // the virtual transcript has measured it and moved subsequent rows. A separate,
 // native clipping boundary must retain the last committed row frame throughout.
 private final class MessageHost: NSView {
-    private let hosted: NSHostingView<TranscriptRow>
+    private let hosted: TranscriptCursorHost<TranscriptRow>
     private var needsMeasurement = true
     private var measuredHeight: CGFloat?
     var didInvalidateSize: (() -> Void)?
@@ -803,7 +840,7 @@ private final class MessageHost: NSView {
     }
 
     init(rootView: TranscriptRow) {
-        hosted = NSHostingView(rootView: rootView)
+        hosted = TranscriptCursorHost(rootView: rootView)
         // The transcript owns row frames. Keep ideal sizing for fittingSize,
         // without also probing automatic minimum/maximum sizing constraints.
         hosted.sizingOptions = [.intrinsicContentSize]

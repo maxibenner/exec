@@ -90,6 +90,7 @@ struct ChatComposer: View {
         ZStack(alignment: .bottom) {
             VStack(spacing: 0) {
                 input
+                    .anchorPreference(key: TranscriptCursorOverlayBounds.self, value: .bounds) { [$0] }
                     .frame(maxWidth: 820)
                     .padding(.horizontal, 20).padding(.top, topInset)
                     .frame(maxWidth: .infinity)
@@ -103,6 +104,7 @@ struct ChatComposer: View {
             // overlay would draw here but give its clicks to the native transcript.
             if paletteVisible, inputHeight > topInset {
                 palette
+                    .anchorPreference(key: TranscriptCursorOverlayBounds.self, value: .bounds) { [$0] }
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: 820)
                     .padding(.horizontal, 20)

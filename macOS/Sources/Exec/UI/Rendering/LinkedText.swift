@@ -80,7 +80,33 @@ struct LinkedText: NSViewRepresentable {
         return text
     }
 
-    final class TextView: NSTextView {
+    final class TextView: NSTextView, CursorExclusionUpdating {
+        private var lastCursorExclusions: [CGRect] = []
+
+        func refreshCursorExclusions() {
+            let exclusions = cursorExclusions(in: visibleRect)
+            guard exclusions != lastCursorExclusions else { return }
+            lastCursorExclusions = exclusions
+            window?.invalidateCursorRects(for: self)
+        }
+
+        override func addCursorRect(_ rect: NSRect, cursor: NSCursor) {
+            for piece in uncoveredCursorRects(in: rect) { super.addCursorRect(piece, cursor: cursor) }
+        }
+
+        // TextKit can also set its link or text cursor from a tracking event.
+        override func cursorUpdate(with event: NSEvent) {
+            if !isCursorExcluded(for: event) { super.cursorUpdate(with: event) }
+        }
+
+        override func mouseMoved(with event: NSEvent) {
+            if !isCursorExcluded(for: event) { super.mouseMoved(with: event) }
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            if !isCursorExcluded(for: event) { super.mouseEntered(with: event) }
+        }
+
         private var changingLayout = false
         // TextKit substitutes fallback fonts (for example emoji) in storage.
         // Compare renderer inputs, not normalized storage, on width-only updates.

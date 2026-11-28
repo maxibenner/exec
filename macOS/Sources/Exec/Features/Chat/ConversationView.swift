@@ -91,6 +91,12 @@ struct ConversationView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.trailing, presentation.trailingInset)
             }
+            .overlayPreferenceValue(TranscriptCursorOverlayBounds.self) { anchors in
+                GeometryReader { geometry in
+                    TranscriptCursorOverlay(state: presentation, regions: anchors.map { geometry[$0] })
+                }
+                .accessibilityHidden(true)
+            }
     }
 
     private var composerAccessories: some View {

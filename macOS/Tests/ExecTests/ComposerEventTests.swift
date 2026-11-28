@@ -447,18 +447,39 @@ struct ComposerEventTests {
         try h.check(h.paletteFrame == nil && panel.draft.isEmpty,
                     "A slash-menu option should remain clickable with pointer tracking active")
 
+        guard let transcript = h.presentation.scrollView,
+              transcript.cursorExclusionsInWindow.count == 1,
+              let compact = transcript.cursorExclusionsInWindow.first else {
+            throw CheckFailure(description: "Expected a cursor exclusion for the composer only")
+        }
+        panel.draft = "First line\nSecond line\nThird line\nFourth line"
+        try await h.settle()
+        guard transcript.cursorExclusionsInWindow.count == 1,
+              let grown = transcript.cursorExclusionsInWindow.first else {
+            throw CheckFailure(description: "Expected a cursor exclusion for the expanded composer")
+        }
+        try h.check(abs(grown.minY - compact.minY) < 1 && grown.maxY > compact.maxY + 30,
+                    "The composer cursor exclusion should grow upward with multiline text")
+
         let unmatched = "/reasoning no matching fixture effort"
         panel.draft = unmatched
         try await h.settle()
         guard let menu = h.paletteFrame, h.paletteOptionIDs.isEmpty else {
             throw CheckFailure(description: "Expected a menu with no matching rows")
         }
+        let menuPoint = NSPoint(x: menu.midX, y: menu.midY)
+        try h.check(transcript.cursorExclusionsInWindow.count == 2 &&
+                    transcript.cursorExclusionsInWindow.contains { $0.contains(menuPoint) },
+                    "Opening the menu should exclude transcript cursors beneath it without a mouse move")
         let responder = h.window.firstResponder
         for y in [menu.midY, menu.maxY - 3] {
             try await h.click(NSPoint(x: menu.midX, y: y))
             try h.check(h.paletteFrame == menu && h.model.focused && h.window.firstResponder === responder && panel.draft == unmatched,
                         "Blank menu space must not click through, dismiss, or change the draft")
         }
+        try await h.type("\u{1B}", keyCode: 53)
+        try h.check(h.paletteFrame == nil && transcript.cursorExclusionsInWindow == [compact],
+                    "Closing the menu by keyboard should restore the transcript's cursor region without a mouse move")
     }
 
     func survivingEditorResumesAfterTemporaryReplacement() async throws {

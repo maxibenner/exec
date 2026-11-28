@@ -75,17 +75,6 @@ struct ComposerCursor: NSViewRepresentable {
     }
 
     static func regions(in bounds: CGRect, excluding exclusions: [CGRect]) -> [CGRect] {
-        exclusions.reduce([bounds]) { regions, exclusion in
-            regions.flatMap { rect -> [CGRect] in
-                let cut = rect.intersection(exclusion)
-                guard !cut.isNull, !cut.isEmpty else { return [rect] }
-                return [
-                    CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: cut.minY - rect.minY),
-                    CGRect(x: rect.minX, y: cut.maxY, width: rect.width, height: rect.maxY - cut.maxY),
-                    CGRect(x: rect.minX, y: cut.minY, width: cut.minX - rect.minX, height: cut.height),
-                    CGRect(x: cut.maxX, y: cut.minY, width: rect.maxX - cut.maxX, height: cut.height)
-                ].filter { !$0.isEmpty }
-            }
-        }
+        CursorRegions.uncovered(in: bounds, excluding: exclusions)
     }
 }
