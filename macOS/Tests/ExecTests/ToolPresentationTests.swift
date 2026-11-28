@@ -193,31 +193,37 @@ import SwiftUI
             try expect(texts.contains { $0.contains("old content") } && texts.contains { $0.contains("new content") })
         }
 
-        // Both code surfaces use the same inner inset after their pinned gutters.
+        // The Read gutter has matching left and right padding; Edit retains its change markers.
         let read = result("read_file", #"{"path":"file.swift"}"#, "Revision: revision\n1: old content\n")
         func codeSurface(in view: NSView) -> DiffCodeSurface? {
             if let surface = view as? DiffCodeSurface { return surface }
             return view.subviews.lazy.compactMap { codeSurface(in: $0) }.first
         }
         for width in [CGFloat(600), 820] {
-            func codeGeometry(_ result: ToolResult, isRead: Bool = false) throws -> (origin: CGPoint, gutter: CGFloat) {
+            func codeGeometry(_ result: ToolResult, isRead: Bool = false) throws
+                -> (origin: CGPoint, gutterWidth: CGFloat, leading: CGFloat, gap: CGFloat) {
                 try withHost(result, width: width) { host, elements in
                     if isRead {
                         try expectSelection(in: elements, text: "old content")
                     }
                     guard let element = elements.first(where: { ($0.accessibilityValue() as? String)?.contains("old content") == true }),
-                          let window = host.window, let surface = codeSurface(in: host) else {
+                          let window = host.window, let surface = codeSurface(in: host),
+                          let gutter = surface.subviews.first(where: { $0 !== surface.scrollView }) else {
                         throw CheckFailure(description: "Expected expanded tool content to use the native code surface")
                     }
                     let frame = host.convert(window.convertFromScreen(element.accessibilityFrame()), from: nil)
                     let origin = CGPoint(x: frame.minX, y: host.isFlipped ? frame.minY : host.bounds.height - frame.maxY)
-                    return (origin, surface.scrollView.frame.minX - surface.bounds.minX)
+                    let leading = gutter.convert(gutter.bounds, to: host).minX - host.bounds.minX
+                    let gap = surface.scrollView.frame.minX - gutter.frame.maxX
+                    try expect(abs(origin.x - host.bounds.minX - leading - gutter.frame.width - gap) < 1)
+                    return (origin, gutter.frame.width, leading, gap)
                 }
             }
             let readCode = try codeGeometry(read, isRead: true)
             let editCode = try codeGeometry(edit)
-            try expect(readCode.gutter > 0 && editCode.gutter > readCode.gutter)
-            try expect(abs((readCode.origin.x - readCode.gutter) - (editCode.origin.x - editCode.gutter)) < 1)
+            try expect(readCode.gutterWidth > 0 && editCode.gutterWidth > readCode.gutterWidth)
+            try expect(readCode.leading > 0 && abs(readCode.leading - readCode.gap) < 1)
+            try expect(abs(readCode.gap - editCode.gap) < 1)
             try expect(abs(readCode.origin.y - editCode.origin.y) < 1)
         }
     }
