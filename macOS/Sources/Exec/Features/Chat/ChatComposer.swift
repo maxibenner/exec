@@ -288,41 +288,49 @@ struct ChatComposer: View {
         // A 6 pt inset plus the 6 pt row corners keeps the curves concentric.
         let inset: CGFloat = 6
         let shell = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        return ScrollViewReader { proxy in
-            ScrollView {
-                VStack(spacing: 2) {
-                    ForEach(choices) { choice in
-                        Button { choose(choice) } label: {
-                            HStack(spacing: 10) {
-                                Text(page == nil ? "/" + choice.title : choice.title)
-                                Spacer(minLength: 4)
-                                Text(choice.detail).foregroundStyle(.secondary).lineLimit(1)
-                                Group {
-                                    if page == nil, ComposerCommand.Page(rawValue: choice.id)?.hasOptions == true {
-                                        Image(systemName: "chevron.right")
-                                    } else if choice.selected {
-                                        Image(systemName: "checkmark")
-                                    } else { Color.clear }
-                                }
-                                .frame(width: 12)
-                            }
-                            .opacity(choice.enabled ? 1 : 0.5)
-                            .padding(8).contentShape(Rectangle())
-                            .background(choice.id == highlightedID ? Color.gray.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+        let visibleRowLimit = 6
+        let rows = VStack(spacing: 2) {
+            ForEach(choices) { choice in
+                Button { choose(choice) } label: {
+                    HStack(spacing: 10) {
+                        Text(page == nil ? "/" + choice.title : choice.title)
+                        Spacer(minLength: 4)
+                        Text(choice.detail).foregroundStyle(.secondary).lineLimit(1)
+                        Group {
+                            if page == nil, ComposerCommand.Page(rawValue: choice.id)?.hasOptions == true {
+                                Image(systemName: "chevron.right")
+                            } else if choice.selected {
+                                Image(systemName: "checkmark")
+                            } else { Color.clear }
                         }
-                        .buttonStyle(ComposerButtonStyle())
-                        .focusEffectDisabled()
-                        .focusable(false)
-                        .disabled(!choice.enabled)
-                        .accessibilityAddTraits(choice.id == highlightedID ? .isSelected : [])
-                        .anchorPreference(key: PaletteRowBounds.self, value: .bounds) { [choice.id: $0] }
-                        .id(choice.id)
+                        .frame(width: 12)
                     }
+                    .opacity(choice.enabled ? 1 : 0.5)
+                    .padding(8).contentShape(Rectangle())
+                    .background(choice.id == highlightedID ? Color.gray.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
                 }
+                .buttonStyle(ComposerButtonStyle())
+                .focusEffectDisabled()
+                .focusable(false)
+                .disabled(!choice.enabled)
+                .accessibilityAddTraits(choice.id == highlightedID ? .isSelected : [])
+                .anchorPreference(key: PaletteRowBounds.self, value: .bounds) { [choice.id: $0] }
+                .id(choice.id)
             }
-            .frame(height: CGFloat(max(1, min(choices.count, 6))) * 34)
-            .onChange(of: revealID, initial: true) { _, id in
-                if let id { proxy.scrollTo(id) }
+        }
+        return Group {
+            if choices.count > visibleRowLimit {
+                ScrollViewReader { proxy in
+                    ScrollView { rows }
+                        .frame(height: CGFloat(visibleRowLimit) * 34)
+                        .onChange(of: revealID, initial: true) { _, id in
+                            if let id { proxy.scrollTo(id) }
+                        }
+                }
+            } else {
+                // Fit the actual row heights so the shell's vertical insets match.
+                rows.frame(maxWidth: .infinity)
+                    .frame(minHeight: choices.isEmpty ? 34 : nil)
             }
         }
         .padding(inset).font(.callout)
