@@ -230,30 +230,27 @@ struct ComposerEventTests {
             try await settle()
         }
 
-        var cursorView: ComposerCursor.CursorView? { findSubview(ComposerCursor.CursorView.self, in: host) }
-        var footerBounds: CGRect? { cursorView?.exclusions.last }
-
-        func footerRowMidY(in bounds: CGRect) -> CGFloat {
-            // The exclusion includes the 12 pt bottom padding, not just the caption row.
+        func composerFrames(for view: ComposerTextInput.EditorScrollView) -> (editor: CGRect, footer: CGRect, rowY: CGFloat) {
+            let editor = view.convert(view.bounds, to: nil)
             let font = NSFont.preferredFont(forTextStyle: .caption1)
             let lineHeight = ceil(font.ascender - font.descender + font.leading)
-            return bounds.maxY - 12 - lineHeight / 2
+            // The labels follow the 8 pt editor padding and the 10 pt gap. The
+            // footer starts 3 pt above the labels and includes 12 pt outer padding.
+            let rowTop = editor.minY - 18
+            let footer = CGRect(x: editor.minX - 12, y: rowTop - lineHeight - 12,
+                                width: editor.width + 24, height: lineHeight + 15)
+            return (editor, footer, rowTop - lineHeight / 2)
         }
 
+        var footerBounds: CGRect? { findEditor(host).map { composerFrames(for: $0).footer } }
+
         func clickFooter(_ title: String, after preceding: [String] = []) async throws {
-            guard let view = cursorView, let footer = footerBounds else {
-                throw CheckFailure(description: "Missing composer footer bounds")
-            }
+            let frames = composerFrames(for: try editor())
             // The fixture is wide enough that none of the caption labels truncate.
             let font = NSFont.preferredFont(forTextStyle: .caption1)
             func width(_ text: String) -> CGFloat { text.size(withAttributes: [.font: font]).width }
             let offset = preceding.reduce(0) { $0 + width($1) + 6 }
-            // The excluded strip spans the background; labels align with the inset editor.
-            let editor = try editor()
-            let left = view.convert(editor.bounds, from: editor).minX
-            let point = NSPoint(x: left + offset + width(title) / 2, y: footerRowMidY(in: view.bounds))
-            try expect(footer.contains(point) && view.cursor(at: point) == nil)
-            try await click(view.convert(point, to: nil))
+            try await click(NSPoint(x: frames.editor.minX + offset + width(title) / 2, y: frames.rowY))
         }
 
         private var paletteView: ComposerPalettePointer.TrackingView? {
@@ -336,41 +333,34 @@ struct ComposerEventTests {
     private func checkPassiveFooterClicks(in h: Harness) async throws {
         try await h.settle()
         let editor = try h.editor()
-        guard let cursor = h.cursorView, let footer = h.footerBounds else {
-            throw CheckFailure(description: "Missing composer footer bounds")
-        }
-        let bounds = cursor.bounds
-        let rowY = h.footerRowMidY(in: bounds)
+        let frames = h.composerFrames(for: editor)
+        let footer = frames.footer
         try await h.blur()
-        // Cover the gap between controls, the context label, and outside padding.
-        let passivePoints = [NSPoint(x: bounds.midX, y: rowY),
-                             NSPoint(x: bounds.maxX - 42, y: rowY),
-                             NSPoint(x: bounds.minX + 6, y: rowY),
-                             NSPoint(x: bounds.midX, y: bounds.maxY - 4)]
+        // Cover the gap between controls, the context label, and the padded edges.
+        let passivePoints = [NSPoint(x: footer.midX, y: frames.rowY),
+                             NSPoint(x: footer.maxX - 42, y: frames.rowY),
+                             NSPoint(x: footer.minX + 6, y: frames.rowY),
+                             NSPoint(x: footer.midX, y: footer.minY + 4),
+                             NSPoint(x: footer.midX, y: footer.maxY - 1)]
         for point in passivePoints {
-            try await h.click(cursor.convert(point, to: nil))
+            try await h.click(point)
             try h.check(!h.model.focused && h.window.firstResponder !== editor.editor,
                         "Passive footer click at \(point) focused the editor", view: editor)
-            try h.check(footer.contains(point) && cursor.cursor(at: point) == nil,
-                        "Expected a passive footer cursor region at \(point)", view: editor)
         }
 
-        // +4 is inside the 8 pt editor inset; +16 reaches the 10 pt gap above the footer.
-        let editorBounds = cursor.convert(editor.bounds, from: editor)
-        for point in [NSPoint(x: bounds.midX, y: bounds.minY + 4),
-                      NSPoint(x: bounds.minX + 6, y: editorBounds.midY),
-                      NSPoint(x: bounds.maxX - 6, y: editorBounds.midY),
-                      NSPoint(x: bounds.midX, y: editorBounds.maxY + 4),
-                      NSPoint(x: bounds.midX, y: editorBounds.maxY + 16)] {
-            try await h.click(cursor.convert(point, to: nil))
+        for point in [NSPoint(x: footer.midX, y: frames.editor.maxY + 16),
+                      NSPoint(x: footer.minX + 6, y: frames.editor.midY),
+                      NSPoint(x: footer.maxX - 6, y: frames.editor.midY),
+                      NSPoint(x: footer.midX, y: frames.editor.minY - 4),
+                      NSPoint(x: footer.midX, y: footer.maxY + 2)] {
+            try await h.click(point)
             try h.check(h.model.focused && h.window.firstResponder === editor.editor,
                         "Composer background click at \(point) did not focus the editor", view: editor)
-            try h.check(cursor.cursor(at: point) == .iBeam, "Expected an I-beam region at \(point)", view: editor)
             try await h.blur()
         }
         try await h.clickEditor(editor)
         let position = Position(editor)
-        try await h.click(cursor.convert(passivePoints[0], to: nil))
+        try await h.click(passivePoints[0])
         try h.check(h.model.focused && h.window.firstResponder === editor.editor,
                     "Clicking a passive part of the footer interrupted editing", view: editor)
         try position.check(editor, "Passive footer click")
@@ -456,6 +446,19 @@ struct ComposerEventTests {
         try await h.click(h.palettePoint("medium"))
         try h.check(h.paletteFrame == nil && panel.draft.isEmpty,
                     "A slash-menu option should remain clickable with pointer tracking active")
+
+        let unmatched = "/reasoning no matching fixture effort"
+        panel.draft = unmatched
+        try await h.settle()
+        guard let menu = h.paletteFrame, h.paletteOptionIDs.isEmpty else {
+            throw CheckFailure(description: "Expected a menu with no matching rows")
+        }
+        let responder = h.window.firstResponder
+        for y in [menu.midY, menu.maxY - 3] {
+            try await h.click(NSPoint(x: menu.midX, y: y))
+            try h.check(h.paletteFrame == menu && h.model.focused && h.window.firstResponder === responder && panel.draft == unmatched,
+                        "Blank menu space must not click through, dismiss, or change the draft")
+        }
     }
 
     func survivingEditorResumesAfterTemporaryReplacement() async throws {

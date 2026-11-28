@@ -1,17 +1,6 @@
 import AppKit
 import SwiftUI
 
-struct ComposerPaletteArrow: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(macOS 15.0, *) {
-            // Let SwiftUI resolve the cursor on the hit-tested row, not the background monitor.
-            content.pointerStyle(.default)
-        } else {
-            content
-        }
-    }
-}
-
 /// Track real pointer motion, not row changes caused by keyboard scrolling.
 /// Clicks pass through to their original targets, including outside the palette.
 struct ComposerPalettePointer: NSViewRepresentable {

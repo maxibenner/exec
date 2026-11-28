@@ -1,21 +1,31 @@
 import AppKit
 import SwiftUI
 
-struct ComposerControlBounds: PreferenceKey {
-    struct Value {
-        var attachments: [Anchor<CGRect>] = []
-        var footer: Anchor<CGRect>?
-    }
+struct ComposerSurfaceCursor: ViewModifier {
+    enum Style { case text, arrow }
+    let style: Style
 
-    static var defaultValue: Value { Value() }
-    static func reduce(value: inout Value, nextValue: () -> Value) {
-        let next = nextValue()
-        value.attachments += next.attachments
-        value.footer = next.footer ?? value.footer
+    func body(content: Content) -> some View {
+        if #available(macOS 15.0, *) {
+            content.pointerStyle(style == .text ? .horizontalText : .default)
+        } else if style == .arrow {
+            content.onContinuousHover { phase in
+                if case .active = phase { NSCursor.arrow.set() }
+            }
+        } else {
+            content
+        }
     }
 }
 
-/// Extend the I-beam over composer padding, but leave controls to the system cursor.
+struct ComposerControlBounds: PreferenceKey {
+    static let defaultValue: [Anchor<CGRect>] = []
+    static func reduce(value: inout [Anchor<CGRect>], nextValue: () -> [Anchor<CGRect>]) {
+        value += nextValue()
+    }
+}
+
+/// AppKit fallback on macOS 14, which has no SwiftUI pointer style for the text surface.
 struct ComposerCursor: NSViewRepresentable {
     var exclusions: [CGRect]
 

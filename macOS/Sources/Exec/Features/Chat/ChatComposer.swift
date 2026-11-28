@@ -139,81 +139,34 @@ struct ChatComposer: View {
     }
 
     private var input: some View {
-        func footerTop(_ controls: ComposerControlBounds.Value, in geometry: GeometryProxy) -> CGFloat {
-            guard let footer = controls.footer else { return geometry.size.height }
-            // The gap above the footer still belongs to the editor's hit area.
-            return max(0, min(geometry.size.height, geometry[footer].minY))
-        }
-        return VStack(alignment: .leading, spacing: 10) {
-            if !store.current.draftImages.isEmpty {
-                AttachmentStrip(images: store.current.draftImages) { id in
-                    store.current.draftImages.removeAll { $0.id == id }
+        let inset: CGFloat = 12
+        let footerTopPadding: CGFloat = 3
+        // Move a little of the existing gap into the footer's hit area without moving the labels.
+        return VStack(alignment: .leading, spacing: 10 - footerTopPadding) {
+            inputFields.padding([.horizontal, .top], inset)
+            footerControls
+                .padding([.horizontal, .bottom], inset)
+                .padding(.top, footerTopPadding)
+                .frame(maxWidth: .infinity)
+                .background {
+                    // Own passive footer clicks above the full-size composer backdrop.
+                    Color.clear.contentShape(Rectangle()).onTapGesture {}
+                        .accessibilityHidden(true)
                 }
-                .disabled(!store.canNavigate)
-                .anchorPreference(key: ComposerControlBounds.self, value: .bounds) { .init(attachments: [$0]) }
-            }
-            if !store.current.draftFiles.isEmpty {
-                FileAttachmentStrip(files: store.current.draftFiles) { id in
-                    store.current.draftFiles.removeAll { $0.id == id }
-                }
-                .disabled(!store.canNavigate)
-                .anchorPreference(key: ComposerControlBounds.self, value: .bounds) { .init(attachments: [$0]) }
-            }
-            ComposerTextInput(text: $store.draft, focused: $focused,
-                              session: ObjectIdentifier(store.current), request: focusRequest,
-                              editingState: editingState, enabled: store.canEditDraft,
-                              placeholder: store.isWorking ? "Message or / for commands, esc to cancel" : "Message or / for commands",
-                              onSubmit: {
-                                  if paletteVisible { chooseHighlighted() }
-                                  else if command != nil { dismissedDraft = nil }
-                                  else { store.send() }
-                              }, onMove: { move($0) == .handled }, onEscape: {
-                                  if paletteVisible { close(); focused = true }
-                                  else if store.isWorking { store.stop() }
-                              })
-                .allowsHitTesting(!store.navigating)
-                .padding(.vertical, 8)
-            HStack(spacing: 6) {
-                if let reason = store.modelUnavailableReason {
-                    footerButton(reason, label: reason, enabled: canSelectModel) { open(.model) }
-                        .foregroundStyle(AppColors.unavailableRed)
-                } else {
-                    footerButton(modelName, label: "Model: \(modelName)", enabled: canSelectModel) { open(.model) }
-                    if !efforts.isEmpty {
-                        let name = activeEffort?.name
-                        footerButton(name ?? "Reasoning", label: name.map { "Reasoning: \($0)" } ?? "Reasoning", enabled: canSelectEffort) {
-                            open(.effort)
-                        }
-                    }
-                }
-                let autoLabel = store.autoApproveTools ? "Auto on" : "Auto off"
-                footerButton(autoLabel, label: autoLabel, enabled: canApprove, action: toggleAutoMode)
-                    .foregroundStyle(store.autoApproveTools ? AppColors.systemAccent : Color.secondary)
-                    .layoutPriority(1)
-                Spacer(minLength: 8)
-                contextUsage
-            }
-            .font(.caption).foregroundStyle(.secondary)
-            .lineLimit(1)
-            .anchorPreference(key: ComposerControlBounds.self, value: .bounds) { .init(footer: $0) }
+                .contentShape(Rectangle())
+                .modifier(ComposerSurfaceCursor(style: .arrow))
+                .anchorPreference(key: ComposerControlBounds.self, value: .bounds) { [$0] }
         }
-        .padding(12)
-        .backgroundPreferenceValue(ComposerControlBounds.self) { controls in
-            GeometryReader { geometry in
-                composerBackground
-                    .contentShape(composerShape).onTapGesture(coordinateSpace: .local) { point in
-                        // Leave the existing background in place so passive footer clicks
-                        // neither focus the editor nor pass through to the transcript.
-                        guard store.canEditDraft, point.y < footerTop(controls, in: geometry) else { return }
-                        focused = true
-                    }
+        .background {
+            composerBackground.contentShape(composerShape).onTapGesture {
+                guard store.canEditDraft else { return }
+                focused = true
             }
+            .modifier(ComposerSurfaceCursor(style: .text))
         }
-        .overlayPreferenceValue(ComposerControlBounds.self) { controls in
-            GeometryReader { geometry in
-                let top = footerTop(controls, in: geometry)
-                let footer = CGRect(x: 0, y: top, width: geometry.size.width, height: geometry.size.height - top)
-                ComposerCursor(exclusions: controls.attachments.map { geometry[$0] } + [footer])
+        .overlayPreferenceValue(ComposerControlBounds.self) { anchors in
+            if #unavailable(macOS 15.0) {
+                GeometryReader { geometry in ComposerCursor(exclusions: anchors.map { geometry[$0] }) }
             }
         }
         .overlay {
@@ -234,6 +187,66 @@ struct ChatComposer: View {
                 }
                 .accessibilityHidden(true)
         }
+    }
+
+    private var inputFields: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if !store.current.draftImages.isEmpty {
+                AttachmentStrip(images: store.current.draftImages) { id in
+                    store.current.draftImages.removeAll { $0.id == id }
+                }
+                .disabled(!store.canNavigate)
+                .modifier(ComposerSurfaceCursor(style: .arrow))
+                .anchorPreference(key: ComposerControlBounds.self, value: .bounds) { [$0] }
+            }
+            if !store.current.draftFiles.isEmpty {
+                FileAttachmentStrip(files: store.current.draftFiles) { id in
+                    store.current.draftFiles.removeAll { $0.id == id }
+                }
+                .disabled(!store.canNavigate)
+                .modifier(ComposerSurfaceCursor(style: .arrow))
+                .anchorPreference(key: ComposerControlBounds.self, value: .bounds) { [$0] }
+            }
+            ComposerTextInput(text: $store.draft, focused: $focused,
+                              session: ObjectIdentifier(store.current), request: focusRequest,
+                              editingState: editingState, enabled: store.canEditDraft,
+                              placeholder: store.isWorking ? "Message or / for commands, esc to cancel" : "Message or / for commands",
+                              onSubmit: {
+                                  if paletteVisible { chooseHighlighted() }
+                                  else if command != nil { dismissedDraft = nil }
+                                  else { store.send() }
+                              }, onMove: { move($0) == .handled }, onEscape: {
+                                  if paletteVisible { close(); focused = true }
+                                  else if store.isWorking { store.stop() }
+                              })
+                .allowsHitTesting(!store.navigating)
+                .padding(.vertical, 8)
+        }
+    }
+
+    private var footerControls: some View {
+        HStack(spacing: 6) {
+            if let reason = store.modelUnavailableReason {
+                footerButton(reason, label: reason, enabled: canSelectModel) { open(.model) }
+                    .foregroundStyle(AppColors.unavailableRed)
+            } else {
+                footerButton(modelName, label: "Model: \(modelName)", enabled: canSelectModel) { open(.model) }
+                if !efforts.isEmpty {
+                    let name = activeEffort?.name
+                    footerButton(name ?? "Reasoning", label: name.map { "Reasoning: \($0)" } ?? "Reasoning", enabled: canSelectEffort) {
+                        open(.effort)
+                    }
+                }
+            }
+            let autoLabel = store.autoApproveTools ? "Auto on" : "Auto off"
+            footerButton(autoLabel, label: autoLabel, enabled: canApprove, action: toggleAutoMode)
+                .foregroundStyle(store.autoApproveTools ? AppColors.systemAccent : Color.secondary)
+                .layoutPriority(1)
+            Spacer(minLength: 8)
+            contextUsage
+        }
+        .font(.caption).foregroundStyle(.secondary)
+        .lineLimit(1)
     }
 
     private func footerButton(_ title: String, label: String, enabled: Bool, action: @escaping () -> Void) -> some View {
@@ -294,7 +307,6 @@ struct ChatComposer: View {
                             .opacity(choice.enabled ? 1 : 0.5)
                             .padding(8).contentShape(Rectangle())
                             .background(choice.id == highlightedID ? Color.gray.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
-                            .modifier(ComposerPaletteArrow())
                         }
                         .buttonStyle(ComposerButtonStyle())
                         .focusEffectDisabled()
@@ -312,7 +324,13 @@ struct ChatComposer: View {
             }
         }
         .padding(inset).font(.callout)
-        .background(.background.secondary, in: shell)
+        .background {
+            // Blank space and disabled choices belong to the menu, not the transcript.
+            shell.fill(.background.secondary).contentShape(shell).onTapGesture {}
+                .accessibilityHidden(true)
+        }
+        .contentShape(shell)
+        .modifier(ComposerSurfaceCursor(style: .arrow))
         .backgroundPreferenceValue(PaletteRowBounds.self) { anchors in
             GeometryReader { geometry in
                 let viewport = CGRect(origin: .zero, size: geometry.size).insetBy(dx: inset, dy: inset)
