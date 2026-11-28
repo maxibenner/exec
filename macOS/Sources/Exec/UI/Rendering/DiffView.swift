@@ -66,12 +66,13 @@ struct DiffView: View {
         let numberDigits: Int
         let lineCount: Int
         let showsChangeMarkers: Bool
+        let endsWithBlankReadLine: Bool
 
         static let interlineSpacing = max(0, DiffView.lineHeight - NSLayoutManager().defaultLineHeight(for: font))
 
         convenience init(_ source: String, showsLaterHunkHeaders: Bool = false) {
             self.init(lines: DiffDocument(source, showsLaterHunkHeaders: showsLaterHunkHeaders).lines,
-                      showsChangeMarkers: true)
+                      isFileRead: false)
         }
 
         convenience init(fileRead output: String) {
@@ -94,11 +95,12 @@ struct DiffView: View {
                 readingNumberedRows = false
                 return .init(text: raw, kind: .note, number: nil)
             }
-            self.init(lines: lines, showsChangeMarkers: false)
+            self.init(lines: lines, isFileRead: true)
         }
 
-        private init(lines: [DiffDocument.Line], showsChangeMarkers: Bool) {
-            self.showsChangeMarkers = showsChangeMarkers
+        private init(lines: [DiffDocument.Line], isFileRead: Bool) {
+            showsChangeMarkers = !isFileRead
+            endsWithBlankReadLine = isFileRead && lines.last?.number != nil && lines.last?.text.isEmpty == true
             lineCount = lines.count
             let styled = NSMutableAttributedString(string: "")
             let paragraph = NSMutableParagraphStyle()

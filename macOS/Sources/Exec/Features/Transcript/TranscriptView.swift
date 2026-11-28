@@ -256,8 +256,8 @@ private struct VirtualTranscript: NSViewRepresentable {
         refresh()
     }
 
-    private func updateThinkingFooter() {
-        guard showsThinkingIndicator else {
+    private func updateThinkingFooter(visible: Bool) {
+        guard visible else {
             thinkingFooter?.removeFromSuperview()
             thinkingFooter = nil
             return
@@ -661,19 +661,19 @@ private struct VirtualTranscript: NSViewRepresentable {
             requestedScroll = false
             initialized = true
         }
-        // Following must settle *all* measured corrections in this layout pass.
-        // Manual reading retains the bounded, anchored virtualization path.
         let messages = renderedMessages
+        func viewportRows(overscan: CGFloat = 0) -> Range<Int> {
+            state.layout.visibleRange(y: contentView.bounds.minY - topInset, height: size.height, overscan: overscan)
+        }
+        // Compensated growth can expose pixels just above the logical viewport.
+        let overscan = max(size.height * 0.5, TranscriptGrowthMotion.maximumOffset)
         var changed = false
+        var missingVisibleRows: Bool
         var passes = 0
         repeat {
             refreshNeeded = false
             passes += 1
-            // Compensated content can expose pixels just above the logical
-            // viewport. Keep those native rows mounted, including small windows.
-            let overscan = max(size.height * 0.5, TranscriptGrowthMotion.maximumOffset)
-            let range = state.layout.visibleRange(y: contentView.bounds.minY - topInset,
-                                                  height: size.height, overscan: overscan)
+            let range = viewportRows(overscan: overscan)
             let wanted = Set(range.map { messages[$0].id })
             for id in Array(rows.keys) where !wanted.contains(id) {
                 if let row = rows.removeValue(forKey: id) {
@@ -702,13 +702,13 @@ private struct VirtualTranscript: NSViewRepresentable {
                     row.rootView = TranscriptRow(message: message, state: state, width: width,
                                                  roundsTop: roundsTop, roundsBottom: roundsBottom)
                 }
-                if !isElastic, let height = row.measureHeightIfNeeded() {
+                if let height = row.measureHeightIfNeeded() {
                     rowMeasurementCount += 1
                     measurements.append((message.id, height))
                 }
             }
-            changed = !isElastic && state.layout.measure(measurements)
-            if changed {
+            changed = state.layout.measure(measurements)
+            if changed && !isElastic {
                 if !canAnimateGrowth { cancelGrowthMotion() }
                 setDocumentSize()
                 restore(anchor, pinBottom: pinBottom)
@@ -728,10 +728,16 @@ private struct VirtualTranscript: NSViewRepresentable {
                 }
             }
             changed = changed || refreshNeeded
-        } while !isElastic && changed && (pinBottom || passes < 3)
+            // Corrections and anchor restoration can bring more rows onscreen.
+            // Limit speculative passes, never coverage of the actual viewport.
+            missingVisibleRows = !range.contains(viewportRows())
+        } while missingVisibleRows || (changed && ((pinBottom && !isElastic) || passes < 3))
+        if changed { scheduleRefresh() }
         if !cursorExclusionsInWindow.isEmpty { scheduleCursorExclusionRefresh() }
+        // Hold the snapshot and native scroll extent during bounce, not the gap
+        // between a newly measured row and its already-visible footer.
+        updateThinkingFooter(visible: isElastic ? thinkingFooter != nil : showsThinkingIndicator)
         guard !isElastic else { return }
-        updateThinkingFooter()
         // Ordinary navigation clamps to the natural bottom. A newly sent turn
         // keeps its padded top anchor even while the response area is empty.
         if state.sentMessageID == nil, navigationAnchor != nil,
@@ -749,7 +755,6 @@ private struct VirtualTranscript: NSViewRepresentable {
             cancelGrowthMotion()
         }
         rememberAnchor()
-        if changed { scheduleRefresh() }
     }
     private func setDocumentSize() {
         let turnTop = state.sentMessageID.flatMap {
