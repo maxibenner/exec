@@ -2,9 +2,16 @@ import AppKit
 import SwiftUI
 
 struct ComposerControlBounds: PreferenceKey {
-    static let defaultValue: [Anchor<CGRect>] = []
-    static func reduce(value: inout [Anchor<CGRect>], nextValue: () -> [Anchor<CGRect>]) {
-        value += nextValue()
+    struct Value {
+        var attachments: [Anchor<CGRect>] = []
+        var footer: Anchor<CGRect>?
+    }
+
+    static var defaultValue: Value { Value() }
+    static func reduce(value: inout Value, nextValue: () -> Value) {
+        let next = nextValue()
+        value.attachments += next.attachments
+        value.footer = next.footer ?? value.footer
     }
 }
 
