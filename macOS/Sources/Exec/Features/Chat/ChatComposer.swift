@@ -139,12 +139,12 @@ struct ChatComposer: View {
     }
 
     private var input: some View {
-        let spacing: CGFloat = 10
         func footerTop(_ controls: ComposerControlBounds.Value, in geometry: GeometryProxy) -> CGFloat {
             guard let footer = controls.footer else { return geometry.size.height }
-            return max(0, min(geometry.size.height, geometry[footer].minY - spacing))
+            // The gap above the footer still belongs to the editor's hit area.
+            return max(0, min(geometry.size.height, geometry[footer].minY))
         }
-        return VStack(alignment: .leading, spacing: spacing) {
+        return VStack(alignment: .leading, spacing: 10) {
             if !store.current.draftImages.isEmpty {
                 AttachmentStrip(images: store.current.draftImages) { id in
                     store.current.draftImages.removeAll { $0.id == id }
@@ -294,6 +294,7 @@ struct ChatComposer: View {
                             .opacity(choice.enabled ? 1 : 0.5)
                             .padding(8).contentShape(Rectangle())
                             .background(choice.id == highlightedID ? Color.gray.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+                            .modifier(ComposerPaletteArrow())
                         }
                         .buttonStyle(ComposerButtonStyle())
                         .focusEffectDisabled()
