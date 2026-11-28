@@ -19,12 +19,10 @@ public struct ToolPresentation: Sendable {
     public var showsOutput = true
     /// A result body can be published before the executor has settled.
     public let isRunning: Bool
-    let isFailed: Bool
 
     public init(name: String, arguments rawArguments: String, result: ToolDisplayResult? = nil, descriptiveShellTitles: Bool = false) {
         let hasErrorText = result?.text.hasPrefix("Tool error: ") == true || result?.text.hasPrefix("Error: ") == true
         isRunning = result?.outcome == "running"
-        isFailed = result?.outcome == "failed" || (result?.outcome == nil && hasErrorText)
         struct DelegatedTask: Decodable {
             let task: String
             let title: String?

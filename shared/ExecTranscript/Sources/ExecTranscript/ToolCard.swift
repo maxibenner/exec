@@ -138,12 +138,18 @@ public struct ToolCallHeader: View {
                     #endif
             }
             if let detail = presentation.detail {
-                Text(verbatim: detail).font(.caption).foregroundStyle(.secondary).fixedSize()
+                detailLabel(detail)
             }
             Spacer(minLength: 0)
         }
         .font(.callout)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    fileprivate func detailLabel(_ detail: String) -> some View {
+        Text(verbatim: detail).font(.caption)
+            .foregroundStyle(detail == "Error" ? Color.red : Color.secondary)
+            .fixedSize()
     }
 
     @ViewBuilder fileprivate var title: some View {
@@ -199,14 +205,7 @@ private struct ToolDisclosureHeader<Label: View>: View {
             }
         }
         .background {
-            if let shape {
-                #if os(macOS)
-                let fill = presentation.isFailed ? TranscriptPalette.removalBackground : ToolCardAppearance.nativeHeaderFill
-                shape.fill(Color(nsColor: fill))
-                #else
-                shape.fill(ToolCardAppearance.fill)
-                #endif
-            }
+            if let shape { shape.fill(ToolCardAppearance.fill) }
         }
         .overlay(alignment: .bottom) {
             if shape != nil && isExpanded {
@@ -258,7 +257,7 @@ private struct ToolDisclosureHeader<Label: View>: View {
             .layoutPriority(1)
 
             if let detail = presentation.detail {
-                Text(verbatim: detail).font(.caption).foregroundStyle(.secondary).fixedSize()
+                ToolCallHeader(presentation: presentation).detailLabel(detail)
                     .padding(.leading, 8)
             }
             Spacer(minLength: 0)
