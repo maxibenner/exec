@@ -139,7 +139,7 @@ async fn current_catalog_models_preserve_metadata_routing_and_reasoning_efforts(
     save(&path, &session(false));
     let entries = [
         ("gpt-6.2-astra", "GPT-6.2 Astra", 272_000, "low"),
-        ("gpt-6.2-sol", "GPT-6.2 Sol", 500_000, "medium"),
+        ("gpt-6.2-sol", "GPT-6.2 Sol", 500_000, "ultra"),
     ];
     let efforts = ["low", "medium", "high", "xhigh", "max", "ultra"];
     // Synthetic public metadata only; no recorded account responses or credentials.
@@ -184,7 +184,10 @@ async fn current_catalog_models_preserve_metadata_routing_and_reasoning_efforts(
         assert_eq!(model.provider.as_deref(), Some("openai"));
         assert_eq!(model.name, name);
         assert_eq!(model.context_window, Some(limit));
-        assert_eq!(model.default_effort.as_deref(), Some(default));
+        assert_eq!(
+            model.default_effort.as_deref(),
+            Some(default).filter(|id| *id != "ultra")
+        );
         assert_eq!(model.accepts_images, Some(true));
         assert_eq!(
             model
@@ -192,7 +195,7 @@ async fn current_catalog_models_preserve_metadata_routing_and_reasoning_efforts(
                 .iter()
                 .map(|effort| effort.id.as_str())
                 .collect::<Vec<_>>(),
-            efforts
+            ["low", "medium", "high", "xhigh", "max"]
         );
         registry
             .prepare_model(&model.id, CancellationToken::new())
@@ -205,7 +208,7 @@ async fn current_catalog_models_preserve_metadata_routing_and_reasoning_efforts(
                 .await
                 .unwrap()
         );
-        for effort in [None, Some("max"), Some("ultra")] {
+        for effort in [None, Some("max"), Some("xhigh")] {
             let request = ProviderRequest {
                 model: model.id.clone(),
                 message_ids: vec![new_id()],
