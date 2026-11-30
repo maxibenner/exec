@@ -6,6 +6,29 @@
         <description>Stable updates for Exec on macOS.</description>
         <language>en</language>
         <item>
+            <title>0.1.20</title>
+            <pubDate>Mon, 30 Nov 2026 17:45:11 +0100</pubDate>
+            <link>https://github.com/maxibenner/exec</link>
+            <sparkle:version>23</sparkle:version>
+            <sparkle:shortVersionString>0.1.20</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[Features
+- On mac, commands now run under Seatbelt and limits shell access to the choosen workspace directory and the session's temporary directory.
+- Connect to multiple hosts simultaneously using the iOS remote app.
+- Added support for local and remote images in transcripts.
+
+Updates
+- Added image previews for all assets.
+- Updated the app icon.
+
+Fixes
+- Fixed an issue where toolcalls would stay temporarily invisible in transcripts.
+- Reversed the order of the update banner and "+" button in the sidebar.
+]]></description>
+            <enclosure url="https://github.com/maxibenner/exec/releases/download/v0.1.20/Exec-0.1.20-macOS-arm64.zip" length="15346017" type="application/octet-stream" sparkle:edSignature="ZrUsLnwynnaosSl4Jr9gBLJr8wJl0rqD3N5tgeVt3rOPdGUUL+Y474WOWXsMP7uFe8MwjRItjhGPnqLE9GJlAw=="/>
+        </item>
+        <item>
             <title>0.1.19</title>
             <pubDate>Sun, 29 Nov 2026 17:08:56 +0100</pubDate>
             <link>https://github.com/maxibenner/exec</link>
