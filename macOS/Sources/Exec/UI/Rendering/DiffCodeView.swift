@@ -51,21 +51,27 @@ struct DiffCodeView: NSViewRepresentable {
         code.update(diff.text)
         guard let layout = code.layoutManager, let container = code.textContainer else { return }
         layout.ensureLayout(for: container)
-        let used = layout.usedRect(for: container)
+        let glyphCount = layout.numberOfGlyphs
+        // A trailing newline can make TextKit's container-wide used rect report
+        // the full unwrapped width. Size the document to the occupied lines instead.
+        var width: CGFloat = 0
+        layout.enumerateLineFragments(forGlyphRange: NSRange(location: 0, length: glyphCount)) { _, used, _, _, _ in
+            width = max(width, used.maxX)
+        }
         let inset = Self.codeInset
         let height: CGFloat
-        if diff.endsWithBlankReadLine, layout.numberOfGlyphs > 0 {
+        if diff.endsWithBlankReadLine, glyphCount > 0 {
             // The newline carries the final row's number. Measure that label, not
             // TextKit's empty insertion line after it; keep all selectable rows.
-            let glyph = layout.numberOfGlyphs - 1
+            let glyph = glyphCount - 1
             let line = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
             let baseline = line.minY + layout.location(forGlyphAt: glyph).y
             let font = DiffView.RenderedDiff.font
             height = baseline - layout.defaultBaselineOffset(for: font) + layout.defaultLineHeight(for: font)
         } else {
-            height = used.height
+            height = layout.usedRect(for: container).height
         }
-        let codeWidth = ceil(used.width), codeHeight = ceil(height)
+        let codeWidth = ceil(width), codeHeight = ceil(height)
         let documentSize = CGSize(width: codeWidth + inset, height: codeHeight + 2 * inset)
         content.setFrameSize(documentSize)
         code.frame = NSRect(x: 0, y: inset, width: codeWidth, height: codeHeight)

@@ -147,7 +147,7 @@ struct ChatComposer: View {
         let footerTopPadding: CGFloat = 3
         // Move a little of the existing gap into the footer's hit area without moving the labels.
         return VStack(alignment: .leading, spacing: 10 - footerTopPadding) {
-            inputFields.padding([.horizontal, .top], inset)
+            inputFields(inset: inset).padding(.top, inset)
             footerControls
                 .padding([.horizontal, .bottom], inset)
                 .padding(.top, footerTopPadding)
@@ -161,6 +161,7 @@ struct ChatComposer: View {
                 .modifier(ComposerSurfaceCursor(style: .arrow))
                 .anchorPreference(key: ComposerControlBounds.self, value: .bounds) { [$0] }
         }
+        .clipShape(composerShape)
         .background {
             composerBackground.contentShape(composerShape).onTapGesture {
                 guard store.canEditDraft else { return }
@@ -193,12 +194,14 @@ struct ChatComposer: View {
         }
     }
 
-    private var inputFields: some View {
+    private func inputFields(inset: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 10) {
+            // Inset the scroll content, not the viewport, so overflow reaches the composer border.
             if !store.current.draftImages.isEmpty {
                 AttachmentStrip(images: store.current.draftImages) { id in
                     store.current.draftImages.removeAll { $0.id == id }
                 }
+                .contentMargins(.horizontal, inset, for: .scrollContent)
                 .disabled(!store.canNavigate)
                 .anchorPreference(key: ComposerControlBounds.self, value: .bounds) { [$0] }
             }
@@ -206,6 +209,7 @@ struct ChatComposer: View {
                 FileAttachmentStrip(files: store.current.draftFiles) { id in
                     store.current.draftFiles.removeAll { $0.id == id }
                 }
+                .contentMargins(.horizontal, inset, for: .scrollContent)
                 .disabled(!store.canNavigate)
                 .modifier(ComposerSurfaceCursor(style: .arrow))
                 .anchorPreference(key: ComposerControlBounds.self, value: .bounds) { [$0] }
@@ -224,6 +228,7 @@ struct ChatComposer: View {
                               })
                 .allowsHitTesting(!store.navigating)
                 .padding(.vertical, 8)
+                .padding(.horizontal, inset)
         }
     }
 

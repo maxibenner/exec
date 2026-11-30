@@ -64,6 +64,29 @@ struct DiffTests {
         let view = NSHostingView(rootView: DiffView(source: restored.edit!.diff).frame(width: 800))
         try expect(view.fittingSize.height > 40)
         try fullHeightAndScrollRouting()
+        try trailingBlankLinesDoNotWidenCode()
+    }
+
+    @MainActor private func trailingBlankLinesDoNotWidenCode() throws {
+        let longLine = String(repeating: "wide\tcode ", count: 30) + "end"
+        for line in ["short", longLine] {
+            let read = "Revision: revision\n1: \(line)\n"
+            let fixtures: [(DiffView.RenderedDiff, DiffView.RenderedDiff)] = [
+                (.init(fileRead: read), .init(fileRead: read + "2: \n")),
+                (.init("@@ -0,0 +1 @@\n+\(line)\n"), .init("@@ -0,0 +1,2 @@\n+\(line)\n+\n")),
+            ]
+            for (plain, withBlankLine) in fixtures {
+                let surface = DiffCodeSurface(diff: plain)
+                let original = surface.codeSize
+                surface.update(withBlankLine)
+                surface.setFrameSize(CGSize(width: 200, height: surface.codeSize.height))
+                surface.layoutSubtreeIfNeeded()
+                try expect(surface.codeSize.width == original.width && surface.codeSize.height > original.height)
+                let clip = surface.scrollView.contentView
+                let limit = clip.constrainBoundsRect(clip.bounds.offsetBy(dx: surface.codeSize.width, dy: 0))
+                try expect(abs(limit.minX - max(0, original.width - surface.bounds.width)) < 1)
+            }
+        }
     }
 
     @MainActor private func fullHeightAndScrollRouting() throws {
