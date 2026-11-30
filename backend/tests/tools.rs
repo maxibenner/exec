@@ -389,19 +389,15 @@ async fn shell_requires_approval_uses_workspace_combines_output_and_reports_fail
 }
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn macos_shell_reads_siblings_but_writes_only_in_workspace_and_scratch() {
-    let root = directory();
+async fn macos_shell_uses_normal_home_and_temp_and_can_write_siblings() {
+    let root = tempfile::tempdir().unwrap();
     let workspace = root.path().join("workspace = \"fixture\"");
     fs::create_dir(&workspace).unwrap();
     let outside = root.path().join("outside");
     fs::write(&outside, "fixture").unwrap();
-    fs::write(workspace.join(".env"), "fixture secret").unwrap();
-    symlink(".env", workspace.join("secret-link")).unwrap();
-    use std::os::unix::fs::PermissionsExt;
     let program = root.path().join("outside-tool");
     fs::write(&program, "#!/bin/sh\nprintf executable\n").unwrap();
     fs::set_permissions(program, fs::Permissions::from_mode(0o700)).unwrap();
-    symlink("../outside", workspace.join("outside-link")).unwrap();
 
     let output = execute(
         &workspace,
@@ -409,31 +405,29 @@ async fn macos_shell_reads_siblings_but_writes_only_in_workspace_and_scratch() {
         json!({"command": r#"
             set -e
             printf inside > result
-            test "$(/bin/cat result)" = inside
-            test "$HOME" = "$TMPDIR"
-            printf temporary > "$TMPDIR/result"
-            test "$(/bin/cat "$TMPDIR/result")" = temporary
             test "$(/bin/cat ../outside)" = fixture
-            test "$(/bin/cat outside-link)" = fixture
             test "$(../outside-tool)" = executable
-            if /bin/cat .env >/dev/null 2>&1; then exit 31; fi
-            if /bin/cat secret-link >/dev/null 2>&1; then exit 32; fi
-            if (printf unexpected > .env) 2>/dev/null; then exit 34; fi
-            if /bin/bash -c 'printf unexpected > ../outside'; then exit 33; fi
-            printf '%s' "$TMPDIR" > scratch-path
+            /bin/bash -c 'printf updated > ../outside'
+            printf '%s' "$HOME" > home-path
+            printf '%s' "$TMPDIR" > temp-path
         "#}),
     )
     .await
     .unwrap();
     assert!(output.starts_with("Exit code: 0"));
-    assert_eq!(fs::read_to_string(&outside).unwrap(), "fixture");
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "updated");
+    assert_eq!(fs::read(workspace.join("result")).unwrap(), b"inside");
     assert_eq!(
-        fs::read_to_string(workspace.join("result")).unwrap(),
-        "inside"
+        fs::read(workspace.join("home-path")).unwrap(),
+        std::env::home_dir()
+            .unwrap_or_default()
+            .as_os_str()
+            .as_encoded_bytes(),
     );
-    let scratch_path = fs::read_to_string(workspace.join("scratch-path")).unwrap();
-    assert!(scratch_path.contains("exec-shell-"));
-    assert!(!std::path::Path::new(&scratch_path).exists());
+    assert_eq!(
+        fs::read(workspace.join("temp-path")).unwrap(),
+        std::env::temp_dir().as_os_str().as_encoded_bytes(),
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -547,7 +541,7 @@ async fn macos_shell_can_validate_local_https() {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn macos_scope_reaches_the_model_before_any_shell_call() {
-    let root = directory();
+    let root = tempfile::tempdir().unwrap();
     let workspace = root.path().canonicalize().unwrap();
     let provider = FakeProvider::new(vec![answer()]);
     let conversation = runtime(&workspace, provider.clone());
@@ -565,14 +559,7 @@ async fn macos_scope_reaches_the_model_before_any_shell_call() {
         .find(|tool| tool.name == "shell")
         .unwrap()
         .description;
-    for expected in [
-        "Seatbelt",
-        "$TMPDIR",
-        "$HOME",
-        "fresh each call",
-        "Read-only runtime directories",
-        "/usr/bin",
-    ] {
+    for expected in ["normal OS permissions", "not sandboxed by Exec", "$TMPDIR"] {
         assert!(description.contains(expected), "missing {expected}");
     }
 }

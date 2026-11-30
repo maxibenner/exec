@@ -72,7 +72,7 @@ pub(crate) fn file_context(text: &str, files: &[FileRef]) -> String {
                 .collect::<Vec<_>>(),
         )
         .expect("file references serialize"),
-        "Include the needed IDs in the shell tool's file_ids argument. Each selected file is copied into that invocation's $TMPDIR; use its scratchRelativePath under $TMPDIR, quoting it safely. Original host paths are not available to the shell.",
+        "Include the needed IDs in the shell tool's file_ids argument. Each selected file is copied into that invocation's $TMPDIR; use its scratchRelativePath under $TMPDIR, quoting it safely. Original host paths are not included in this manifest.",
     );
     #[cfg(not(target_os = "macos"))]
     let (manifest, access) = (
