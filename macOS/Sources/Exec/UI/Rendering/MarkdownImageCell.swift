@@ -35,16 +35,15 @@ final class MarkdownImageCell: NSTextAttachmentCell {
         for (reference, rect) in imageFrames(in: cellFrame, container: view.textContainer) {
             if rect.intersects(view.visibleRect) { view.displayWorkspaceImage(reference.source) }
             let radius = ChatImageAppearance.cornerRadius
-            let outline = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
-            NSColor.quaternarySystemFill.setFill()
-            outline.fill()
             if let image = view.markdownImage(reference.source) {
                 let fitted = NSImage.imageRect(fitting: image.size, in: rect)
                 NSGraphicsContext.saveGraphicsState()
-                outline.addClip()
+                NSBezierPath(roundedRect: fitted, xRadius: radius, yRadius: radius).addClip()
                 image.draw(in: fitted, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
                 NSGraphicsContext.restoreGraphicsState()
             } else {
+                NSColor.quaternarySystemFill.setFill()
+                NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
                 drawPlaceholder(for: reference, state: view.directImageState(reference.source), in: rect)
             }
         }
