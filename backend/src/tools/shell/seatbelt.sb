@@ -1,0 +1,57 @@
+(version 1)
+(deny default)
+
+; Pass data paths as parameters instead of interpolating them into the policy.
+(allow file-read* file-test-existence file-write* file-map-executable process-exec
+    (subpath (param "WORKSPACE"))
+    (subpath (param "SCRATCH")))
+
+; Tools such as Git normalize absolute paths by stat'ing each ancestor. They
+; can inspect those path components without listing or opening their contents.
+(allow file-read-metadata file-test-existence
+    (path-ancestors (param "WORKSPACE"))
+    (path-ancestors (param "SCRATCH")))
+
+; Opening the root itself is needed to resolve the current directory. This
+; literal rule doesn't allow opening its children.
+(allow file-read* file-test-existence (literal "/"))
+
+; Some /usr/bin tools resolve a developer tool via xcode-select. Permit exact
+; platform symlinks and selector metadata, not the contents of their parents.
+(allow file-read-metadata file-test-existence
+    (literal "/etc")
+    (literal "/var")
+    (literal "/tmp")
+    (literal "/var/select")
+    (literal "/var/db")
+    (literal "/private/var/select")
+    (literal "/private/var/db"))
+(allow file-read* file-test-existence
+    (literal "/var/select/developer_dir")
+    (literal "/var/db/xcode_select_link")
+    (literal "/private/var/select/developer_dir")
+    (literal "/private/var/db/xcode_select_link"))
+
+(allow file-read* file-test-existence
+    (literal "/dev/null")
+    (literal "/dev/zero")
+    (literal "/dev/random")
+    (literal "/dev/urandom"))
+(allow file-write-data
+    (require-all (literal "/dev/null") (vnode-type CHARACTER-DEVICE)))
+(allow process-fork)
+(allow signal (target same-sandbox))
+(allow process-info* (target same-sandbox))
+(allow sysctl-read
+    (sysctl-name-prefix "hw.")
+    (sysctl-name "kern.argmax")
+    (sysctl-name "kern.maxfilesperproc")
+    (sysctl-name "kern.osproductversion")
+    (sysctl-name "kern.osrelease")
+    (sysctl-name "kern.ostype")
+    (sysctl-name "kern.osvariant_status")
+    (sysctl-name "kern.osversion")
+    (sysctl-name "kern.version")
+    (sysctl-name "machdep.cpu.brand_string")
+    (sysctl-name "vm.loadavg"))
+; No network or general Mach service access. macos.rs adds read-only tool roots.

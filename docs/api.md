@@ -21,7 +21,7 @@ Initial credentials are loaded at startup; API-managed JSON credentials can then
 
 The file can contain `{"deepseek":{"apiKey":"YOUR_DEEPSEEK_API_KEY"},"openai":{...}}`, or `{}` when disconnected. The OpenAI entry is provider-owned; see browser authentication below. Both adapters serialize document updates and preserve the other provider’s fields. An absent file also means disconnected and does not prevent history access. Provision it privately using a secure editor or secret tool; never commit a real key. The loader requires an owned regular file with no group/other permissions (`0600`), refuses final-component symlinks, bounds the shared document to 1 MiB, and never repairs insecure permissions. API writes use private same-directory staging, file sync, atomic rename and directory sync. This is plaintext storage, not encryption or Keychain. There is no `.env` parser, implicit sign-in, credential CLI argument, or automatic external-file reload.
 
-Keep profiles and credential files **outside all model workspaces**. Approved shells are not sandboxed; same-user code can still read same-user files. Environment or external-file changes require restart. API JSON changes take effect without restart. Startup performs no model discovery or inference. SIGINT/SIGTERM take the cancellation/checkpoint/close path; repeated signals do not forcibly abandon tools.
+Keep profiles and credential files **outside all model workspaces**. Shell confinement depends on the backend OS; see [Shell filesystem access](#shell-filesystem-access). Environment or external-file changes require restart. API JSON changes take effect without restart. Startup performs no model discovery or inference. SIGINT/SIGTERM take the cancellation/checkpoint/close path; repeated signals do not forcibly abandon tools.
 
 ## Token files, containers and local administration
 
@@ -1026,13 +1026,31 @@ refresh failure, and invalidates cached data around credential changes. Read
 `GET /v1/model-warnings` after discovery to inspect safe diagnostics; no provider bodies or
 account identifiers are exposed. Disconnected providers are excluded. Account-scoped model/account metadata is persisted privately in `metadata.json` and restored conservatively as stale. Unreadable/insecure optional caches are not repaired and do not block history. Discovery does not retry automatically.
 
+## Shell filesystem access
+
+On macOS, the backend applies a deny-by-default Seatbelt policy before starting
+Bash. The selected workspace and private per-invocation scratch directory are
+writable. `HOME` and `TMPDIR` both point to fresh scratch, which Exec attempts
+to remove when the invocation ends. The shell definition tells the model
+about these locations and lists the read-only system and tool runtime roots.
+Other data directories and command networking are blocked. If the policy or
+launcher fails, Exec does not run the script outside the sandbox. Auto and
+manual approval use the same policy.
+
+Choose a narrow workspace: content exposed inside it is available to commands.
+Tools configured under the real home, absolute paths outside the workspace, and
+Git worktree metadata outside the workspace may be inaccessible. On Linux,
+Bash continues to run with the backend's normal process or container permissions.
+The macOS shell policy does not cover built-in file tools or provider traffic.
+
 ## Retained shell logs and resource references
 
 Managed workspace shells retain combined output in private `PROFILE/shell-logs/UUID.log`
 files (0600, parent 0700), up to 64 MiB per invocation. Output is still drained after the
 retention limit; truncation/write/drain failure is reported as a partial log, never a full
 one. A truncated tool result points to the retained file for a separate inspection rather
-than repeating the command. `description` is optional shell-call display metadata; it
+than repeating the command. Use the authenticated log API for logs outside the macOS
+shell sandbox. `description` is optional shell-call display metadata; it
 never changes the exact command or authorization. Embedders using `create_workspace_tools`
 without a log store keep bounded output only; standalone workspace tools use managed logs.
 
@@ -1233,19 +1251,20 @@ New turns and steering accept optional `files:[assetID]`, at most four file IDs.
 belong to that conversation; clients cannot submit arbitrary local paths or forged file
 metadata. File-only messages are valid. Snapshots persist `files:[FileRef]` on user messages;
 the displayed message text remains unchanged. The provider-neutral context adds a JSON
-manifest of managed absolute paths and shell usage instructions, not the file contents.
-The agent uses the existing shell tool and approval policy to read selected lines, run
-analysis, or invoke installed PDF/document utilities. Parsing support depends on installed
-utilities; the agent must report missing tools or extraction limitations, and must not
-execute an attachment or install software just because a file was dropped. File contents
-and names remain untrusted data. Filesystem tools still restrict paths to the workspace;
-managed paths outside it are accessed through the shell.
+manifest of file IDs and shell usage instructions, not the file contents. On macOS,
+Shell accepts up to four `file_ids` from consumed conversation messages and copies their
+verified bytes into `$TMPDIR/attachments/<id>/<name>` for that invocation. The manifest
+lists those scratch-relative paths. The originals and other sessions' files are not
+made visible to the sandbox. On Linux, the manifest still supplies managed absolute paths.
+The normal shell approval policy applies on both platforms. Parsing depends on installed
+utilities: report missing tools or extraction limits rather than installing software or
+executing the attachment. File contents and names remain untrusted data.
 
 Original copies live under private `PROFILE/session-files/SESSION/ASSET/FILENAME`, with a
 small `ASSET.json` lookup manifest alongside the session directories. These are session
 scratch assets, retained across restarts rather than placed in purgeable OS temporary
-storage. Copies are created read-only (0400); this is an accidental-write safeguard, not a
-sandbox against shell commands running as the same user. Working copies and outputs belong
+storage. Originals are created read-only (0400); on Linux this is an accidental-write
+safeguard, not a sandbox against shell commands running as the same user. Working copies and outputs belong
 in the workspace. Files are retained until the last owning conversation/fork is deleted;
 unreadable sessions conservatively prevent cleanup. Upload ownership is checkpointed before
 storage. Failed/uncertain uploads are never automatically repeated; unused uploaded files

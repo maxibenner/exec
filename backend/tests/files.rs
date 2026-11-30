@@ -111,7 +111,31 @@ async fn file_cleanup_accepts_committed_unlinks_but_never_follows_replacement_li
 async fn files_are_shell_readable_owned_and_retained_until_last_fork_is_deleted() {
     let profile = support::directory();
     let workspace = support::directory();
-    let provider = FakeProvider::new(vec![support::answer()]);
+    let selected = std::sync::Arc::new(std::sync::Mutex::new(None::<FileRef>));
+    let mut scripts = vec![support::answer()];
+    if cfg!(target_os = "macos") {
+        let selected = selected.clone();
+        scripts.insert(0, support::script(move |request| {
+            let file = selected.lock().unwrap().take().unwrap();
+            let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+            let copy = format!("\"$TMPDIR\"/{}", quote(&format!("attachments/{}/{}", file.id, file.name)));
+            support::response(vec![
+                ProviderEvent::ToolCall(ToolCall {
+                    id: new_id(),
+                    name: "shell".into(),
+                    arguments: json!({
+                        "file_ids": [file.id],
+                        "command": format!(
+                            "if sed -n '2p' {} >/dev/null 2>&1; then exit 51; fi; sed -n '2p' {copy} && printf scratch-change > {copy}",
+                            quote(&file.path),
+                        ),
+                    }).as_object().unwrap().clone(),
+                }),
+                ProviderEvent::Done,
+            ])(request)
+        }));
+    }
+    let provider = FakeProvider::new(scripts);
     let service = start_persistent_service(
         profile.path(),
         provider.clone(),
@@ -125,6 +149,11 @@ async fn files_are_shell_readable_owned_and_retained_until_last_fork_is_deleted(
     let mut library = client.library().await.unwrap();
     library.automatic_titles = false;
     client.update_library(library).await.unwrap();
+    if cfg!(target_os = "macos") {
+        let mut library = client.library().await.unwrap();
+        library.default_disabled_tools.clear();
+        client.update_library(library).await.unwrap();
+    }
     let c = client
         .create("fake", workspace.path().to_str().unwrap())
         .await
@@ -136,6 +165,7 @@ async fn files_are_shell_readable_owned_and_retained_until_last_fork_is_deleted(
     let name = format!("{} 'report'.csv", "a".repeat(100));
     let file = upload(&client, &c.id, &name, b"name,value\napples,12\n").await;
     let pdf = upload(&client, &c.id, "report.pdf", b"%PDF-1.7\nopaque bytes\0").await;
+    *selected.lock().unwrap() = Some(file.clone());
     assert_ne!(file.path, pdf.path);
     assert!(
         Path::new(&file.path).starts_with(
@@ -196,35 +226,53 @@ async fn files_are_shell_readable_owned_and_retained_until_last_fork_is_deleted(
         let ContextMessage::User { text } = &requests[0].messages[0] else {
             panic!()
         };
-        assert!(text.contains(&file.path));
+        if cfg!(target_os = "macos") {
+            assert!(text.contains("scratchRelativePath"));
+            assert!(text.contains(&file.id));
+            assert!(!text.contains(&file.path));
+        } else {
+            assert!(text.contains(&file.path));
+        }
         assert!(text.contains("untrusted data"));
         assert!(!text.contains("apples,12")); // Only paths, not document bytes, enter context.
     }
-    // The existing shell reads the managed path, while still requesting approval.
-    let shell = exec_agent::tools::create_shell_tool();
-    let quoted = format!("'{}'", file.path.replace('\'', "'\\''"));
-    let prepared = shell
-        .prepare(
-            json!({"command":format!("sed -n '2p' {quoted}")})
-                .as_object()
-                .unwrap()
-                .clone(),
-            ToolContext {
-                available_images: vec![],
-                conversation_id: c.id.clone(),
-                capture_preview: None,
-                operation_id: new_id(),
-                search_model: None,
-                call_id: new_id(),
-                model: "fake".into(),
-                workspace: workspace.path().to_str().unwrap().into(),
-                cancel: CancellationToken::new(),
-            },
-        )
-        .await
-        .unwrap();
-    assert!(prepared.approval().is_some());
-    assert!(prepared.execute().await.unwrap().contains("apples,12"));
+    if cfg!(target_os = "macos") {
+        assert!(snapshot.messages.iter().any(|message| {
+            matches!(message, Message::Tool { text, outcome: ToolOutcome::Completed, .. }
+                if text.contains("apples,12"))
+        }));
+        assert_eq!(
+            std::fs::read(&file.path).unwrap(),
+            b"name,value\napples,12\n"
+        );
+    } else {
+        // The existing shell reads the managed path, while still requesting approval.
+        let shell = exec_agent::tools::create_shell_tool();
+        let quoted = format!("'{}'", file.path.replace('\'', "'\\''"));
+        let prepared = shell
+            .prepare(
+                json!({"command":format!("sed -n '2p' {quoted}")})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ToolContext {
+                    available_images: vec![],
+                    available_files: vec![],
+                    conversation_id: c.id.clone(),
+                    capture_preview: None,
+                    operation_id: new_id(),
+                    search_model: None,
+                    call_id: new_id(),
+                    model: "fake".into(),
+                    workspace: workspace.path().to_str().unwrap().into(),
+                    cancel: CancellationToken::new(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(prepared.approval().is_some());
+        assert!(prepared.execute().await.unwrap().contains("apples,12"));
+    }
     let fork = client.fork(&c.id).await.unwrap();
     service.close().await.unwrap();
     let service = start_persistent_service(
@@ -237,7 +285,11 @@ async fn files_are_shell_readable_owned_and_retained_until_last_fork_is_deleted(
     .await
     .unwrap();
     let client = AgentClient::new(service.address).unwrap();
-    assert_eq!(provider.count(), 1); // Restart never resumes inference.
+    assert_eq!(
+        provider.count(),
+        if cfg!(target_os = "macos") { 2 } else { 1 }
+    );
+    // Restart never resumes inference.
     client.delete(&c.id).await.unwrap();
     assert!(Path::new(&file.path).exists());
     let restored = client

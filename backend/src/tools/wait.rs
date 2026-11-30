@@ -107,6 +107,7 @@ mod tests {
     fn context(cancel: CancellationToken) -> ToolContext {
         ToolContext {
             available_images: vec![],
+            available_files: vec![],
             conversation_id: "session".into(),
             capture_preview: None,
             operation_id: "operation".into(),

@@ -658,6 +658,7 @@ impl Conversation {
         let tools = if !self.definitions.is_empty() || !record.tool_availability.is_empty() {
             let context = ToolContext {
                 available_images: vec![],
+                available_files: vec![],
                 conversation_id: self.id.clone(),
                 capture_preview: None,
                 operation_id: record.operation.as_ref().unwrap().id.clone(),
@@ -2158,8 +2159,26 @@ impl Conversation {
                                 .filter(|image| owned.contains(image.id.as_str()))
                                 .cloned()
                                 .collect();
+                            let available_files =
+                                if cfg!(target_os = "macos") && call.name == "shell" {
+                                    // User-message files are validated against resource ownership on
+                                    // submission and restoration. Unsubmitted or queued uploads are
+                                    // not part of these consumed messages.
+                                    record
+                                        .messages
+                                        .iter()
+                                        .flat_map(|message| match message {
+                                            Message::User { files, .. } => files.as_slice(),
+                                            _ => &[],
+                                        })
+                                        .cloned()
+                                        .collect()
+                                } else {
+                                    vec![]
+                                };
                             ToolContext {
                                 available_images,
+                                available_files,
                                 conversation_id: self.id.clone(),
                                 capture_preview: None,
                                 operation_id: record.operation.as_ref().unwrap().id.clone(),

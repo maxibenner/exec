@@ -483,6 +483,8 @@ pub enum CapturePreview {
 pub struct ToolContext {
     /// Runtime-owned allowlist from consumed history, never pending or cleanup-only assets.
     pub available_images: Vec<super::ImageRef>,
+    /// Consumed, conversation-owned attachments. This is never a model-supplied path list.
+    pub available_files: Vec<super::FileRef>,
     pub conversation_id: String,
     /// Metadata preview only; runtime contexts must leave this unset.
     pub capture_preview: Option<CapturePreview>,
@@ -504,6 +506,7 @@ impl ToolContext {
     ) -> Self {
         Self {
             available_images: vec![],
+            available_files: vec![],
             conversation_id,
             capture_preview,
             operation_id: String::new(),

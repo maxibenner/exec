@@ -19,6 +19,7 @@ impl ChatProvider for NoGeneration {
 fn context(images: Vec<ImageRef>) -> ToolContext {
     ToolContext {
         available_images: images,
+        available_files: vec![],
         conversation_id: new_id(),
         capture_preview: None,
         operation_id: new_id(),

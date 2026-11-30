@@ -27,6 +27,7 @@ async fn prepare(
             args.as_object().unwrap().clone(),
             ToolContext {
                 available_images: vec![],
+                available_files: vec![],
                 conversation_id: new_id(),
                 capture_preview: None,
                 operation_id: new_id(),
@@ -386,6 +387,104 @@ async fn shell_requires_approval_uses_workspace_combines_output_and_reports_fail
     .to_string();
     assert!(error.contains("Exit code: 7") && error.contains("failed output"));
 }
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_shell_allows_workspace_and_private_scratch_but_not_siblings() {
+    let root = directory();
+    let workspace = root.path().join("workspace = \"fixture\"");
+    fs::create_dir(&workspace).unwrap();
+    let outside = root.path().join("outside");
+    fs::write(&outside, "fixture").unwrap();
+    symlink("../outside", workspace.join("outside-link")).unwrap();
+
+    let output = execute(
+        &workspace,
+        "shell",
+        json!({"command": r#"
+            set -e
+            printf inside > result
+            test "$(/bin/cat result)" = inside
+            test "$HOME" = "$TMPDIR"
+            printf temporary > "$TMPDIR/result"
+            test "$(/bin/cat "$TMPDIR/result")" = temporary
+            if /bin/cat ../outside >/dev/null 2>&1; then exit 31; fi
+            if /bin/cat outside-link >/dev/null 2>&1; then exit 32; fi
+            if /bin/bash -c 'printf unexpected > ../outside'; then exit 33; fi
+            printf '%s' "$TMPDIR" > scratch-path
+        "#}),
+    )
+    .await
+    .unwrap();
+    assert!(output.starts_with("Exit code: 0"));
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "fixture");
+    assert_eq!(
+        fs::read_to_string(workspace.join("result")).unwrap(),
+        "inside"
+    );
+    let scratch_path = fs::read_to_string(workspace.join("scratch-path")).unwrap();
+    assert!(scratch_path.contains("exec-shell-"));
+    assert!(!std::path::Path::new(&scratch_path).exists());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_shell_cannot_connect_to_a_local_listener() {
+    let root = directory();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let args = ["-n", "-z", "-G", "1", "127.0.0.1", &port];
+    assert!(
+        tokio::process::Command::new("/usr/bin/nc")
+            .args(args)
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
+    let output = execute(
+        root.path(),
+        "shell",
+        json!({"command": format!("if /usr/bin/nc {}; then exit 41; fi; printf confined", args.join(" "))}),
+    )
+    .await
+    .unwrap();
+    assert!(output.contains("confined"));
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_scope_reaches_the_model_before_any_shell_call() {
+    let root = directory();
+    let workspace = root.path().canonicalize().unwrap();
+    let provider = FakeProvider::new(vec![answer()]);
+    let conversation = runtime(&workspace, provider.clone());
+    complete(conversation.submit("Inspect the project".into()).unwrap()).await;
+    let requests = provider.requests.lock().unwrap();
+    let request = &requests[0];
+    assert!(
+        request
+            .instructions
+            .contains(&format!("Selected workspace: {}", workspace.display()))
+    );
+    let description = &request
+        .tools
+        .iter()
+        .find(|tool| tool.name == "shell")
+        .unwrap()
+        .description;
+    for expected in [
+        "Seatbelt",
+        "$TMPDIR",
+        "$HOME",
+        "fresh each call",
+        "Read-only runtime directories",
+        "/usr/bin",
+        "No networking",
+    ] {
+        assert!(description.contains(expected), "missing {expected}");
+    }
+}
+
 #[tokio::test]
 async fn shell_environment_fixture() {
     let Ok(root) = std::env::var("EXEC_TEST_ENV_FIXTURE") else {
@@ -458,17 +557,22 @@ async fn shell_cancellation_cleans_process_group_including_term_resistant_child(
             .to_string()
             .contains("interrupted")
     );
-    let status = execute(
-        root.path(),
-        "shell",
-        json!({"command":format!("ps -o stat= -p {} || true",pid.parse::<u32>().unwrap())}),
-    )
-    .await
-    .unwrap();
-    let state = status.lines().skip(1).collect::<String>();
-    let state = state.trim();
+    // Check from the test harness, not a different sandbox that would be
+    // forbidden to inspect the original process even if it were still alive.
+    let status = tokio::process::Command::new("/bin/ps")
+        .args([
+            "-o",
+            "stat=",
+            "-p",
+            &pid.parse::<u32>().unwrap().to_string(),
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(status.stderr.is_empty(), "{:?}", status);
+    let state = std::str::from_utf8(&status.stdout).unwrap().trim();
     assert!(
-        state.is_empty() || state == "(no output)" || state.starts_with('Z'),
+        state.is_empty() || state.starts_with('Z'),
         "Child still running: {state}"
     );
 }

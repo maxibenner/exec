@@ -3,12 +3,15 @@ use crate::check_cancel;
 use crate::shell_logs::{LOG_LIMIT, ShellLogStore};
 use serde_json::json;
 use std::{process::Stdio, time::Duration};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+#[cfg(not(target_os = "macos"))]
+use tokio::process::Command;
 use tokio::sync::Mutex;
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    process::Command,
-};
 use tokio_util::sync::CancellationToken;
+
+#[cfg(target_os = "macos")]
+mod macos;
+
 struct ShellTool {
     logs: Option<Arc<ShellLogStore>>,
 }
@@ -21,14 +24,46 @@ pub fn create_logged_shell_tool(logs: Arc<ShellLogStore>) -> Arc<dyn Tool> {
 #[async_trait]
 impl Tool for ShellTool {
     fn definition(&self) -> ToolDefinition {
-        ToolDefinition{name:"shell".into(),description:"Run an approved bash command in the workspace (not sandboxed), with bounded combined output. Default timeout 120 seconds, maximum 900. Managed services retain private output logs up to 64 MiB; inspect referenced logs instead of rerunning truncated commands. The optional description is display metadata only. Commands are not retried; background jobs are terminated on completion.".into(),parameters:schema(json!({"command":{"type":"string","minLength":1},"description":{"type":"string","description":"Optional short human-readable action title, display metadata only; the exact command remains authoritative."},"timeout_seconds":{"type":"integer","minimum":1,"maximum":900}}),&["command"])}
+        #[cfg(target_os = "macos")]
+        let scope = macos::scope();
+        #[cfg(not(target_os = "macos"))]
+        let scope = "Starts in the selected workspace; not sandboxed.";
+        let properties = json!({
+            "command": {"type":"string","minLength":1},
+            "description": {"type":"string","description":"Optional short human-readable action title, display metadata only; the exact command remains authoritative."},
+            "timeout_seconds": {"type":"integer","minimum":1,"maximum":900}
+        });
+        #[cfg(target_os = "macos")]
+        let properties = {
+            let mut properties = properties;
+            properties["file_ids"] = json!({
+                "type":"array", "maxItems":4, "items":{"type":"string"},
+                "description":"Optional IDs from conversation attachment metadata. Copies are readable at $TMPDIR/attachments/<id>/<name> for this call only."
+            });
+            properties
+        };
+        ToolDefinition {
+            name: "shell".into(),
+            description: format!(
+                "Run approved Bash with bounded output. {scope} Timeout: 120s default, 900s max. Managed logs retain up to 64 MiB; inspect them instead of rerunning commands. Description is display-only. Process-group cleanup is best effort."
+            ),
+            parameters: schema(properties, &["command"]),
+        }
     }
     async fn prepare(
         &self,
         args: Arguments,
         context: ToolContext,
     ) -> Result<Box<dyn PreparedTool>> {
+        #[cfg(target_os = "macos")]
+        fields(
+            &args,
+            &["command", "timeout_seconds", "description", "file_ids"],
+        )?;
+        #[cfg(not(target_os = "macos"))]
         fields(&args, &["command", "timeout_seconds", "description"])?;
+        #[cfg(target_os = "macos")]
+        let attachments = macos::select_files(args.get("file_ids"), &context.available_files)?;
         let command = string(&args, "command", 32768)?;
         if command.trim().is_empty() {
             return Err(failure("Command must not be empty."));
@@ -62,7 +97,16 @@ impl Tool for ShellTool {
                         Ok(workspace)
                     })
                     .await?;
-                    run(command, workspace.root, timeout, workspace.cancel, log).await
+                    run(
+                        command,
+                        workspace.root,
+                        timeout,
+                        workspace.cancel,
+                        log,
+                        #[cfg(target_os = "macos")]
+                        attachments,
+                    )
+                    .await
                 })
             }),
         }))
@@ -109,13 +153,18 @@ impl Capture {
                 self.size,
                 match &self.log_path {
                     Some(path) => format!(
-                        "{} captured output: {}. Inspect this log with a separate approved command; do not rerun the original command.",
+                        "{} captured output: {}. {} Do not rerun the original command.",
                         if self.log_complete {
                             "Full"
                         } else {
                             "Partial (retention limit or write/drain failure)"
                         },
-                        path.display()
+                        path.display(),
+                        if cfg!(target_os = "macos") {
+                            "Use the authenticated log API; the macOS shell cannot read logs outside the workspace."
+                        } else {
+                            "Inspect this log with a separate approved command."
+                        },
                     ),
                     None => "Full output was not retained.".into(),
                 },
@@ -149,6 +198,7 @@ async fn run(
     timeout: u64,
     cancel: CancellationToken,
     log: Option<(Arc<ShellLogStore>, String)>,
+    #[cfg(target_os = "macos")] attachments: Vec<FileRef>,
 ) -> Result<String> {
     check_cancel(&cancel)?;
     let mut capture = Capture::default();
@@ -160,22 +210,44 @@ async fn run(
         capture.log_complete = true;
     }
     check_cancel(&cancel)?;
-    let mut builder = Command::new("/bin/bash");
+    #[cfg(target_os = "macos")]
+    let scratch = blocking({
+        let cancel = cancel.clone();
+        move || {
+            let scratch = macos::ScratchDir::new()?;
+            scratch.stage(&attachments, &cancel)?;
+            Ok(scratch)
+        }
+    })
+    .await?;
+    #[cfg(target_os = "macos")]
+    let mut builder = macos::command(&cwd, &scratch, &command)?;
+    #[cfg(not(target_os = "macos"))]
+    let mut builder = {
+        let mut builder = Command::new("/bin/bash");
+        builder.args(["--noprofile", "--norc", "-c", &command]);
+        builder
+    };
     builder
-        .args(["--noprofile", "--norc", "-c", &command])
         .current_dir(cwd)
         .env_clear()
         .env(
             "PATH",
             "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
         )
-        .env("HOME", std::env::home_dir().unwrap_or_default())
-        .env("TMPDIR", std::env::temp_dir())
         .env("LANG", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(target_os = "macos")]
+    builder
+        .env("HOME", scratch.path())
+        .env("TMPDIR", scratch.path());
+    #[cfg(not(target_os = "macos"))]
+    builder
+        .env("HOME", std::env::home_dir().unwrap_or_default())
+        .env("TMPDIR", std::env::temp_dir());
     builder.process_group(0);
     // SAFETY: this child-only pre-exec hook calls only async-signal-safe POSIX
     // functions with initialized local storage. No allocation or locking occurs.
@@ -189,9 +261,14 @@ async fn run(
             Ok(())
         });
     }
-    let mut child = builder
-        .spawn()
-        .map_err(|_| failure("Could not start the shell command.\n(no output)"))?;
+    check_cancel(&cancel)?;
+    let mut child = builder.spawn().map_err(|_| {
+        failure(if cfg!(target_os = "macos") {
+            "Could not launch the macOS shell sandbox. The command did not start."
+        } else {
+            "Could not start the shell command.\n(no output)"
+        })
+    })?;
     let pid = child.id().unwrap();
     let capture = Arc::new(Mutex::new(capture));
     let mut out = tokio::spawn(drain(child.stdout.take().unwrap(), capture.clone()));
@@ -230,6 +307,12 @@ async fn run(
         out.abort();
         err.abort();
     }
+    #[cfg(target_os = "macos")]
+    blocking(move || {
+        drop(scratch);
+        Ok(())
+    })
+    .await?;
     use std::os::unix::process::ExitStatusExt;
     let success = status.as_ref().is_ok_and(|s| s.success());
     let heading = if let Some(reason) = reason {
