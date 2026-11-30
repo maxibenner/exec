@@ -43,7 +43,7 @@ The optional [relay](relay/README.md) and [minimal iOS client](iOS/README.md) le
 
 Slash commands: `/model`, `/reasoning`, `/auto-approve`, `/compact`, `/fork`, `/clear`, `/finder`, `/terminal`.
 
-![Exec screenshot](docs/assets/screenshot.png)
+![Exec showing an expanded Swift diff and three running subagents](docs/assets/screenshot-atlas-review.png)
 
 ## Development
 
