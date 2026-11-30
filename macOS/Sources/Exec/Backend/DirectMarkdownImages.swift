@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 /// bundled helper; it never opens a Markdown path or connects to an image host.
 @MainActor @Observable final class DirectMarkdownImages {
     enum State {
-        case available, loading, loaded(NSImage, Data), unavailable
+        case available, loading(since: TimeInterval), loaded(NSImage, Data), unavailable
     }
 
     private typealias Preview = (raster: CGImage, original: Data)
@@ -73,7 +73,7 @@ import UniformTypeIdentifiers
             value = url
         }
         guard case .available = state(for: source), let conversationID, let transport else { return }
-        states[source] = .loading
+        states[source] = .loading(since: ProcessInfo.processInfo.systemUptime)
         queue.append((source, value))
         guard worker == nil else { return }
         // One bounded response and decode at a time. Remember failures (and
