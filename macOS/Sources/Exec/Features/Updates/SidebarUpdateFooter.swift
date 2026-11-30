@@ -45,8 +45,8 @@ struct SidebarUpdateFooter<NewSession: View, Banner: View>: ViewModifier {
                 banner()
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding([.horizontal, .bottom], 12)
+        .padding(.top, 8)
         .frame(maxWidth: .infinity)
     }
 }
