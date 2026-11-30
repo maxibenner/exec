@@ -15,45 +15,51 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 const PROFILE: &str = include_str!("seatbelt.sb");
-// The policy and model-facing description use the same allowlist. These are
-// installed runtimes, not package-manager caches, state, or user configuration.
-const READ_ONLY_DIRS: &[&str] = &[
-    "/bin",
-    "/sbin",
-    "/usr/bin",
-    "/usr/sbin",
-    "/usr/lib",
-    "/usr/libexec",
-    "/usr/share",
-    "/System/Library",
-    "/System/Volumes/Preboot/Cryptexes/OS",
-    "/Library/Developer/CommandLineTools",
-    "/Applications/Xcode.app/Contents/Developer",
-    "/opt/homebrew/bin",
-    "/opt/homebrew/lib",
-    "/opt/homebrew/Cellar",
-    "/opt/homebrew/opt",
-    "/usr/local/bin",
-    "/usr/local/lib",
-    "/usr/local/Cellar",
-    "/usr/local/opt",
-];
-
-pub(super) fn scope() -> String {
-    format!(
-        "macOS Seatbelt: read and write the selected workspace (initial working directory) and private scratch ($TMPDIR and $HOME, fresh each call). Store files needed by later calls in the workspace. Read-only runtime directories, when present: {}. Do not access other data directories.",
-        READ_ONLY_DIRS.join(", ")
-    )
+pub(super) fn scope() -> &'static str {
+    "macOS Seatbelt: write only in the selected workspace and private scratch ($TMPDIR and $HOME, fresh each call). Ordinary files outside those directories may be read and executed; common credential and private-data paths are blocked. Do not access unrelated private data. Store files needed by later calls in the workspace."
 }
 
-fn policy() -> String {
-    let mut profile = PROFILE.to_owned();
-    profile.push_str("\n(allow file-read* file-test-existence file-map-executable process-exec\n");
-    for root in READ_ONLY_DIRS {
-        profile.push_str(&format!("    (subpath \"{root}\")\n"));
+fn account_home() -> Result<PathBuf> {
+    use std::{
+        ffi::{CStr, OsStr},
+        os::unix::ffi::OsStrExt,
+    };
+    let unavailable =
+        || failure("Could not resolve the macOS account home. The command did not start.");
+    let mut record = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut result = std::ptr::null_mut();
+    let mut buffer = vec![0; 16 * 1024];
+    // SAFETY: record and buffer are writable, and on success pw_dir is a
+    // NUL-terminated string valid until the buffer is dropped.
+    let home = unsafe {
+        if libc::getpwuid_r(
+            libc::geteuid(),
+            record.as_mut_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut result,
+        ) != 0
+            || result.is_null()
+            || (*result).pw_dir.is_null()
+        {
+            return Err(unavailable());
+        }
+        PathBuf::from(OsStr::from_bytes(
+            CStr::from_ptr((*result).pw_dir).to_bytes(),
+        ))
+    };
+    if !home.is_absolute() || home.parent().is_none() {
+        return Err(unavailable());
     }
-    profile.push(')');
-    profile
+    home.canonicalize()
+        .map_err(|_| unavailable())
+        .and_then(|home| {
+            if home.parent().is_some() {
+                Ok(home)
+            } else {
+                Err(unavailable())
+            }
+        })
 }
 
 pub(super) fn select_files(value: Option<&Value>, available: &[FileRef]) -> Result<Vec<FileRef>> {
@@ -138,16 +144,38 @@ impl Drop for ScratchDir {
     }
 }
 
-pub(super) fn command(workspace: &Path, scratch: &ScratchDir, script: &str) -> Result<Command> {
+pub(super) fn command(
+    workspace: &Path,
+    scratch: &ScratchDir,
+    state: Option<&Path>,
+    script: &str,
+) -> Result<Command> {
     if !workspace.is_absolute() || workspace.parent().is_none() {
         return Err(failure(
             "The macOS shell needs a workspace below the filesystem root. The command did not start.",
         ));
     }
-    Ok(with_profile(&policy(), workspace, scratch.path(), script))
+    let protected_state = state
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| scratch.path().join(".exec-protected-state"));
+    Ok(with_profile(
+        PROFILE,
+        workspace,
+        scratch.path(),
+        &account_home()?,
+        &protected_state,
+        script,
+    ))
 }
 
-fn with_profile(profile: &str, workspace: &Path, scratch: &Path, script: &str) -> Command {
+fn with_profile(
+    profile: &str,
+    workspace: &Path,
+    scratch: &Path,
+    home: &Path,
+    protected_state: &Path,
+    script: &str,
+) -> Command {
     let parameter = |name, path: &Path| {
         let mut value = OsString::from(name);
         value.push(path);
@@ -161,6 +189,10 @@ fn with_profile(profile: &str, workspace: &Path, scratch: &Path, script: &str) -
         .arg(parameter("WORKSPACE=", workspace))
         .arg("-D")
         .arg(parameter("SCRATCH=", scratch))
+        .arg("-D")
+        .arg(parameter("ACCOUNT_HOME=", home))
+        .arg("-D")
+        .arg(parameter("PROTECTED_STATE=", protected_state))
         .args(["--", "/bin/bash", "--noprofile", "--norc", "-c", script]);
     builder
 }
@@ -170,10 +202,58 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn account_and_service_data_stay_private_even_inside_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let home = workspace.join("account");
+        let state = workspace.join("state");
+        let scratch = workspace.join("exec-shell-0001");
+        for relative in [
+            "account/.ssh",
+            "state",
+            "exec-shell-0001",
+            "exec-shell-0002",
+        ] {
+            let path = workspace.join(relative);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("fixture"), "synthetic data").unwrap();
+        }
+        fs::write(home.join("ordinary"), "allowed").unwrap();
+        let output = with_profile(
+            PROFILE,
+            &workspace,
+            &scratch,
+            &home,
+            &state,
+            r#"
+                set -e
+                test "$(/bin/cat account/ordinary)" = allowed
+                test "$(/bin/cat exec-shell-0001/fixture)" = 'synthetic data'
+                for path in account/.ssh/fixture state/fixture exec-shell-0002/fixture; do
+                    if /bin/cat "$path" >/dev/null 2>&1; then exit 31; fi
+                    if (printf no > "$path") 2>/dev/null; then exit 32; fi
+                done
+            "#,
+        )
+        .current_dir(&workspace)
+        .env_clear()
+        .output()
+        .await
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
     async fn invalid_policy_never_executes_the_script() {
         let root = tempfile::tempdir().unwrap();
         let output = with_profile(
             "(version 1)(invalid-rule)",
+            root.path(),
+            root.path(),
             root.path(),
             root.path(),
             "printf started > must-not-exist",

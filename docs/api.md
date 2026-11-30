@@ -1028,21 +1028,21 @@ account identifiers are exposed. Disconnected providers are excluded. Account-sc
 
 ## Shell filesystem access
 
-On macOS, the backend applies a deny-by-default Seatbelt policy before starting
-Bash. The selected workspace and private per-invocation scratch directory are
-writable. `HOME` and `TMPDIR` both point to fresh scratch, which Exec attempts
-to remove when the invocation ends. The shell definition tells the model
-about these locations and lists the read-only system and tool runtime roots.
-Other data directories are blocked. Shell networking is enabled, including access
-to the internet and local services; the sandbox does not filter destinations.
-If the policy or launcher fails, Exec does not run the script outside the sandbox.
-Auto and manual approval use the same policy.
+On macOS, the backend applies a fixed Seatbelt policy before starting Bash.
+Ordinary files can be read and executed, including outside the selected workspace.
+Writes are limited to the workspace and private per-invocation scratch (`HOME`
+can only be used for scratch, and `TMPDIR` points there too). Known credential and
+personal-data paths, including common key stores, browser and app data, `.env`
+files, and other accounts' conventional home directories, are blocked, even if
+inside the workspace. This is not a complete secret filter: credentials can live
+in arbitrarily named files. Internet and local TCP connections still work;
+outbound Unix-domain socket connections are blocked to protect host credential
+agents. If the policy or launcher fails, Exec does not run outside the sandbox.
+The policy is not configurable and is the same for manual and auto approvals.
 
-Choose a narrow workspace: content exposed inside it is available to commands.
-Tools configured under the real home, absolute paths outside the workspace, and
-Git worktree metadata outside the workspace may be inaccessible. On Linux,
-Bash continues to run with the backend's normal process or container permissions.
-The macOS shell policy does not cover built-in file tools or provider traffic.
+This applies only to the macOS shell and its descendants. The built-in read,
+list, and search tools still stay in the selected workspace. On Linux, Bash
+continues to use the backend's normal process or container permissions.
 
 ## Retained shell logs and resource references
 

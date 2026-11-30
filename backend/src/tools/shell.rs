@@ -161,7 +161,7 @@ impl Capture {
                         },
                         path.display(),
                         if cfg!(target_os = "macos") {
-                            "Use the authenticated log API; the macOS shell cannot read logs outside the workspace."
+                            "Use the authenticated log API; managed logs are private."
                         } else {
                             "Inspect this log with a separate approved command."
                         },
@@ -221,7 +221,22 @@ async fn run(
     })
     .await?;
     #[cfg(target_os = "macos")]
-    let mut builder = macos::command(&cwd, &scratch, &command)?;
+    let mut builder = {
+        let state = capture
+            .log_path
+            .as_deref()
+            .and_then(|path| path.parent())
+            .map(|logs| {
+                if logs.file_name().is_some_and(|name| name == "shell-logs") {
+                    logs.parent()
+                        .filter(|parent| parent.parent().is_some())
+                        .unwrap_or(logs)
+                } else {
+                    logs
+                }
+            });
+        macos::command(&cwd, &scratch, state, &command)?
+    };
     #[cfg(not(target_os = "macos"))]
     let mut builder = {
         let mut builder = Command::new("/bin/bash");

@@ -1,42 +1,56 @@
 (version 1)
 (deny default)
 
-; Pass data paths as parameters instead of interpolating them into the policy.
-(allow file-read* file-test-existence file-write* file-map-executable process-exec
+; Ordinary paths can be read and executed, but writes stay inside the workspace
+; and per-call scratch. The denies below also apply inside those writable roots.
+(allow file-read* file-test-existence file-map-executable process-exec)
+(allow file-write*
     (subpath (param "WORKSPACE"))
     (subpath (param "SCRATCH")))
 
-; Tools such as Git normalize absolute paths by stat'ing each ancestor. They
-; can inspect those path components without listing or opening their contents.
-(allow file-read-metadata file-test-existence
-    (path-ancestors (param "WORKSPACE"))
-    (path-ancestors (param "SCRATCH")))
+(define account-home (param "ACCOUNT_HOME"))
+(define data-home (string-append "/System/Volumes/Data" account-home))
+(define (account-path suffix)
+    (require-any (subpath (string-append account-home suffix))
+                 (subpath (string-append data-home suffix))))
 
-; Opening the root itself is needed to resolve the current directory. This
-; literal rule doesn't allow opening its children.
-(allow file-read* file-test-existence (literal "/"))
+(deny file-read* file-test-existence file-map-executable process-exec file-write*
+    (account-path "/.ssh")
+    (account-path "/.gnupg")
+    (account-path "/.aws")
+    (account-path "/.azure")
+    (account-path "/.config/gcloud")
+    (account-path "/.kube")
+    (account-path "/.docker")
+    (account-path "/.netrc")
+    (account-path "/.git-credentials")
+    (account-path "/.npmrc")
+    (account-path "/.zsh_history")
+    (account-path "/.bash_history")
+    (account-path "/.exec-agent")
+    (account-path "/Library/Keychains")
+    (account-path "/Library/Application Support")
+    (account-path "/Library/Containers")
+    (account-path "/Library/Group Containers")
+    (account-path "/Library/Mail")
+    (account-path "/Library/Messages")
+    (account-path "/Library/Safari")
+    (account-path "/Library/Cookies")
+    (subpath (param "PROTECTED_STATE"))
+    (subpath (string-append "/System/Volumes/Data" (param "PROTECTED_STATE")))
+    (subpath "/private/var/root")
+    (subpath "/System/Volumes/Data/private/var/root")
+    (regex #"(^|/)[.]env([.][^/]*)?(/|$)")
+    ; One invocation must not read another invocation's staged attachments.
+    (require-all (regex #"(^|/)exec-shell-[0-9a-f-]+(/|$)")
+                 (require-not (subpath (param "SCRATCH")))
+                 (require-not (subpath (string-append "/System/Volumes/Data" (param "SCRATCH")))))
+    (require-all (regex #"^(/System/Volumes/Data)?/Users/[^/]+")
+                 (require-not (subpath account-home))
+                 (require-not (subpath data-home))
+                 (require-not (subpath "/Users/Shared"))
+                 (require-not (subpath "/System/Volumes/Data/Users/Shared"))))
 
-; Some /usr/bin tools resolve a developer tool via xcode-select. Permit exact
-; platform symlinks and selector metadata, not the contents of their parents.
-(allow file-read-metadata file-test-existence
-    (literal "/etc")
-    (literal "/var")
-    (literal "/tmp")
-    (literal "/var/select")
-    (literal "/var/db")
-    (literal "/private/var/select")
-    (literal "/private/var/db"))
-(allow file-read* file-test-existence
-    (literal "/var/select/developer_dir")
-    (literal "/var/db/xcode_select_link")
-    (literal "/private/var/select/developer_dir")
-    (literal "/private/var/db/xcode_select_link"))
-
-(allow file-read* file-test-existence
-    (literal "/dev/null")
-    (literal "/dev/zero")
-    (literal "/dev/random")
-    (literal "/dev/urandom"))
 (allow file-write-data
     (require-all (literal "/dev/null") (vnode-type CHARACTER-DEVICE)))
 (allow process-fork)
@@ -54,19 +68,11 @@
     (sysctl-name "kern.version")
     (sysctl-name "machdep.cpu.brand_string")
     (sysctl-name "vm.loadavg"))
-; Network clients use macOS's system TLS configuration and CA bundle. Permit
-; these public files only, not the rest of /etc/ssl or private keys.
-(allow file-read* file-test-existence
-    (literal "/private/etc/ssl/openssl.cnf")
-    (literal "/private/etc/ssl/x509v3.cnf")
-    (literal "/private/etc/ssl/cert.pem")
-    (literal "/private/etc/hosts")
-    (literal "/private/etc/resolv.conf")
-    (literal "/private/var/run/resolv.conf"))
-
 ; Shell commands can connect to networks, including local services. Filesystem
 ; restrictions still apply; networking is not restricted to approved hosts.
 (allow network*)
+; Do not expose host credential agents through Unix-domain sockets.
+(deny network-outbound (remote unix-socket))
 (allow system-socket
     (require-all (socket-domain AF_SYSTEM) (socket-protocol 2)))
 (allow mach-lookup
@@ -83,4 +89,3 @@
     (global-name "com.apple.SystemConfiguration.configd")
     (global-name "com.apple.mDNSResponder"))
 (allow sysctl-read (sysctl-name-prefix "net.routetable."))
-; macos.rs adds read-only tool roots.

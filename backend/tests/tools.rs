@@ -389,12 +389,18 @@ async fn shell_requires_approval_uses_workspace_combines_output_and_reports_fail
 }
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn macos_shell_allows_workspace_and_private_scratch_but_not_siblings() {
+async fn macos_shell_reads_siblings_but_writes_only_in_workspace_and_scratch() {
     let root = directory();
     let workspace = root.path().join("workspace = \"fixture\"");
     fs::create_dir(&workspace).unwrap();
     let outside = root.path().join("outside");
     fs::write(&outside, "fixture").unwrap();
+    fs::write(workspace.join(".env"), "fixture secret").unwrap();
+    symlink(".env", workspace.join("secret-link")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let program = root.path().join("outside-tool");
+    fs::write(&program, "#!/bin/sh\nprintf executable\n").unwrap();
+    fs::set_permissions(program, fs::Permissions::from_mode(0o700)).unwrap();
     symlink("../outside", workspace.join("outside-link")).unwrap();
 
     let output = execute(
@@ -407,8 +413,12 @@ async fn macos_shell_allows_workspace_and_private_scratch_but_not_siblings() {
             test "$HOME" = "$TMPDIR"
             printf temporary > "$TMPDIR/result"
             test "$(/bin/cat "$TMPDIR/result")" = temporary
-            if /bin/cat ../outside >/dev/null 2>&1; then exit 31; fi
-            if /bin/cat outside-link >/dev/null 2>&1; then exit 32; fi
+            test "$(/bin/cat ../outside)" = fixture
+            test "$(/bin/cat outside-link)" = fixture
+            test "$(../outside-tool)" = executable
+            if /bin/cat .env >/dev/null 2>&1; then exit 31; fi
+            if /bin/cat secret-link >/dev/null 2>&1; then exit 32; fi
+            if (printf unexpected > .env) 2>/dev/null; then exit 34; fi
             if /bin/bash -c 'printf unexpected > ../outside'; then exit 33; fi
             printf '%s' "$TMPDIR" > scratch-path
         "#}),
