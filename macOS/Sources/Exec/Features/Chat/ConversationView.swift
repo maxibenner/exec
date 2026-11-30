@@ -53,7 +53,10 @@ struct ConversationView: View {
         .onChange(of: presentation.imagePreview != nil) { _, presented in
             if presented { composerFocused = false }
         }
-        .onDisappear { presentation.imagePreview = nil }
+        .onDisappear {
+            presentation.imagePreview = nil
+            panel.current.conversationImages.direct.cancelPending()
+        }
         .background(WindowReference { panel.window = $0 })
         .background(ChatWindowTitle(title: panel.title))
         .navigationTitle(panel.title)
@@ -98,6 +101,7 @@ struct ConversationView: View {
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.trailing, presentation.trailingInset)
+                .environment(\.showChatImage, presentation.showImage)
             }
             .disabled(presentation.imagePreview != nil)
             .allowsHitTesting(presentation.imagePreview == nil)

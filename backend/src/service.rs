@@ -38,6 +38,10 @@ pub async fn private_directory(path: &Path) -> Result<PathBuf> {
     .map_err(|_| Error::Internal)?
 }
 pub use crate::service_auth::HttpAccess;
+
+mod markdown_image;
+use markdown_image::MarkdownImages;
+
 pub const DEFAULT_ADDRESS: &str = "127.0.0.1:8765";
 pub struct ServiceOptions {
     pub manager: Arc<AgentManager>,
@@ -53,7 +57,11 @@ pub(crate) struct Host {
     handlers: tokio_util::task::TaskTracker,
     // Independent of TCP/tunnel lifetimes: accepted writes own their capacity.
     mutations: Arc<tokio::sync::Semaphore>,
+    markdown_images: MarkdownImages,
 }
+// Set only from the accepted TCP socket, never a request header.
+#[derive(Clone, Copy)]
+struct LoopbackPeer;
 impl Host {
     pub(crate) fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<ChangeNotification> {
         self.options.manager.subscribe_changes()
@@ -118,10 +126,6 @@ pub async fn start_persistent_service_with_native(
     };
     tools.extend(crate::tools::create_provider_tools(provider.clone()));
     tools.push(crate::tools::create_fetch_tool());
-    tools.push(crate::tools::create_attach_image_tool(
-        images.clone(),
-        workspace_tools,
-    ));
     tools.push(crate::tools::create_wait_tool());
     tools.extend(crate::tools::create_image_tools(
         provider.clone(),
@@ -146,6 +150,7 @@ pub async fn start_persistent_service_with_native(
             access,
         },
         Some(remote),
+        workspace_tools,
     )
     .await
     {
@@ -157,11 +162,13 @@ pub async fn start_persistent_service_with_native(
     }
 }
 pub async fn start_service(options: ServiceOptions) -> Result<Service> {
-    start_service_with_remote(options, None).await
+    // Only the persistent service's explicit workspace opt-in enables local reads.
+    start_service_with_remote(options, None, false).await
 }
 async fn start_service_with_remote(
     options: ServiceOptions,
     remote: Option<Arc<crate::remote::RemoteAccess>>,
+    workspace_tools: bool,
 ) -> Result<Service> {
     let listener = tokio::net::TcpListener::bind(options.address).await?;
     let address = listener.local_addr()?;
@@ -172,6 +179,7 @@ async fn start_service_with_remote(
         stop: stop.clone(),
         handlers: tokio_util::task::TaskTracker::new(),
         mutations: Arc::new(tokio::sync::Semaphore::new(64)),
+        markdown_images: MarkdownImages::new(workspace_tools),
     });
     let task = tokio::spawn(async move {
         let remote_task = host.remote.as_ref().map(|remote| {
@@ -217,7 +225,13 @@ async fn serve_connection(
     _permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let handler_host = host.clone();
-    let handler = hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
+    let loopback_peer = socket
+        .peer_addr()
+        .is_ok_and(|peer| peer.ip().to_canonical().is_loopback());
+    let handler = hyper::service::service_fn(move |mut request: Request<hyper::body::Incoming>| {
+        if loopback_peer {
+            request.extensions_mut().insert(LoopbackPeer);
+        }
         let host = handler_host.clone();
         let handlers = host.handlers.clone();
         let cancel = host.stop.child_token();
@@ -347,6 +361,13 @@ async fn body<T: serde::de::DeserializeOwned>(
     request: Request<Body>,
     cancel: &CancellationToken,
 ) -> ApiResult<T> {
+    body_with_limit(request, cancel, 12 * 1024 * 1024).await
+}
+async fn body_with_limit<T: serde::de::DeserializeOwned>(
+    request: Request<Body>,
+    cancel: &CancellationToken,
+    limit: usize,
+) -> ApiResult<T> {
     if request
         .headers()
         .get("content-type")
@@ -361,7 +382,7 @@ async fn body<T: serde::de::DeserializeOwned>(
         _ = cancel.cancelled() => return Err(ApiError::rejected(408, "Request interrupted.")),
         result = tokio::time::timeout(
             Duration::from_secs(15),
-            to_bytes(request.into_body(), 12 * 1024 * 1024),
+            to_bytes(request.into_body(), limit),
         ) => result
             .map_err(|_| ApiError::rejected(408, "Request timed out."))?
             .map_err(|_| ApiError::rejected(413, "Request is too large."))?,
@@ -679,8 +700,15 @@ async fn handle(
     }
     // Acquire inside the tracked handler, after authorization and before body
     // allocation or effects. Disconnects cannot release an accepted write's slot.
-    // All non-GET commands share this budget across local and remote transports.
-    let _mutation_permit = if request.method() == "GET" {
+    // This read-only POST has a dedicated budget for its I/O and image decoding.
+    let markdown_image = request.method() == "POST"
+        && request
+            .uri()
+            .path()
+            .strip_prefix("/v1/conversations/")
+            .and_then(|tail| tail.split_once('/'))
+            .is_some_and(|(_, action)| action == "markdown-image");
+    let _mutation_permit = if request.method() == "GET" || markdown_image {
         None
     } else {
         Some(host.mutations.clone().try_acquire_owned().map_err(|_| {
@@ -829,16 +857,10 @@ async fn handle(
     }
     if method == "GET" && route == "/v1/health" {
         // The legacy flag indicates workspace tools, not the whole catalog.
-        // HTTPS image import is available even without local tool opt-in.
         let tools_enabled = options.tools.iter().any(|tool| {
             !matches!(
                 tool.definition().name.as_str(),
-                "web_search"
-                    | "fetch_content"
-                    | "attach_image"
-                    | "generate_image"
-                    | "take_screenshot"
-                    | "wait"
+                "web_search" | "fetch_content" | "generate_image" | "take_screenshot" | "wait"
             )
         });
         return Ok(json_response(
@@ -1101,6 +1123,9 @@ async fn handle(
         return Err(ApiError::rejected(404, "Route not found."));
     };
     let parts: Vec<_> = tail.split('/').collect();
+    if markdown_image {
+        return markdown_image::read_response(&host, parts[0], request, &request_cancel).await;
+    }
     if method == "DELETE" && parts.len() == 3 && parts[1] == "images" {
         identifier(parts[0])?;
         identifier(parts[2])?;
@@ -1548,6 +1573,7 @@ mod change_tests {
             stop: CancellationToken::new(),
             handlers: tokio_util::task::TaskTracker::new(),
             mutations: Arc::new(tokio::sync::Semaphore::new(64)),
+            markdown_images: MarkdownImages::new(false),
         });
         for (method, suffix) in [
             ("GET", ""),
@@ -1592,6 +1618,7 @@ mod change_tests {
             stop: CancellationToken::new(),
             handlers: tokio_util::task::TaskTracker::new(),
             mutations: Arc::new(tokio::sync::Semaphore::new(1)),
+            markdown_images: MarkdownImages::new(false),
         });
         let route = format!("/v1/conversations/{}/title", conversation.id);
         let (entered, reading) = tokio::sync::oneshot::channel();
@@ -1699,6 +1726,7 @@ mod change_tests {
             stop: CancellationToken::new(),
             handlers: tokio_util::task::TaskTracker::new(),
             mutations: Arc::new(tokio::sync::Semaphore::new(1)),
+            markdown_images: MarkdownImages::new(false),
         });
         let route = format!("/v1/conversations/{}/cancel-input", record.id);
         let post = |value: serde_json::Value| {
@@ -1810,6 +1838,7 @@ mod change_tests {
                     stop: CancellationToken::new(),
                     handlers: tokio_util::task::TaskTracker::new(),
                     mutations: Arc::new(tokio::sync::Semaphore::new(64)),
+                    markdown_images: MarkdownImages::new(false),
                 });
                 if close_before {
                     manager.close().await.unwrap();
@@ -1960,6 +1989,7 @@ mod change_tests {
             stop: CancellationToken::new(),
             handlers: tokio_util::task::TaskTracker::new(),
             mutations: Arc::new(tokio::sync::Semaphore::new(64)),
+            markdown_images: MarkdownImages::new(false),
         });
         let cancel = CancellationToken::new();
         let request = Request::builder()

@@ -98,6 +98,7 @@ impl ConversationConfiguration {
         let mut parts = vec![
             self.settings.system_prompt.clone(),
             format!("Selected workspace: {workspace}"),
+            super::MARKDOWN_IMAGE_GUIDANCE.into(),
         ];
         if let Some(text) = &self.workspace_instructions {
             parts.push(format!(

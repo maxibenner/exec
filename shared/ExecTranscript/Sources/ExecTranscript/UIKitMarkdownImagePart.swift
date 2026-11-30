@@ -6,7 +6,10 @@ import UIKit
     private var ratios: [CGFloat] = []
 
     func update(_ references: [MarkdownImageReference], aspectRatios: [UUID: CGFloat]) {
-        let nextRatios = references.map { aspectRatios[$0.id, default: MarkdownImageLayout.fallbackAspectRatio] }
+        let nextRatios = references.map { reference in
+            if case .asset(let id) = reference.source, let ratio = aspectRatios[id] { return ratio }
+            return MarkdownImageLayout.fallbackAspectRatio
+        }
         if ratios != nextRatios {
             ratios = nextRatios
             measuredWidth = -1

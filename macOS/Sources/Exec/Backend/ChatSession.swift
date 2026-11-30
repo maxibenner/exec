@@ -524,6 +524,7 @@ import CryptoKit
         conversationImages.updateReferences(value.imageReferences)
         if queuedInputChanged { updateQueuedMessages(from: value) }
         currentSessionID = value.id
+        if !commandsClosed { conversationImages.direct.connect(value.id, transport: api.transport) }
         workspace = Workspace(root: URL(fileURLWithPath: value.workspace))
         if !preserveSettings && !settingsDirty {
             selectedModel = value.model
@@ -759,6 +760,7 @@ import CryptoKit
                 pendingIDs.removeAll()
                 imageTask?.cancel()
                 conversationImages.cache.removeAll()
+                conversationImages.direct.clear()
                 failedImageIDs.removeAll()
                 uploadedFiles.removeAll()
                 error = nil
@@ -871,6 +873,7 @@ import CryptoKit
         pauseObservation()
         transcriptReader = nil
         imageTask?.cancel(); imageTask = nil
+        conversationImages.direct.disconnect()
         if let activity = sleepActivity { sleepPrevention.end(activity); sleepActivity = nil }
     }
 }

@@ -262,7 +262,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
                     guard message["role"].string == "assistant" else { continue }
                     let text = TranscriptMessageStyle.plainText(message)
                     guard text.range(of: "![", options: .literal) != nil,
-                          !TranscriptMarkdownImages.referenceIDs(in: MarkdownDocument.parse(text)).isDisjoint(with: changedImages) else { continue }
+                          !TranscriptMarkdownImages.assetIDs(in: MarkdownDocument.parse(text)).isDisjoint(with: changedImages) else { continue }
                     changedImageRows.insert(item.id)
                     measuredHeights[item.id] = nil
                 }
@@ -862,10 +862,12 @@ private enum TranscriptMarkdownImages {
         return ratios
     }
 
-    static func referenceIDs(in blocks: [MarkdownBlock]) -> Set<UUID> {
+    static func assetIDs(in blocks: [MarkdownBlock]) -> Set<UUID> {
         var ids: Set<UUID> = []
         func visit(_ block: MarkdownBlock) {
-            for reference in block.imageReferences { ids.insert(reference.id) }
+            for reference in block.imageReferences {
+                if case .asset(let id) = reference.source { ids.insert(id) }
+            }
             block.children.forEach(visit)
         }
         blocks.forEach(visit)
@@ -1037,7 +1039,7 @@ private struct QueuedMessageText: UIViewRepresentable {
         if contentChanged {
             sourceText = content; markdown = useMarkdown; isUser = user
             blocks = useMarkdown ? MarkdownDocument.parse(content) : []
-            imageIDs = TranscriptMarkdownImages.referenceIDs(in: blocks)
+            imageIDs = TranscriptMarkdownImages.assetIDs(in: blocks)
             text.isHidden = useMarkdown; markdownBody.isHidden = !useMarkdown
             if !useMarkdown { markdownBody.reset() }
             text.backgroundColor = user ? AppColors.nativeBlue : .clear

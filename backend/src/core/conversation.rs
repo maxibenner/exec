@@ -322,6 +322,9 @@ impl Conversation {
     pub fn summary(&self) -> ConversationSummary {
         self.state().summary(self.provider.as_ref())
     }
+    pub(crate) fn workspace(&self) -> String {
+        self.state.lock().unwrap().record.workspace.clone()
+    }
     /// Read and validate a cursor under one lock, cloning only the requested page.
     pub fn sync(&self, cursor: SyncCursor<'_>) -> Result<ConversationSync> {
         use super::sync::{AFTER_LOOKUP_SIZE, PAGE_SIZE};

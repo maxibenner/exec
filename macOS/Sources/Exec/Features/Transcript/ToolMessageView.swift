@@ -89,7 +89,7 @@ struct ToolMessageView: View {
                         GeneratedImageView(attachment: generated)
                     }
                 } else if let screenshot = result?.screenshot, let image = NSImage(data: screenshot.data) {
-                    ToolImageView(image: image, accessibilityTitle: "Captured screenshot")
+                    ToolImageView(preview: ChatImagePreview(attachment: screenshot, image: image, label: "Captured screenshot"))
                 } else if let edit = result?.edit {
                     DiffView(source: edit.diff)
                 } else {

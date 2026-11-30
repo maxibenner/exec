@@ -20,6 +20,11 @@ import Observation
     @ObservationIgnored let markdown = MarkdownCache()
     @ObservationIgnored let composerEditingState = ComposerEditingState()
     func jumpToLatest() { followsLatest = true; jumpRequest += 1 }
+
+    func showImage(_ preview: ChatImagePreview) {
+        guard imagePreview == nil else { return }
+        imagePreview = preview
+    }
 }
 
 // Shared by the native transcript and overlays aligned to its viewport.
@@ -476,7 +481,7 @@ private struct VirtualTranscript: NSViewRepresentable {
             func sameBlocks(_ a: [MarkdownBlock], _ b: [MarkdownBlock]) -> Bool {
                 a.count == b.count && zip(a, b).allSatisfy {
                     $0.kind == $1.kind && $0.text == $1.text &&
-                        $0.imageReferences.elementsEqual($1.imageReferences, by: { $0.id == $1.id && $0.alt == $1.alt }) &&
+                        $0.imageReferences == $1.imageReferences &&
                         sameBlocks($0.children, $1.children)
                 }
             }
@@ -820,7 +825,7 @@ private struct TranscriptRow: View {
         }
         // Row hosts do not inherit the SwiftUI chat viewport's environment.
         .environment(\.conversationImages, images)
-        .environment(\.showChatImage, { state.imagePreview = $0 })
+        .environment(\.showChatImage, state.showImage)
         .frame(width: width, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
         // Observe natural content height, before the outer frame accepts the

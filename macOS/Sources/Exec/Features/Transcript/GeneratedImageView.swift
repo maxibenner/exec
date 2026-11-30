@@ -5,19 +5,20 @@ struct GeneratedImageView: View {
 
     var body: some View {
         if let image = NSImage(data: attachment.data) {
-            ToolImageView(image: image, accessibilityTitle: "Generated image")
+            ToolImageView(preview: ChatImagePreview(attachment: attachment, image: image, label: "Generated image"))
         }
     }
 }
 
 struct ToolImageView: View {
-    let image: NSImage
-    let accessibilityTitle: String
+    let preview: ChatImagePreview
 
     var body: some View {
-        Image(nsImage: image).resizable().scaledToFit()
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .frame(maxHeight: 480)
-            .accessibilityLabel(Text(verbatim: accessibilityTitle))
+        ChatImagePreviewButton(preview: preview) {
+            Image(nsImage: preview.image).resizable().scaledToFit()
+                .clipShape(RoundedRectangle(cornerRadius: ChatImageAppearance.cornerRadius))
+                .frame(maxHeight: 480)
+                .accessibilityLabel(Text(verbatim: preview.label))
+        }
     }
 }

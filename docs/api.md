@@ -612,7 +612,7 @@ not delegated to summary text. These changes facilitate prefix caching but do no
 provider cache hits, particularly across catalog/model/configuration changes.
 
 The bundled app's tool names are `list_files`, `read_file`, `search_text`, `edit_file`,
-`shell`, `web_search`, `fetch_content`, `attach_image`, `generate_image`, `take_screenshot`,
+`shell`, `web_search`, `fetch_content`, `generate_image`, `take_screenshot`,
 `delegate`, and `wait`.
 Names are exact and case-sensitive; a custom backend accepts only its registered tools.
 Enabling a tool does not install it, connect a provider, bypass approval, or grant screen
@@ -860,9 +860,9 @@ Read-only catalog access (`AgentManager::snapshot` / `observe`, HTTP snapshot, `
 removal. The mutation-capable `get` handle and all mutation reservations stay guarded.
 After removal, new reads return 404; a failed deletion leaves the session inspectable.
 
-Sub-agents cannot use `attach_image`, `generate_image`, or `take_screenshot`: definitions
-and executors are removed from new and restored children. Delegation returns text, not
-image ownership. Import, generate, or capture images in the parent conversation.
+Sub-agents cannot use `generate_image` or `take_screenshot`: definitions and executors
+are removed from new and restored children. Delegation returns text, not image ownership.
+Generate or capture managed images in the parent conversation.
 
 ## Session library
 
@@ -1297,32 +1297,38 @@ does not send its pixels to the chat model. An explicit `generate_image` edit ca
 
 ### Show images in assistant Markdown
 
-`attach_image` takes `{source}` and returns a managed reference after importing a PNG or
-JPEG within the limits above. `source` can be a public HTTPS image URL, or, when workspace
-tools are enabled, a workspace-relative path or an absolute path inside the workspace or
-backend temp directory. Local reads do not follow symlinks. HTTPS uses the public-address
-and redirect checks of `fetch_content` and requires `image/png` or `image/jpeg`. The import
-follows the session approval policy. HTTPS contacts the originating host at import time;
-every source is copied into the conversation's private asset store and may sync to clients.
-
-Place consecutive managed references in their own Markdown paragraph, separated by spaces,
-for example:
+Put images in their own Markdown paragraph. Use a workspace-relative file path, a public
+HTTPS image URL, or an existing conversation `asset:` reference:
 
 ```markdown
-![Before](asset:550e8400-e29b-41d4-a716-446655440000) ![After](asset:550e8400-e29b-41d4-a716-446655440001)
+![Chart](reports/chart.png) ![Example](https://example.com/example.jpg)
+
+![Screenshot](asset:550e8400-e29b-41d4-a716-446655440000)
 ```
 
-Existing image IDs from user attachments, screenshots, or generated images also work. The
-macOS app shows 160-point-tall previews with aspect-ratio widths, wrapping as necessary;
-a blank line starts a new group. Click an image to enlarge it. iOS shows broken-image
-placeholders with the same sizing, without downloading the image bytes. Rendering does not
-reopen the original path or URL. Raw Markdown image paths and URLs do not load.
+The macOS app renders 160-point-tall previews, wrapping a group as needed. Workspace images
+load as they come into view. HTTPS images load only when clicked, which contacts the source
+host and may follow redirects to other public hosts. Once the image is loaded, click it to
+open the larger preview and optionally download the original bytes. iOS shows placeholders
+without downloading image bytes.
+
+Direct references are read-only and may stop working if the source changes or disappears.
+They do not create managed assets, send image bytes to the model, or make the original file
+eligible for conversation cleanup. Existing `asset:` references, including those created by
+the retired `attach_image` tool, retain normal managed-image behavior.
+
+The desktop helper uses `POST /v1/conversations/:id/markdown-image` with `{source}` and gets
+`{base64}` in response. The route is loopback-only, requires the API bearer token, and is not
+available over the remote tunnel. Local reads require workspace tools and reject absolute
+paths, traversal, and symlinks. HTTPS requires a public address and `image/png` or `image/jpeg`,
+with no credentials in the URL. Both sources must be non-animated PNG or JPEG within the
+image size and dimension limits above. Workspace and HTTPS responses are not persisted.
 
 ### Image storage and generation
 
 Assets live at private `PROFILE/images/UUID.image`. Publication uses synced private staging,
-exclusive no-overwrite linking and directory sync. The runner reserves imported, generated,
-and captured resource IDs with execution intent before effects. Upload reservations are durably attached
+exclusive no-overwrite linking and directory sync. The runner reserves generated and captured
+resource IDs with execution intent before effects. Upload reservations are durably attached
 before bytes are published. Failed/interrupted work can therefore leave reservations
 without files, or a retained artifact without a completed tool result. Never regenerate to
 resolve that uncertainty. Uploaded images can be released only while unused by history;

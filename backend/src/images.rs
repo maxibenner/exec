@@ -23,7 +23,7 @@ pub(crate) struct PreparedImage {
 fn failure() -> Error {
     Error::Invalid("Image storage is unavailable or image data is invalid.")
 }
-fn describe(id: String, name: String, bytes: &[u8]) -> Result<ImageRef> {
+pub(crate) fn validate_image(bytes: &[u8]) -> Result<(&'static str, u32, u32)> {
     if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
         return Err(failure());
     }
@@ -57,6 +57,10 @@ fn describe(id: String, name: String, bytes: &[u8]) -> Result<ImageRef> {
     if decoded.width() != width || decoded.height() != height {
         return Err(failure());
     }
+    Ok((media, width, height))
+}
+fn describe(id: String, name: String, bytes: &[u8]) -> Result<ImageRef> {
+    let (media, width, height) = validate_image(bytes)?;
     let image = ImageRef {
         id,
         name,

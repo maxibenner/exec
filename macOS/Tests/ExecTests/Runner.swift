@@ -293,6 +293,8 @@ import Foundation
             ("Markdown selection across blocks and streaming updates", { try MarkdownSelectionTests().selectsAndCopiesAcrossBlocksWithoutLosingFormatting() }),
             ("Markdown blocks and streaming code", { try MarkdownTests().preservesBlocksAndStreamingCode() }),
             ("Markdown link and image safety", { try MarkdownTests().stripsActiveContentAndUnsafeLinks() }),
+            ("Markdown image requests are lazy and online images require a click", { try await MarkdownImageTests().directImagesOnlyContactHostsAfterClick() }),
+            ("Markdown image cancellation drops queued online consent", { try await MarkdownImageTests().directImagesCancelInFlightAndDiscardQueuedConsent() }),
             ("Markdown image rows reflow without changing selection or moving when pixels arrive", { try await MarkdownImageTests().nativeRowsReflowImagesWithoutSplittingText() }),
             ("Markdown image loading is snapshot-scoped and imported cards stay ordinary", { try await MarkdownImageTests().imagesLoadOnlyFromSnapshotAndImportsStayOrdinary() }),
             ("Compact edit diff line numbers and inline highlights", { try DiffTests().compactGutterAndInlineChanges() }),

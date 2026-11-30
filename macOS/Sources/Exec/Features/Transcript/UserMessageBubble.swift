@@ -28,6 +28,7 @@ struct UserMessageBubble: View {
                         shape.fill(AppColors.systemAccent)
                     }
                 }
+                .anchorPreference(key: TranscriptCursorOverlayBounds.self, value: .bounds) { isQueued ? [$0] : [] }
                 .frame(maxWidth: 600, alignment: .trailing)
                 .accessibilityElement(children: .contain)
                 .accessibilityLabel(accessibilityTitle)

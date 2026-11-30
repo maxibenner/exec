@@ -8,6 +8,8 @@ struct LinkedText: NSViewRepresentable {
     private var fitsContentWidth = false
     private var imageRatios: [UUID: CGFloat] = [:]
     private var imageAttachments: [UUID: ImageAttachment] = [:]
+    private var directImages: [MarkdownImageSource: DirectMarkdownImages.State] = [:]
+    private var directLoader: DirectMarkdownImages?
     @Environment(\.openURL) private var openURL
     @Environment(\.showChatImage) private var showChatImage
 
@@ -17,10 +19,13 @@ struct LinkedText: NSViewRepresentable {
         self.fitsContentWidth = fitsContentWidth
     }
 
-    init(text: NSAttributedString, imageRatios: [UUID: CGFloat] = [:], imageAttachments: [UUID: ImageAttachment] = [:]) {
+    init(text: NSAttributedString, imageRatios: [UUID: CGFloat] = [:], imageAttachments: [UUID: ImageAttachment] = [:],
+         directImages: [MarkdownImageSource: DirectMarkdownImages.State] = [:], directLoader: DirectMarkdownImages? = nil) {
         self.text = text
         self.imageRatios = imageRatios
         self.imageAttachments = imageAttachments
+        self.directImages = directImages
+        self.directLoader = directLoader
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -53,9 +58,10 @@ struct LinkedText: NSViewRepresentable {
 
     func updateNSView(_ view: TextView, context: Context) {
         context.coordinator.open = { url in openURL(url) }
-        view.presentImage = showChatImage
+        view.presentImage = context.environment.isEnabled ? showChatImage : nil
         view.update(text, imageRatios: imageRatios)
         view.updateImageAttachments(imageAttachments)
+        view.updateDirectImages(directImages, loader: directLoader)
         context.coordinator.measurement.update(text, imageRatios: imageRatios)
     }
 
@@ -103,17 +109,58 @@ struct LinkedText: NSViewRepresentable {
             for piece in uncoveredCursorRects(in: rect) { super.addCursorRect(piece, cursor: cursor) }
         }
 
+        override func resetCursorRects() {
+            super.resetCursorRects()
+            let visible = visibleRect
+            for rect in imageCursorRects(in: visible) { addCursorRect(rect.intersection(visible), cursor: .chatImageZoomIn) }
+        }
+
         // TextKit can also set its link or text cursor from a tracking event.
         override func cursorUpdate(with event: NSEvent) {
-            if !isCursorExcluded(for: event) { super.cursorUpdate(with: event) }
+            guard !isCursorExcluded(for: event) else { return }
+            if !updateImageCursor(for: event) { super.cursorUpdate(with: event) }
         }
 
         override func mouseMoved(with event: NSEvent) {
-            if !isCursorExcluded(for: event) { super.mouseMoved(with: event) }
+            guard !isCursorExcluded(for: event) else { return }
+            if !updateImageCursor(for: event) { super.mouseMoved(with: event) }
         }
 
         override func mouseEntered(with event: NSEvent) {
-            if !isCursorExcluded(for: event) { super.mouseEntered(with: event) }
+            guard !isCursorExcluded(for: event) else { return }
+            if !updateImageCursor(for: event) { super.mouseEntered(with: event) }
+        }
+
+        private func updateImageCursor(for event: NSEvent) -> Bool {
+            let point = convert(event.locationInWindow, from: nil)
+            guard visibleRect.contains(point),
+                  imageCursorRects(in: CGRect(origin: point, size: CGSize(width: 1, height: 1)))
+                    .contains(where: { $0.contains(point) }) else { return false }
+            NSCursor.chatImageZoomIn.set()
+            return true
+        }
+
+        private func imageCursorRects(in rect: CGRect) -> [CGRect] {
+            guard presentImage != nil, !decodedImages.isEmpty || !loadedDirectSources.isEmpty, !rect.isEmpty,
+                  let layout = layoutManager, let container = textContainer, let storage = textStorage else { return [] }
+            let origin = textContainerOrigin
+            let glyphs = layout.glyphRange(forBoundingRectWithoutAdditionalLayout: rect.offsetBy(dx: -origin.x, dy: -origin.y),
+                                           in: container)
+            guard glyphs.length > 0 else { return [] }
+            let characters = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+            var result: [CGRect] = []
+            storage.enumerateAttribute(.attachment, in: characters) { value, range, _ in
+                guard let attachment = value as? NSTextAttachment,
+                      let cell = attachment.attachmentCell as? MarkdownImageCell,
+                      storage.attribute(.link, at: range.location, effectiveRange: nil) == nil else { return }
+                let glyph = layout.glyphIndexForCharacter(at: range.location)
+                let frame = layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
+                    .offsetBy(dx: origin.x, dy: origin.y)
+                for (reference, frame) in cell.imageFrames(in: frame, container: container) {
+                    if frame.intersects(rect), canExpandMarkdownImage(reference.source) { result.append(frame) }
+                }
+            }
+            return result
         }
 
         private var changingLayout = false
@@ -122,7 +169,15 @@ struct LinkedText: NSViewRepresentable {
         private var renderedText: NSAttributedString?
         private var imageAttachments: [UUID: ImageAttachment] = [:]
         private var decodedImages: [UUID: NSImage] = [:]
-        var presentImage: (@MainActor (ChatImagePreview) -> Void)?
+        private var directImages: [MarkdownImageSource: DirectMarkdownImages.State] = [:]
+        private weak var directLoader: DirectMarkdownImages?
+        private var pendingWorkspaceImages: Set<MarkdownImageSource> = []
+        private var loadedDirectSources: Set<MarkdownImageSource> = []
+        var presentImage: (@MainActor (ChatImagePreview) -> Void)? {
+            didSet {
+                if (oldValue == nil) != (presentImage == nil) { window?.invalidateCursorRects(for: self) }
+            }
+        }
         private var highlighting: CodeHighlighting?
         private var codeRanges: [NSRange] = []
 
@@ -240,12 +295,69 @@ struct LinkedText: NSViewRepresentable {
             return super.autoscroll(with: event)
         }
 
-        func markdownImage(_ id: UUID) -> NSImage? { decodedImages[id] }
+        func markdownImage(_ source: MarkdownImageSource) -> NSImage? {
+            if case let .asset(id) = source { return decodedImages[id] }
+            if case let .loaded(image, _) = directImages[source] { return image }
+            return nil
+        }
 
-        func showMarkdownImage(_ reference: MarkdownImageReference) {
-            guard let image = decodedImages[reference.id] else { return }
-            let label = reference.alt.isEmpty ? imageAttachments[reference.id]?.name ?? "Image" : reference.alt
-            presentImage?(ChatImagePreview(image: image, label: label))
+        func directImageState(_ source: MarkdownImageSource) -> DirectMarkdownImages.State {
+            directImages[source] ?? .unavailable
+        }
+
+        func updateDirectImages(_ images: [MarkdownImageSource: DirectMarkdownImages.State], loader: DirectMarkdownImages?) {
+            let hasImages = !directImages.isEmpty || !images.isEmpty
+            directImages = images
+            directLoader = loader
+            if hasImages { needsDisplay = true }
+            let loaded = Set<MarkdownImageSource>(images.compactMap { source, state in
+                if case .loaded = state { return source }
+                return nil
+            })
+            if loaded != loadedDirectSources {
+                loadedDirectSources = loaded
+                window?.invalidateCursorRects(for: self)
+            }
+        }
+
+        func displayWorkspaceImage(_ source: MarkdownImageSource) {
+            guard case let .workspace(path) = source, case .available = directImages[source],
+                  pendingWorkspaceImages.insert(source).inserted else { return }
+            // Don't publish SwiftUI state changes from inside AppKit drawing.
+            Task { [weak self] in
+                guard let self else { return }
+                defer { pendingWorkspaceImages.remove(source) }
+                guard window != nil, case .available = directImages[source] else { return }
+                directLoader?.displayWorkspaceImage(path)
+            }
+        }
+
+        private func canExpandMarkdownImage(_ source: MarkdownImageSource) -> Bool {
+            presentImage != nil && markdownImage(source) != nil
+        }
+
+        private func canLoadOnlineImage(_ source: MarkdownImageSource) -> Bool {
+            if case .https = source, case .available = directImages[source] { return directLoader != nil }
+            return false
+        }
+
+        func canActivateMarkdownImage(_ source: MarkdownImageSource) -> Bool {
+            canExpandMarkdownImage(source) || canLoadOnlineImage(source)
+        }
+
+        func activateMarkdownImage(_ reference: MarkdownImageReference) {
+            let source = reference.source
+            if case let .asset(id) = source, let image = decodedImages[id], let attachment = imageAttachments[id] {
+                let label = reference.alt.isEmpty ? attachment.name : reference.alt
+                presentImage?(ChatImagePreview(attachment: attachment, image: image, label: label))
+            } else if case let .loaded(image, bytes) = directImages[source] {
+                // Direct URLs/paths and alt text aren't trustworthy filenames. The loader admits PNG and JPEG only.
+                let filename = bytes.starts(with: [0xff, 0xd8]) ? "Image.jpg" : "Image.png"
+                presentImage?(ChatImagePreview(image: image, label: reference.alt.isEmpty ? "Image" : reference.alt,
+                                               data: bytes, filename: filename))
+            } else if case let .https(url) = source, canLoadOnlineImage(source) {
+                directLoader?.activateOnlineImage(url)
+            }
         }
 
         func updateImageAttachments(_ attachments: [UUID: ImageAttachment]) {
@@ -254,7 +366,8 @@ struct LinkedText: NSViewRepresentable {
                 decodedImages[id] = attachments[id].flatMap { NSImage(data: $0.data) }
             }
             imageAttachments = attachments
-            needsDisplay = true // Bytes never invalidate TextKit or the virtual row's height.
+            needsDisplay = true // Bytes never invalidate TextKit layout or the virtual row's height.
+            window?.invalidateCursorRects(for: self)
         }
 
         func update(_ text: NSAttributedString, imageRatios: [UUID: CGFloat] = [:]) {
@@ -285,6 +398,7 @@ struct LinkedText: NSViewRepresentable {
                 needsDisplay = true
             }
             invalidateIntrinsicContentSize()
+            if !decodedImages.isEmpty || !loadedDirectSources.isEmpty { window?.invalidateCursorRects(for: self) }
         }
 
         override func menu(for event: NSEvent) -> NSMenu? {

@@ -6,12 +6,16 @@ struct AttachmentStripScrollView<Content: View>: View {
     var scrollsWithTranscript: Bool
     @ViewBuilder var content: Content
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.showChatImage) private var showChatImage
 
     var body: some View {
         if scrollsWithTranscript {
             TranscriptAttachmentStrip(content: content
                 .foregroundStyle(.white)
                 .environment(\.colorScheme, colorScheme)
+                .environment(\.showChatImage, showChatImage)
+                .disabled(!isEnabled)
                 .fixedSize())
         } else {
             ScrollView(.horizontal) { content }

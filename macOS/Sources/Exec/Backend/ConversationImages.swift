@@ -5,6 +5,7 @@ import Observation
 /// upload that hasn't been submitted yet; a Markdown UUID cannot expose it.
 @MainActor @Observable final class ConversationImages {
     private(set) var references: [UUID: AgentImage] = [:]
+    let direct = DirectMarkdownImages()
     var cache: [UUID: ImageAttachment] = [:]
 
     func updateReferences(_ values: [AgentImage]) {

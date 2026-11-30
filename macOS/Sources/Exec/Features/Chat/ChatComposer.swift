@@ -200,7 +200,6 @@ struct ChatComposer: View {
                     store.current.draftImages.removeAll { $0.id == id }
                 }
                 .disabled(!store.canNavigate)
-                .modifier(ComposerSurfaceCursor(style: .arrow))
                 .anchorPreference(key: ComposerControlBounds.self, value: .bounds) { [$0] }
             }
             if !store.current.draftFiles.isEmpty {

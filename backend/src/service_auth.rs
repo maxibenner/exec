@@ -53,6 +53,9 @@ impl HttpAccess {
             native: native.map(Token::new).transpose()?,
         })
     }
+    pub(crate) fn has_api_token(&self) -> bool {
+        self.api.is_some()
+    }
     pub(crate) fn authorize(
         &self,
         headers: &HeaderMap,

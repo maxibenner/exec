@@ -611,7 +611,7 @@ impl AgentManager {
             .filter(|tool| {
                 !matches!(
                     tool.definition().name.as_str(),
-                    "delegate" | "attach_image" | "generate_image" | "take_screenshot"
+                    "delegate" | "generate_image" | "take_screenshot"
                 )
             })
             .collect()
@@ -1114,6 +1114,17 @@ impl AgentManager {
             .get(id)
             .ok_or(Error::ConversationNotFound)?
             .snapshot())
+    }
+    pub(crate) fn conversation_workspace(&self, id: &str) -> Result<String> {
+        let catalog = self.catalog.lock().unwrap();
+        if catalog.closed {
+            return Err(Error::Closed);
+        }
+        Ok(catalog
+            .conversations
+            .get(id)
+            .ok_or(Error::ConversationNotFound)?
+            .workspace())
     }
     pub fn sync(&self, id: &str, cursor: SyncCursor<'_>) -> Result<ConversationSync> {
         let catalog = self.catalog.lock().unwrap();

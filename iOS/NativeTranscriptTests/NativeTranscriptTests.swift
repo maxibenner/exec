@@ -60,7 +60,7 @@ import ExecTranscript
 
         ![Portrait](asset:\(imported)) ![](asset:\(unknown))
 
-        ![External](https://example.invalid/image.png)
+        ![Unsupported](http://example.invalid/image.png)
         """
         func publish(imageHeight: Double) {
             let call: RemoteJSON = .object(["id": .string("attach"), "name": .string("attach_image"), "arguments": .object([:])])
@@ -84,7 +84,7 @@ import ExecTranscript
         }
         func previews(_ body: UIKitMarkdownView) throws -> (first: UIView, second: UIView) {
             let views = descendants(body).filter { $0.accessibilityIdentifier == "markdown-image-placeholder" }
-            XCTAssertEqual(views.count, 2, "Only image-only managed references should have placeholders")
+            XCTAssertEqual(views.count, 2, "Inline and unsupported references should not have placeholders")
             return (try XCTUnwrap(views.first), try XCTUnwrap(views.dropFirst().first))
         }
 
@@ -112,7 +112,7 @@ import ExecTranscript
         }
         let text = descendants(initial.body).compactMap { ($0 as? UITextView)?.text }.joined(separator: "\n")
         XCTAssertTrue(text.contains("Before inline."))
-        XCTAssertTrue(text.contains("External"))
+        XCTAssertTrue(text.contains("Unsupported"))
 
         publish(imageHeight: 160) // Reply text unchanged; the portrait now fits alongside the fallback.
         try await settle(table)
@@ -127,6 +127,18 @@ import ExecTranscript
         updated.body.setLayoutWidth(250)
         XCTAssertEqual(after.second.frame.minY - after.first.frame.minY, rowHeight + gap, accuracy: 0.5)
         updated.body.setLayoutWidth(updated.body.bounds.width)
+    }
+
+    func testWorkspaceAndHTTPSMarkdownShowFallbackPlaceholders() {
+        let source = "![Workspace screenshot](docs/screen%20shot.png) ![Remote screenshot](https://example.invalid/image.png)"
+        let body = UIKitMarkdownView()
+        body.update(MarkdownDocument.parse(source), source: source, width: 320)
+        let previews = body.subviews.flatMap(\.subviews).filter { $0.accessibilityIdentifier == "markdown-image-placeholder" }
+        XCTAssertEqual(previews.map(\.accessibilityLabel), ["Workspace screenshot", "Remote screenshot"])
+        for preview in previews {
+            XCTAssertEqual(preview.frame.width, MarkdownImageLayout.previewHeight * MarkdownImageLayout.fallbackAspectRatio, accuracy: 0.5)
+            XCTAssertEqual(preview.accessibilityValue, "Preview unavailable")
+        }
     }
 
     func testEarlierHistoryRequiresNativeRefreshAndRearmsAfterFailure() async throws {

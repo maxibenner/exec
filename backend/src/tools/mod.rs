@@ -1,5 +1,3 @@
-mod attach_image;
-pub use attach_image::{create_attach_image_tool, create_attach_image_tool_with};
 mod delegation;
 pub(crate) use delegation::create_delegate_tool;
 mod edit_diff;

@@ -62,11 +62,11 @@ import SwiftUI
 
     final class Document {
         let text: NSAttributedString
-        let imageIDs: Set<UUID>
+        let imageSources: Set<MarkdownImageSource>
 
-        init(text: NSAttributedString, imageIDs: Set<UUID>) {
+        init(text: NSAttributedString, imageSources: Set<MarkdownImageSource>) {
             self.text = NSAttributedString(attributedString: text)
-            self.imageIDs = imageIDs
+            self.imageSources = imageSources
         }
     }
 
@@ -90,12 +90,12 @@ import SwiftUI
                 text.addAttribute(.paragraphStyle, value: finalStyle, range: range)
             }
         }
-        return Document(text: text, imageIDs: renderer.imageIDs)
+        return Document(text: text, imageSources: renderer.imageSources)
     }
 
     @MainActor private final class Renderer {
         let text = NSMutableAttributedString(string: "")
-        var imageIDs = Set<UUID>()
+        var imageSources = Set<MarkdownImageSource>()
 
         func append(_ block: MarkdownBlock, indent: CGFloat = 0, containers: [NSTextBlock] = [], marker: String? = nil) {
             switch block.kind {
@@ -207,7 +207,7 @@ import SwiftUI
                                code: Bool = false, codeLanguage: String? = nil, images: [MarkdownImageReference] = []) {
             let content: NSMutableAttributedString
             if !images.isEmpty {
-                imageIDs.formUnion(images.map(\.id))
+                imageSources.formUnion(images.map(\.source))
                 let attachment = NSTextAttachment()
                 attachment.attachmentCell = MarkdownImageCell(images)
                 content = NSMutableAttributedString(attributedString: NSAttributedString(attachment: attachment))

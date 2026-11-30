@@ -68,6 +68,7 @@ impl Fixture {
             stop: CancellationToken::new(),
             handlers: tokio_util::task::TaskTracker::new(),
             mutations: Arc::new(tokio::sync::Semaphore::new(64)),
+            markdown_images: MarkdownImages::new(false),
         });
         Self {
             root,

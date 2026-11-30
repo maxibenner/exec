@@ -1,7 +1,13 @@
 import Foundation
 
+public enum MarkdownImageSource: Hashable, Sendable {
+    case asset(UUID)
+    case workspace(String)
+    case https(String)
+}
+
 public struct MarkdownImageReference: Sendable, Equatable {
-    public let id: UUID
+    public let source: MarkdownImageSource
     public let alt: String
 }
 
@@ -11,7 +17,7 @@ public struct MarkdownBlock: Identifiable, Sendable {
     public let kind: PresentationIntent.Kind
     public var text = AttributedString()
     public var children: [MarkdownBlock] = []
-    /// Managed images for an image-only paragraph. `text` retains the plain alt text for fallback.
+    /// References for an image-only paragraph. `text` retains the plain alt text for fallback.
     public var imageReferences: [MarkdownImageReference] = []
 
     fileprivate static func append(_ text: AttributedString, path: ArraySlice<PresentationIntent.IntentType>, to blocks: inout [MarkdownBlock]) {
@@ -35,10 +41,10 @@ public enum MarkdownDocument {
     }
 
     public static func parse(_ source: String) -> [MarkdownBlock] {
-        let hasManagedImages = source.contains("asset:")
+        let hasImageSyntax = source.range(of: "![", options: .literal) != nil
         // Source positions keep adjacent image nodes with the same destination distinct.
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .full,
-            failurePolicy: .returnPartiallyParsedIfPossible, appliesSourcePositionAttributes: hasManagedImages)
+            failurePolicy: .returnPartiallyParsedIfPossible, appliesSourcePositionAttributes: hasImageSyntax)
         // Bound parsing work for unusually large model output; never hide the original text.
         guard source.utf8.count <= 1_048_576,
               let parsed = try? AttributedString(markdown: source, options: options),
@@ -70,7 +76,7 @@ public enum MarkdownDocument {
                 fallbackID -= 1
             }
         }
-        guard hasManagedImages else { return blocks }
+        guard hasImageSyntax else { return blocks }
         let images = imageParagraphs(in: parsed)
         if Task.isCancelled { return [] }
         guard !images.isEmpty else { return blocks }
@@ -90,11 +96,42 @@ public enum MarkdownDocument {
         text.replacingOccurrences(of: "\u{fffc}", with: "")
     }
 
-    private static func managedID(_ url: URL) -> UUID? {
+    private static let unsafeWorkspaceCharacters = CharacterSet.controlCharacters
+        .union(CharacterSet(charactersIn: "\\:?#%"))
+    private static let unsafeHostCharacters = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
+        .union(CharacterSet(charactersIn: "/\\?#@%"))
+
+    private static func imageSource(_ url: URL) -> MarkdownImageSource? {
         let value = url.absoluteString
-        // Don't use URL.path, which can hide percent escapes or URL structure.
-        guard value.utf8.count == 42, value.hasPrefix("asset:") else { return nil }
-        return UUID(uuidString: String(value.dropFirst(6)))
+        if value.hasPrefix("asset:") {
+            // Historical references must be opaque UUIDs, without URL syntax or escaping.
+            guard value.utf8.count == 42, let id = UUID(uuidString: String(value.dropFirst(6))) else { return nil }
+            return .asset(id)
+        }
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        if components.scheme?.lowercased() == "https" {
+            // Validate syntax only. The backend decides whether a URL is public and safe to fetch.
+            guard let host = components.host, !host.isEmpty,
+                  host.rangeOfCharacter(from: unsafeHostCharacters) == nil,
+                  components.percentEncodedUser == nil, components.percentEncodedPassword == nil else { return nil }
+            if components.rangeOfPort != nil {
+                guard let port = components.port, (0...65535).contains(port) else { return nil }
+            }
+            return .https(value)
+        }
+        guard components.scheme == nil, components.host == nil,
+              components.percentEncodedQuery == nil, components.percentEncodedFragment == nil,
+              let decoded = components.percentEncodedPath.removingPercentEncoding else { return nil }
+        // Decode once before validating, so escapes cannot hide traversal, an absolute path, or a scheme.
+        let scalars = decoded.unicodeScalars
+        let path = scalars.starts(with: "./".unicodeScalars) ? String(scalars.dropFirst(2)) : decoded
+        guard !path.isEmpty, path.unicodeScalars.first != "~",
+              path.rangeOfCharacter(from: unsafeWorkspaceCharacters) == nil else { return nil }
+        // Split on literal filesystem separators, even when a combining mark follows one.
+        for part in path.unicodeScalars.split(separator: "/", omittingEmptySubsequences: false) {
+            if part.isEmpty || part.elementsEqual(".".unicodeScalars) || part.elementsEqual("..".unicodeScalars) { return nil }
+        }
+        return .workspace(path)
     }
 
     private static func imageParagraphs(in parsed: AttributedString) -> [Int: [MarkdownImageReference]] {
@@ -113,12 +150,12 @@ public enum MarkdownDocument {
                 let characters = parsed[run.range].characters
                 if let url = run.imageURL {
                     guard separated, inline.isEmpty, references.count < remaining,
-                          let id = managedID(url) else { continue paragraphs }
+                          let source = imageSource(url) else { continue paragraphs }
                     let plain = String(characters)
                     // Adjacent empty labels can coalesce into a single native run.
                     let alt = imageAlt(plain)
                     guard !alt.isEmpty || plain == "\u{fffc}" else { continue paragraphs }
-                    references.append(MarkdownImageReference(id: id, alt: alt))
+                    references.append(MarkdownImageReference(source: source, alt: alt))
                     separated = false
                 } else {
                     guard inline.subtracting(.softBreak).isEmpty,

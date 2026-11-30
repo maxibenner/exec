@@ -11,6 +11,10 @@ struct AttachmentRemoveButton: View {
 }
 
 struct ChatRemoveButton: View {
+    private static let markSize: CGFloat = 13
+    private static let hitPadding: CGFloat = 6
+    static let hitSize = markSize + 2 * hitPadding
+
     let label: String
     var role: ButtonRole? = nil
     var delaysDimming = false
@@ -27,7 +31,7 @@ struct ChatRemoveButton: View {
         Button(role: role, action: action) {
             Circle()
                 .fill(circleFill)
-                .frame(width: 13, height: 13)
+                .frame(width: Self.markSize, height: Self.markSize)
                 .overlay {
                     // Draw around the same center as the circle, without symbol
                     // alignment metrics shifting the tiny mark at 1× scale.
@@ -36,7 +40,7 @@ struct ChatRemoveButton: View {
                         .frame(width: 5, height: 5)
                 }
                 // Shared inset when anchored in the top-trailing corner.
-                .padding(6)
+                .padding(Self.hitPadding)
                 .contentShape(Rectangle())
         }
         .buttonStyle(RemoveButtonStyle(delaysDimming: delaysDimming))

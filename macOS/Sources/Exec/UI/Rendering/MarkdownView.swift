@@ -1,4 +1,5 @@
 import AppKit
+import ExecTranscript
 import SwiftUI
 
 struct MarkdownView: View {
@@ -21,14 +22,20 @@ struct MarkdownView: View {
     }
 
     private var linkedText: LinkedText {
-        guard !document.imageIDs.isEmpty, let images else { return LinkedText(text: document.text) }
+        guard !document.imageSources.isEmpty, let images else { return LinkedText(text: document.text) }
         var ratios: [UUID: CGFloat] = [:]
         var attachments: [UUID: ImageAttachment] = [:]
-        for id in document.imageIDs {
-            ratios[id] = images.references[id]?.aspectRatio
-            attachments[id] = images.attachment(id)
+        var direct: [MarkdownImageSource: DirectMarkdownImages.State] = [:]
+        for source in document.imageSources {
+            if case let .asset(id) = source {
+                ratios[id] = images.references[id]?.aspectRatio
+                attachments[id] = images.attachment(id)
+            } else {
+                direct[source] = images.direct.state(for: source)
+            }
         }
-        return LinkedText(text: document.text, imageRatios: ratios, imageAttachments: attachments)
+        return LinkedText(text: document.text, imageRatios: ratios, imageAttachments: attachments,
+                          directImages: direct, directLoader: images.direct)
     }
 }
 
