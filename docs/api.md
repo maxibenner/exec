@@ -1033,9 +1033,10 @@ Bash. The selected workspace and private per-invocation scratch directory are
 writable. `HOME` and `TMPDIR` both point to fresh scratch, which Exec attempts
 to remove when the invocation ends. The shell definition tells the model
 about these locations and lists the read-only system and tool runtime roots.
-Other data directories and command networking are blocked. If the policy or
-launcher fails, Exec does not run the script outside the sandbox. Auto and
-manual approval use the same policy.
+Other data directories are blocked. Shell networking is enabled, including access
+to the internet and local services; the sandbox does not filter destinations.
+If the policy or launcher fails, Exec does not run the script outside the sandbox.
+Auto and manual approval use the same policy.
 
 Choose a narrow workspace: content exposed inside it is available to commands.
 Tools configured under the real home, absolute paths outside the workspace, and

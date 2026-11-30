@@ -41,7 +41,7 @@ const READ_ONLY_DIRS: &[&str] = &[
 
 pub(super) fn scope() -> String {
     format!(
-        "macOS Seatbelt: read and write the selected workspace (initial working directory) and private scratch ($TMPDIR and $HOME, fresh each call). Store files needed by later calls in the workspace. Read-only runtime directories, when present: {}. Do not access other data directories. No networking.",
+        "macOS Seatbelt: read and write the selected workspace (initial working directory) and private scratch ($TMPDIR and $HOME, fresh each call). Store files needed by later calls in the workspace. Read-only runtime directories, when present: {}. Do not access other data directories. Network access is enabled.",
         READ_ONLY_DIRS.join(", ")
     )
 }

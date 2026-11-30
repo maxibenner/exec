@@ -428,27 +428,110 @@ async fn macos_shell_allows_workspace_and_private_scratch_but_not_siblings() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn macos_shell_cannot_connect_to_a_local_listener() {
+async fn macos_shell_can_connect_to_a_local_listener() {
+    use std::io::{Read, Write};
     let root = directory();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port().to_string();
-    let args = ["-n", "-z", "-G", "1", "127.0.0.1", &port];
-    assert!(
-        tokio::process::Command::new("/usr/bin/nc")
-            .args(args)
-            .status()
-            .await
-            .unwrap()
-            .success()
-    );
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match listener.accept() {
+                Ok((mut socket, _)) => {
+                    socket.set_nonblocking(false).unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut request = [0; 4096];
+                    let count = socket.read(&mut request).unwrap();
+                    assert!(request[..count].starts_with(b"GET / HTTP/"));
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nnetwork").unwrap();
+                    return;
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("listener did not receive the request: {error}"),
+            }
+        }
+    });
     let output = execute(
         root.path(),
         "shell",
-        json!({"command": format!("if /usr/bin/nc {}; then exit 41; fi; printf confined", args.join(" "))}),
+        json!({"command": format!("/usr/bin/curl -fsS --max-time 3 http://localhost:{port}/")}),
     )
+    .await;
+    let server_result = server.join();
+    assert!(output.unwrap().contains("network"));
+    server_result.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_shell_can_validate_local_https() {
+    let root = directory();
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let cert = workspace.join("cert.pem");
+    let key = root.path().join("key.pem");
+    let generated = tokio::process::Command::new("/usr/bin/openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=localhost",
+            "-keyout",
+        ])
+        .arg(&key)
+        .arg("-out")
+        .arg(&cert)
+        .output()
+        .await
+        .unwrap();
+    assert!(generated.status.success());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let mut server = tokio::process::Command::new("/usr/bin/openssl")
+        .args(["s_server", "-quiet", "-accept", &port.to_string(), "-cert"])
+        .arg(&cert)
+        .arg("-key")
+        .arg(&key)
+        .arg("-www")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
     .await
     .unwrap();
-    assert!(output.contains("confined"));
+    let output = execute(
+        &workspace,
+        "shell",
+        json!({"command": format!("/usr/bin/curl -fsS --max-time 5 --cacert cert.pem https://localhost:{port}/")}),
+    ).await;
+    server.kill().await.unwrap();
+    assert!(output.unwrap().contains("Exit code: 0"));
 }
 
 #[cfg(target_os = "macos")]
@@ -479,7 +562,7 @@ async fn macos_scope_reaches_the_model_before_any_shell_call() {
         "fresh each call",
         "Read-only runtime directories",
         "/usr/bin",
-        "No networking",
+        "Network access is enabled",
     ] {
         assert!(description.contains(expected), "missing {expected}");
     }
