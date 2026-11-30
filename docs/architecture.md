@@ -39,7 +39,7 @@ These folders organize existing modules; they do not introduce additional packag
 - Checkpoint input before inference and intent before effects; publish terminal success only after saving it. Recovery marks unfinished work interrupted and never replays it. Corrupt records are preserved; uncertain ownership and failed writes fail closed.
 - Commands, events, settlement and durability are distinct guarantees. An accepted command or observed tool result is not itself a durable receipt.
 - Reconnect with a current snapshot and live events, not command replay. Slow observers are disconnected rather than blocking execution. A lost native channel revokes its capability and invalidates correlated results.
-- Bound streams, files, subprocess output and execution time. Keep secrets out of workspaces, logs and tool environments. On macOS, the shell and its descendants are confined by Seatbelt to the [shell filesystem policy](api.md#shell-filesystem-access). Workspace selection and approvals alone are not a sandbox; built-in file actions and Linux shell execution do not use Seatbelt.
+- Bound streams, files, subprocess output and execution time. Keep secrets out of workspaces, logs and tool environments. Built-in file tools are workspace-scoped; [shell commands](api.md#shell-filesystem-access) run with the backend process's OS permissions. Workspace selection and approvals are not a shell sandbox.
 
 ## Runtime tool capability previews
 

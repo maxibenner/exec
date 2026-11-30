@@ -109,31 +109,35 @@ async fn file_cleanup_accepts_committed_unlinks_but_never_follows_replacement_li
 
 #[tokio::test]
 async fn files_are_shell_readable_owned_and_retained_until_last_fork_is_deleted() {
-    let profile = support::directory();
-    let workspace = support::directory();
+    let profile = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(profile.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
     let selected = std::sync::Arc::new(std::sync::Mutex::new(None::<FileRef>));
     let mut scripts = vec![support::answer()];
     if cfg!(target_os = "macos") {
         let selected = selected.clone();
-        scripts.insert(0, support::script(move |request| {
-            let file = selected.lock().unwrap().take().unwrap();
-            let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
-            let copy = format!("\"$TMPDIR\"/{}", quote(&format!("attachments/{}/{}", file.id, file.name)));
-            support::response(vec![
+        scripts.insert(
+            0,
+            support::script(move |request| {
+                let file = selected.lock().unwrap().take().unwrap();
+                let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+                let copy = format!(
+                    "\"$TMPDIR\"/{}",
+                    quote(&format!("attachments/{}/{}", file.id, file.name))
+                );
+                support::response(vec![
                 ProviderEvent::ToolCall(ToolCall {
                     id: new_id(),
                     name: "shell".into(),
                     arguments: json!({
                         "file_ids": [file.id],
-                        "command": format!(
-                            "if sed -n '2p' {} >/dev/null 2>&1; then exit 51; fi; sed -n '2p' {copy} && printf scratch-change > {copy}",
-                            quote(&file.path),
-                        ),
+                        "command": format!("sed -n '2p' {copy} && printf scratch-change > {copy}"),
                     }).as_object().unwrap().clone(),
                 }),
                 ProviderEvent::Done,
             ])(request)
-        }));
+            }),
+        );
     }
     let provider = FakeProvider::new(scripts);
     let service = start_persistent_service(

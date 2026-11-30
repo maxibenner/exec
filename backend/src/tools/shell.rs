@@ -4,7 +4,6 @@ use crate::shell_logs::{LOG_LIMIT, ShellLogStore};
 use serde_json::json;
 use std::{process::Stdio, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-#[cfg(not(target_os = "macos"))]
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -38,7 +37,7 @@ impl Tool for ShellTool {
             let mut properties = properties;
             properties["file_ids"] = json!({
                 "type":"array", "maxItems":4, "items":{"type":"string"},
-                "description":"Optional IDs from conversation attachment metadata. Copies are readable at $TMPDIR/attachments/<id>/<name> for this call only."
+                "description":"Optional IDs from conversation attachment metadata. Selected files are copied to $TMPDIR/attachments/<id>/<name> in per-call scratch."
             });
             properties
         };
@@ -211,58 +210,39 @@ async fn run(
     }
     check_cancel(&cancel)?;
     #[cfg(target_os = "macos")]
-    let scratch = blocking({
+    let scratch = if attachments.is_empty() {
+        None
+    } else {
         let cancel = cancel.clone();
-        move || {
-            let scratch = macos::ScratchDir::new()?;
-            scratch.stage(&attachments, &cancel)?;
-            Ok(scratch)
-        }
-    })
-    .await?;
-    #[cfg(target_os = "macos")]
-    let mut builder = {
-        let state = capture
-            .log_path
-            .as_deref()
-            .and_then(|path| path.parent())
-            .map(|logs| {
-                if logs.file_name().is_some_and(|name| name == "shell-logs") {
-                    logs.parent()
-                        .filter(|parent| parent.parent().is_some())
-                        .unwrap_or(logs)
-                } else {
-                    logs
-                }
-            });
-        macos::command(&cwd, &scratch, state, &command)?
+        Some(
+            blocking(move || {
+                let scratch = macos::ScratchDir::new()?;
+                scratch.stage(&attachments, &cancel)?;
+                Ok(scratch)
+            })
+            .await?,
+        )
     };
-    #[cfg(not(target_os = "macos"))]
-    let mut builder = {
-        let mut builder = Command::new("/bin/bash");
-        builder.args(["--noprofile", "--norc", "-c", &command]);
-        builder
-    };
+    let mut builder = Command::new("/bin/bash");
     builder
+        .args(["--noprofile", "--norc", "-c", &command])
         .current_dir(cwd)
         .env_clear()
         .env(
             "PATH",
             "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
         )
+        .env("HOME", std::env::home_dir().unwrap_or_default())
+        .env("TMPDIR", std::env::temp_dir())
         .env("LANG", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(target_os = "macos")]
-    builder
-        .env("HOME", scratch.path())
-        .env("TMPDIR", scratch.path());
-    #[cfg(not(target_os = "macos"))]
-    builder
-        .env("HOME", std::env::home_dir().unwrap_or_default())
-        .env("TMPDIR", std::env::temp_dir());
+    if let Some(scratch) = &scratch {
+        builder.env("TMPDIR", scratch.path());
+    }
     builder.process_group(0);
     // SAFETY: this child-only pre-exec hook calls only async-signal-safe POSIX
     // functions with initialized local storage. No allocation or locking occurs.
@@ -277,13 +257,9 @@ async fn run(
         });
     }
     check_cancel(&cancel)?;
-    let mut child = builder.spawn().map_err(|_| {
-        failure(if cfg!(target_os = "macos") {
-            "Could not launch the macOS shell sandbox. The command did not start."
-        } else {
-            "Could not start the shell command.\n(no output)"
-        })
-    })?;
+    let mut child = builder
+        .spawn()
+        .map_err(|_| failure("Could not start the shell command.\n(no output)"))?;
     let pid = child.id().unwrap();
     let capture = Arc::new(Mutex::new(capture));
     let mut out = tokio::spawn(drain(child.stdout.take().unwrap(), capture.clone()));
