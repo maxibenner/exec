@@ -65,27 +65,13 @@ import SwiftUI
             ChatWindowLayout(initiallyShowsSidebar: sidebarVisibility.isVisible,
                              sidebarRevealRequest: startup.windows?.sidebarRevealRequest ?? 0,
                              onSidebarVisibilityChange: { sidebarVisibility.isVisible = $0 }) {
-                Group {
+                sidebarWithFooter {
                     if let store = startup.store, let windows = startup.windows {
                         SessionSidebar(store: store, open: { windows.openSession($0) }, delete: {
                             windows.requestSessionDeletion($0.id)
                         })
                     } else {
                         Color.clear
-                    }
-                }
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    if updater.notice.isVisible {
-                        UpdateBadge(canCheckForUpdates: updater.canCheckForUpdates,
-                                    update: updater.checkForUpdates, dismiss: updater.notice.dismiss)
-                            .padding(12)
-                    }
-                }
-                .safeAreaInset(edge: .bottom, alignment: .trailing, spacing: 0) {
-                    if let store = startup.store, let windows = startup.windows {
-                        SidebarNewSessionButton(action: windows.newConversation)
-                            .disabled(!store.canNavigate)
-                            .padding(8)
                     }
                 }
             } detail: {
@@ -130,6 +116,37 @@ import SwiftUI
             SessionCommands(store: startup.store, windows: startup.windows)
             TranscriptCommands()
         }
+    }
+
+    @ViewBuilder
+    private func sidebarWithFooter<Sidebar: View>(@ViewBuilder sidebar: () -> Sidebar) -> some View {
+        let showsUpdate = updater.notice.isVisible
+        if #available(macOS 26.0, *) {
+            // Keep the same list and bar mounted when the banner comes and goes.
+            sidebar()
+                .safeAreaBar(edge: .bottom, spacing: 0) { sidebarFooter(showsUpdate: showsUpdate) }
+                .scrollEdgeEffectStyle(.soft, for: .bottom)
+                .scrollEdgeEffectHidden(!showsUpdate, for: .bottom)
+        } else {
+            sidebar()
+                .safeAreaInset(edge: .bottom, spacing: 0) { sidebarFooter(showsUpdate: showsUpdate) }
+        }
+    }
+
+    private func sidebarFooter(showsUpdate: Bool) -> some View {
+        VStack(alignment: .trailing, spacing: 0) {
+            if let store = startup.store, let windows = startup.windows {
+                SidebarNewSessionButton(action: windows.newConversation)
+                    .disabled(!store.canNavigate)
+                    .padding(8)
+            }
+            if showsUpdate {
+                UpdateBadge(canCheckForUpdates: updater.canCheckForUpdates,
+                            update: updater.checkForUpdates, dismiss: updater.notice.dismiss)
+                    .padding(12)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
     }
 
     private func start() {
