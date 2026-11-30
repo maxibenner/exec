@@ -5,7 +5,7 @@ import ExecRemote
 /// Simulator-only data for UI regression checks. Inject a fake transport and
 /// in-memory host storage, exercising the real store lifecycle without Keychain
 /// or network access.
-@MainActor enum RemoteUIFixture {
+@MainActor final class RemoteUIFixture {
     static var enabled: Bool { ProcessInfo.processInfo.arguments.contains("--ui-fixture") }
     static let preferences: UserDefaults = {
         let suite = "com.numbersoffice.exec.remote.ui-fixture"
@@ -13,16 +13,81 @@ import ExecRemote
         preferences.removePersistentDomain(forName: suite)
         return preferences
     }()
-    static func makeStore() -> RemoteStore {
-        let unpaired = ProcessInfo.processInfo.arguments.contains("--unpaired-fixture")
-        let offlineActions = ProcessInfo.processInfo.arguments.contains("--offline-actions-fixture")
-        let recovering = ProcessInfo.processInfo.arguments.contains("--recovering-host-fixture")
-        let queuedRecovery = ProcessInfo.processInfo.arguments.contains("--offline-reconnect-fixture")
-        let shortDeadline = ProcessInfo.processInfo.arguments.contains("--offline-expiry-fixture")
-        let coldOffline = ProcessInfo.processInfo.arguments.contains("--cold-offline-fixture")
-        let delayedStartup = ProcessInfo.processInfo.arguments.contains("--delayed-startup-fixture")
-        let transport = FixtureTransport()
-        let store = RemoteStore(client: transport, loadHost: { unpaired ? nil : host }, saveHost: { _ in }, forgetHost: {}, sleep: { delay in
+
+    private enum DemoMac: UInt8, CaseIterable {
+        case studio = 0x11, travel = 0x22
+
+        var name: String { self == .studio ? "Studio Mac" : "Travel Mac" }
+        var project: String { self == .studio ? "Horizon" : "Fieldnotes" }
+        var workspace: String { "/Fixture/Projects/\(project)" }
+        var titles: [String] {
+            switch self {
+            case .studio:
+                ["Polish the dashboard layout", "Review keyboard navigation", "Fix chart export colors",
+                 "Update the design tokens", "Draft the 2.4 release notes", "Refresh dashboard snapshots"]
+            case .travel:
+                ["Add offline reading mode", "Triage flaky sync tests", "Tidy up article imports",
+                 "Review onboarding copy", "Improve search relevance", "Plan the next TestFlight build"]
+            }
+        }
+    }
+
+    static func makeWorkspace() -> HostWorkspace {
+        let arguments = ProcessInfo.processInfo.arguments
+        let unpaired = arguments.contains("--unpaired-fixture")
+        let demos = !unpaired && arguments.contains("--multi-host-fixture") ? DemoMac.allCases : []
+        let demoRecords = demos.map { demo in
+            (demo: demo, host: SavedHost(name: demo.name, credential: credential(named: demo.name, marker: demo.rawValue)))
+        }
+        let hosts: [SavedHost]
+        if unpaired {
+            hosts = []
+        } else if demoRecords.isEmpty {
+            hosts = [SavedHost(name: "UI Fixture", credential: credential(named: "UI Fixture"))]
+        } else {
+            hosts = demoRecords.map { $0.host }
+        }
+        let initialDemo: DemoMac = arguments.contains("--travel-mac-fixture") ? .travel : .studio
+        let selectedID = demoRecords.first { $0.demo == initialDemo }?.host.id ?? hosts.first?.id
+        var saved = SavedHosts(hosts: hosts, selectedID: selectedID)
+        return HostWorkspace(load: { saved }, save: { saved = $0 }, makeStore: { record, saveCredential in
+            let demo = demoRecords.first { $0.host.id == record.id }?.demo
+            return RemoteUIFixture(demo: demo).makeStore(for: record, saveCredential: saveCredential)
+        })
+    }
+
+    private static func credential(named name: String, marker: UInt8 = 0) -> PairedHost {
+        let invitation = try! RemoteJSON.object([
+            "version": .number(1), "relay": .string("ws://127.0.0.1:1"),
+            "route": .string(String(repeating: String(format: "%02x", UInt32(marker)), count: 32)),
+            "hostKey": .string(Data(repeating: marker, count: 32).base64EncodedString()),
+            "expires": .number(0), "localDevelopment": .bool(true)
+        ]).decoded(PairingInvitation.self)
+        return PairedHost(invitation: invitation, deviceName: name)
+    }
+
+    private let demo: DemoMac?
+    private let folders: [String: [String]]
+    private init(demo: DemoMac?) {
+        self.demo = demo
+        var folders = Self.baseFolders
+        if let demo {
+            folders["/Fixture/Projects", default: []].append(demo.project)
+            folders[demo.workspace] = []
+        }
+        self.folders = folders
+    }
+
+    private func makeStore(for record: SavedHost, saveCredential: @escaping (PairedHost) throws -> Void) -> RemoteStore {
+        let arguments = ProcessInfo.processInfo.arguments
+        let offlineActions = arguments.contains("--offline-actions-fixture")
+        let recovering = arguments.contains("--recovering-host-fixture")
+        let queuedRecovery = arguments.contains("--offline-reconnect-fixture")
+        let shortDeadline = arguments.contains("--offline-expiry-fixture")
+        let coldOffline = arguments.contains("--cold-offline-fixture")
+        let delayedStartup = arguments.contains("--delayed-startup-fixture")
+        let transport = FixtureTransport(fixture: self)
+        let store = RemoteStore(client: transport, loadHost: { record.credential }, saveHost: saveCredential, forgetHost: {}, sleep: { delay in
             // Allow one batched offline layout sample (including a sheet
             // presentation), then exercise the real observer's automatic retry.
             // Tests must still verify the banner survived their offline sample.
@@ -33,9 +98,9 @@ import ExecRemote
             // Short deadlines are injected only in explicit expiry UI fixtures.
             // Explicit-cancel checks must not race the normal 30-second expiry.
             try await Task.sleep(for: .seconds(shortDeadline ? 12 : offlineActions ? 300 : 30))
-        })
+        }, hostIsActive: false)
         if !delayedStartup {
-            store.conversations = unpaired ? [] : conversations
+            store.conversations = conversations
             store.library = library
             store.models = models
         }
@@ -49,42 +114,37 @@ import ExecRemote
         }
         return store
     }
-    static var host: PairedHost {
-        let invitation = try! RemoteJSON.object([
-            "version": .number(1), "relay": .string("ws://127.0.0.1:1"),
-            "route": .string(String(repeating: "0", count: 64)),
-            "hostKey": .string(Data(repeating: 0, count: 32).base64EncodedString()),
-            "expires": .number(0), "localDevelopment": .bool(true)
-        ]).decoded(PairingInvitation.self)
-        return PairedHost(invitation: invitation, deviceName: "UI Fixture")
-    }
+
     private static let activityTime = Date().timeIntervalSince1970 * 1000
-    static var conversations: [RemoteJSON] {
-        let count = ProcessInfo.processInfo.arguments.contains("--recovering-host-fixture") ? 12 : 6
+    private var conversations: [RemoteJSON] {
+        let titles = demo?.titles
+        let count = titles?.count ?? (ProcessInfo.processInfo.arguments.contains("--recovering-host-fixture") ? 12 : 6)
+        let interval: Double = demo == nil ? 1000 : 15 * 60 * 1000
+        // Deliberately reuse these IDs on both Macs; only the active host's rows should render.
         return (1...count).map { index in
             var metadata: [String: RemoteJSON] = [
-                "title": .string("Session \(index)"),
-                "activityAt": .number(activityTime - Double(index) * 1000)
+                "title": .string(titles?[index - 1] ?? "Session \(index)"),
+                "activityAt": .number(Self.activityTime - Double(index) * interval)
             ]
             if ProcessInfo.processInfo.arguments.contains("--subagent-fixture"), [2, 3].contains(index) {
                 metadata["parent"] = .object(["sessionId": .string("fixture-1")])
             }
-            return .object(["id": .string("fixture-\(index)"), "workspace": .string("/Fixture/Workspace"),
+            return .object(["id": .string("fixture-\(index)"), "workspace": .string(demo?.workspace ?? "/Fixture/Workspace"),
                             "operation": .object(["state": .string(ProcessInfo.processInfo.arguments.contains("--activity-fixture")
                                 ? ["running", "awaiting_approval", "cancelling", "completed", "failed", "completed"][index - 1] : "completed")]),
                             "metadata": .object(metadata)])
         }
     }
-    static var models: [RemoteJSON] {
+    private var models: [RemoteJSON] {
         [.object(["id": .string("fixture/reasoning"), "name": .string("Fixture Reasoning"),
                   "defaultEffort": .string("high"),
                   "efforts": .array([.object(["id": .string("low"), "name": .string("Low")]),
                                      .object(["id": .string("high"), "name": .string("High")])])]),
          .object(["id": .string("fixture/basic"), "name": .string("Fixture Basic"), "efforts": .array([])])]
     }
-    private static var updatedLibrary: RemoteJSON?
-    private static var promptSaves = 0
-    static var library: RemoteJSON {
+    private var updatedLibrary: RemoteJSON?
+    private var promptSaves = 0
+    private var library: RemoteJSON {
         let disabled: [String]
         if ProcessInfo.processInfo.arguments.contains("--orchestration-defaults-fixture") {
             disabled = ["shell", "delegate", "wait", "temporarily_unavailable"]
@@ -96,17 +156,17 @@ import ExecRemote
                  "settings": .object(["systemPrompt": .string("Synthetic fixture instructions"),
                                       "autoApprove": .bool(true), "effort": .string("high")])])
     }
-    private static let folders: [String: [String]] = [
+    private static let baseFolders: [String: [String]] = [
         "/": ["Fixture"], "/Fixture": ["Projects", "Workspace"],
         "/Fixture/Projects": ["Example"], "/Fixture/Projects/Example": [],
         "/Fixture/Workspace": ["Sources", "Tests", "Unavailable"],
         "/Fixture/Workspace/Sources": ["App"], "/Fixture/Workspace/Sources/App": [],
         "/Fixture/Workspace/Tests": []
     ]
-    private static var created: [RemoteJSON] = []
-    private static var deleted: Set<String> = []
-    static func request(_ method: String, _ path: String, body: RemoteJSON?) async throws -> RemoteJSON {
-        if let response = try await TranscriptUIFixture.request(method, path, body: body) { return response }
+    private var created: [RemoteJSON] = []
+    private var deleted: Set<String> = []
+    fileprivate func request(_ method: String, _ path: String, body: RemoteJSON?) async throws -> RemoteJSON {
+        if demo == nil, let response = try await TranscriptUIFixture.request(method, path, body: body) { return response }
         if method == "DELETE" {
             try await Task.sleep(for: .seconds(3))
             if ProcessInfo.processInfo.arguments.contains("--delete-fails") { throw RemoteFailure("Fixture deletion failed.") }
@@ -166,7 +226,7 @@ import ExecRemote
         }
         throw RemoteFailure("Unsupported UI fixture request.")
     }
-    private static func patchLibrary(_ body: RemoteJSON) async throws -> RemoteJSON {
+    private func patchLibrary(_ body: RemoteJSON) async throws -> RemoteJSON {
         guard case .object(let patch) = body, case .object(var fields) = library,
               patch.keys.allSatisfy({ ["automaticTitles", "defaultModel", "settings"].contains($0) }) else {
             throw RemoteFailure("Invalid fixture settings patch.")
@@ -199,7 +259,7 @@ import ExecRemote
         updatedLibrary = .object(fields)
         return library
     }
-    private static func browse(_ path: String) async throws -> RemoteJSON {
+    private func browse(_ path: String) async throws -> RemoteJSON {
         // Delay just Sources so UI checks can choose the displayed parent, or
         // navigate to Tests and verify that the older reply cannot replace it.
         if path == "/Fixture/Workspace/Sources", ProcessInfo.processInfo.arguments.contains("--slow-folders") {
@@ -212,7 +272,7 @@ import ExecRemote
         return .object(["path": .string(path), "parent": path == "/" ? .null : .string((path as NSString).deletingLastPathComponent),
                         "directories": .array(directories), "truncated": .bool(false)])
     }
-    private static func create(_ body: RemoteJSON) throws -> RemoteJSON {
+    private func create(_ body: RemoteJSON) throws -> RemoteJSON {
         guard case .object(let fields) = body, let workspace = body["workspace"].string,
               folders[workspace] != nil, models.contains(where: { $0["id"] == body["model"] }) else {
             throw RemoteFailure("Invalid fixture session configuration.")
@@ -246,7 +306,15 @@ import ExecRemote
         created.append(value)
         return value
     }
-    static func snapshot(_ id: String) -> RemoteJSON {
+    private func snapshot(_ id: String) -> RemoteJSON {
+        if let demo, let row = conversations.first(where: { $0.id == id }), case .object(var fields) = row {
+            fields["messages"] = .array([
+                .object(["id": .string("demo-request"), "role": .string("user"), "text": row["metadata"]["title"]]),
+                .object(["id": .string("demo-reply"), "role": .string("assistant"),
+                         "text": .string("I’ve added a first pass in \(demo.project) for review.")])
+            ])
+            return .object(fields)
+        }
         if ProcessInfo.processInfo.arguments.contains("--bubble-fixture") {
             return .object(["id": .string(id), "metadata": .object(["title": .string("Bubble Width")]),
                 "operation": .object(["state": .string("completed")]),
@@ -301,9 +369,13 @@ import ExecRemote
 }
 
 private actor FixtureTransport: RemoteTransport {
+    private let fixture: RemoteUIFixture
     var isConnected = false
     private var connectionAttempts = 0
     private var folderConnectionLost = false
+
+    init(fixture: RemoteUIFixture) { self.fixture = fixture }
+
     func connect(_ host: PairedHost) async throws {
         connectionAttempts += 1
         let arguments = ProcessInfo.processInfo.arguments
@@ -336,7 +408,7 @@ private actor FixtureTransport: RemoteTransport {
             isConnected = false
             throw RemoteFailure("Fixture folder connection lost.")
         }
-        return try await RemoteUIFixture.request(method, path, body: body)
+        return try await fixture.request(method, path, body: body)
     }
 }
 #endif

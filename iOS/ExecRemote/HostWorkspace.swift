@@ -1,0 +1,161 @@
+import Foundation
+import Observation
+import ExecRemote
+
+/// Keeps each Mac's sessions, drafts and transcript cache in its own store.
+/// Only the selected store is given a foreground observer or allowed to connect.
+@MainActor @Observable final class HostWorkspace {
+    private var directory = SavedHosts()
+    private var isChangingHost = false
+    private var didLoadDirectory = false
+    private let emptyStore = RemoteStore(hostIsActive: false)
+    private(set) var activeStore: RemoteStore
+    @ObservationIgnored private var stores: [UUID: RemoteStore] = [:]
+    @ObservationIgnored private var scene: RemoteStore.SceneState?
+    private let load: () throws -> SavedHosts
+    private let save: (SavedHosts) throws -> Void
+    private let makeStore: (SavedHost, @escaping (PairedHost) throws -> Void) -> RemoteStore
+
+    var savedHosts: [SavedHost] { directory.hosts }
+    var selectedHostID: UUID? { directory.selectedID }
+    var canChangeHost: Bool { didLoadDirectory && !isChangingHost && !activeStore.hasPendingCommands }
+
+    init(load: @escaping () throws -> SavedHosts = { try DeviceStore.loadHosts() },
+         save: @escaping (SavedHosts) throws -> Void = { try DeviceStore.saveHosts($0) },
+         makeStore: @escaping (SavedHost, @escaping (PairedHost) throws -> Void) -> RemoteStore) {
+        self.load = load
+        self.save = save
+        self.makeStore = makeStore
+        activeStore = emptyStore
+        loadDirectoryIfNeeded()
+    }
+
+    private func loadDirectoryIfNeeded() {
+        guard !didLoadDirectory else { return }
+        do {
+            directory = try load()
+            if let record = directory.hosts.first(where: { $0.id == directory.selectedID }) ?? directory.hosts.first {
+                directory.selectedID = record.id
+                activeStore = store(for: record)
+                activeStore.activateHost()
+            } else {
+                directory.selectedID = nil
+            }
+            emptyStore.error = nil
+            didLoadDirectory = true
+        } catch {
+            // A Keychain read failure is not an empty directory. Retry next time
+            // the app becomes active, without overwriting anything we couldn't read.
+            emptyStore.error = error.localizedDescription
+        }
+    }
+
+    func sceneChanged(_ state: RemoteStore.SceneState) {
+        guard state != .inactive else { return }
+        scene = state
+        if state == .active { loadDirectoryIfNeeded() }
+        if !isChangingHost, selectedHostID != nil { activeStore.sceneChanged(state) }
+    }
+
+    func selectHost(_ id: UUID) async {
+        guard canChangeHost, selectedHostID != id, savedHosts.contains(where: { $0.id == id }) else { return }
+        var next = directory
+        next.selectedID = id
+        await changeSelection(to: next)
+    }
+
+    func pair(_ text: String) async {
+        guard canChangeHost else { return }
+        do {
+            let invitation = try PairingInvitation.parse(text)
+            var next = directory
+            if let index = next.hosts.firstIndex(where: {
+                $0.credential.invitation.route == invitation.route && $0.credential.invitation.hostKey == invitation.hostKey
+            }) {
+                // A fresh invitation can recover a revoked or interrupted pairing,
+                // but should not register a second device or discard this Mac's cache.
+                next.hosts[index].credential.invitation = invitation
+                next.selectedID = next.hosts[index].id
+                await changeSelection(to: next, replacingCredential: true)
+            } else {
+                let record = SavedHost(name: nextHostName(),
+                                       credential: PairedHost(invitation: invitation, deviceName: "iPhone"))
+                next.hosts.append(record)
+                next.selectedID = record.id
+                await changeSelection(to: next)
+            }
+        } catch { activeStore.error = error.localizedDescription }
+    }
+
+    func renameHost(to name: String) {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard canChangeHost, !name.isEmpty, let index = savedHosts.firstIndex(where: { $0.id == selectedHostID }) else { return }
+        guard !savedHosts.contains(where: { $0.id != selectedHostID && $0.name.caseInsensitiveCompare(name) == .orderedSame }) else {
+            activeStore.error = "Another Mac already uses that name."
+            return
+        }
+        var next = directory
+        next.hosts[index].name = name
+        do {
+            try save(next)
+            directory = next
+        } catch { activeStore.error = error.localizedDescription }
+    }
+
+    func forgetHost() async {
+        guard canChangeHost, let id = selectedHostID else { return }
+        var next = directory
+        next.hosts.removeAll { $0.id == id }
+        next.selectedID = next.hosts.first?.id
+        await changeSelection(to: next, discarding: id)
+    }
+
+    private func nextHostName() -> String {
+        let names = Set(savedHosts.map { $0.name.lowercased() })
+        if savedHosts.isEmpty { return "Mac" }
+        var number = savedHosts.count + 1
+        while names.contains("mac \(number)") { number += 1 }
+        return "Mac \(number)"
+    }
+
+    private func changeSelection(to next: SavedHosts, discarding id: UUID? = nil,
+                                 replacingCredential: Bool = false) async {
+        do {
+            // Commit the selected ID and, when pairing, the device private key
+            // before connecting. Losing the handshake ACK must not lose its key.
+            try save(next)
+        } catch {
+            activeStore.error = error.localizedDescription
+            return
+        }
+        isChangingHost = true
+        defer { isChangingHost = false }
+        if selectedHostID != nil { await activeStore.deactivateHost() }
+        if let id { stores.removeValue(forKey: id) }
+        directory = next
+        if let record = next.hosts.first(where: { $0.id == next.selectedID }) {
+            let store = store(for: record)
+            if replacingCredential { store.replaceCredential(record.credential) }
+            activeStore = store
+            store.activateHost()
+            if let scene { store.sceneChanged(scene) }
+        } else {
+            emptyStore.error = nil
+            activeStore = emptyStore
+        }
+    }
+
+    private func store(for record: SavedHost) -> RemoteStore {
+        if let existing = stores[record.id] { return existing }
+        let store = makeStore(record) { [weak self] credential in
+            guard let self, !isChangingHost, let index = directory.hosts.firstIndex(where: { $0.id == record.id }),
+                  directory.hosts[index].credential.invitation.secret != credential.invitation.secret else { return }
+            var next = directory
+            next.hosts[index].credential = credential
+            try save(next)
+            directory = next
+        }
+        stores[record.id] = store
+        return store
+    }
+}
