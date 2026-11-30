@@ -168,31 +168,36 @@ private actor SuspendedMarkdownImageTransport: AgentTransport {
         try expect(store.conversationImages.attachment(imported.id) == nil, "A retained reply cannot reauthorize a removed asset")
     }
 
-    func directImagesOnlyContactHostsAfterClick() async throws {
+    func directImagesLoadOnVisibleDrawAndUseDecodedWidths() async throws {
         _ = NSApplication.shared
         let workspace = "diagram.png"
         let online = "https://example.invalid/image.png"
         let failed = "https://example.invalid/missing.png"
+        let workspaceSource = MarkdownImageSource.workspace(workspace)
+        let onlineSource = MarkdownImageSource.https(online)
+        let failedSource = MarkdownImageSource.https(failed)
         let transport = FakeAgentTransport()
         let store = ChatStore(provider: AgentAccounts(api: AgentAPI(transport: transport)))
         defer { store.closePresentation() }
         let endpoint = AgentAPI.path(AgentIntegrationTests.conversationID, "/markdown-image")
+        let workspaceBytes = try png(width: 96, height: 64)
         let original = try png(width: 1280, height: 640)
-        try await transport.reply(endpoint, .object(["base64": .string(original.base64EncodedString())]))
+        try await transport.reply(endpoint, .object(["base64": .string(workspaceBytes.base64EncodedString())]))
         guard case .object(var fixture) = try AgentIntegrationTests.fixture(state: "completed", result: true) else {
             throw CheckFailure(description: "Expected a conversation fixture")
         }
         fixture["messages"] = .array([.object([
             "id": .string(UUID().uuidString), "role": .string("assistant"),
-            "text": .string("![Workspace](\(workspace))\n\n![Online](\(online))\n\n![Missing](\(failed))")
+            "text": .string("![Workspace](\(workspace)) ![Online](\(online)) ![Missing](\(failed))")
         ])])
         try store.apply(AgentJSON.object(fixture).decoded(AgentSnapshot.self))
         let unmountedRequests = await transport.requests
         try expect(unmountedRequests.isEmpty, "Reading history must not load direct Markdown images")
 
         let state = TranscriptState()
+        state.followsLatest = false
         let scroll = TranscriptScrollView(state: state, images: store.conversationImages)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 740),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 470, height: 150),
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = scroll
         defer { scroll.detach(); window.contentView = nil }
@@ -201,35 +206,27 @@ private actor SuspendedMarkdownImageTransport: AgentTransport {
         let view = try unwrap(textView(in: scroll), "Missing direct-image text view")
         let layout = try unwrap(view.layoutManager, "Missing native image layout")
         let container = try unwrap(view.textContainer, "Missing native image container")
-        let text = view.string as NSString
-        func attachmentBounds(_ index: Int) -> CGRect {
+        let index = (view.string as NSString).range(of: "\u{fffc}").location
+        try expect(index != NSNotFound, "Image paragraphs must render as native attachments")
+        let attachment = view.textStorage?.attribute(.attachment, at: index, effectiveRange: nil) as? NSTextAttachment
+        let cell = try unwrap(attachment?.attachmentCell as? MarkdownImageCell, "Missing image cell")
+        func attachmentBounds() -> CGRect {
+            layout.ensureLayout(for: container)
             let glyph = layout.glyphIndexForCharacter(at: index)
             return layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
                 .offsetBy(dx: view.textContainerOrigin.x, dy: view.textContainerOrigin.y)
         }
-        let locations = (0..<text.length).filter { text.character(at: $0) == 0xfffc }
-        try expect(locations.count == 3, "Each direct image must render as a native attachment")
-        func imageCell(_ index: Int) throws -> MarkdownImageCell {
-            let attachment = view.textStorage?.attribute(.attachment, at: index, effectiveRange: nil) as? NSTextAttachment
-            return try unwrap(attachment?.attachmentCell as? MarkdownImageCell, "Missing image cell")
+        func tiles() -> [(MarkdownImageReference, CGRect)] {
+            cell.imageFrames(in: attachmentBounds(), container: container)
         }
-        func paint() throws {
-            let bitmap = try unwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 520, pixelsHigh: 740,
-                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0), "Missing paint target")
+        let bitmap = try unwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 640, pixelsHigh: 640,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0), "Missing paint target")
+        func paint() {
             NSGraphicsContext.saveGraphicsState()
             defer { NSGraphicsContext.restoreGraphicsState() }
             NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
-            for index in locations {
-                try imageCell(index).draw(withFrame: attachmentBounds(index), in: view, characterIndex: index, layoutManager: layout)
-            }
-        }
-        func activate(_ index: Int) throws {
-            let rect = attachmentBounds(index)
-            let hit = try imageCell(index).reference(at: CGPoint(x: rect.minX + 60, y: rect.midY), in: rect, container: container)
-            let reference = try unwrap(hit, "Missing Markdown image activation target")
-            try expect(view.canActivateMarkdownImage(reference.source))
-            view.activateMarkdownImage(reference)
+            cell.draw(withFrame: attachmentBounds(), in: view, characterIndex: index, layoutManager: layout)
         }
         func requestedSources() async throws -> [String] {
             try await transport.requests.map { request in
@@ -239,57 +236,105 @@ private actor SuspendedMarkdownImageTransport: AgentTransport {
             }
         }
 
-        let height = state.layout.heights[0]
-        try paint()
-        try await settle(scroll) { view.markdownImage(.workspace(workspace)) != nil }
-        let automaticallyRequested = try await requestedSources()
-        try expect(automaticallyRequested == [workspace], "Only a displayed workspace image loads without a click")
-        try expect(view.markdownImage(.https(online)) == nil)
-        try activate(locations[1])
-        try await settle(scroll) { view.markdownImage(.https(online)) != nil }
-        guard case let .loaded(preview, bytes) = view.directImageState(.https(online)) else {
-            throw CheckFailure(description: "Missing loaded online image")
-        }
-        try expect(bytes == original, "Loaded images must retain the exact compressed bytes for Download")
-        try expect(preview.size == NSSize(width: 1024, height: 512), "Display must still use a downsampled thumbnail")
-        try expect(state.layout.heights[0] == height, "Direct image bytes must not reflow the row")
-        try activate(locations[1])
-        try expect(state.imagePreview?.label == "Online", "The loaded online image still opens the native popup")
+        try await Task.sleep(for: .milliseconds(10))
+        let mountedRequests = await transport.requests
+        try expect(mountedRequests.isEmpty, "Mounting and measuring history must not fetch images")
+        try expect(!view.canActivateMarkdownImage(workspaceSource) && !view.canActivateMarkdownImage(onlineSource),
+                   "Unloaded tiles are not click targets")
+        let tileHeight: CGFloat = 160
+        let rowStep = tileHeight + MarkdownImageLayout.spacing
+        let fallbackWidth = tileHeight * MarkdownImageLayout.fallbackAspectRatio
+        let fallback = tiles()
+        try expect(fallback.map { $0.0.source } == [workspaceSource, onlineSource, failedSource])
+        try expect(fallback.allSatisfy { abs($0.1.width - fallbackWidth) < 0.5 && $0.1.height == tileHeight },
+                   "Before decoding, all tiles reserve the fallback width at 160 points high")
+        try expect(fallback[0].1.intersects(view.visibleRect) && !fallback[1].1.intersects(view.visibleRect) &&
+                   !fallback[2].1.intersects(view.visibleRect), "The initial viewport should show only the workspace tile")
+        paint()
+        paint()
+        try await settle(scroll, "The visible workspace tile did not load after drawing") { view.markdownImage(workspaceSource) != nil }
+        let workspaceRequests = try await requestedSources()
+        try expect(workspaceRequests == [workspace], "Drawing the attachment must skip its clipped tiles; got \(workspaceRequests)")
+        try expect(tiles()[0].1.size == CGSize(width: 240, height: tileHeight), "Workspace bytes should widen the tile")
+        try expect(view.canActivateMarkdownImage(workspaceSource) && !view.canActivateMarkdownImage(onlineSource))
+
+        try await transport.reply(endpoint, .object(["base64": .string(original.base64EncodedString())]))
+        window.setContentSize(NSSize(width: 470, height: 310))
+        try await settle(scroll, "The taller viewport should expose the second tile") { tiles()[1].1.intersects(view.visibleRect) }
+        try expect(!tiles()[2].1.intersects(view.visibleRect), "The failed tile should still be outside the clip")
+        paint()
+        paint()
+        try await settle(scroll, "The visible HTTPS tile did not load after drawing") { view.markdownImage(onlineSource) != nil }
+        let onlineTile = tiles()[1].1
+        try expect(onlineTile.size == CGSize(width: 320, height: tileHeight), "HTTPS bytes should widen the tile")
+        let hit = try unwrap(cell.reference(at: CGPoint(x: onlineTile.midX, y: onlineTile.midY), in: attachmentBounds(),
+                                            container: container), "Missing HTTPS popup target")
+        try expect(hit.source == onlineSource && view.canActivateMarkdownImage(hit.source))
+        view.activateMarkdownImage(hit)
+        let popup = try unwrap(state.imagePreview, "Activating the loaded HTTPS image should open the native popup")
+        try expect(popup.label == "Online" && popup.data == original, "The popup must retain the original bytes for Download")
+        try expect(popup.image.size == NSSize(width: 1024, height: 512), "Display must still use a downsampled thumbnail")
 
         await transport.failNext(endpoint)
-        try activate(locations[2])
-        try await settle(scroll) { if case .unavailable = view.directImageState(.https(failed)) { true } else { false } }
-        try expect(!view.canActivateMarkdownImage(.https(failed)), "A failed placeholder must not reissue the request")
-        try paint()
+        window.setContentSize(NSSize(width: 640, height: 640))
+        try await settle(scroll, "The decoded tiles should share a line in a wider viewport") {
+            let wide = tiles()
+            return wide[0].1.minY == wide[1].1.minY
+        }
+        try expect(tiles()[2].1.intersects(view.visibleRect), "The expanded viewport should expose the missing tile")
+        paint()
+        try await settle(scroll, "The failed HTTPS request should mark the tile unavailable") {
+            if case .unavailable = view.directImageState(failedSource) { true } else { false }
+        }
+        try expect(!view.canActivateMarkdownImage(failedSource), "A failed tile must not act as a load button")
+
+        window.setContentSize(NSSize(width: 320, height: 640))
+        try await settle(scroll, "Narrowing the viewport should cap the landscape width") { attachmentBounds().width < onlineTile.width }
+        let narrow = tiles()
+        try expect(narrow[1].1.width == attachmentBounds().width && narrow[1].1.width < onlineTile.width &&
+                   narrow[1].1.height == tileHeight && narrow[1].1.minY - narrow[0].1.minY == rowStep,
+                   "A tile wider than the text column must cap its width and wrap without changing tile height")
+        paint()
+        try await Task.sleep(for: .milliseconds(10))
         let finalRequests = try await requestedSources()
         try expect(finalRequests == [workspace, online, failed], "Redraw and popup activation must not repeat requests")
     }
 
-    func directImagesCancelInFlightAndDiscardQueuedConsent() async throws {
+    func directImagesCancelInFlightAndDropQueuedDraws() async throws {
         let images = DirectMarkdownImages()
         let transport = SuspendedMarkdownImageTransport()
-        let source = "https://example.invalid/queued.png"
+        let inFlight = MarkdownImageSource.https("https://example.invalid/visible.png")
+        let queued = MarkdownImageSource.workspace("diagram.png")
         images.connect(UUID(), transport: transport)
-        images.displayWorkspaceImage("diagram.png")
+        defer { images.disconnect() }
+        images.display(inFlight)
         for _ in 0..<100 where await transport.requests == 0 { try await Task.sleep(for: .milliseconds(10)) }
-        images.activateOnlineImage(source)
+        let started = await transport.requests
+        try expect(started == 1, "A displayed HTTPS image must reach the transport")
+        images.display(queued)
+        guard case .loading = images.state(for: queued) else {
+            throw CheckFailure(description: "The second draw should queue behind the in-flight HTTPS image")
+        }
         images.cancelPending()
         for _ in 0..<100 where await !transport.cancelled { try await Task.sleep(for: .milliseconds(10)) }
         let requests = await transport.requests
         let cancelled = await transport.cancelled
-        try expect(requests == 1 && cancelled, "Leaving the transcript cancels the in-flight request and discards queued work")
-        if case .available = images.state(for: .https(source)) {} else {
-            throw CheckFailure(description: "Cancelled online consent must not survive remount")
+        try expect(requests == 1 && cancelled, "Leaving the transcript must cancel the in-flight request without starting queued work")
+        for source in [inFlight, queued] {
+            guard case .available = images.state(for: source) else {
+                throw CheckFailure(description: "Cancelled images must go back to waiting for a draw")
+            }
         }
     }
 
-    private func settle(_ scroll: TranscriptScrollView, until condition: () -> Bool) async throws {
+    private func settle(_ scroll: TranscriptScrollView, _ description: @autoclosure () -> String = "Markdown image layout did not settle",
+                        until condition: () -> Bool) async throws {
         for _ in 0..<100 {
             scroll.layoutSubtreeIfNeeded()
             if condition() { return }
             try await Task.sleep(for: .milliseconds(10))
         }
-        try expect(condition(), "Markdown image layout did not settle")
+        try expect(condition(), description())
     }
 
     private func textView(in view: NSView) -> LinkedText.TextView? {

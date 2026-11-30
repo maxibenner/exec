@@ -59,22 +59,22 @@ import UniformTypeIdentifiers
         return conversationID != nil && states.count < Self.sourceLimit ? .available : .unavailable
     }
 
-    func displayWorkspaceImage(_ path: String) {
-        // A workspace draw must never reach the helper’s URL-fetch branch.
-        guard !path.contains("://") else { return }
-        enqueue(.workspace(path), value: path, prioritize: false)
-    }
-
-    /// Called only in response to activating the network disclosure placeholder.
-    func activateOnlineImage(_ url: String) {
-        enqueue(.https(url), value: url, prioritize: true)
-    }
-
-    private func enqueue(_ source: MarkdownImageSource, value: String, prioritize: Bool) {
+    /// Enqueue a direct image when its attachment is drawn in the visible transcript.
+    func display(_ source: MarkdownImageSource) {
+        let value: String
+        switch source {
+        case .asset: return
+        case let .workspace(path):
+            // A workspace draw must never reach the helper’s URL-fetch branch.
+            guard !path.contains("://") else { return }
+            value = path
+        case let .https(url):
+            guard url.prefix(8).lowercased() == "https://" else { return }
+            value = url
+        }
         guard case .available = state(for: source), let conversationID, let transport else { return }
         states[source] = .loading
-        if prioritize { queue.insert((source, value), at: 0) }
-        else { queue.append((source, value)) }
+        queue.append((source, value))
         guard worker == nil else { return }
         // One bounded response and decode at a time. Remember failures (and
         // successes) across redraw and row recycling rather than retrying them.

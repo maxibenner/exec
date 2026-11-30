@@ -6,7 +6,7 @@ import ExecTranscript
 struct LinkedText: NSViewRepresentable {
     let text: NSAttributedString
     private var fitsContentWidth = false
-    private var imageRatios: [UUID: CGFloat] = [:]
+    private var imageRatios: [MarkdownImageSource: CGFloat] = [:]
     private var imageAttachments: [UUID: ImageAttachment] = [:]
     private var directImages: [MarkdownImageSource: DirectMarkdownImages.State] = [:]
     private var directLoader: DirectMarkdownImages?
@@ -19,7 +19,7 @@ struct LinkedText: NSViewRepresentable {
         self.fitsContentWidth = fitsContentWidth
     }
 
-    init(text: NSAttributedString, imageRatios: [UUID: CGFloat] = [:], imageAttachments: [UUID: ImageAttachment] = [:],
+    init(text: NSAttributedString, imageRatios: [MarkdownImageSource: CGFloat] = [:], imageAttachments: [UUID: ImageAttachment] = [:],
          directImages: [MarkdownImageSource: DirectMarkdownImages.State] = [:], directLoader: DirectMarkdownImages? = nil) {
         self.text = text
         self.imageRatios = imageRatios
@@ -157,7 +157,7 @@ struct LinkedText: NSViewRepresentable {
                 let frame = layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
                     .offsetBy(dx: origin.x, dy: origin.y)
                 for (reference, frame) in cell.imageFrames(in: frame, container: container) {
-                    if frame.intersects(rect), canExpandMarkdownImage(reference.source) { result.append(frame) }
+                    if frame.intersects(rect), canActivateMarkdownImage(reference.source) { result.append(frame) }
                 }
             }
             return result
@@ -171,7 +171,7 @@ struct LinkedText: NSViewRepresentable {
         private var decodedImages: [UUID: NSImage] = [:]
         private var directImages: [MarkdownImageSource: DirectMarkdownImages.State] = [:]
         private weak var directLoader: DirectMarkdownImages?
-        private var pendingWorkspaceImages: Set<MarkdownImageSource> = []
+        private var pendingDirectImages: Set<MarkdownImageSource> = []
         private var loadedDirectSources: Set<MarkdownImageSource> = []
         var presentImage: (@MainActor (ChatImagePreview) -> Void)? {
             didSet {
@@ -320,43 +320,38 @@ struct LinkedText: NSViewRepresentable {
             }
         }
 
-        func displayWorkspaceImage(_ source: MarkdownImageSource) {
-            guard case let .workspace(path) = source, case .available = directImages[source],
-                  pendingWorkspaceImages.insert(source).inserted else { return }
+        private func isMarkdownImageVisible(_ rect: CGRect) -> Bool {
+            window != nil && !isHiddenOrHasHiddenAncestor && !rect.intersection(visibleRect).isEmpty
+        }
+
+        func displayMarkdownImage(_ source: MarkdownImageSource, in rect: CGRect) {
+            guard case .available = directImages[source], let loader = directLoader, isMarkdownImageVisible(rect),
+                  pendingDirectImages.insert(source).inserted else { return }
             // Don't publish SwiftUI state changes from inside AppKit drawing.
-            Task { [weak self] in
+            Task { [weak self, weak loader] in
                 guard let self else { return }
-                defer { pendingWorkspaceImages.remove(source) }
-                guard window != nil, case .available = directImages[source] else { return }
-                directLoader?.displayWorkspaceImage(path)
+                defer { pendingDirectImages.remove(source) }
+                guard let loader, directLoader === loader, isMarkdownImageVisible(rect),
+                      case .available = directImages[source] else { return }
+                loader.display(source)
             }
         }
 
-        private func canExpandMarkdownImage(_ source: MarkdownImageSource) -> Bool {
+        func canActivateMarkdownImage(_ source: MarkdownImageSource) -> Bool {
             presentImage != nil && markdownImage(source) != nil
         }
 
-        private func canLoadOnlineImage(_ source: MarkdownImageSource) -> Bool {
-            if case .https = source, case .available = directImages[source] { return directLoader != nil }
-            return false
-        }
-
-        func canActivateMarkdownImage(_ source: MarkdownImageSource) -> Bool {
-            canExpandMarkdownImage(source) || canLoadOnlineImage(source)
-        }
-
         func activateMarkdownImage(_ reference: MarkdownImageReference) {
+            guard let presentImage else { return }
             let source = reference.source
             if case let .asset(id) = source, let image = decodedImages[id], let attachment = imageAttachments[id] {
                 let label = reference.alt.isEmpty ? attachment.name : reference.alt
-                presentImage?(ChatImagePreview(attachment: attachment, image: image, label: label))
+                presentImage(ChatImagePreview(attachment: attachment, image: image, label: label))
             } else if case let .loaded(image, bytes) = directImages[source] {
                 // Direct URLs/paths and alt text aren't trustworthy filenames. The loader admits PNG and JPEG only.
                 let filename = bytes.starts(with: [0xff, 0xd8]) ? "Image.jpg" : "Image.png"
-                presentImage?(ChatImagePreview(image: image, label: reference.alt.isEmpty ? "Image" : reference.alt,
-                                               data: bytes, filename: filename))
-            } else if case let .https(url) = source, canLoadOnlineImage(source) {
-                directLoader?.activateOnlineImage(url)
+                presentImage(ChatImagePreview(image: image, label: reference.alt.isEmpty ? "Image" : reference.alt,
+                                              data: bytes, filename: filename))
             }
         }
 
@@ -370,7 +365,7 @@ struct LinkedText: NSViewRepresentable {
             window?.invalidateCursorRects(for: self)
         }
 
-        func update(_ text: NSAttributedString, imageRatios: [UUID: CGFloat] = [:]) {
+        func update(_ text: NSAttributedString, imageRatios: [MarkdownImageSource: CGFloat] = [:]) {
             let container = textContainer as? MarkdownTextContainer
             let ratiosChanged = container != nil && container?.imageRatios != imageRatios
             let textChanged = renderedText?.isEqual(to: text) != true
@@ -461,7 +456,7 @@ final class LinkedTextMeasurement {
         layout.addTextContainer(container)
     }
 
-    func update(_ text: NSAttributedString, imageRatios: [UUID: CGFloat] = [:]) {
+    func update(_ text: NSAttributedString, imageRatios: [MarkdownImageSource: CGFloat] = [:]) {
         let textChanged = renderedText?.isEqual(to: text) != true
         guard textChanged || container.imageRatios != imageRatios else { return }
         container.imageRatios = imageRatios

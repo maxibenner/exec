@@ -1306,11 +1306,12 @@ HTTPS image URL, or an existing conversation `asset:` reference:
 ![Screenshot](asset:550e8400-e29b-41d4-a716-446655440000)
 ```
 
-The macOS app renders 160-point-tall previews, wrapping a group as needed. Workspace images
-load as they come into view. HTTPS images load only when clicked, which contacts the source
-host and may follow redirects to other public hosts. Once the image is loaded, click it to
-open the larger preview and optionally download the original bytes. iOS shows placeholders
-without downloading image bytes.
+On macOS, workspace and HTTPS images load when they come into view. HTTPS loading contacts
+the source host and may follow redirects to other public hosts. For these direct references,
+the placeholder and the loaded preview are both 160 points tall; the aspect ratio determines
+the image width. Groups wrap as needed, and previews that are too wide are cropped
+horizontally. Click a loaded image to open the full preview and optionally download the
+original bytes. iOS shows placeholders without downloading image bytes.
 
 Direct references are read-only and may stop working if the source changes or disappears.
 They do not create managed assets, send image bytes to the model, or make the original file

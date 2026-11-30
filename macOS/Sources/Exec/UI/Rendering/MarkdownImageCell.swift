@@ -22,26 +22,40 @@ final class MarkdownImageCell: NSTextAttachmentCell {
 
     private nonisolated func layout(in width: CGFloat, container: NSTextContainer?) -> (frames: [CGRect], height: CGFloat) {
         let ratios = (container as? MarkdownTextContainer)?.imageRatios ?? [:]
-        return MarkdownImageLayout.layout(aspectRatios: references.map { reference in
-            if case let .asset(id) = reference.source, let ratio = ratios[id] { return ratio }
-            // Keep direct image frames stable when the response arrives.
-            return MarkdownImageLayout.fallbackAspectRatio
+        return MarkdownImageLayout.layout(aspectRatios: references.map {
+            ratios[$0.source] ?? MarkdownImageLayout.fallbackAspectRatio
         }, availableWidth: width)
     }
 
     override func draw(withFrame cellFrame: NSRect, in controlView: NSView?, characterIndex charIndex: Int,
                        layoutManager: NSLayoutManager) {
         guard let view = controlView as? LinkedText.TextView else { return }
+        let radius = ChatImageAppearance.cornerRadius
         for (reference, rect) in imageFrames(in: cellFrame, container: view.textContainer) {
-            if rect.intersects(view.visibleRect) { view.displayWorkspaceImage(reference.source) }
-            let radius = ChatImageAppearance.cornerRadius
             if let image = view.markdownImage(reference.source) {
-                let fitted = NSImage.imageRect(fitting: image.size, in: rect)
+                let size = image.size
+                let destination: CGRect
+                var sourceRect = CGRect.zero
+                if case .asset = reference.source {
+                    destination = NSImage.imageRect(fitting: size, in: rect)
+                } else {
+                    // Direct previews stay full-height. If the row caps their width,
+                    // draw only the centered slice at the same proportional scale.
+                    let width = rect.height * (size.width / size.height)
+                    let visibleWidth = min(width, rect.width)
+                    destination = CGRect(x: rect.midX - visibleWidth / 2, y: rect.minY,
+                                         width: visibleWidth, height: rect.height)
+                    if visibleWidth < width {
+                        let cropWidth = size.width * (visibleWidth / width)
+                        sourceRect = CGRect(x: (size.width - cropWidth) / 2, y: 0, width: cropWidth, height: size.height)
+                    }
+                }
                 NSGraphicsContext.saveGraphicsState()
-                NSBezierPath(roundedRect: fitted, xRadius: radius, yRadius: radius).addClip()
-                image.draw(in: fitted, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+                NSBezierPath(roundedRect: destination, xRadius: radius, yRadius: radius).addClip()
+                image.draw(in: destination, from: sourceRect, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
                 NSGraphicsContext.restoreGraphicsState()
             } else {
+                view.displayMarkdownImage(reference.source, in: rect)
                 NSColor.quaternarySystemFill.setFill()
                 NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
                 drawPlaceholder(for: reference, state: view.directImageState(reference.source), in: rect)
@@ -53,23 +67,15 @@ final class MarkdownImageCell: NSTextAttachmentCell {
         let style = NSMutableParagraphStyle()
         style.alignment = .center
         style.lineBreakMode = .byTruncatingTail
-        func draw(_ text: String, color: NSColor = .secondaryLabelColor) {
-            let box = CGRect(x: rect.minX + 6, y: rect.midY - 7, width: max(0, rect.width - 12), height: 15)
-            (text as NSString).draw(in: box, withAttributes: [
-                .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize), .foregroundColor: color, .paragraphStyle: style
-            ])
+        let text = switch (reference.source, state) {
+        case (.workspace, .unavailable), (.https, .unavailable): "Image unavailable"
+        default: reference.alt.isEmpty ? "Image" : reference.alt
         }
-        if case .asset = reference.source {
-            draw(reference.alt.isEmpty ? "Image" : reference.alt)
-        } else {
-            switch (reference.source, state) {
-            case (.https, .available):
-                draw("Load online image", color: AppColors.nativeBlue)
-            case (.workspace, .available): draw(reference.alt.isEmpty ? "Workspace image" : reference.alt)
-            case (_, .loading): draw("Loading image…")
-            default: draw("Image unavailable")
-            }
-        }
+        let box = CGRect(x: rect.minX + 6, y: rect.midY - 7, width: max(0, rect.width - 12), height: 15)
+        (text as NSString).draw(in: box, withAttributes: [
+            .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+            .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: style
+        ])
     }
 
     func imageFrames(in cellFrame: CGRect, container: NSTextContainer?) -> [(MarkdownImageReference, CGRect)] {
@@ -109,7 +115,7 @@ final class MarkdownImageCell: NSTextAttachmentCell {
 /// Both TextKit stacks use the same width-independent attributed document and
 /// keep their own layout geometry, including metadata received after mounting.
 final class MarkdownTextContainer: NSTextContainer {
-    var imageRatios: [UUID: CGFloat] = [:]
+    var imageRatios: [MarkdownImageSource: CGFloat] = [:]
 }
 
 extension NSImage {
