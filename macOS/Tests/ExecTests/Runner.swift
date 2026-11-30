@@ -279,6 +279,7 @@ import Foundation
             ("Streaming pins every measured pass and respects manual opt-out", { try TranscriptScrollTests().pinsEveryMeasuredPassAndRespectsManualOptOut() }),
             ("Bottom following survives native geometry and rubber-band rebound", { try TranscriptScrollTests().bottomFollowSurvivesNativeGeometryAndBounce() }),
             ("Measured tool group is mounted before publishing the thinking footer", { try TranscriptScrollTests().measuredToolGroupIsMountedBeforePublishingFooter() }),
+            ("A recycled tool header draws above the stationary thinking footer on first display", { try await TranscriptScrollTests().reusedToolHeaderDrawsOnFirstDisplay() }),
             ("Elastic transcript keeps visible tool cards with the thinking footer", { try TranscriptScrollTests().elasticScrollKeepsVisibleToolCardsWithThinkingFooter() }),
             ("A downward boundary wheel resumes a short reserved turn", { try TranscriptScrollTests().boundaryWheelResumesShortReservedTurn() }),
             ("Header underlap preserves transcript geometry and anchors", { try TranscriptScrollTests().headerUnderlapPreservesGeometryAndAnchors() }),

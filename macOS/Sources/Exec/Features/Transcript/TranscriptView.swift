@@ -803,7 +803,12 @@ private struct TranscriptRow: View {
     var heightDidChange: ((CGFloat) -> Void)?
     var body: some View {
         Group {
-            if let message { MessageView(message: message, state: state, roundsTop: roundsTop, roundsBottom: roundsBottom).equatable().id(message.id) }
+            if let message {
+                MessageView(message: message, state: state, roundsTop: roundsTop, roundsBottom: roundsBottom)
+                    .equatable().id(message.id)
+                    // A recycled host must draw its new message immediately, without an insertion fade.
+                    .transition(.identity)
+            }
         }
         .frame(width: width, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
