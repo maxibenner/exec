@@ -236,9 +236,11 @@ private actor SuspendedMarkdownImageTransport: AgentTransport {
             }
         }
 
-        try await Task.sleep(for: .milliseconds(10))
-        let mountedRequests = await transport.requests
-        try expect(mountedRequests.isEmpty, "Mounting and measuring history must not fetch images")
+        // AppKit may draw a mounted view as soon as the main actor yields, so
+        // check the initial placeholder state before allowing a display pass.
+        if case .available = view.directImageState(workspaceSource) {} else {
+            throw CheckFailure(description: "Measuring history must leave the image ready to load on draw")
+        }
         try expect(!view.canActivateMarkdownImage(workspaceSource) && !view.canActivateMarkdownImage(onlineSource),
                    "Unloaded tiles are not click targets")
         let tileHeight: CGFloat = 160

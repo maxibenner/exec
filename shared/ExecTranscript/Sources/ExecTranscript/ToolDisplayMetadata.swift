@@ -10,8 +10,12 @@ public struct ToolDisplayMetadata: Equatable, Identifiable, Sendable {
     /// Unknown tools keep their exact wire name visible without inventing a label.
     public init(name: String) {
         self = Self.all.first { $0.name == name }
+            ?? (name == Self.legacyAttachImage.name ? Self.legacyAttachImage : nil)
             ?? Self(name: name, label: name, icon: "wrench")
     }
+
+    // Existing transcripts can still contain this retired tool.
+    private static let legacyAttachImage = Self(name: "attach_image", label: "Attach image", icon: "photo")
 
     private init(name: String, label: String, icon: String, transcriptTitle: String? = nil) {
         self.name = name
@@ -29,7 +33,6 @@ public struct ToolDisplayMetadata: Equatable, Identifiable, Sendable {
         .init(name: "shell", label: "Run shell command", icon: "terminal", transcriptTitle: "Shell"),
         .init(name: "web_search", label: "Search the web", icon: "globe", transcriptTitle: "Web search"),
         .init(name: "fetch_content", label: "Fetch web page", icon: "doc.text", transcriptTitle: "Fetch page"),
-        .init(name: "attach_image", label: "Attach image", icon: "photo"),
         .init(name: "generate_image", label: "Generate image", icon: "photo"),
         .init(name: "take_screenshot", label: "Take screenshot", icon: "camera", transcriptTitle: "Screenshot"),
         .init(name: "delegate", label: "Delegate to sub-agents", icon: "person.2", transcriptTitle: "Sub-agent"),

@@ -461,7 +461,7 @@ final class LinkedTextMeasurement {
         guard textChanged || container.imageRatios != imageRatios else { return }
         container.imageRatios = imageRatios
         if textChanged {
-            renderedText = text
+            renderedText = NSAttributedString(attributedString: text)
             storage.setAttributedString(text)
         } else {
             layout.invalidateLayout(forCharacterRange: NSRange(location: 0, length: text.length), actualCharacterRange: nil)
