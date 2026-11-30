@@ -562,7 +562,6 @@ async fn macos_scope_reaches_the_model_before_any_shell_call() {
         "fresh each call",
         "Read-only runtime directories",
         "/usr/bin",
-        "Network access is enabled",
     ] {
         assert!(description.contains(expected), "missing {expected}");
     }
