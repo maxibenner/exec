@@ -2,8 +2,8 @@
 import UIKit
 
 /// One self-sized message body. Ordinary paragraphs share a TextKit view;
-/// only tables and fences introduce horizontal scrolling. No nested vertical
-/// scroller, asynchronous sizing, or per-line code views.
+/// image-only blocks wrap, and only tables and fences scroll horizontally.
+/// No nested vertical scroller, asynchronous sizing, or per-line code views.
 @MainActor public final class UIKitMarkdownView: UIView {
     private struct Key: Hashable { let id: Int; let kind: MarkdownBlockLayout.Kind }
     private struct Entry {
@@ -15,22 +15,23 @@ import UIKit
     private var entries: [Entry] = []
     private var blocks: [MarkdownBlock] = []
     private var source = ""
+    private var imageAspectRatios: [UUID: CGFloat] = [:]
     private var layoutWidth: CGFloat = 0
     private var contentHeight: CGFloat = 0
 
     public override init(frame: CGRect) {
         super.init(frame: frame)
         registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (view: UIKitMarkdownView, _: UITraitCollection) in
-            view.update(view.blocks, source: view.source, width: view.layoutWidth)
+            view.update(view.blocks, source: view.source, width: view.layoutWidth, imageAspectRatios: view.imageAspectRatios)
         }
     }
     required init?(coder: NSCoder) { fatalError("Use init(frame:)") }
 
-    public func update(_ blocks: [MarkdownBlock], source: String, width: CGFloat) {
-        self.blocks = blocks; self.source = source
+    public func update(_ blocks: [MarkdownBlock], source: String, width: CGFloat, imageAspectRatios: [UUID: CGFloat] = [:]) {
+        self.blocks = blocks; self.source = source; self.imageAspectRatios = imageAspectRatios
         let previous = Dictionary(uniqueKeysWithValues: entries.map { ($0.key, $0) })
         var next: [Entry] = []
-        var text: [MarkdownBlockLayout.Element] = []
+        var run: [MarkdownBlockLayout.Element] = []
         func append(_ elements: [MarkdownBlockLayout.Element]) {
             guard let first = elements.first else { return }
             let key = Key(id: first.block.id, kind: first.kind)
@@ -48,6 +49,10 @@ import UIKit
                 let view = previous[key]?.view as? MarkdownTablePart ?? MarkdownTablePart()
                 view.update(first.block, quoted: first.quoted, message: source, traits: traitCollection)
                 part = view
+            case .images:
+                let view = previous[key]?.view as? MarkdownImagePart ?? MarkdownImagePart()
+                view.update(elements.flatMap(\.block.imageReferences), aspectRatios: imageAspectRatios)
+                part = view
             }
             let marker: UILabel?
             if first.kind != .text, let prefix = first.marker {
@@ -61,13 +66,13 @@ import UIKit
             next.append(Entry(key: key, view: part, indent: first.kind == .text ? 0 : CGFloat(first.indent), marker: marker))
         }
         for element in MarkdownBlockLayout.elements(blocks) {
-            if element.kind == .text { text.append(element) }
+            if element.kind == .text { run.append(element) }
             else {
-                append(text); text.removeAll(keepingCapacity: true)
+                append(run); run.removeAll(keepingCapacity: true)
                 append([element])
             }
         }
-        append(text)
+        append(run)
         let retained = Dictionary(uniqueKeysWithValues: next.map { ($0.key, $0) })
         for old in entries {
             if retained[old.key] == nil { old.view.removeFromSuperview() }
@@ -104,7 +109,7 @@ import UIKit
     }
     public func reset() {
         entries.forEach { $0.view.removeFromSuperview(); $0.marker?.removeFromSuperview() }
-        entries = []; blocks = []; source = ""; contentHeight = 0
+        entries = []; blocks = []; source = ""; imageAspectRatios = [:]; contentHeight = 0
         accessibilityCustomActions = nil
         invalidateIntrinsicContentSize()
     }

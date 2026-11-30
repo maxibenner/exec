@@ -2017,7 +2017,15 @@ impl Conversation {
             let refs = history
                 .iter()
                 .find(|m| m.id() == id)
-                .map(Message::images)
+                .map(|message| match message {
+                    // An import is for display, not consent to send pixels to a chat
+                    // provider. It still participates in ownership and explicit edits.
+                    Message::Tool {
+                        details: Some(ToolDetails::Image { origin, .. }),
+                        ..
+                    } if origin == IMPORTED_IMAGE_ORIGIN => &[],
+                    _ => message.images(),
+                })
                 .unwrap_or_default();
             if refs.is_empty() {
                 continue;

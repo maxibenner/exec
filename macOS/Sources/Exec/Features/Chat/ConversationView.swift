@@ -46,7 +46,14 @@ struct ConversationView: View {
             }
         }
         .frame(minWidth: 400, minHeight: 480)
-        .onExitCommand { if panel.isWorking { panel.stop() } }
+        .onExitCommand {
+            if presentation.imagePreview != nil { presentation.imagePreview = nil }
+            else if panel.isWorking { panel.stop() }
+        }
+        .onChange(of: presentation.imagePreview != nil) { _, presented in
+            if presented { composerFocused = false }
+        }
+        .onDisappear { presentation.imagePreview = nil }
         .background(WindowReference { panel.window = $0 })
         .background(ChatWindowTitle(title: panel.title))
         .navigationTitle(panel.title)
@@ -71,7 +78,8 @@ struct ConversationView: View {
     private var conversation: some View {
         // The transcript determines the viewport. A tall queue grows above the
         // composer without making the viewport bigger than the window.
-        TranscriptView(messages: panel.current.messages, state: presentation, bottomInset: composerHeight + composerAccessoryHeight,
+        TranscriptView(messages: panel.current.messages, state: presentation, images: panel.current.conversationImages,
+                       bottomInset: composerHeight + composerAccessoryHeight,
                        showsThinkingIndicator: panel.current.showsThinkingIndicator,
                        immediateSendID: panel.current.latestImmediateSendID)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -90,6 +98,15 @@ struct ConversationView: View {
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.trailing, presentation.trailingInset)
+            }
+            .disabled(presentation.imagePreview != nil)
+            .allowsHitTesting(presentation.imagePreview == nil)
+            .accessibilityHidden(presentation.imagePreview != nil)
+            .overlay {
+                if let preview = presentation.imagePreview {
+                    ChatImageOverlay(preview: preview) { presentation.imagePreview = nil }
+                        .anchorPreference(key: TranscriptCursorOverlayBounds.self, value: .bounds) { [$0] }
+                }
             }
             .overlayPreferenceValue(TranscriptCursorOverlayBounds.self) { anchors in
                 GeometryReader { geometry in

@@ -245,7 +245,9 @@ impl ConversationRecord {
                         }
                     }
                     if let Some(ToolDetails::Image { image, origin }) = details {
-                        if !["generated", "screenshot"].contains(&origin.as_str()) {
+                        if !["generated", "screenshot", IMPORTED_IMAGE_ORIGIN]
+                            .contains(&origin.as_str())
+                        {
                             return Err(bad);
                         }
                         image.validate()?;

@@ -25,6 +25,7 @@ impl Tool for ManagedImageTool {
 }
 fn image_tools() -> Vec<Arc<dyn Tool>> {
     vec![
+        Arc::new(ManagedImageTool("attach_image")),
         Arc::new(ManagedImageTool("generate_image")),
         Arc::new(ManagedImageTool("take_screenshot")),
     ]
@@ -32,7 +33,7 @@ fn image_tools() -> Vec<Arc<dyn Tool>> {
 fn forbidden_image_call() -> ProviderEvent {
     ProviderEvent::ToolCall(ToolCall {
         id: "forbidden-image".into(),
-        name: "generate_image".into(),
+        name: "attach_image".into(),
         arguments: Default::default(),
     })
 }
@@ -58,19 +59,10 @@ async fn delegated_children_cannot_execute_managed_image_tools_even_if_the_model
         OperationState::Completed
     );
     let requests = provider.requests.lock().unwrap();
-    assert!(requests[0].tools.iter().any(|t| t.name == "generate_image"));
-    assert!(
-        requests[0]
-            .tools
-            .iter()
-            .any(|t| t.name == "take_screenshot")
-    );
-    assert!(
-        requests[1]
-            .tools
-            .iter()
-            .all(|t| !matches!(t.name.as_str(), "generate_image" | "take_screenshot"))
-    );
+    for name in ["attach_image", "generate_image", "take_screenshot"] {
+        assert!(requests[0].tools.iter().any(|tool| tool.name == name));
+        assert!(requests[1].tools.iter().all(|tool| tool.name != name));
+    }
     assert!(requests[2].messages.iter().any(|m| matches!(m, ContextMessage::Tool { call_id, outcome: ToolOutcome::Failed, .. } if call_id == "forbidden-image")));
 }
 

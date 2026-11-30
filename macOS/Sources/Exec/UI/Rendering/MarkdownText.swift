@@ -60,7 +60,19 @@ import SwiftUI
         }
     }
 
-    static func render(_ blocks: [MarkdownBlock]) -> NSAttributedString {
+    final class Document {
+        let text: NSAttributedString
+        let imageIDs: Set<UUID>
+
+        init(text: NSAttributedString, imageIDs: Set<UUID>) {
+            self.text = NSAttributedString(attributedString: text)
+            self.imageIDs = imageIDs
+        }
+    }
+
+    static func render(_ blocks: [MarkdownBlock]) -> NSAttributedString { document(blocks).text }
+
+    static func document(_ blocks: [MarkdownBlock]) -> Document {
         let renderer = Renderer()
         for block in blocks { renderer.append(block) }
         // Paragraph separators belong between blocks, not after the reply. A
@@ -78,11 +90,12 @@ import SwiftUI
                 text.addAttribute(.paragraphStyle, value: finalStyle, range: range)
             }
         }
-        return text
+        return Document(text: text, imageIDs: renderer.imageIDs)
     }
 
     @MainActor private final class Renderer {
         let text = NSMutableAttributedString(string: "")
+        var imageIDs = Set<UUID>()
 
         func append(_ block: MarkdownBlock, indent: CGFloat = 0, containers: [NSTextBlock] = [], marker: String? = nil) {
             switch block.kind {
@@ -178,7 +191,8 @@ import SwiftUI
                 }
             default:
                 if block.children.isEmpty {
-                    paragraph(block.text, indent: indent, containers: containers, marker: marker)
+                    paragraph(block.text, indent: indent, containers: containers, marker: marker,
+                              images: block.imageReferences)
                 } else {
                     for (index, child) in block.children.enumerated() {
                         append(child, indent: indent, containers: containers, marker: index == 0 ? marker : nil)
@@ -190,9 +204,14 @@ import SwiftUI
         private func paragraph(_ source: AttributedString, indent: CGFloat, containers: [NSTextBlock],
                                marker: String? = nil, size: CGFloat = NSFont.systemFontSize,
                                weight: NSFont.Weight = .regular, alignment: NSTextAlignment = .left,
-                               code: Bool = false, codeLanguage: String? = nil) {
+                               code: Bool = false, codeLanguage: String? = nil, images: [MarkdownImageReference] = []) {
             let content: NSMutableAttributedString
-            if code {
+            if !images.isEmpty {
+                imageIDs.formUnion(images.map(\.id))
+                let attachment = NSTextAttachment()
+                attachment.attachmentCell = MarkdownImageCell(images)
+                content = NSMutableAttributedString(attributedString: NSAttributedString(attachment: attachment))
+            } else if code {
                 content = NSMutableAttributedString(string: String(source.characters), attributes: [
                     .font: NSFont.monospacedSystemFont(ofSize: size, weight: weight),
                     .foregroundColor: NSColor.labelColor, Self.codeKey: String(source.characters),

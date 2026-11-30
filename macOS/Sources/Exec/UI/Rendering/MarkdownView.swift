@@ -2,53 +2,71 @@ import AppKit
 import SwiftUI
 
 struct MarkdownView: View {
-    private let text: NSAttributedString
+    private let document: MarkdownText.Document
+    @Environment(\.conversationImages) private var images
 
     init(source: String, cache: MarkdownCache? = nil, isStreaming: Bool = false) {
         // Only mounted rows render. Measure actual Markdown on the first layout,
         // not literal source whose soft breaks may subsequently collapse away.
-        text = cache?.initialText(for: source, isStreaming: isStreaming)
-            ?? MarkdownText.render(isStreaming ? StreamingMarkdown.parse(source) : MarkdownDocument.parse(source))
+        document = cache?.document(for: source, isStreaming: isStreaming)
+            ?? MarkdownText.document(isStreaming ? StreamingMarkdown.parse(source) : MarkdownDocument.parse(source))
     }
 
     var body: some View {
-        LinkedText(text: text)
+        linkedText
             .frame(maxWidth: .infinity, alignment: .leading)
             .environment(\.openURL, OpenURLAction { url in
                 MarkdownDocument.allowsLink(url) ? .systemAction : .discarded
             })
+    }
+
+    private var linkedText: LinkedText {
+        guard !document.imageIDs.isEmpty, let images else { return LinkedText(text: document.text) }
+        var ratios: [UUID: CGFloat] = [:]
+        var attachments: [UUID: ImageAttachment] = [:]
+        for id in document.imageIDs {
+            ratios[id] = images.references[id]?.aspectRatio
+            attachments[id] = images.attachment(id)
+        }
+        return LinkedText(text: document.text, imageRatios: ratios, imageAttachments: attachments)
     }
 }
 
 /// Bounded, width-independent cache. Reflow and remounting reuse rendered text;
 /// offscreen messages still have only estimates and do not populate this cache.
 @MainActor final class MarkdownCache {
-    private let entries = NSCache<NSString, NSAttributedString>()
-    private let streamingEntries = NSCache<NSString, NSAttributedString>()
+    private let entries = NSCache<NSString, MarkdownText.Document>()
+    private let streamingEntries = NSCache<NSString, MarkdownText.Document>()
     init() {
         entries.countLimit = 64; entries.totalCostLimit = 2 * 1024 * 1024
         streamingEntries.countLimit = 8; streamingEntries.totalCostLimit = 2 * 1024 * 1024
     }
 
     func initialText(for source: String, isStreaming: Bool = false) -> NSAttributedString {
-        guard isStreaming else { return renderedText(for: source) ?? insert(MarkdownDocument.parse(source), for: source) }
+        document(for: source, isStreaming: isStreaming).text
+    }
+
+    func document(for source: String, isStreaming: Bool) -> MarkdownText.Document {
         // Separate provisional and canonical entries, even for identical source.
-        let key = ("stream:" + source) as NSString
-        if let cached = streamingEntries.object(forKey: key) { return cached }
-        let text = NSAttributedString(attributedString: MarkdownText.render(StreamingMarkdown.parse(source)))
-        streamingEntries.setObject(text, forKey: key, cost: source.utf8.count + text.length * 2)
-        return text
+        let cache = isStreaming ? streamingEntries : entries
+        let key = source as NSString
+        if let cached = cache.object(forKey: key) { return cached }
+        let blocks = isStreaming ? StreamingMarkdown.parse(source) : MarkdownDocument.parse(source)
+        return store(blocks, for: key, in: cache)
     }
 
     func renderedText(for source: String) -> NSAttributedString? {
-        entries.object(forKey: source as NSString)
+        entries.object(forKey: source as NSString)?.text
     }
 
     @discardableResult
     func insert(_ blocks: [MarkdownBlock], for source: String) -> NSAttributedString {
-        if let cached = renderedText(for: source) { return cached }
-        let text = NSAttributedString(attributedString: MarkdownText.render(blocks))
-        entries.setObject(text, forKey: source as NSString, cost: source.utf8.count + text.length * 2)
-        return text
+        renderedText(for: source) ?? store(blocks, for: source as NSString, in: entries).text
+    }
+
+    private func store(_ blocks: [MarkdownBlock], for key: NSString, in cache: NSCache<NSString, MarkdownText.Document>) -> MarkdownText.Document {
+        let document = MarkdownText.document(blocks)
+        cache.setObject(document, forKey: key, cost: key.length * 2 + document.text.length * 2)
+        return document
     }
 }

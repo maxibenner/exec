@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 struct ChatComposer: View {
     @Bindable var store: ChatPanel
     @Environment(SessionWindows.self) private var windows: SessionWindows?
+    @Environment(\.isEnabled) private var isEnabled
     @Binding var focused: Bool
     var focusRequest: Int? = nil
     var editingState: ComposerEditingState?
@@ -135,6 +136,7 @@ struct ChatComposer: View {
         .onKeyPress(.upArrow) { move(-1) }
         .onKeyPress(.downArrow) { move(1) }
         .onExitCommand {
+            guard isEnabled else { return }
             if paletteVisible { close(); focused = true }
             else if store.isWorking { store.stop() }
         }
@@ -211,7 +213,7 @@ struct ChatComposer: View {
             }
             ComposerTextInput(text: $store.draft, focused: $focused,
                               session: ObjectIdentifier(store.current), request: focusRequest,
-                              editingState: editingState, enabled: store.canEditDraft,
+                              editingState: editingState, enabled: isEnabled && store.canEditDraft,
                               placeholder: store.isWorking ? "Message or / for commands, esc to cancel" : "Message or / for commands",
                               onSubmit: {
                                   if paletteVisible { chooseHighlighted() }

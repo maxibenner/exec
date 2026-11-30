@@ -1,4 +1,4 @@
-//! Direct public-page fetching, separate from model/provider transports and credentials.
+//! Direct public page and image fetching, separate from provider transports and credentials.
 use crate::{Error, Result, check_cancel, providers::response_stream::ByteStream};
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -114,6 +114,39 @@ pub struct PageResponse {
     pub location: Option<String>,
     pub body: ByteStream,
 }
+#[derive(Clone, Copy)]
+pub enum FetchKind {
+    Page,
+    Image,
+}
+impl FetchKind {
+    fn accept(self) -> &'static str {
+        match self {
+            Self::Page => "text/html, text/plain, text/markdown, application/json;q=0.8",
+            Self::Image => "image/png, image/jpeg",
+        }
+    }
+    fn body_limit(self) -> usize {
+        match self {
+            Self::Page => BODY_LIMIT,
+            Self::Image => crate::core::MAX_IMAGE_BYTES,
+        }
+    }
+    fn accepts(self, mime: &str) -> bool {
+        match self {
+            Self::Page => {
+                mime.starts_with("text/")
+                    || [
+                        "application/json",
+                        "application/xml",
+                        "application/xhtml+xml",
+                    ]
+                    .contains(&mime)
+            }
+            Self::Image => ["image/png", "image/jpeg"].contains(&mime),
+        }
+    }
+}
 #[async_trait]
 pub trait PageTransport: Send + Sync {
     async fn get(
@@ -122,6 +155,18 @@ pub trait PageTransport: Send + Sync {
         addresses: &[SocketAddr],
         cancel: CancellationToken,
     ) -> Result<PageResponse>;
+
+    /// The caller also checks the response MIME and streamed size. Transports
+    /// that negotiate content can use the kind to select request headers.
+    async fn get_for(
+        &self,
+        url: &Url,
+        addresses: &[SocketAddr],
+        _kind: FetchKind,
+        cancel: CancellationToken,
+    ) -> Result<PageResponse> {
+        self.get(url, addresses, cancel).await
+    }
 }
 pub struct PublicPageTransport;
 #[async_trait]
@@ -130,6 +175,15 @@ impl PageTransport for PublicPageTransport {
         &self,
         url: &Url,
         addresses: &[SocketAddr],
+        cancel: CancellationToken,
+    ) -> Result<PageResponse> {
+        self.get_for(url, addresses, FetchKind::Page, cancel).await
+    }
+    async fn get_for(
+        &self,
+        url: &Url,
+        addresses: &[SocketAddr],
+        kind: FetchKind,
         cancel: CancellationToken,
     ) -> Result<PageResponse> {
         let client = reqwest::Client::builder()
@@ -141,7 +195,14 @@ impl PageTransport for PublicPageTransport {
             .resolve_to_addrs(url.host_str().ok_or_else(failure)?, addresses)
             .build()
             .map_err(|_| failure())?;
-        let response = tokio::select! { biased; _ = cancel.cancelled() => return Err(Error::Cancelled), result = client.get(url.clone()).header("Accept", "text/html, text/plain, text/markdown, application/json;q=0.8").header("User-Agent", "Exec/1.0").send() => result.map_err(|_| failure())? };
+        let request = client
+            .get(url.clone())
+            .header("Accept", kind.accept())
+            .header("User-Agent", "Exec/1.0");
+        let response = tokio::select! { biased;
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            result = request.send() => result.map_err(|_| failure())?,
+        };
         if response
             .remote_addr()
             .is_none_or(|peer| !addresses.contains(&peer) || !public_address(peer.ip()))
@@ -150,7 +211,7 @@ impl PageTransport for PublicPageTransport {
         }
         if response
             .content_length()
-            .is_some_and(|size| size > BODY_LIMIT as u64)
+            .is_some_and(|size| size > kind.body_limit() as u64)
         {
             return Err(failure());
         }
@@ -172,6 +233,11 @@ impl PageTransport for PublicPageTransport {
             ),
         })
     }
+}
+struct Download {
+    url: Url,
+    mime: String,
+    bytes: Vec<u8>,
 }
 #[derive(Clone)]
 pub struct ContentFetcher {
@@ -197,7 +263,50 @@ impl ContentFetcher {
             result = tokio::time::timeout(Duration::from_secs(30), run) => result.map_err(|_| failure())?,
         }
     }
-    async fn fetch_inner(&self, text: &str, cancel: &CancellationToken) -> Result<FetchedContent> {
+    async fn fetch_inner(&self, url: &str, cancel: &CancellationToken) -> Result<FetchedContent> {
+        let Download { url, mime, bytes } = self.download(url, FetchKind::Page, cancel).await?;
+        let parse_mime = mime.clone();
+        let (text, truncated) =
+            tokio::task::spawn_blocking(move || extract_text(&bytes, &parse_mime))
+                .await
+                .map_err(|_| failure())??;
+        check_cancel(cancel)?;
+        Ok(FetchedContent {
+            url: url.into(),
+            content_type: mime,
+            text,
+            truncated,
+        })
+    }
+    pub(crate) async fn fetch_image(
+        &self,
+        url: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>> {
+        let unavailable = || {
+            Error::Tool(
+                "Image download failed or the public response was not a bounded PNG or JPEG."
+                    .into(),
+            )
+        };
+        let run = self.download(url, FetchKind::Image, cancel);
+        tokio::select! { biased;
+            _ = cancel.cancelled() => Err(Error::Cancelled),
+            result = tokio::time::timeout(Duration::from_secs(30), run) => {
+                match result {
+                    Ok(Ok(download)) => Ok(download.bytes),
+                    Ok(Err(Error::Cancelled)) => Err(Error::Cancelled),
+                    _ => Err(unavailable()),
+                }
+            },
+        }
+    }
+    async fn download(
+        &self,
+        text: &str,
+        kind: FetchKind,
+        cancel: &CancellationToken,
+    ) -> Result<Download> {
         let mut url = public_url(text)?;
         for redirects in 0..=3 {
             check_cancel(cancel)?;
@@ -211,7 +320,11 @@ impl ContentFetcher {
             {
                 return Err(failure());
             }
-            let response = self.transport.get(&url, &addresses, cancel.clone()).await?;
+            check_cancel(cancel)?;
+            let response = self
+                .transport
+                .get_for(&url, &addresses, kind, cancel.clone())
+                .await?;
             if [301, 302, 303, 307, 308].contains(&response.status) {
                 if redirects == 3 {
                     return Err(failure());
@@ -239,14 +352,7 @@ impl ContentFetcher {
                 .unwrap_or("")
                 .trim()
                 .to_ascii_lowercase();
-            if !mime.starts_with("text/")
-                && ![
-                    "application/json",
-                    "application/xml",
-                    "application/xhtml+xml",
-                ]
-                .contains(&mime.as_str())
-            {
+            if !kind.accepts(&mime) {
                 return Err(failure());
             }
             let mut bytes = Vec::new();
@@ -254,23 +360,13 @@ impl ContentFetcher {
             while let Some(chunk) = body.next().await {
                 check_cancel(cancel)?;
                 let chunk = chunk?;
-                if bytes.len() + chunk.len() > BODY_LIMIT {
+                if chunk.len() > kind.body_limit() - bytes.len() {
                     return Err(failure());
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            let parse_mime = mime.clone();
-            let (text, truncated) =
-                tokio::task::spawn_blocking(move || extract_text(&bytes, &parse_mime))
-                    .await
-                    .map_err(|_| failure())??;
             check_cancel(cancel)?;
-            return Ok(FetchedContent {
-                url: url.into(),
-                content_type: mime,
-                text,
-                truncated,
-            });
+            return Ok(Download { url, mime, bytes });
         }
         Err(failure())
     }

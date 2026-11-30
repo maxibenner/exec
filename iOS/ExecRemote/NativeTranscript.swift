@@ -70,6 +70,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
         private var source: UITableViewDiffableDataSource<Int, String>?
         private var items: [String: TranscriptItem] = [:]
         private var itemForRow: [String: String] = [:]
+        private var imageAspectRatios: [UUID: CGFloat] = [:]
         private var toolFrames: [String: (group: String, frame: CGRect)] = [:]
         private var measuredHeights: [String: CGFloat] = [:]
         private var measuredWidth: CGFloat = 0
@@ -166,7 +167,8 @@ struct NativeTranscript: UIViewControllerRepresentable {
                 }
                 guard let cell = table.dequeueReusableCell(withIdentifier: "message", for: path) as? MessageCell else { return UITableViewCell() }
                 cell.accessibilityIdentifier = "transcript-message-\(id)"
-                cell.configure(item.rows[0].message, width: TranscriptMessageStyle.contentWidth(in: table.bounds.width))
+                cell.configure(item.rows[0].message, width: TranscriptMessageStyle.contentWidth(in: table.bounds.width),
+                               imageAspectRatios: self.imageAspectRatios)
                 return cell
             }
         }
@@ -206,14 +208,19 @@ struct NativeTranscript: UIViewControllerRepresentable {
             guard attached, !table.animatingScroll, let source, let update = pendingUpdate ?? currentUpdate else { return }
             pendingUpdate = nil
             let changedConversation = conversationID != update.conversationID || presentation?.generation != update.viewState?.generation
+            let initial = changedConversation || currentUpdate == nil
             let changedDisplay = descriptiveShellTitles != update.descriptiveShellTitles
             let projected = TranscriptItem.project(update.snapshot)
             let next = Dictionary(uniqueKeysWithValues: projected.map { ($0.id, $0) })
+            let nextRatios = TranscriptMarkdownImages.aspectRatios(in: update.snapshot)
+            let previousRatios = initial ? (update.viewState?.imageAspectRatios ?? [:]) : imageAspectRatios
+            let changedImages = Set(previousRatios.keys).union(nextRatios.keys).filter { previousRatios[$0] != nextRatios[$0] }
             let dirty = dirtyGroups
             dirtyGroups.removeAll()
             let validSnapshot = update.snapshot["id"].string == update.conversationID && update.conversationID != nil
             guard changedConversation || changedDisplay || currentUpdate?.showsThinkingIndicator != update.showsThinkingIndicator
-                    || next != items || !dirty.isEmpty || (validSnapshot && (!hasSnapshot || update.sendPin != nil)) else { return }
+                    || next != items || !changedImages.isEmpty || !dirty.isEmpty
+                    || (validSnapshot && (!hasSnapshot || update.sendPin != nil)) else { return }
             applying = true
             if changedConversation {
                 savePresentation(table)
@@ -221,7 +228,6 @@ struct NativeTranscript: UIViewControllerRepresentable {
                 expansion.removeAll(); toolFrames.removeAll(); measuredHeights.removeAll(); hasSnapshot = false
                 presentation = update.viewState
             }
-            let initial = changedConversation || currentUpdate == nil
             let opening = changedConversation || !table.hasPresentedContent
             currentUpdate = update
             table.beginContentUpdate()
@@ -247,11 +253,27 @@ struct NativeTranscript: UIViewControllerRepresentable {
             }
             hasSnapshot = hasSnapshot || validSnapshot
             let previousIDs = Set(source.snapshot().itemIdentifiers)
+            var changedImageRows: Set<String> = []
+            if !changedImages.isEmpty {
+                // History can supply dimensions without changing a reply's Markdown.
+                // Invalidate only rows that refer to those assets, including restored estimates.
+                for item in projected where !item.isToolGroup && (previousIDs.contains(item.id) || measuredHeights[item.id] != nil) {
+                    let message = item.rows[0].message
+                    guard message["role"].string == "assistant" else { continue }
+                    let text = TranscriptMessageStyle.plainText(message)
+                    guard text.range(of: "![", options: .literal) != nil,
+                          !TranscriptMarkdownImages.referenceIDs(in: MarkdownDocument.parse(text)).isDisjoint(with: changedImages) else { continue }
+                    changedImageRows.insert(item.id)
+                    measuredHeights[item.id] = nil
+                }
+            }
             let changed = projected.filter {
-                previousIDs.contains($0.id) && ($0 != items[$0.id] || dirty.contains($0.id) || (changedDisplay && $0.isToolGroup))
+                previousIDs.contains($0.id) && ($0 != items[$0.id] || changedImageRows.contains($0.id)
+                    || dirty.contains($0.id) || (changedDisplay && $0.isToolGroup))
             }.map(\.id)
             items = next
             itemForRow = Dictionary(uniqueKeysWithValues: projected.flatMap { item in item.rows.map { ($0.id, item.id) } })
+            imageAspectRatios = nextRatios
             expansion = expansion.filter { itemForRow[$0.key] != nil }
             toolFrames = toolFrames.filter { itemForRow[$0.key] == $0.value.group }
             measuredHeights = measuredHeights.filter { next[$0.key] != nil }
@@ -274,6 +296,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
             value.scrollState = table.scrollState
             value.expansion = expansion
             value.rowHeights = measuredHeights
+            value.imageAspectRatios = imageAspectRatios
             value.layoutWidth = measuredWidth
             value.contentSizeCategory = measuredCategory?.rawValue ?? ""
             presentation = value
@@ -817,6 +840,39 @@ private struct MobileToolCard: View {
     }
 }
 
+private enum TranscriptMarkdownImages {
+    static func aspectRatios(in snapshot: RemoteJSON) -> [UUID: CGFloat] {
+        var ratios: [UUID: CGFloat] = [:]
+        func add(_ image: RemoteJSON) {
+            guard let identifier = image["id"].string, let id = UUID(uuidString: identifier),
+                  let width = image["width"].number, let height = image["height"].number,
+                  width > 0, height > 0 else { return }
+            let ratio = CGFloat(width / height)
+            if ratio.isFinite, ratio > 0 { ratios[id] = ratio }
+        }
+        for message in snapshot["messages"].array {
+            switch message["role"].string {
+            case "user": message["images"].array.forEach(add)
+            case "tool":
+                let details = message["details"]
+                if details["type"].string == "image" { add(details["image"]) }
+            default: break
+            }
+        }
+        return ratios
+    }
+
+    static func referenceIDs(in blocks: [MarkdownBlock]) -> Set<UUID> {
+        var ids: Set<UUID> = []
+        func visit(_ block: MarkdownBlock) {
+            for reference in block.imageReferences { ids.insert(reference.id) }
+            block.children.forEach(visit)
+        }
+        blocks.forEach(visit)
+        return ids
+    }
+}
+
 /// Shared by sent transcript bubbles and the separate composer queue.
 enum TranscriptMessageStyle {
     static let rowInset: CGFloat = 16
@@ -931,6 +987,8 @@ private struct QueuedMessageText: UIViewRepresentable {
     private var markdown = false
     private var isUser = false
     private var blocks: [MarkdownBlock] = []
+    private var imageIDs: Set<UUID> = []
+    private var imageAspectRatios: [UUID: CGFloat] = [:]
     private var renderedWidth: CGFloat = 0
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
@@ -958,7 +1016,7 @@ private struct QueuedMessageText: UIViewRepresentable {
     required init?(coder: NSCoder) { fatalError("Use init(style:reuseIdentifier:)") }
     override func prepareForReuse() {
         super.prepareForReuse()
-        sourceText = nil; blocks = []
+        sourceText = nil; blocks = []; imageIDs = []; imageAspectRatios = [:]
         text.attributedText = nil; text.selectedRange = NSRange(location: 0, length: 0)
         markdownBody.reset()
     }
@@ -971,18 +1029,25 @@ private struct QueuedMessageText: UIViewRepresentable {
         }
         super.layoutSubviews()
     }
-    func configure(_ message: RemoteJSON, width: CGFloat) {
+    func configure(_ message: RemoteJSON, width: CGFloat, imageAspectRatios: [UUID: CGFloat]) {
         let content = TranscriptMessageStyle.plainText(message)
         let useMarkdown = message["role"].string == "assistant"
         let user = message["role"].string == "user"
-        guard sourceText != content || markdown != useMarkdown || isUser != user else { return }
-        sourceText = content; markdown = useMarkdown; isUser = user
-        blocks = useMarkdown ? MarkdownDocument.parse(content) : []
-        text.isHidden = useMarkdown; markdownBody.isHidden = !useMarkdown
-        if !useMarkdown { markdownBody.reset() }
-        text.backgroundColor = user ? AppColors.nativeBlue : .clear
-        text.tintColor = user ? .white : AppColors.nativeBlue
-        text.textContainerInset = user ? TranscriptMessageStyle.outgoingInsets : .zero
+        let contentChanged = sourceText != content || markdown != useMarkdown || isUser != user
+        if contentChanged {
+            sourceText = content; markdown = useMarkdown; isUser = user
+            blocks = useMarkdown ? MarkdownDocument.parse(content) : []
+            imageIDs = TranscriptMarkdownImages.referenceIDs(in: blocks)
+            text.isHidden = useMarkdown; markdownBody.isHidden = !useMarkdown
+            if !useMarkdown { markdownBody.reset() }
+            text.backgroundColor = user ? AppColors.nativeBlue : .clear
+            text.tintColor = user ? .white : AppColors.nativeBlue
+            text.textContainerInset = user ? TranscriptMessageStyle.outgoingInsets : .zero
+        }
+        var ratios: [UUID: CGFloat] = [:]
+        for id in imageIDs { ratios[id] = imageAspectRatios[id] }
+        guard contentChanged || self.imageAspectRatios != ratios else { return }
+        self.imageAspectRatios = ratios
         render(width: width)
     }
     private func render(width: CGFloat) {
@@ -990,7 +1055,7 @@ private struct QueuedMessageText: UIViewRepresentable {
         renderedWidth = width
         textWidth.constant = isUser ? TranscriptMessageStyle.outgoingWidth(in: width) : width
         if markdown {
-            markdownBody.update(blocks, source: sourceText, width: renderedWidth)
+            markdownBody.update(blocks, source: sourceText, width: renderedWidth, imageAspectRatios: imageAspectRatios)
         } else {
             text.attributedText = NSAttributedString(string: sourceText, attributes: [
                 .font: UIFont.preferredFont(forTextStyle: TranscriptMessageStyle.fontStyle, compatibleWith: traitCollection),

@@ -8,6 +8,7 @@ import Observation
     var jumpRequest = 0
     var trailingInset: CGFloat = 0
     var workspaceRoot: URL?
+    var imagePreview: ChatImagePreview?
     @ObservationIgnored weak var scrollView: TranscriptScrollView?
     @ObservationIgnored var anchor: TranscriptLayout.Anchor?
     // Keep a consumed receipt from retriggering a jump on updates or remounts.
@@ -30,12 +31,13 @@ enum TranscriptColumn {
 struct TranscriptView: View {
     let messages: [Message]
     let state: TranscriptState
+    var images: ConversationImages?
     var bottomInset: CGFloat = 0
     var showsThinkingIndicator = false
     var immediateSendID: UUID?
     var body: some View {
-        VirtualTranscript(messages: messages, state: state, jumpRequest: state.jumpRequest, bottomInset: bottomInset,
-                          showsThinkingIndicator: showsThinkingIndicator, immediateSendID: immediateSendID)
+        VirtualTranscript(messages: messages, state: state, images: images, jumpRequest: state.jumpRequest,
+                          bottomInset: bottomInset, showsThinkingIndicator: showsThinkingIndicator, immediateSendID: immediateSendID)
             .ignoresSafeArea(.container, edges: .top)
             .focusedSceneValue(\.transcriptNavigation, messages.contains { $0.role == .user } ? state : nil)
     }
@@ -44,11 +46,12 @@ struct TranscriptView: View {
 private struct VirtualTranscript: NSViewRepresentable {
     let messages: [Message]
     let state: TranscriptState
+    let images: ConversationImages?
     let jumpRequest: Int
     let bottomInset: CGFloat
     let showsThinkingIndicator: Bool
     let immediateSendID: UUID?
-    func makeNSView(context: Context) -> TranscriptScrollView { TranscriptScrollView(state: state) }
+    func makeNSView(context: Context) -> TranscriptScrollView { TranscriptScrollView(state: state, images: images) }
     func updateNSView(_ view: TranscriptScrollView, context: Context) {
         view.update(messages: messages, jumpRequest: jumpRequest, bottomInset: bottomInset,
                     showsThinkingIndicator: showsThinkingIndicator, immediateSendID: immediateSendID)
@@ -100,6 +103,7 @@ private struct VirtualTranscript: NSViewRepresentable {
     private var wheelDirection: CGFloat = 0
     private static let bottomTolerance: CGFloat = 2
     let state: TranscriptState
+    private let images: ConversationImages?
     private var messages: [Message] = []
     // The clip can move independently of snapshot updates during elastic scrolling.
     // Keep the messages that own the committed layout so newly exposed rows can mount.
@@ -142,8 +146,9 @@ private struct VirtualTranscript: NSViewRepresentable {
     var mountedRowCount: Int { rows.count }
     private(set) var rowMeasurementCount = 0
 
-    init(state: TranscriptState) {
+    init(state: TranscriptState, images: ConversationImages? = nil) {
         self.state = state
+        self.images = images
         jumpRequest = state.jumpRequest
         super.init(frame: .zero)
         state.scrollView = self
@@ -470,7 +475,9 @@ private struct VirtualTranscript: NSViewRepresentable {
             // code/table blocks allocate distinct NSTextTableBlock objects.
             func sameBlocks(_ a: [MarkdownBlock], _ b: [MarkdownBlock]) -> Bool {
                 a.count == b.count && zip(a, b).allSatisfy {
-                    $0.kind == $1.kind && $0.text == $1.text && sameBlocks($0.children, $1.children)
+                    $0.kind == $1.kind && $0.text == $1.text &&
+                        $0.imageReferences.elementsEqual($1.imageReferences, by: { $0.id == $1.id && $0.alt == $1.alt }) &&
+                        sameBlocks($0.children, $1.children)
                 }
             }
             return sameBlocks(StreamingMarkdown.parse(previous.text), MarkdownDocument.parse(next.text))
@@ -699,7 +706,7 @@ private struct VirtualTranscript: NSViewRepresentable {
                 let roundsBottom = !message.isToolCard || index + 1 == messages.count || !messages[index + 1].isToolCard
                 if row.rootView.message != message || row.rootView.width != width ||
                     row.rootView.roundsTop != roundsTop || row.rootView.roundsBottom != roundsBottom {
-                    row.rootView = TranscriptRow(message: message, state: state, width: width,
+                    row.rootView = TranscriptRow(message: message, state: state, width: width, images: images,
                                                  roundsTop: roundsTop, roundsBottom: roundsBottom)
                 }
                 if let height = row.measureHeightIfNeeded() {
@@ -798,13 +805,20 @@ private struct TranscriptRow: View {
     let message: Message?
     let state: TranscriptState
     let width: CGFloat
+    var images: ConversationImages?
     var roundsTop = true
     var roundsBottom = true
     var heightDidChange: ((CGFloat) -> Void)?
     var body: some View {
         Group {
-            if let message { MessageView(message: message, state: state, roundsTop: roundsTop, roundsBottom: roundsBottom).equatable().id(message.id) }
+            if let message {
+                MessageView(message: message, state: state, roundsTop: roundsTop, roundsBottom: roundsBottom)
+                    .equatable().id(message.id)
+            }
         }
+        // Row hosts do not inherit the SwiftUI chat viewport's environment.
+        .environment(\.conversationImages, images)
+        .environment(\.showChatImage, { state.imagePreview = $0 })
         .frame(width: width, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
         // Observe natural content height, before the outer frame accepts the

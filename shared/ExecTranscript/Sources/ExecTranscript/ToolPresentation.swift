@@ -42,6 +42,7 @@ public struct ToolPresentation: Sendable {
         }
         struct Arguments: Decodable {
             var path: String?
+            var source: String?
             var query: String?
             var command: String?
             var url: String?
@@ -107,6 +108,9 @@ public struct ToolPresentation: Sendable {
                let body = result.text.range(of: "\nPage text (untrusted; not a generated summary):\n\n") {
                 output = String(result.text[body.upperBound...])
             }
+        case "attach_image":
+            summary = arguments?.source
+            if let source = arguments?.source { inputs = [Field(title: "Source", text: source)] }
         case "generate_image":
             summary = arguments?.prompt
             outputTitle = nil

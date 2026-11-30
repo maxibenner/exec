@@ -612,7 +612,8 @@ not delegated to summary text. These changes facilitate prefix caching but do no
 provider cache hits, particularly across catalog/model/configuration changes.
 
 The bundled app's tool names are `list_files`, `read_file`, `search_text`, `edit_file`,
-`shell`, `web_search`, `fetch_content`, `generate_image`, `take_screenshot`, `delegate`, and `wait`.
+`shell`, `web_search`, `fetch_content`, `attach_image`, `generate_image`, `take_screenshot`,
+`delegate`, and `wait`.
 Names are exact and case-sensitive; a custom backend accepts only its registered tools.
 Enabling a tool does not install it, connect a provider, bypass approval, or grant screen
 access. Screenshot use still requires a bound native adapter and OS permission. Tool
@@ -859,10 +860,9 @@ Read-only catalog access (`AgentManager::snapshot` / `observe`, HTTP snapshot, `
 removal. The mutation-capable `get` handle and all mutation reservations stay guarded.
 After removal, new reads return 404; a failed deletion leaves the session inspectable.
 
-Sub-agents cannot use `generate_image` or `take_screenshot`: both definitions and
-executors are removed from new and restored child sessions. Delegation currently returns
-text, not durable managed-image ownership. Generate/capture images in the parent session
-instead; child asset transfer is not supported.
+Sub-agents cannot use `attach_image`, `generate_image`, or `take_screenshot`: definitions
+and executors are removed from new and restored children. Delegation returns text, not
+image ownership. Import, generate, or capture images in the parent conversation.
 
 ## Session library
 
@@ -1291,12 +1291,38 @@ dimension bounds: 8 MiB per image, dimensions 1–8192, at most 32 million pixel
 and eight images / 16 MiB per input. At most two asset validations run concurrently. Active provider image context is also capped at 16 MiB;
 provider encoded-request bounds can be stricter. References are validated against immutable
 asset bytes before delivery. Unsupported user image input fails without sending inference.
-Tool images are delivered only to image-capable models; other models receive explicit
-context that image contents were unavailable, never a claim of visual inspection.
+Generated images and screenshots are delivered only to image-capable chat models; other
+models receive metadata, not a claim of visual inspection. Importing an asset for display
+does not send its pixels to the chat model. An explicit `generate_image` edit can use it.
+
+### Show images in assistant Markdown
+
+`attach_image` takes `{source}` and returns a managed reference after importing a PNG or
+JPEG within the limits above. `source` can be a public HTTPS image URL, or, when workspace
+tools are enabled, a workspace-relative path or an absolute path inside the workspace or
+backend temp directory. Local reads do not follow symlinks. HTTPS uses the public-address
+and redirect checks of `fetch_content` and requires `image/png` or `image/jpeg`. The import
+follows the session approval policy. HTTPS contacts the originating host at import time;
+every source is copied into the conversation's private asset store and may sync to clients.
+
+Place consecutive managed references in their own Markdown paragraph, separated by spaces,
+for example:
+
+```markdown
+![Before](asset:550e8400-e29b-41d4-a716-446655440000) ![After](asset:550e8400-e29b-41d4-a716-446655440001)
+```
+
+Existing image IDs from user attachments, screenshots, or generated images also work. The
+macOS app shows 160-point-tall previews with aspect-ratio widths, wrapping as necessary;
+a blank line starts a new group. Click an image to enlarge it. iOS shows broken-image
+placeholders with the same sizing, without downloading the image bytes. Rendering does not
+reopen the original path or URL. Raw Markdown image paths and URLs do not load.
+
+### Image storage and generation
 
 Assets live at private `PROFILE/images/UUID.image`. Publication uses synced private staging,
-exclusive no-overwrite linking and directory sync. The runner reserves generated/capture
-resource IDs with execution intent before effects. Upload reservations are durably attached
+exclusive no-overwrite linking and directory sync. The runner reserves imported, generated,
+and captured resource IDs with execution intent before effects. Upload reservations are durably attached
 before bytes are published. Failed/interrupted work can therefore leave reservations
 without files, or a retained artifact without a completed tool result. Never regenerate to
 resolve that uncertainty. Uploaded images can be released only while unused by history;

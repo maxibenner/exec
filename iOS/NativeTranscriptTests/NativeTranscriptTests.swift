@@ -1,6 +1,7 @@
 import XCTest
 import UIKit
 import ExecRemote
+import ExecTranscript
 
 /// Logic-test runner only: this target compiles the transcript, not the app,
 /// RemoteStore or DeviceStore. No account, network, user defaults or screenshots.
@@ -47,6 +48,85 @@ import ExecRemote
     }
     private func headerY(_ table: TranscriptTableView) throws -> CGFloat {
         try XCTUnwrap(table.rowTop?(toolID)) - table.contentOffset.y
+    }
+
+    func testManagedMarkdownPlaceholdersWrapAndRemeasureWhenDimensionsArrive() async throws {
+        let (window, table, coordinator) = mount()
+        defer { coordinator.detach(table); window.isHidden = true }
+        let imported = "00000000-0000-4000-8000-00000000001a"
+        let unknown = "00000000-0000-4000-8000-00000000001b"
+        let source = """
+        Before ![inline](asset:\(imported)).
+
+        ![Portrait](asset:\(imported)) ![](asset:\(unknown))
+
+        ![External](https://example.invalid/image.png)
+        """
+        func publish(imageHeight: Double) {
+            let call: RemoteJSON = .object(["id": .string("attach"), "name": .string("attach_image"), "arguments": .object([:])])
+            let details: RemoteJSON = .object(["type": .string("image"), "origin": .string("imported"), "image": .object([
+                "id": .string(imported.uppercased()), "width": .number(120), "height": .number(imageHeight)
+            ])])
+            let messages: [RemoteJSON] = [
+                .object(["id": .string("calls"), "role": .string("assistant"), "calls": .array([call])]),
+                .object(["id": .string("import"), "role": .string("tool"), "callID": .string("attach"),
+                         "outcome": .string("completed"), "text": .string("Imported a portrait"), "details": details]),
+                .object(["id": .string("reply"), "role": .string("assistant"), "text": .string(source)])
+            ]
+            coordinator.update(conversationID: "fixture", snapshot: .object(["id": .string("fixture"), "messages": .array(messages)]),
+                               showsThinkingIndicator: false, descriptiveShellTitles: false,
+                               viewState: TranscriptViewState(generation: 0), table: table)
+        }
+        func descendants(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { descendants($0) } }
+        func mountedReply() throws -> (cell: UITableViewCell, body: UIKitMarkdownView) {
+            let cell = try XCTUnwrap(table.visibleCells.first { $0.accessibilityIdentifier == "transcript-message-reply" })
+            return (cell, try XCTUnwrap(descendants(cell).compactMap { $0 as? UIKitMarkdownView }.first))
+        }
+        func previews(_ body: UIKitMarkdownView) throws -> (first: UIView, second: UIView) {
+            let views = descendants(body).filter { $0.accessibilityIdentifier == "markdown-image-placeholder" }
+            XCTAssertEqual(views.count, 2, "Only image-only managed references should have placeholders")
+            return (try XCTUnwrap(views.first), try XCTUnwrap(views.dropFirst().first))
+        }
+
+        publish(imageHeight: 0) // Invalid dimensions and an absent asset both use fallback width.
+        try await settle(table)
+        let initial = try mountedReply()
+        let originalRowHeight = initial.cell.bounds.height
+        let before = try previews(initial.body)
+        let rowHeight = MarkdownImageLayout.previewHeight, gap = MarkdownImageLayout.spacing
+        let fallbackWidth = rowHeight * MarkdownImageLayout.fallbackAspectRatio
+        XCTAssertEqual(before.first.frame.width, fallbackWidth, accuracy: 0.5)
+        XCTAssertEqual(before.second.frame.minY - before.first.frame.minY, rowHeight + gap, accuracy: 0.5)
+        XCTAssertEqual(before.first.accessibilityLabel, "Portrait")
+        XCTAssertEqual(before.second.accessibilityLabel, "Image")
+        for view in [before.first, before.second] {
+            XCTAssertEqual(view.frame.height, 160, accuracy: 0.5)
+            XCTAssertTrue(view.isAccessibilityElement)
+            XCTAssertEqual(view.accessibilityTraits, .image)
+            XCTAssertEqual(view.accessibilityValue, "Preview unavailable")
+            XCTAssertTrue(view.gestureRecognizers?.isEmpty ?? true)
+            let glyph = try XCTUnwrap(view.subviews.first as? UIImageView)
+            XCTAssertNotNil(glyph.image)
+            XCTAssertEqual(glyph.center.x, view.bounds.midX, accuracy: 0.5)
+            XCTAssertEqual(glyph.center.y, view.bounds.midY, accuracy: 0.5)
+        }
+        let text = descendants(initial.body).compactMap { ($0 as? UITextView)?.text }.joined(separator: "\n")
+        XCTAssertTrue(text.contains("Before inline."))
+        XCTAssertTrue(text.contains("External"))
+
+        publish(imageHeight: 160) // Reply text unchanged; the portrait now fits alongside the fallback.
+        try await settle(table)
+        let updated = try mountedReply()
+        let after = try previews(updated.body)
+        XCTAssertEqual(after.first.frame.width, 120, accuracy: 0.5)
+        XCTAssertEqual(after.second.frame.width, fallbackWidth, accuracy: 0.5)
+        XCTAssertEqual(after.first.frame.minY, after.second.frame.minY, accuracy: 0.5)
+        XCTAssertEqual(after.second.frame.minX - after.first.frame.maxX, gap, accuracy: 0.5)
+        XCTAssertEqual(originalRowHeight - updated.cell.bounds.height, rowHeight + gap, accuracy: 1)
+
+        updated.body.setLayoutWidth(250)
+        XCTAssertEqual(after.second.frame.minY - after.first.frame.minY, rowHeight + gap, accuracy: 0.5)
+        updated.body.setLayoutWidth(updated.body.bounds.width)
     }
 
     func testEarlierHistoryRequiresNativeRefreshAndRearmsAfterFailure() async throws {

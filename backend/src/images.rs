@@ -24,7 +24,7 @@ fn failure() -> Error {
     Error::Invalid("Image storage is unavailable or image data is invalid.")
 }
 fn describe(id: String, name: String, bytes: &[u8]) -> Result<ImageRef> {
-    if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
         return Err(failure());
     }
     let format = image::guess_format(bytes).map_err(|_| failure())?;
@@ -184,12 +184,14 @@ impl ImageStore {
             if !before.is_file()
                 || before.mode() & 0o077 != 0
                 || before.uid() != unsafe { libc::getuid() }
-                || before.len() > 8 * 1024 * 1024
+                || before.len() > MAX_IMAGE_BYTES as u64
             {
                 return Err(failure());
             }
             let mut bytes = Vec::new();
-            (&file).take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+            (&file)
+                .take(MAX_IMAGE_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)?;
             if !crate::storage::unchanged(&before, &file.metadata()?) {
                 return Err(failure());
             }
@@ -247,7 +249,7 @@ pub fn decode_base64(value: &str) -> Result<Vec<u8>> {
         return Err(failure());
     }
     let bytes = B64.decode(value).map_err(|_| failure())?;
-    if bytes.len() > 8 * 1024 * 1024 {
+    if bytes.len() > MAX_IMAGE_BYTES {
         return Err(failure());
     }
     Ok(bytes)

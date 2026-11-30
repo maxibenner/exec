@@ -1,9 +1,9 @@
 import Foundation
 
-/// Leaves in reading order, retaining list/quote context when a native scroll
-/// block interrupts a run of ordinary text. Parsing stays in MarkdownDocument.
+/// Leaves in reading order, retaining list/quote context when a native block
+/// interrupts a run of ordinary text. Parsing stays in MarkdownDocument.
 struct MarkdownBlockLayout {
-    enum Kind: Hashable { case text, code, table }
+    enum Kind: Hashable { case text, code, table, images }
     struct Element {
         let block: MarkdownBlock
         let indent: Int
@@ -13,6 +13,7 @@ struct MarkdownBlockLayout {
             switch block.kind {
             case .codeBlock: .code
             case .table: .table
+            case .paragraph where !block.imageReferences.isEmpty: .images
             default: .text
             }
         }

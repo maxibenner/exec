@@ -91,6 +91,7 @@ struct TranscriptViewState {
     var anchor: TranscriptViewportAnchor?
     var expansion: [String: Bool] = [:]
     var rowHeights: [String: CGFloat] = [:]
+    var imageAspectRatios: [UUID: CGFloat] = [:]
     var layoutWidth: CGFloat = 0
     var contentSizeCategory = ""
 }

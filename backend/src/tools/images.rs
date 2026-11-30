@@ -34,16 +34,21 @@ impl Tool for GenerateImage {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "generate_image".into(),
-            description: "Generate or edit one image using the connected image provider. Only call when the user requests an image or edit. For editing or visual references, pass input_image_ids from this conversation's managed image assets; order is preserved, so describe each image's role in the prompt (image 1, image 2, etc.). Omitted, null or empty inputs generate from text. The prompt and selected image contents are sent to the image provider, which may differ from the chat provider; never include secrets. Uses image quota. Every result is a new immutable managed image, not a workspace file; originals are unchanged. Do not regenerate merely to save a copy, or retry failed/interrupted generation without a new user request.".into(),
-            parameters: schema(serde_json::json!({
-                "prompt": {"type": "string"},
-                "transparent_background": {"type": "boolean"},
-                "input_image_ids": {
-                    "type": "array", "items": {"type": "string"},
-                    "maxItems": self.provider.max_image_generation_inputs(),
-                    "description": "Ordered, unique managed image IDs from this conversation. At most 16 MiB total. Do not use paths or URLs."
-                }
-            }), &["prompt", "transparent_background"]),
+            description: format!(
+                "Generate or edit one image using the connected image provider. Only call when the user requests an image or edit. For editing or visual references, pass input_image_ids from this conversation's managed image assets; order is preserved, so describe each image's role in the prompt (image 1, image 2, etc.). Omitted, null or empty inputs generate from text. The prompt and selected image contents are sent to the image provider, which may differ from the chat provider; never include secrets. Uses image quota. Every result is a new immutable managed image, not a workspace file; originals are unchanged. Do not regenerate merely to save a copy, or retry failed/interrupted generation without a new user request. {MARKDOWN_IMAGE_GUIDANCE}"
+            ),
+            parameters: schema(
+                serde_json::json!({
+                    "prompt": {"type": "string"},
+                    "transparent_background": {"type": "boolean"},
+                    "input_image_ids": {
+                        "type": "array", "items": {"type": "string"},
+                        "maxItems": self.provider.max_image_generation_inputs(),
+                        "description": "Ordered, unique managed image IDs from this conversation. At most 16 MiB total. Do not use paths or URLs."
+                    }
+                }),
+                &["prompt", "transparent_background"],
+            ),
         }
     }
     async fn prepare(
@@ -171,8 +176,12 @@ impl PreparedTool for PreparedImage {
             .put(self.id, "Generated image".into(), generated.bytes)
             .await?;
         let text = format!(
-            "Generated image asset {} ({}×{}, {}). Managed source is read-only; use the image asset API to read/copy it. No workspace file was created.",
-            image.id, image.width, image.height, image.media_type
+            "Generated image asset {} ({}×{}, {}). Managed source is read-only; use the image asset API to read/copy it. No workspace file was created.\n\n{}\n\n{MARKDOWN_IMAGE_GUIDANCE}",
+            image.id,
+            image.width,
+            image.height,
+            image.media_type,
+            image_markdown(&image)
         );
         Ok(ToolOutput {
             text,

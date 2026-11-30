@@ -6,7 +6,10 @@ import ExecTranscript
 struct LinkedText: NSViewRepresentable {
     let text: NSAttributedString
     private var fitsContentWidth = false
+    private var imageRatios: [UUID: CGFloat] = [:]
+    private var imageAttachments: [UUID: ImageAttachment] = [:]
     @Environment(\.openURL) private var openURL
+    @Environment(\.showChatImage) private var showChatImage
 
     init(source: AttributedString, fontSize: CGFloat = NSFont.systemFontSize, weight: NSFont.Weight = .regular,
          foregroundColor: NSColor = .labelColor, fitsContentWidth: Bool = false) {
@@ -14,7 +17,11 @@ struct LinkedText: NSViewRepresentable {
         self.fitsContentWidth = fitsContentWidth
     }
 
-    init(text: NSAttributedString) { self.text = text }
+    init(text: NSAttributedString, imageRatios: [UUID: CGFloat] = [:], imageAttachments: [UUID: ImageAttachment] = [:]) {
+        self.text = text
+        self.imageRatios = imageRatios
+        self.imageAttachments = imageAttachments
+    }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -23,7 +30,7 @@ struct LinkedText: NSViewRepresentable {
         // TextKit 2 can leave an unvisited tail estimated even in a full-height row.
         let storage = NSTextStorage()
         let layout = NSLayoutManager()
-        let container = NSTextContainer(size: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+        let container = MarkdownTextContainer(size: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
         storage.addLayoutManager(layout)
         layout.addTextContainer(container)
         let view = TextView(frame: .zero, textContainer: container)
@@ -46,8 +53,10 @@ struct LinkedText: NSViewRepresentable {
 
     func updateNSView(_ view: TextView, context: Context) {
         context.coordinator.open = { url in openURL(url) }
-        view.update(text)
-        context.coordinator.measurement.update(text)
+        view.presentImage = showChatImage
+        view.update(text, imageRatios: imageRatios)
+        view.updateImageAttachments(imageAttachments)
+        context.coordinator.measurement.update(text, imageRatios: imageRatios)
     }
 
     static func attributed(_ source: AttributedString, fontSize: CGFloat = NSFont.systemFontSize,
@@ -111,6 +120,9 @@ struct LinkedText: NSViewRepresentable {
         // TextKit substitutes fallback fonts (for example emoji) in storage.
         // Compare renderer inputs, not normalized storage, on width-only updates.
         private var renderedText: NSAttributedString?
+        private var imageAttachments: [UUID: ImageAttachment] = [:]
+        private var decodedImages: [UUID: NSImage] = [:]
+        var presentImage: (@MainActor (ChatImagePreview) -> Void)?
         private var highlighting: CodeHighlighting?
         private var codeRanges: [NSRange] = []
 
@@ -228,22 +240,50 @@ struct LinkedText: NSViewRepresentable {
             return super.autoscroll(with: event)
         }
 
-        func update(_ text: NSAttributedString) {
-            guard renderedText?.isEqual(to: text) != true else { return }
-            renderedText = NSAttributedString(attributedString: text)
+        func markdownImage(_ id: UUID) -> NSImage? { decodedImages[id] }
+
+        func showMarkdownImage(_ reference: MarkdownImageReference) {
+            guard let image = decodedImages[reference.id] else { return }
+            let label = reference.alt.isEmpty ? imageAttachments[reference.id]?.name ?? "Image" : reference.alt
+            presentImage?(ChatImagePreview(image: image, label: label))
+        }
+
+        func updateImageAttachments(_ attachments: [UUID: ImageAttachment]) {
+            guard imageAttachments != attachments else { return }
+            for id in Set(imageAttachments.keys).union(attachments.keys) where imageAttachments[id] != attachments[id] {
+                decodedImages[id] = attachments[id].flatMap { NSImage(data: $0.data) }
+            }
+            imageAttachments = attachments
+            needsDisplay = true // Bytes never invalidate TextKit or the virtual row's height.
+        }
+
+        func update(_ text: NSAttributedString, imageRatios: [UUID: CGFloat] = [:]) {
+            let container = textContainer as? MarkdownTextContainer
+            let ratiosChanged = container != nil && container?.imageRatios != imageRatios
+            let textChanged = renderedText?.isEqual(to: text) != true
+            guard textChanged || ratiosChanged else { return }
             let wasChanging = changingLayout
             changingLayout = true
             defer { changingLayout = wasChanging }
-            let selection = selectedRange()
-            let edit = RenderedTextEdit(from: string, to: text.string)
-            clearSyntaxColors()
-            textStorage?.setAttributedString(text)
-            updateHighlighting(text)
-            completeLayout()
-            // Streaming updates must not clear an in-progress selection.
-            let start = min(edit.map(selection.location, afterInsertion: selection.length > 0), text.length)
-            let end = min(edit.map(NSMaxRange(selection)), text.length)
-            setSelectedRange(NSRange(location: start, length: max(0, end - start)))
+            if ratiosChanged { container?.imageRatios = imageRatios }
+            if textChanged {
+                renderedText = NSAttributedString(attributedString: text)
+                let selection = selectedRange()
+                let edit = RenderedTextEdit(from: string, to: text.string)
+                clearSyntaxColors()
+                textStorage?.setAttributedString(text)
+                updateHighlighting(text)
+                completeLayout()
+                // Streaming updates must not clear an in-progress selection.
+                let start = min(edit.map(selection.location, afterInsertion: selection.length > 0), text.length)
+                let end = min(edit.map(NSMaxRange(selection)), text.length)
+                setSelectedRange(NSRange(location: start, length: max(0, end - start)))
+            } else {
+                let range = NSRange(location: 0, length: text.length)
+                layoutManager?.invalidateLayout(forCharacterRange: range, actualCharacterRange: nil)
+                completeLayout()
+                needsDisplay = true
+            }
             invalidateIntrinsicContentSize()
         }
 
@@ -297,7 +337,8 @@ struct LinkedText: NSViewRepresentable {
 final class LinkedTextMeasurement {
     private let storage = NSTextStorage()
     private let layout = NSLayoutManager()
-    private let container = NSTextContainer()
+    private let container = MarkdownTextContainer()
+    private var renderedText: NSAttributedString?
     private var sizes: [CGFloat?: CGSize] = [:]
 
     init() {
@@ -306,9 +347,16 @@ final class LinkedTextMeasurement {
         layout.addTextContainer(container)
     }
 
-    func update(_ text: NSAttributedString) {
-        guard !storage.isEqual(to: text) else { return }
-        storage.setAttributedString(text)
+    func update(_ text: NSAttributedString, imageRatios: [UUID: CGFloat] = [:]) {
+        let textChanged = renderedText?.isEqual(to: text) != true
+        guard textChanged || container.imageRatios != imageRatios else { return }
+        container.imageRatios = imageRatios
+        if textChanged {
+            renderedText = text
+            storage.setAttributedString(text)
+        } else {
+            layout.invalidateLayout(forCharacterRange: NSRange(location: 0, length: text.length), actualCharacterRange: nil)
+        }
         sizes.removeAll(keepingCapacity: true)
     }
 

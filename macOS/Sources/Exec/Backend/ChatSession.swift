@@ -178,6 +178,8 @@ import CryptoKit
         try? tools.apply(nil)
         messages = []
         queuedMessages = []
+        conversationImages.updateReferences([])
+        conversationImages.cache.removeAll()
         // Confirmed deletion replaces only presentation warnings, never a real
         // operation/configuration failure. A stale remote `cancelling` snapshot
         // is not a local cancellation task and must not pin a removed child.
@@ -206,7 +208,7 @@ import CryptoKit
     private var stopTask: Task<Void, Never>?
     private var clearTask: Task<Void, Never>?
     private var pendingIDs: [String: UUID] = [:]
-    private var imageCache: [UUID: ImageAttachment] = [:]
+    let conversationImages = ConversationImages()
     private var failedImageIDs: Set<UUID> = []
     private var imageTask: Task<Void, Never>?
     private let sleepPrevention: SessionSleepPrevention
@@ -519,6 +521,7 @@ import CryptoKit
             (!value.pendingInput.isEmpty && (snapshot?.messages.count != value.messages.count ||
                                              snapshot?.messages.last?.id != value.messages.last?.id))
         snapshot = value
+        conversationImages.updateReferences(value.imageReferences)
         if queuedInputChanged { updateQueuedMessages(from: value) }
         currentSessionID = value.id
         workspace = Workspace(root: URL(fileURLWithPath: value.workspace))
@@ -537,7 +540,7 @@ import CryptoKit
         isStopping = stopTask != nil || value.operation?.state == "cancelling"
         isSending = value.operation?.active == true && !isCompacting
         if !operationActive { isCompacting = false }
-        messages = try value.transcript(images: imageCache, pendingIDs: &pendingIDs)
+        messages = try value.transcript(images: conversationImages.cache, pendingIDs: &pendingIDs)
         try tools.apply(value.approval)
         updateSleepActivity()
         loadImages()
@@ -555,37 +558,42 @@ import CryptoKit
     }
     private func updateQueuedMessages(from snapshot: AgentSnapshot) {
         guard !deletedRemotely else { return }
-        let next = snapshot.queuedMessages(images: imageCache)
+        let next = snapshot.queuedMessages(images: conversationImages.cache)
         if next != queuedMessages { queuedMessages = next }
     }
+    private func nextImageToLoad() -> AgentImage? {
+        conversationImages.references.values.first { conversationImages.cache[$0.id] == nil && !failedImageIDs.contains($0.id) }
+    }
     private func loadImages() {
-        guard imageTask == nil, let snapshot,
-              snapshot.imageReferences.contains(where: { imageCache[$0.id] == nil && !failedImageIDs.contains($0.id) }) else { return }
+        guard imageTask == nil, nextImageToLoad() != nil else { return }
         imageTask = Task { [weak self] in
             guard let self else { return }
             defer { imageTask = nil }
-            while let ref = self.snapshot?.imageReferences.first(where: { imageCache[$0.id] == nil && !failedImageIDs.contains($0.id) }) {
+            while !Task.isCancelled, let ref = nextImageToLoad() {
                 do {
                     let value = try await api.get("/v1/images/\(ref.id.uuidString.lowercased())")
                     try Task.checkCancellation()
+                    guard conversationImages.references[ref.id] == ref else { continue }
                     guard let base64 = value["base64"].string, let data = Data(base64Encoded: base64), data.count == ref.byteCount,
                           SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == ref.sha256 else {
                         throw ExecError("The backend returned an invalid image.")
                     }
-                    imageCache[ref.id] = ImageAttachment(id: ref.id, name: ref.name, mediaType: ref.mediaType, data: data)
+                    conversationImages.cache[ref.id] = ImageAttachment(id: ref.id, name: ref.name, mediaType: ref.mediaType, data: data)
                     if let snapshot = self.snapshot {
                         if snapshot.pendingInput.contains(where: { $0.images?.contains(where: { $0.id == ref.id }) == true }) {
                             updateQueuedMessages(from: snapshot)
                         }
                         let streamed = Dictionary(uniqueKeysWithValues: messages.filter { $0.status == .streaming }.map { ($0.id, $0.text) })
-                        messages = try snapshot.transcript(images: imageCache, pendingIDs: &pendingIDs).map { row in
+                        let next = try snapshot.transcript(images: conversationImages.cache, pendingIDs: &pendingIDs).map { row in
                             var row = row
                             if row.status == .streaming, let text = streamed[row.id] { row.text = text }
                             return row
                         }
+                        if next != messages { messages = next }
                     }
                 } catch {
                     guard !Task.isCancelled else { break }
+                    guard conversationImages.references[ref.id] == ref else { continue }
                     failedImageIDs.insert(ref.id); self.error = error.localizedDescription
                 }
             }
@@ -665,7 +673,7 @@ import CryptoKit
                         "name": .string(image.name), "base64": .string(image.data.base64EncodedString())]))
                     guard canPrepareSubmission else { return }
                     let ref = try value.decoded(AgentImage.self)
-                    imageCache[ref.id] = ImageAttachment(id: ref.id, name: ref.name, mediaType: ref.mediaType, data: image.data)
+                    conversationImages.cache[ref.id] = ImageAttachment(id: ref.id, name: ref.name, mediaType: ref.mediaType, data: image.data)
                     images.append(ref)
                 }
                 var files: [String] = []
@@ -750,7 +758,7 @@ import CryptoKit
                 acceptedOperationID = nil
                 pendingIDs.removeAll()
                 imageTask?.cancel()
-                imageCache.removeAll()
+                conversationImages.cache.removeAll()
                 failedImageIDs.removeAll()
                 uploadedFiles.removeAll()
                 error = nil

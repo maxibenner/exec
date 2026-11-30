@@ -222,8 +222,11 @@ extension AgentSnapshot {
                     case "page": tool.pageText = details["content"]["text"].string
                     case "image":
                         let reference = try details["image"].decoded(AgentImage.self)
-                        if details["origin"].string == "screenshot" { tool.screenshot = images[reference.id] }
-                        else { tool.generatedImage = images[reference.id] }
+                        switch details["origin"].string {
+                        case "screenshot": tool.screenshot = images[reference.id]
+                        case "imported": break // Previewed by Markdown, not a generated-image card.
+                        default: tool.generatedImage = images[reference.id]
+                        }
                     // Delegation details remain lossless in AgentMessage. Its text
                     // already contains the settled children in original task order.
                     default: break

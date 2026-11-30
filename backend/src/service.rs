@@ -118,6 +118,10 @@ pub async fn start_persistent_service_with_native(
     };
     tools.extend(crate::tools::create_provider_tools(provider.clone()));
     tools.push(crate::tools::create_fetch_tool());
+    tools.push(crate::tools::create_attach_image_tool(
+        images.clone(),
+        workspace_tools,
+    ));
     tools.push(crate::tools::create_wait_tool());
     tools.extend(crate::tools::create_image_tools(
         provider.clone(),
@@ -824,9 +828,22 @@ async fn handle(
         return Ok(json_response(200, json!({"accepted":true})));
     }
     if method == "GET" && route == "/v1/health" {
+        // The legacy flag indicates workspace tools, not the whole catalog.
+        // HTTPS image import is available even without local tool opt-in.
+        let tools_enabled = options.tools.iter().any(|tool| {
+            !matches!(
+                tool.definition().name.as_str(),
+                "web_search"
+                    | "fetch_content"
+                    | "attach_image"
+                    | "generate_image"
+                    | "take_screenshot"
+                    | "wait"
+            )
+        });
         return Ok(json_response(
             200,
-            json!({"version":1,"toolsEnabled":options.tools.iter().any(|tool| !["web_search", "fetch_content","generate_image","take_screenshot","wait"].contains(&tool.definition().name.as_str()))}),
+            json!({"version":1,"toolsEnabled":tools_enabled}),
         ));
     }
     if method == "GET" && route == "/v1/metadata" {
