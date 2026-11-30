@@ -1,3 +1,4 @@
+import ImageIO
 import SwiftUI
 
 struct AttachmentStrip: View {
@@ -23,6 +24,7 @@ struct AttachmentStrip: View {
 }
 
 private struct AttachmentThumbnail: View {
+    private static let height: CGFloat = 80
     let attachment: ImageAttachment
     let hasRemoveButton: Bool
     @State private var image: NSImage?
@@ -33,17 +35,30 @@ private struct AttachmentThumbnail: View {
         ChatImagePreviewButton(preview: preview, removeButtonSize: hasRemoveButton ? ChatRemoveButton.hitSize : 0) {
             Group {
                 if let image {
-                    Image(nsImage: image).resizable().scaledToFill()
+                    Image(nsImage: image).resizable().scaledToFit()
                 } else {
                     Image(systemName: "photo")
                 }
             }
-            .frame(width: 100, height: 80)
+            .frame(width: width, height: Self.height)
             .background(Color.primary.opacity(0.06))
             .clipShape(RoundedRectangle(cornerRadius: ChatImageAppearance.cornerRadius))
             .accessibilityLabel(Text(verbatim: title))
         }
         .help(attachment.name)
         .task(id: attachment.id) { image = NSImage(data: attachment.data) }
+    }
+
+    private var width: CGFloat {
+        // The native sent-message strip measures its content before the image task runs.
+        guard let source = CGImageSourceCreateWithData(attachment.data as CFData,
+                                                       [kCGImageSourceShouldCache: false] as CFDictionary),
+              let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = info[kCGImagePropertyPixelWidth] as? Int, width > 0,
+              let height = info[kCGImagePropertyPixelHeight] as? Int, height > 0 else { return 100 }
+        let orientation = info[kCGImagePropertyOrientation] as? Int ?? 1
+        let ratio = (5...8).contains(orientation) ? CGFloat(height) / CGFloat(width) : CGFloat(width) / CGFloat(height)
+        // Keep extreme proportions usable without cropping the image.
+        return min(640, max(ChatRemoveButton.hitSize, Self.height * ratio))
     }
 }

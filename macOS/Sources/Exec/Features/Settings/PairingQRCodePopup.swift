@@ -6,7 +6,7 @@ struct PairingQRCodePopup: View {
     let dismiss: () -> Void
 
     var body: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: MediaPopupAppearance.actionGap) {
             Image(nsImage: code.image)
                 .interpolation(.none)
                 .resizable()
@@ -29,14 +29,7 @@ struct PairingQRCodePopup: View {
         .accentColor(nil)
         .padding(24)
         .frame(width: 292) // 220-point code, 12-point white border, 24-point card insets.
-        .background {
-            let shape = RoundedRectangle(cornerRadius: 20)
-            if #available(macOS 26.0, *) {
-                Color.clear.glassEffect(.regular, in: shape)
-            } else {
-                shape.fill(.regularMaterial)
-            }
-        }
+        .background { MediaPopupAppearance.background }
         .onExitCommand(perform: dismiss)
     }
 
