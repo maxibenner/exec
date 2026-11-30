@@ -91,10 +91,13 @@ struct SessionSidebar: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
                 .modifier(SidebarAnimatedHeight(animation: rowAnimation))
+                // Inset the rows, not the scroll view, so its edge effect spans the sidebar.
+                .padding(.horizontal, 10)
                 .listRowBackground(
                     selectionShape
                         .fill(store.sidebarSelectionID == session.id
                               ? Color.primary.opacity(0.08) : Color.clear)
+                        .padding(.horizontal, 10)
                 )
                 .moveDisabled(!store.canReorderSessions)
             }
@@ -107,7 +110,6 @@ struct SessionSidebar: View {
         // Use the same List transaction for a drop and an external catalog change.
         // A matching persistence echo does not change the IDs or animate again.
         .animation(rowAnimation, value: rootIDs)
-        .padding(.horizontal, 10)
         .focusable(false)
         .background(WindowReference { renamePrompt.window = $0 })
     }

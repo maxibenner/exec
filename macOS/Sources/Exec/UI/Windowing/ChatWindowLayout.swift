@@ -20,6 +20,23 @@ struct ChatWindowLayout<Sidebar: View, Detail: View>: View {
     }
 
     var body: some View {
+        Group {
+            if #available(macOS 26.0, *) {
+                // Lay out the native split view against the full window bounds so
+                // its sidebar material reaches the bottom, without an inset correction.
+                GeometryReader { geometry in
+                    splitView.frame(width: geometry.size.width, height: geometry.size.height)
+                }
+                .ignoresSafeArea(.container)
+            } else {
+                splitView
+            }
+        }
+        .background(WindowReference { ChatWindowAppearance.configure($0) })
+        .frame(minWidth: 720, maxWidth: .infinity, minHeight: 480, maxHeight: .infinity)
+    }
+
+    private var splitView: some View {
         // Share visibility with the native toggle. Mutating only AppKit's collapse
         // state lets SwiftUI restore its stale value on unrelated content updates.
         NavigationSplitView(columnVisibility: $columnVisibility) {
@@ -45,7 +62,5 @@ struct ChatWindowLayout<Sidebar: View, Detail: View>: View {
             guard columnVisibility != .all else { return }
             withAnimation { columnVisibility = .all }
         }
-        .background(WindowReference { ChatWindowAppearance.configure($0) })
-        .frame(minWidth: 720, maxWidth: .infinity, minHeight: 480, maxHeight: .infinity)
     }
 }

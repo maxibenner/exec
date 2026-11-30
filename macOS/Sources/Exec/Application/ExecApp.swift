@@ -118,35 +118,17 @@ import SwiftUI
         }
     }
 
-    @ViewBuilder
     private func sidebarWithFooter<Sidebar: View>(@ViewBuilder sidebar: () -> Sidebar) -> some View {
-        let showsUpdate = updater.notice.isVisible
-        if #available(macOS 26.0, *) {
-            // Keep the same list and bar mounted when the banner comes and goes.
-            sidebar()
-                .safeAreaBar(edge: .bottom, spacing: 0) { sidebarFooter(showsUpdate: showsUpdate) }
-                .scrollEdgeEffectStyle(.soft, for: .bottom)
-                .scrollEdgeEffectHidden(!showsUpdate, for: .bottom)
-        } else {
-            sidebar()
-                .safeAreaInset(edge: .bottom, spacing: 0) { sidebarFooter(showsUpdate: showsUpdate) }
-        }
-    }
-
-    private func sidebarFooter(showsUpdate: Bool) -> some View {
-        VStack(alignment: .trailing, spacing: 0) {
+        sidebar().modifier(SidebarUpdateFooter(showsUpdate: updater.notice.isVisible) {
             if let store = startup.store, let windows = startup.windows {
                 SidebarNewSessionButton(action: windows.newConversation)
                     .disabled(!store.canNavigate)
                     .padding(8)
             }
-            if showsUpdate {
-                UpdateBadge(canCheckForUpdates: updater.canCheckForUpdates,
-                            update: updater.checkForUpdates, dismiss: updater.notice.dismiss)
-                    .padding(12)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .trailing)
+        } banner: {
+            UpdateBadge(canCheckForUpdates: updater.canCheckForUpdates,
+                        update: updater.checkForUpdates, dismiss: updater.notice.dismiss)
+        })
     }
 
     private func start() {
