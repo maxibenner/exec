@@ -6,6 +6,18 @@
         <description>Stable updates for Exec on macOS.</description>
         <language>en</language>
         <item>
+            <title>0.1.21</title>
+            <pubDate>Mon, 30 Nov 2026 21:27:10 +0100</pubDate>
+            <link>https://github.com/maxibenner/exec</link>
+            <sparkle:version>24</sparkle:version>
+            <sparkle:shortVersionString>0.1.21</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[Temporarily removed seatbelt.
+]]></description>
+            <enclosure url="https://github.com/maxibenner/exec/releases/download/v0.1.21/Exec-0.1.21-macOS-arm64.zip" length="15257354" type="application/octet-stream" sparkle:edSignature="FA75PP5EEii+mbAxKk52sNEdKKw++Wih4qLctvHHb3X91KCikwXraDS+0lEDCOUqYWwztjqlOf+WVNxrAoBgAQ=="/>
+        </item>
+        <item>
             <title>0.1.20</title>
             <pubDate>Mon, 30 Nov 2026 17:45:11 +0100</pubDate>
             <link>https://github.com/maxibenner/exec</link>
