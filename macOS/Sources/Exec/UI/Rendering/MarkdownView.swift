@@ -23,15 +23,19 @@ struct MarkdownView: View {
 
     private var linkedText: LinkedText {
         guard !document.imageSources.isEmpty, let images else { return LinkedText(text: document.text) }
-        var ratios: [UUID: CGFloat] = [:]
+        var ratios: [MarkdownImageSource: CGFloat] = [:]
         var attachments: [UUID: ImageAttachment] = [:]
         var direct: [MarkdownImageSource: DirectMarkdownImages.State] = [:]
         for source in document.imageSources {
             if case let .asset(id) = source {
-                ratios[id] = images.references[id]?.aspectRatio
+                ratios[source] = images.references[id]?.aspectRatio
                 attachments[id] = images.attachment(id)
             } else {
-                direct[source] = images.direct.state(for: source)
+                let state = images.direct.state(for: source)
+                direct[source] = state
+                if case let .loaded(image, _) = state, image.size.height > 0 {
+                    ratios[source] = image.size.width / image.size.height
+                }
             }
         }
         return LinkedText(text: document.text, imageRatios: ratios, imageAttachments: attachments,
