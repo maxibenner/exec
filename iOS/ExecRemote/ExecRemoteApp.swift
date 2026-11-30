@@ -125,6 +125,7 @@ struct RootView: View {
                     ToolbarItem(placement: .principal) {
                         hostPicker(for: selectedHost)
                     }
+                    HostConnectionTitleSpace()
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -483,6 +484,7 @@ struct ConversationScreen: View {
         }
         .navigationTitle(current.title)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar { HostConnectionTitleSpace() }
         .toolbarBackground(.automatic, for: .navigationBar)
         .toolbar(.hidden, for: .bottomBar)
         .onChange(of: conversationID, initial: true) { _, id in

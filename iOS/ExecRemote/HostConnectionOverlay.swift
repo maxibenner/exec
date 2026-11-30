@@ -47,7 +47,7 @@ struct HostConnectionOverlay: UIViewRepresentable {
         func attach(to primaryWindow: UIWindow) {
             guard let scene = primaryWindow.windowScene, window?.windowScene !== scene else { return }
             removeWindow()
-            let controller = HostConnectionController(rootView: HostConnectionPill(presentation: presentation))
+            let controller = HostConnectionController(rootView: HostConnectionBadge(presentation: presentation))
             controller.primaryWindow = primaryWindow
             controller.view.backgroundColor = .clear
             controller.view.isOpaque = false
@@ -64,7 +64,7 @@ struct HostConnectionOverlay: UIViewRepresentable {
             NotificationCenter.default.addObserver(self, selector: #selector(sceneDisconnected),
                                                    name: UIScene.didDisconnectNotification, object: scene)
             // Never make this window key or touch the primary window's focus.
-            // Keep the same transparent host even while the pill is hidden.
+            // Keep the same transparent host even while the badge is hidden.
             overlay.isHidden = false
         }
 
@@ -89,7 +89,7 @@ private final class HostConnectionWindow: UIWindow {
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? { nil }
 }
 
-private final class HostConnectionController: UIHostingController<HostConnectionPill> {
+private final class HostConnectionController: UIHostingController<HostConnectionBadge> {
     weak var primaryWindow: UIWindow?
     // The primary app hierarchy still owns status-bar appearance, including
     // any presented controller. This window never supplies its own style.
@@ -97,31 +97,55 @@ private final class HostConnectionController: UIHostingController<HostConnection
     override var childForStatusBarHidden: UIViewController? { primaryWindow?.rootViewController }
 }
 
-private struct HostConnectionPill: View {
+private enum HostConnectionBadgeLayout {
+    static let diameter: CGFloat = 32
+    static let trailingInset: CGFloat = 16
+    static let titleClearance: CGFloat = 8
+}
+
+/// Reserve the same space online and offline so a connection change never moves the title.
+struct HostConnectionTitleSpace: ToolbarContent {
+    var body: some ToolbarContent {
+        if #available(iOS 26.0, *) {
+            ToolbarItem(placement: .topBarTrailing) { spacer }
+                .sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: .topBarTrailing) { spacer }
+        }
+    }
+
+    private var spacer: some View {
+        Color.clear
+            .frame(width: HostConnectionBadgeLayout.diameter + HostConnectionBadgeLayout.titleClearance, height: 1)
+            .accessibilityHidden(true)
+            .allowsHitTesting(false)
+    }
+}
+
+private struct HostConnectionBadge: View {
     let presentation: HostConnectionPresentation
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     var body: some View {
-        ZStack(alignment: .top) {
+        ZStack {
             if presentation.isVisible {
-                Label("Host connection lost", systemImage: "wifi.slash")
-                    .font(.footnote.weight(.medium))
+                Image(systemName: "wifi.slash")
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.red)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color.red.opacity(0.12), in: Capsule())
-                    .background(Color(uiColor: .systemBackground), in: Capsule())
+                    .frame(width: HostConnectionBadgeLayout.diameter, height: HostConnectionBadgeLayout.diameter)
+                    .background(Color.red.opacity(0.12), in: Circle())
+                    .background(Color(uiColor: .systemBackground), in: Circle())
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("Host connection lost")
                     .accessibilityIdentifier("host-connection-banner")
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        // Stay near the scene's safe top, but clear the inline navigation bar:
-        // the host title menu must remain visible when its Mac is offline.
-        .padding(.top, 50)
-        .padding(.horizontal, 16)
+        // Center in the inline navigation bar's height, including compact landscape.
+        .frame(height: verticalSizeClass == .compact ? 32 : 44)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .padding(.trailing, HostConnectionBadgeLayout.trailingInset)
         .ignoresSafeArea(.keyboard)
         .allowsHitTesting(false)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: presentation.isVisible)

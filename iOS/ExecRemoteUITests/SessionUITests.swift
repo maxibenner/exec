@@ -122,18 +122,19 @@ import UIKit
         func matches(_ lhs: [Int], _ rhs: [Int]) -> Bool {
             zip(lhs, rhs).allSatisfy { abs($0 - $1) <= 3 }
         }
-        XCTAssertGreaterThan(banner.minX, screen.minX + 12, "The connection indicator must be a pill, not a full-width strip.")
+        XCTAssertEqual(banner.width, banner.height, accuracy: 1, "The connection badge must be icon-sized.")
+        XCTAssertGreaterThan(banner.midX, screen.midX, "The badge belongs on the trailing side.")
         XCTAssertLessThan(banner.maxX, screen.maxX - 12)
-        let fill = try rgb(x: banner.minX + 6, y: banner.midY)
-        XCTAssertLessThan(fill.min() ?? 255, 250, "The pill needs its own solid background.")
+        let fill = try rgb(x: banner.minX + 4, y: banner.midY)
+        XCTAssertLessThan(fill.min() ?? 255, 250, "The badge needs its own solid background.")
         XCTAssertGreaterThan(fill[0], fill[1] + 10, "Connection loss should use the error notices' red tint.")
         XCTAssertGreaterThan(fill[0], fill[2] + 10)
-        // Sample padding on all four sides, clear of the icon/text.
-        for point in [CGPoint(x: banner.maxX - 6, y: banner.midY),
+        // Sample padding on all four sides, clear of the icon.
+        for point in [CGPoint(x: banner.maxX - 4, y: banner.midY),
                       CGPoint(x: banner.midX, y: banner.minY + 4),
                       CGPoint(x: banner.midX, y: banner.maxY - 4)] {
             let actual = try rgb(x: point.x, y: point.y)
-            XCTAssertTrue(matches(fill, actual), "The pill must have a uniform solid fill: expected \(fill), got \(actual).")
+            XCTAssertTrue(matches(fill, actual), "The badge must have a uniform solid fill: expected \(fill), got \(actual).")
         }
     }
     private func assertConnectionPillSurroundingsUnchanged(_ app: XCUIApplication, before: XCUIScreenshot, frame banner: CGRect) throws {
@@ -155,8 +156,8 @@ import UIKit
         // row cannot predict their colors: native headers and gradients vary.
         let regions = [CGRect(x: screen.minX + 8, y: banner.minY + 4,
                               width: banner.minX - screen.minX - 16, height: banner.height - 8),
-                       CGRect(x: banner.maxX + 8, y: banner.minY + 4,
-                              width: screen.maxX - banner.maxX - 16, height: banner.height - 8)]
+                       CGRect(x: banner.maxX + 4, y: banner.minY + 4,
+                              width: screen.maxX - banner.maxX - 8, height: banner.height - 8)]
         for region in regions {
             let rect = CGRect(x: (region.minX - screen.minX) * scale, y: (region.minY - screen.minY) * scale,
                               width: region.width * scale, height: region.height * scale).integral
@@ -196,8 +197,8 @@ import UIKit
         let root = try assertOfflineBanner(app, over: ["host-picker": .any])
         let pill = try frame("host-connection-banner", in: root)
         let title = hostPicker(app, showing: "UI Fixture")
-        XCTAssertGreaterThanOrEqual(pill.minY, title.frame.maxY,
-                                    "The pill must not obscure the host title menu.")
+        XCTAssertEqual(pill.midY, title.frame.midY, accuracy: 2, "Align the badge with the host title menu.")
+        XCTAssertLessThan(title.frame.maxX, pill.minX, "The badge must not obscure the host title menu.")
         app.buttons["session-fixture-1"].tap()
         XCTAssertTrue(app.navigationBars["Session 1"].waitForExistence(timeout: 5))
         let composer = element("message-composer", in: app)
@@ -206,7 +207,10 @@ import UIKit
         let layout = try assertOfflineBanner(app, over: ["chat-composer-controls": .any, "inputView": .any], fixedFrame: pill)
         let back = app.navigationBars["Session 1"].buttons.firstMatch
         XCTAssertTrue(back.exists)
-        XCTAssertGreaterThan(pill.minY, back.frame.midY)
+        let sessionTitle = app.navigationBars["Session 1"].staticTexts["Session 1"]
+        XCTAssertTrue(sessionTitle.exists)
+        XCTAssertEqual(pill.midY, sessionTitle.frame.midY, accuracy: 2, "Align the badge with the session title.")
+        XCTAssertLessThan(sessionTitle.frame.maxX, pill.minX, "The session title must clear the badge.")
         XCTAssertTrue(back.isHittable, "The top overlay must pass navigation touches through.")
         let controls = try frame("chat-composer-controls", in: layout)
         // inputView includes QuickType, unlike the .keyboard AX key-row frame.
