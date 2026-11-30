@@ -119,11 +119,13 @@ import SwiftUI
     }
 
     private func sidebarWithFooter<Sidebar: View>(@ViewBuilder sidebar: () -> Sidebar) -> some View {
-        sidebar().modifier(SidebarUpdateFooter(showsUpdate: updater.notice.isVisible) {
+        let showsUpdate = updater.notice.isVisible
+        return sidebar().modifier(SidebarUpdateFooter(showsUpdate: showsUpdate) {
             if let store = startup.store, let windows = startup.windows {
                 SidebarNewSessionButton(action: windows.newConversation)
                     .disabled(!store.canNavigate)
-                    .padding(8)
+                    .padding([.top, .horizontal], 8)
+                    .padding(.bottom, showsUpdate ? 0 : 8)
             }
         } banner: {
             UpdateBadge(canCheckForUpdates: updater.canCheckForUpdates,

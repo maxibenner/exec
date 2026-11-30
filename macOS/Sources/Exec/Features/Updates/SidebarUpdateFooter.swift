@@ -15,7 +15,6 @@ struct SidebarUpdateFooter<NewSession: View, Banner: View>: ViewModifier {
                 .safeAreaBar(edge: .bottom, spacing: 0) {
                     if showsUpdate {
                         paddedBanner
-                            .background { bannerBackdrop }
                             .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { bannerHeight = $0 }
                     }
                 }
@@ -38,22 +37,16 @@ struct SidebarUpdateFooter<NewSession: View, Banner: View>: ViewModifier {
         }
     }
 
-    private let bannerPadding: CGFloat = 12
-
     private var paddedBanner: some View {
-        banner().padding(bannerPadding).frame(maxWidth: .infinity)
-    }
-    private var bannerBackdrop: some View {
-        let surface = Color(nsColor: .windowBackgroundColor)
-        return GeometryReader { geometry in
-            // The native blur can fade out. Cover the rows behind the badge
-            // regardless of window focus or scroll position.
-            LinearGradient(
-                stops: [.init(color: surface.opacity(0), location: 0),
-                        .init(color: surface, location: min(1, bannerPadding / max(1, geometry.size.height)))],
-                startPoint: .top, endPoint: .bottom
-            )
+        Group {
+            if #available(macOS 26.0, *) {
+                banner().glassEffect(.regular, in: .rect(cornerRadius: 8))
+            } else {
+                banner()
+            }
         }
-        .allowsHitTesting(false)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity)
     }
 }
