@@ -118,9 +118,9 @@ private struct HostConnectionPill: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        // Use the scene's safe top below the Dynamic Island/status area, not
-        // a page's navigation bar, sheet, scroll position or keyboard.
-        .padding(.top, 6)
+        // Stay near the scene's safe top, but clear the inline navigation bar:
+        // the host title menu must remain visible when its Mac is offline.
+        .padding(.top, 50)
         .padding(.horizontal, 16)
         .ignoresSafeArea(.keyboard)
         .allowsHitTesting(false)

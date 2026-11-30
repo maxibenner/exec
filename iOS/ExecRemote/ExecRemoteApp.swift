@@ -117,16 +117,14 @@ struct RootView: View {
                     }
                 }
             }
-            .navigationTitle(store.host == nil ? "" : "All Sessions")
+            .navigationTitle(selectedHost?.name ?? "")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(store.host == nil ? .hidden : .visible, for: .navigationBar)
-            .safeAreaInset(edge: .top, spacing: 0) {
-                if store.host != nil, workspace.savedHosts.count > 1, let selectedHost {
-                    // Keep the host name below the connection-loss pill, even while offline.
-                    hostPicker(for: selectedHost)
-                        .padding(.horizontal, 20)
-                        .frame(maxWidth: .infinity)
-                        .background(Color(uiColor: .systemGroupedBackground))
+            .toolbar {
+                if let selectedHost {
+                    ToolbarItem(placement: .principal) {
+                        hostPicker(for: selectedHost)
+                    }
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -199,7 +197,7 @@ struct RootView: View {
         } label: {
             HStack(spacing: 6) {
                 Text(selectedHost.name)
-                    .font(.subheadline.weight(.semibold))
+                    .font(.headline)
                     .lineLimit(1)
                 Image(systemName: "chevron.down")
                     .font(.caption2.weight(.semibold))

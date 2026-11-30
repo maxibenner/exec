@@ -193,12 +193,11 @@ import UIKit
     }
     func testConnectionPillStaysAtTopWhenKeyboardOpens() throws {
         let app = launch(["--offline-actions-fixture"])
-        let root = try assertOfflineBanner(app, over: ["All Sessions": .navigationBar])
+        let root = try assertOfflineBanner(app, over: ["host-picker": .any])
         let pill = try frame("host-connection-banner", in: root)
-        let title = app.navigationBars["All Sessions"].staticTexts["All Sessions"]
-        XCTAssertTrue(title.exists)
-        XCTAssertLessThan(pill.minY, title.frame.minY,
-                          "The pill belongs just below the Dynamic Island safe area, not below navigation.")
+        let title = hostPicker(app, showing: "UI Fixture")
+        XCTAssertGreaterThanOrEqual(pill.minY, title.frame.maxY,
+                                    "The pill must not obscure the host title menu.")
         app.buttons["session-fixture-1"].tap()
         XCTAssertTrue(app.navigationBars["Session 1"].waitForExistence(timeout: 5))
         let composer = element("message-composer", in: app)
@@ -207,7 +206,7 @@ import UIKit
         let layout = try assertOfflineBanner(app, over: ["chat-composer-controls": .any, "inputView": .any], fixedFrame: pill)
         let back = app.navigationBars["Session 1"].buttons.firstMatch
         XCTAssertTrue(back.exists)
-        XCTAssertLessThan(pill.minY, back.frame.midY)
+        XCTAssertGreaterThan(pill.minY, back.frame.midY)
         XCTAssertTrue(back.isHittable, "The top overlay must pass navigation touches through.")
         let controls = try frame("chat-composer-controls", in: layout)
         // inputView includes QuickType, unlike the .keyboard AX key-row frame.
@@ -218,7 +217,7 @@ import UIKit
         composer.typeText(" still focused")
         XCTAssertEqual(composer.value as? String, "Keyboard pill still focused")
         app.navigationBars["Session 1"].buttons.firstMatch.tap()
-        XCTAssertTrue(app.navigationBars["All Sessions"].waitForExistence(timeout: 5))
+        XCTAssertTrue(element("host-picker", in: app).waitForExistence(timeout: 5))
         try assertOfflineBanner(app, over: ["New Session": .button], fixedFrame: pill)
     }
 
@@ -283,7 +282,7 @@ import UIKit
             XCTAssertTrue(app.navigationBars["Session \(index)"].waitForExistence(timeout: 5))
             XCTAssertTrue(app.textViews.matching(NSPredicate(format: "value CONTAINS %@", "fixture-\(index) message 40")).firstMatch.waitForExistence(timeout: 5))
             app.navigationBars.buttons.firstMatch.tap()
-            XCTAssertTrue(app.navigationBars["All Sessions"].waitForExistence(timeout: 5))
+            XCTAssertTrue(element("host-picker", in: app).waitForExistence(timeout: 5))
         }
     }
 
@@ -295,7 +294,7 @@ import UIKit
         XCTAssertTrue(app.navigationBars["Session 1"].waitForExistence(timeout: 2))
         XCTAssertFalse(app.navigationBars["Loaded Session 1"].exists)
         app.navigationBars.buttons.firstMatch.tap()
-        XCTAssertTrue(app.navigationBars["All Sessions"].waitForExistence(timeout: 5))
+        XCTAssertTrue(element("host-picker", in: app).waitForExistence(timeout: 5))
 
         app.buttons["session-fixture-2"].tap()
         XCTAssertTrue(app.navigationBars["Session 2"].waitForExistence(timeout: 2))
@@ -307,7 +306,7 @@ import UIKit
         XCTAssertFalse(app.navigationBars["Loaded Session 1"].exists)
         XCTAssertFalse(spinner.exists)
         app.navigationBars.buttons.firstMatch.tap()
-        XCTAssertTrue(app.navigationBars["All Sessions"].waitForExistence(timeout: 5))
+        XCTAssertTrue(element("host-picker", in: app).waitForExistence(timeout: 5))
 
         for index in [2, 1] {
             app.buttons["session-fixture-\(index)"].tap()
@@ -315,13 +314,13 @@ import UIKit
                           "A cached matching snapshot must not revert to the differing catalog title.")
             XCTAssertFalse(spinner.exists, "Cached history must not show a loading spinner.")
             app.navigationBars.buttons.firstMatch.tap()
-            XCTAssertTrue(app.navigationBars["All Sessions"].waitForExistence(timeout: 5))
+            XCTAssertTrue(element("host-picker", in: app).waitForExistence(timeout: 5))
         }
     }
 
     func testSessionControlsAndNavigation() {
         let app = launch()
-        XCTAssertFalse(element("host-picker", in: app).exists, "One saved host does not need a picker.")
+        _ = hostPicker(app, showing: "UI Fixture")
         XCTAssertFalse(app.toolbars["session-toolbar"].exists)
         let options = app.buttons["Session Options"]
         let newSession = app.buttons["New Session"]
@@ -347,17 +346,13 @@ import UIKit
     }
 
     private func hostPicker(_ app: XCUIApplication, showing name: String) -> XCUIElement {
-        // Native title controls can expose the current host as a label or as a value.
-        let titleButton = app.navigationBars.buttons.matching(
-            NSPredicate(format: "label CONTAINS %@ OR value == %@", name, name)).firstMatch
-        let identified = element("host-picker", in: app)
+        let titleButton = app.navigationBars.descendants(matching: .any)
+            .matching(identifier: "host-picker").firstMatch
         wait(NSPredicate { _, _ in
-            if titleButton.exists && titleButton.isHittable && titleButton.isEnabled { return true }
-            guard identified.exists, identified.isHittable, identified.isEnabled else { return false }
-            return identified.label.contains(name) || (identified.value as? String) == name
-                || app.navigationBars.staticTexts[name].firstMatch.exists
+            guard titleButton.exists, titleButton.isHittable, titleButton.isEnabled else { return false }
+            return titleButton.label.contains(name) || (titleButton.value as? String) == name
         }, on: app, timeout: 5)
-        return titleButton.exists && titleButton.isHittable ? titleButton : identified
+        return titleButton
     }
 
     func testHostPickerSwitchesScopedSessionCatalogs() {
@@ -428,7 +423,7 @@ import UIKit
         let options = app.buttons["Session Options"]
         let newSession = app.buttons["New Session"]
         let targets: [String: XCUIElement.ElementType] = [
-            "All Sessions": .navigationBar, "session-list": .any, "Session Options": .button, "New Session": .button
+            "host-picker": .any, "session-list": .any, "Session Options": .button, "New Session": .button
         ]
         let root = try assertOfflineBanner(app, over: targets)
         let pill = try frame("host-connection-banner", in: root)
@@ -446,7 +441,7 @@ import UIKit
         XCTAssertTrue(app.navigationBars["Session 1"].waitForExistence(timeout: 5))
         try assertOfflineBanner(app, over: ["Session 1": .navigationBar, "chat-composer-controls": .any], fixedFrame: pill)
         app.navigationBars["Session 1"].buttons.firstMatch.tap()
-        XCTAssertTrue(app.navigationBars["All Sessions"].waitForExistence(timeout: 5))
+        XCTAssertTrue(element("host-picker", in: app).waitForExistence(timeout: 5))
 
         options.tap()
         XCTAssertFalse(app.buttons["Reconnect"].exists, "Recovery must not depend on a menu action, even offline.")
@@ -617,7 +612,7 @@ import UIKit
         XCTAssertTrue(next.waitForExistence(timeout: 5))
         XCTAssertNotEqual(next.identifier, firstID)
         app.navigationBars["Session 1"].buttons.firstMatch.tap()
-        XCTAssertTrue(app.navigationBars["All Sessions"].waitForExistence(timeout: 5))
+        XCTAssertTrue(element("host-picker", in: app).waitForExistence(timeout: 5))
         XCTAssertFalse(next.exists)
         app.buttons["session-fixture-1"].tap()
         XCTAssertTrue(app.navigationBars["Session 1"].waitForExistence(timeout: 5))
@@ -694,7 +689,7 @@ import UIKit
         wait(NSPredicate { _, _ in reply.isHittable && reply.frame.maxY <= controls.frame.minY - 4 }, on: reply, timeout: 5)
         // Remount with the same expanded draft but without a focused keyboard.
         app.navigationBars["Session 1"].buttons.firstMatch.tap()
-        XCTAssertTrue(app.navigationBars["All Sessions"].waitForExistence(timeout: 5))
+        XCTAssertTrue(element("host-picker", in: app).waitForExistence(timeout: 5))
         wait(NSPredicate(format: "exists == false"), on: app.keyboards.firstMatch)
         app.buttons["session-fixture-1"].tap()
         XCTAssertTrue(app.navigationBars["Session 1"].waitForExistence(timeout: 5))
@@ -784,7 +779,7 @@ import UIKit
         app.launch()
         XCTAssertTrue(app.buttons["New Session"].waitForExistence(timeout: 5))
         let rootTargets: [String: XCUIElement.ElementType] = [
-            "All Sessions": .navigationBar, "session-list": .any, "New Session": .button, "Session Options": .button
+            "host-picker": .any, "session-list": .any, "New Session": .button, "Session Options": .button
         ]
         let pendingRoot = try stableLayout(app, matching: rootTargets)
         let pendingUntil = Date().addingTimeInterval(1.5)
@@ -817,7 +812,7 @@ import UIKit
     func testAutomaticReconnectDoesNotMoveRootControlsOrScrollInsets() throws {
         let app = launch(["--recovering-host-fixture"])
         let targets: [String: XCUIElement.ElementType] = [
-            "All Sessions": .navigationBar, "session-list": .any, "New Session": .button,
+            "host-picker": .any, "session-list": .any, "New Session": .button,
             "Session Options": .button, "session-fixture-1": .button
         ]
         let offline = try assertOfflineBanner(app, over: targets)
