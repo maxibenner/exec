@@ -195,18 +195,16 @@ struct RootView: View {
             }
             .pickerStyle(.inline)
         } label: {
-            HStack(spacing: 6) {
-                Text(selectedHost.name)
-                    .font(.headline)
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-            }
-            .padding(.horizontal, 12)
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
+            // A single text label keeps the name and chevron in the same menu animation.
+            let chevron = Text(Image(systemName: "chevron.down")).font(.caption2.weight(.semibold))
+            Text("\(Text(verbatim: selectedHost.name)) \(chevron)")
+                .font(.headline)
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
         }
         .tint(.primary)
         .disabled(!canChangeHost)
