@@ -1,4 +1,4 @@
-import AppKit
+import SwiftUI
 
 @MainActor struct TranscriptScrollTests {
     func growthCoalescesWithoutMovingLogicalGeometry() throws {
@@ -233,6 +233,66 @@ import AppKit
         for (card, next) in zip(cards, cards.dropFirst()) { try expect(card.frame.maxY == next.frame.minY) }
         try expect(cards.allSatisfy { $0.frame.height == ceil($0.fittingSize.height) })
         try expect(footer.minY == cards.last!.frame.maxY + TranscriptLayout.spacing)
+    }
+
+    @Observable fileprivate final class ToolRows { var messages: [Message] = [] }
+
+    private struct StationaryTranscript: View {
+        let rows: ToolRows
+        let state: TranscriptState
+        var body: some View {
+            TranscriptView(messages: rows.messages, state: state, showsThinkingIndicator: true)
+        }
+    }
+
+    func reusedToolHeaderDrawsOnFirstDisplay() async throws {
+        _ = NSApplication.shared
+        let state = TranscriptState()
+        state.followsLatest = false
+        let rows = ToolRows()
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 700, height: 500),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: .aqua)
+        let root = NSHostingView(rootView: StationaryTranscript(rows: rows, state: state))
+        window.contentView = root
+        defer { window.contentView = nil }
+        func show(_ messages: [Message]) {
+            // Exercise SwiftUI's updateNSView, not a direct scroll-view update.
+            rows.messages = messages
+            root.layoutSubtreeIfNeeded()
+            window.display()
+        }
+        func tool(_ id: String) -> Message {
+            let call = ToolCall(id: id, name: "list_files", arguments: #"{"path":"."}"#)
+            return Message(role: .tool, text: "File.swift", toolResult: ToolResult(call: call, text: "File.swift"))
+        }
+        func checkTail(_ expected: Message) throws {
+            guard state.layout.ids.last == expected.id, let scroll = state.scrollView,
+                  let footer = scroll.thinkingIndicatorFrame, let doc = scroll.documentView,
+                  let y = state.layout.offsets.last, let height = state.layout.heights.last else {
+                throw CheckFailure(description: "Missing last tool row or thinking footer")
+            }
+            try expect(footer.minY == y + scroll.topInset + height + TranscriptLayout.spacing)
+            // Sample only the header interior, not its outline or the neighboring card.
+            let rect = CGRect(x: (doc.bounds.width - state.layout.width) / 2 + 12,
+                              y: y + scroll.topInset + 8, width: 140, height: height - 16)
+            guard let bitmap = doc.bitmapImageRepForCachingDisplay(in: rect) else {
+                throw CheckFailure(description: "Could not draw the synthetic tool header")
+            }
+            doc.cacheDisplay(in: rect, to: bitmap)
+            for y in 0..<bitmap.pixelsHigh { for x in 0..<bitmap.pixelsWide {
+                if let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
+                   color.alphaComponent > 0.5, color.redComponent < 0.5 { return }
+            } }
+            throw CheckFailure(description: "Tool header has a frame above the footer but painted no glyphs")
+        }
+        let first = tool("first"), old = tool("old"), replacement = tool("replacement")
+        let question = Message(role: .user, text: "Question")
+        show([question, first, old]); try checkTail(old)
+        show([question, first])
+        // Let SwiftUI process the detached host's empty root before reusing it.
+        try await Task.sleep(for: .milliseconds(80))
+        show([question, first, replacement]); try checkTail(replacement)
     }
 
     func elasticScrollKeepsVisibleToolCardsWithThinkingFooter() throws {

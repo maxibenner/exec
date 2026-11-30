@@ -814,6 +814,8 @@ private struct TranscriptRow: View {
             if let message {
                 MessageView(message: message, state: state, roundsTop: roundsTop, roundsBottom: roundsBottom)
                     .equatable().id(message.id)
+                    // A recycled host must draw its new message immediately, without an insertion fade.
+                    .transition(.identity)
             }
         }
         // Row hosts do not inherit the SwiftUI chat viewport's environment.
