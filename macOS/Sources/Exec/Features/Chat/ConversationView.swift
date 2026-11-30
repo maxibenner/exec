@@ -35,7 +35,6 @@ struct ConversationView: View {
         Group {
             if panel.hasConversation {
                 conversation
-                    .ignoresSafeArea(.container, edges: .top)
             } else if panel.current.isRestoringSession {
                 Color.clear
             } else {
@@ -106,6 +105,8 @@ struct ConversationView: View {
             .disabled(presentation.imagePreview != nil)
             .allowsHitTesting(presentation.imagePreview == nil)
             .accessibilityHidden(presentation.imagePreview != nil)
+            .ignoresSafeArea(.container, edges: .top)
+            // Keep the preview in the content area below the window title bar.
             .overlay {
                 if let preview = presentation.imagePreview {
                     ChatImageOverlay(preview: preview) { presentation.imagePreview = nil }
