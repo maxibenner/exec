@@ -199,7 +199,6 @@ struct RootView: View {
             let chevron = Text(Image(systemName: "chevron.down"))
                 .font(.caption2.weight(.semibold))
                 .baselineOffset(2.5)
-                .foregroundStyle(AppColors.blue)
             Text("\(Text(verbatim: selectedHost.name)) \(chevron)")
                 .font(.headline)
                 .foregroundStyle(.primary)
