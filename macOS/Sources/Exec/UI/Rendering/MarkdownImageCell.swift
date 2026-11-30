@@ -53,8 +53,8 @@ final class MarkdownImageCell: NSTextAttachmentCell {
         let style = NSMutableParagraphStyle()
         style.alignment = .center
         style.lineBreakMode = .byTruncatingTail
-        func draw(_ text: String, y: CGFloat = 0, color: NSColor = .secondaryLabelColor) {
-            let box = CGRect(x: rect.minX + 6, y: rect.midY - 7 + y, width: max(0, rect.width - 12), height: 15)
+        func draw(_ text: String, color: NSColor = .secondaryLabelColor) {
+            let box = CGRect(x: rect.minX + 6, y: rect.midY - 7, width: max(0, rect.width - 12), height: 15)
             (text as NSString).draw(in: box, withAttributes: [
                 .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize), .foregroundColor: color, .paragraphStyle: style
             ])
@@ -64,8 +64,7 @@ final class MarkdownImageCell: NSTextAttachmentCell {
         } else {
             switch (reference.source, state) {
             case (.https, .available):
-                draw("Load online image", y: -8, color: AppColors.nativeBlue)
-                draw("Contacts the image host", y: 8)
+                draw("Load online image", color: AppColors.nativeBlue)
             case (.workspace, .available): draw(reference.alt.isEmpty ? "Workspace image" : reference.alt)
             case (_, .loading): draw("Loading image…")
             default: draw("Image unavailable")

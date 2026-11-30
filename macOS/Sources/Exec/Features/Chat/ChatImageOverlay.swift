@@ -69,11 +69,10 @@ struct ChatImageOverlay: View {
                 .frame(width: max(size.width, min(width, 200)))
                 .padding(inset)
                 .background {
-                    card.fill(.regularMaterial)
+                    card.fill(.background)
                         .contentShape(card)
                         .onTapGesture {} // Clicking the card is not an outside click.
                 }
-                .shadow(color: .black.opacity(0.2), radius: 16, y: 6)
             }
         }
         .background(WindowReference { download.setWindow($0) })
@@ -97,17 +96,29 @@ struct ChatImageOverlay: View {
         HStack(spacing: 8) {
             Spacer(minLength: 0)
             Button("Cancel", role: .cancel, action: dismiss)
-                .buttonStyle(.bordered)
-                .tint(nil).accentColor(nil)
+                .buttonStyle(PreviewActionStyle(prominent: false))
                 .keyboardShortcut(.cancelAction)
                 .focused($cancelFocused)
             Button("Download") { download.begin(preview) }
-                .buttonStyle(.borderedProminent)
-                .tint(AppColors.blue)
+                .buttonStyle(PreviewActionStyle(prominent: true))
                 .keyboardShortcut(.defaultAction)
                 .disabled(download.isPresenting)
         }
-        .controlSize(.regular)
+    }
+}
+
+private struct PreviewActionStyle: ButtonStyle {
+    let prominent: Bool
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: NSFont.systemFontSize))
+            .foregroundStyle(prominent ? .white : .primary)
+            .padding(.horizontal, 12)
+            .frame(height: 26)
+            .background(prominent ? AppColors.blue : Color.primary.opacity(0.08), in: .rect(cornerRadius: 6))
+            .opacity(!isEnabled ? 0.45 : (configuration.isPressed ? 0.75 : 1))
     }
 }
 

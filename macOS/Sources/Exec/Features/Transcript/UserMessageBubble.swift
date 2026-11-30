@@ -11,6 +11,7 @@ struct UserMessageBubble: View {
     var queuedAction: QueuedAction?
 
     private var isQueued: Bool { queuedAction != nil }
+    private var hasAttachments: Bool { !message.images.isEmpty || !message.files.isEmpty }
     private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 14, style: .continuous) }
 
     var body: some View {
@@ -50,7 +51,7 @@ struct UserMessageBubble: View {
     }
 
     private var messageContents: some View {
-        VStack(alignment: .trailing, spacing: 8) {
+        VStack(alignment: isQueued && hasAttachments ? .leading : .trailing, spacing: 8) {
             if !message.images.isEmpty {
                 AttachmentStrip(images: message.images, scrollsWithTranscript: !isQueued)
             }
@@ -60,6 +61,7 @@ struct UserMessageBubble: View {
             if !message.text.isEmpty {
                 if isQueued {
                     QueuedBubbleText(text: message.text).equatable()
+                        .padding(.leading, hasAttachments ? 2 : 0) // Match the strip’s content inset.
                 } else {
                     LinkedText(source: AttributedString(message.text), foregroundColor: .white)
                 }
