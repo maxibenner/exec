@@ -196,7 +196,9 @@ struct RootView: View {
             .pickerStyle(.inline)
         } label: {
             // A single text label keeps the name and chevron in the same menu animation.
-            let chevron = Text(Image(systemName: "chevron.down")).font(.caption2.weight(.semibold))
+            let chevron = Text(Image(systemName: "chevron.down"))
+                .font(.caption2.weight(.semibold))
+                .baselineOffset(2.5)
             Text("\(Text(verbatim: selectedHost.name)) \(chevron)")
                 .font(.headline)
                 .foregroundStyle(.primary)
