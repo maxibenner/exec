@@ -136,7 +136,8 @@ struct SidebarNewSessionButton: View {
             Label("New Session", systemImage: "plus")
                 .labelStyle(.iconOnly)
                 .foregroundStyle(.primary)
-                .font(.system(size: 14.5))
+                // Match the iOS New Session icon at the default Dynamic Type size.
+                .font(.system(size: 17, weight: .semibold))
                 // With the glass style’s padding, match the 36 pt sidebar toggle.
                 .frame(width: 24, height: 24)
         }
