@@ -92,12 +92,12 @@ struct SessionSidebar: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .modifier(SidebarAnimatedHeight(animation: rowAnimation))
                 // Inset the rows, not the scroll view, so its edge effect spans the sidebar.
-                .padding(.horizontal, 10)
+                .padding(.horizontal, SidebarLayoutMetrics.edgeInset)
                 .listRowBackground(
                     selectionShape
                         .fill(store.sidebarSelectionID == session.id
                               ? Color.primary.opacity(0.08) : Color.clear)
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, SidebarLayoutMetrics.edgeInset)
                 )
                 .moveDisabled(!store.canReorderSessions)
             }

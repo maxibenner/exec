@@ -124,8 +124,8 @@ import SwiftUI
             if let store = startup.store, let windows = startup.windows {
                 SidebarNewSessionButton(action: windows.newConversation)
                     .disabled(!store.canNavigate)
-                    .padding([.top, .horizontal], 8)
-                    .padding(.bottom, showsUpdate ? 0 : 8)
+                    .padding([.top, .horizontal], SidebarLayoutMetrics.edgeInset)
+                    .padding(.bottom, showsUpdate ? 0 : SidebarLayoutMetrics.edgeInset)
             }
         } banner: {
             UpdateBadge(canCheckForUpdates: updater.canCheckForUpdates,
