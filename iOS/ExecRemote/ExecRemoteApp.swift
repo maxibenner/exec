@@ -26,22 +26,29 @@ enum ToolDisplayPreferences {
         #endif
         return .standard
     }()
-    @State private var store: RemoteStore = {
+    @State private var workspace: HostWorkspace = {
         #if DEBUG && targetEnvironment(simulator)
-        if RemoteUIFixture.enabled { return RemoteUIFixture.makeStore() }
+        if RemoteUIFixture.enabled { return RemoteUIFixture.makeWorkspace() }
         #endif
-        return RemoteStore(backgroundTime: ApplicationSendBackgroundTime())
+        return HostWorkspace(makeStore: { record, saveHost in
+            RemoteStore(backgroundTime: ApplicationSendBackgroundTime(), loadHost: { record.credential },
+                        saveHost: saveHost, hostIsActive: false)
+        })
     }()
     @Environment(\.scenePhase) private var phase
     var body: some Scene {
         WindowGroup {
-            RootView(store: store)
+            let store = workspace.activeStore
+            // Navigation, drafts in sheets, and their dismissals belong to this store.
+            RootView(store: store, workspace: workspace)
+                .id(ObjectIdentifier(store))
+                .background { HostConnectionOverlay(isVisible: store.showsConnectionFailure) }
                 .defaultAppStorage(preferences)
                 .onChange(of: phase, initial: true) { _, phase in
                     switch phase {
-                    case .active: store.sceneChanged(.active)
-                    case .inactive: store.sceneChanged(.inactive)
-                    case .background: store.sceneChanged(.background)
+                    case .active: workspace.sceneChanged(.active)
+                    case .inactive: workspace.sceneChanged(.inactive)
+                    case .background: workspace.sceneChanged(.background)
                     @unknown default: break
                     }
                 }
@@ -51,9 +58,20 @@ enum ToolDisplayPreferences {
 
 struct RootView: View {
     @Bindable var store: RemoteStore
+    let workspace: HostWorkspace
     @State private var scanning = false
     @State private var creating = false
     @State private var createdSession: String?
+    @State private var renaming = false
+    @State private var hostNameDraft = ""
+
+    private var canChangeHost: Bool { workspace.activeStore === store && workspace.canChangeHost }
+    private var selectedHost: SavedHost? {
+        guard let id = workspace.selectedHostID else { return nil }
+        return workspace.savedHosts.first { $0.id == id }
+    }
+    private var trimmedHostName: String { hostNameDraft.trimmingCharacters(in: .whitespacesAndNewlines) }
+
     var body: some View {
         NavigationStack {
             Group {
@@ -102,11 +120,22 @@ struct RootView: View {
             .navigationTitle(store.host == nil ? "" : "All Sessions")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(store.host == nil ? .hidden : .visible, for: .navigationBar)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if store.host != nil, workspace.savedHosts.count > 1, let selectedHost {
+                    // Keep the host name below the connection-loss pill, even while offline.
+                    hostPicker(for: selectedHost)
+                        .padding(.horizontal, 20)
+                        .frame(maxWidth: .infinity)
+                        .background(Color(uiColor: .systemGroupedBackground))
+                }
+            }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if store.host != nil {
-                    SessionControls(canForget: store.canForget,
+                    SessionControls(canChangeHost: canChangeHost,
                                     settings: store.showSettings,
-                                    forget: { Task { await store.forget() } },
+                                    connect: { if canChangeHost { scanning = true } },
+                                    rename: beginRenamingHost,
+                                    forget: { Task { if canChangeHost { await workspace.forgetHost() } } },
                                     create: { creating = true })
                         .padding(.horizontal, 20)
                         .padding(.vertical, 8)
@@ -114,7 +143,7 @@ struct RootView: View {
             }
             .background(Color(uiColor: store.host == nil ? .systemBackground : .systemGroupedBackground))
             .overlay(alignment: .bottom) {
-                if !store.settings.isPresented && !creating && !scanning {
+                if !store.settings.isPresented && !creating && !scanning && !renaming {
                     SessionNotice(message: Binding(get: { store.visibleError }, set: { store.error = $0 })).padding(.bottom, 72)
                 }
             }
@@ -124,21 +153,76 @@ struct RootView: View {
             }
             .sheet(isPresented: $scanning) {
                 ScannerView { text in
+                    guard scanning else { return }
                     scanning = false
-                    Task { await store.pair(text) }
+                    Task { if canChangeHost { await workspace.pair(text) } }
                 }
             }
             .sheet(isPresented: $store.settings.isPresented, onDismiss: { store.settings.didDismiss() }) {
                 SharedSettingsScreen(store: store)
             }
             .sheet(isPresented: $creating, onDismiss: {
-                if let id = createdSession { createdSession = nil; store.selected = id }
+                guard let id = createdSession else { return }
+                createdSession = nil
+                if workspace.activeStore === store { store.selected = id }
             }) {
                 NewChatScreen(store: store) { createdSession = $0 }
             }
+            .alert("Rename Host", isPresented: $renaming) {
+                TextField("Host Name", text: $hostNameDraft)
+                Button("Cancel", role: .cancel) {}
+                Button("Save") {
+                    guard canChangeHost, !trimmedHostName.isEmpty else { return }
+                    workspace.renameHost(to: trimmedHostName)
+                }
+                .disabled(!canChangeHost || trimmedHostName.isEmpty)
+            }
         }
-        .background { HostConnectionOverlay(isVisible: store.showsConnectionFailure) }
     }
+
+    private func hostPicker(for selectedHost: SavedHost) -> some View {
+        Menu {
+            Picker("Host", selection: Binding(
+                get: { workspace.selectedHostID ?? selectedHost.id },
+                set: { id in
+                    Task {
+                        guard canChangeHost, id != workspace.selectedHostID else { return }
+                        await workspace.selectHost(id)
+                    }
+                }
+            )) {
+                ForEach(workspace.savedHosts, id: \.id) { host in
+                    Text(host.name).tag(host.id)
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            HStack(spacing: 6) {
+                Text(selectedHost.name)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 12)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .tint(.primary)
+        .disabled(!canChangeHost)
+        .accessibilityLabel("Switch Host")
+        .accessibilityValue(selectedHost.name)
+        .accessibilityIdentifier("host-picker")
+    }
+
+    private func beginRenamingHost() {
+        guard canChangeHost, let selectedHost else { return }
+        hostNameDraft = selectedHost.name
+        renaming = true
+    }
+
     private func sessionRow(_ family: RemoteSessionListDay.Family) -> some View {
         let row = family.parent
         let conversation = row.conversation
@@ -236,7 +320,7 @@ struct RootView: View {
             }
             .modifier(PrimaryActionButtonStyle())
             .controlSize(.large)
-            .disabled(store.isConnecting)
+            .disabled(store.isConnecting || !canChangeHost)
             .padding()
         }
     }
@@ -297,8 +381,10 @@ struct PrimaryActionButtonStyle: ViewModifier {
 }
 
 private struct SessionControls: View {
-    let canForget: Bool
+    let canChangeHost: Bool
     let settings: () -> Void
+    let connect: () -> Void
+    let rename: () -> Void
     let forget: () -> Void
     let create: () -> Void
 
@@ -320,11 +406,18 @@ private struct SessionControls: View {
     @ViewBuilder private var controls: some View {
         Menu {
             Button("Settings", systemImage: "gearshape", action: settings)
-            Button("Forget Host", systemImage: "trash", role: .destructive, action: forget).disabled(!canForget)
+            Divider()
+            Button("Connect Host", systemImage: "qrcode.viewfinder", action: connect)
+                .disabled(!canChangeHost)
+            Button("Rename Host", systemImage: "pencil", action: rename)
+                .disabled(!canChangeHost)
+            Button("Forget Host", systemImage: "trash", role: .destructive, action: forget)
+                .disabled(!canChangeHost)
         } label: {
             Label("Session Options", systemImage: "ellipsis")
                 .frame(width: 24, height: 24)
         }
+        .accessibilityLabel("Session Options")
         Spacer()
         Button(action: create) {
             Label("New Session", systemImage: "plus")
@@ -606,7 +699,7 @@ struct NewChatScreen: View {
                         await store.mutate("POST", "/v1/conversations", body) { value in
                             created(value.id); dismiss()
                         }
-                    } }.disabled(!workspace.hasPrefix("/") || !initialized || selectedModel.id.isEmpty || store.isCreatingSession || !store.connected)
+                    } }.disabled(!workspace.hasPrefix("/") || !initialized || selectedModel.id.isEmpty || store.isCreatingSession || !store.canModifyHost)
                         .modifier(PrimaryActionButtonStyle())
                 }
             }

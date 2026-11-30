@@ -321,6 +321,7 @@ import UIKit
 
     func testSessionControlsAndNavigation() {
         let app = launch()
+        XCTAssertFalse(element("host-picker", in: app).exists, "One saved host does not need a picker.")
         XCTAssertFalse(app.toolbars["session-toolbar"].exists)
         let options = app.buttons["Session Options"]
         let newSession = app.buttons["New Session"]
@@ -343,6 +344,83 @@ import UIKit
         XCTAssertTrue(options.waitForExistence(timeout: 5))
         XCTAssertTrue(newSession.isHittable)
         capture("floating-session-controls", app: app)
+    }
+
+    private func hostPicker(_ app: XCUIApplication, showing name: String) -> XCUIElement {
+        // Native title controls can expose the current host as a label or as a value.
+        let titleButton = app.navigationBars.buttons.matching(
+            NSPredicate(format: "label CONTAINS %@ OR value == %@", name, name)).firstMatch
+        let identified = element("host-picker", in: app)
+        wait(NSPredicate { _, _ in
+            if titleButton.exists && titleButton.isHittable && titleButton.isEnabled { return true }
+            guard identified.exists, identified.isHittable, identified.isEnabled else { return false }
+            return identified.label.contains(name) || (identified.value as? String) == name
+                || app.navigationBars.staticTexts[name].firstMatch.exists
+        }, on: app, timeout: 5)
+        return titleButton.exists && titleButton.isHittable ? titleButton : identified
+    }
+
+    func testHostPickerSwitchesScopedSessionCatalogs() {
+        let app = launch(["--multi-host-fixture"])
+        let studio = ["Polish the dashboard layout", "Review keyboard navigation"]
+        let travel = ["Add offline reading mode", "Triage flaky sync tests"]
+
+        func assertCatalog(_ expected: [String], hiding inactive: [String]) {
+            // Both Macs use the same session identifiers. Match the visible titles too.
+            for (index, title) in expected.enumerated() {
+                let row = app.buttons.matching(identifier: "session-fixture-\(index + 1)")
+                    .matching(NSPredicate(format: "label == %@", title)).firstMatch
+                XCTAssertTrue(row.waitForExistence(timeout: 5), "Missing active session: \(title)")
+            }
+            for title in inactive {
+                XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label == %@", title)).firstMatch.exists,
+                               "The inactive host's session must not appear: \(title)")
+            }
+        }
+
+        func switchHost(from current: String, to next: String) {
+            hostPicker(app, showing: current).tap()
+            let options = app.buttons.matching(NSPredicate(format: "identifier != %@", "host-picker"))
+            XCTAssertTrue(options[current].firstMatch.waitForExistence(timeout: 5))
+            let destination = options[next].firstMatch
+            XCTAssertTrue(destination.waitForExistence(timeout: 5))
+            destination.tap()
+        }
+
+        assertCatalog(studio, hiding: travel)
+        switchHost(from: "Studio Mac", to: "Travel Mac")
+        assertCatalog(travel, hiding: studio)
+        switchHost(from: "Travel Mac", to: "Studio Mac")
+        assertCatalog(studio, hiding: travel)
+        hostPicker(app, showing: "Studio Mac").tap()
+        let options = app.buttons.matching(NSPredicate(format: "identifier != %@", "host-picker"))
+        XCTAssertTrue(options["Studio Mac"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(options["Travel Mac"].firstMatch.exists)
+    }
+
+    func testConnectHostFromSessionOptionsOpensManualPairing() {
+        let app = launch(["--multi-host-fixture", "--travel-mac-fixture"])
+        _ = hostPicker(app, showing: "Travel Mac")
+        let options = app.buttons["Session Options"]
+        XCTAssertTrue(options.waitForExistence(timeout: 5))
+        XCTAssertLessThan(options.frame.maxX, app.buttons["New Session"].frame.minX)
+        XCTAssertGreaterThan(options.frame.minY, app.frame.midY)
+        options.tap()
+        let connect = app.buttons["Connect Host"]
+        XCTAssertTrue(connect.waitForExistence(timeout: 5))
+        connect.tap()
+
+        XCTAssertTrue(app.staticTexts["Camera Unavailable"].waitForExistence(timeout: 5))
+        let input = element("manual-pairing-code", in: app)
+        XCTAssertTrue(input.waitForExistence(timeout: 5))
+        let pair = app.buttons["Pair Device"]
+        XCTAssertTrue(pair.exists)
+        XCTAssertFalse(pair.isEnabled, "Manual pairing requires a code.")
+
+        app.buttons["Cancel"].tap()
+        wait(NSPredicate(format: "exists == false"), on: input)
+        _ = hostPicker(app, showing: "Travel Mac")
+        XCTAssertEqual(app.buttons["session-fixture-1"].label, "Add offline reading mode")
     }
 
     func testOneTopConnectionPillPersistsAcrossNavigationAndOfflineSheets() throws {

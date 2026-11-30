@@ -61,11 +61,12 @@ extension RelayClient: RemoteTransport {}
     private var uncertainSends: Set<String> = []
     private var conversationConnections: [String: Int] = [:]
     var hasPendingCommands: Bool { !mutations.isEmpty || !sending.isEmpty }
-    var canReconnect: Bool { !isConnecting && !hasPendingCommands }
+    var canReconnect: Bool { hostIsActive && !isConnecting && !hasPendingCommands }
     var canForget: Bool { !hasPendingCommands }
     var isCreatingSession: Bool { mutations.contains(.creation) }
     var isSavingLibrary: Bool { mutations.contains(.library) }
-    var canEditSharedSettings: Bool { connected && hasLoadedLibrary && !isSavingLibrary }
+    var canModifyHost: Bool { hostIsActive && connected && !needsHostCatchUp }
+    var canEditSharedSettings: Bool { canModifyHost && hasLoadedLibrary && !isSavingLibrary }
     func isUpdatingConversation(_ id: String) -> Bool {
         mutations.contains(.conversation(id)) || mutations.contains {
             if case .inputCancellation(let conversation, _) = $0 { return conversation == id }
@@ -267,20 +268,27 @@ extension RelayClient: RemoteTransport {}
     private var backgroundSetup: Task<Void, Never>?
     private var sceneDisconnect: Task<Void, Never>?
     private var disconnectScheduled = false
+    private var hostIsActive: Bool
+    private var needsHostCatchUp = false
+    @ObservationIgnored private var connectionWork: Task<Void, Never>?
+    // Only the switcher retains a fully applied notice across disconnects.
+    @ObservationIgnored private var cachedHostNotice: RemoteChangeNotification?
     private let saveHost: (PairedHost) throws -> Void
     private let forgetHost: () throws -> Void
     init(client: any RemoteTransport = RelayClient(),
          backgroundTime: any SendBackgroundTime = NoSendBackgroundTime(),
-         loadHost: () throws -> PairedHost? = { try DeviceStore.load() },
-         saveHost: @escaping (PairedHost) throws -> Void = { try DeviceStore.save($0) },
-         forgetHost: @escaping () throws -> Void = { try DeviceStore.forget() },
+         loadHost: () throws -> PairedHost? = { nil },
+         saveHost: @escaping (PairedHost) throws -> Void = { _ in },
+         forgetHost: @escaping () throws -> Void = {},
          sleep: @escaping @Sendable (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
          thinkingSleep: @escaping @Sendable (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
          bufferNow: @escaping () -> ContinuousClock.Instant = { .now },
-         bufferSleep: @escaping @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(30)) }) {
+         bufferSleep: @escaping @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(30)) },
+         hostIsActive: Bool = true) {
         self.thinking = ThinkingIndicatorLifecycle(sleep: thinkingSleep)
         self.client = client; self.backgroundTime = backgroundTime
         self.saveHost = saveHost; self.forgetHost = forgetHost
+        self.hostIsActive = hostIsActive
         self.sleep = sleep; self.bufferNow = bufferNow; self.bufferSleep = bufferSleep
         do { host = try loadHost() } catch { self.error = error.localizedDescription }
     }
@@ -299,12 +307,12 @@ extension RelayClient: RemoteTransport {}
         return cancellingOperations[id] != nil || value["operation"]["state"].string == "cancelling"
     }
     var canSend: Bool {
-        guard host != nil, let id = selected, pendingMessage == nil,
+        guard hostIsActive, host != nil, let id = selected, pendingMessage == nil,
               !(drafts[id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         return !isUpdatingConversation(id) && !isCancelling(id) && !uncertainSends.contains(id)
     }
     var canStop: Bool {
-        guard connected, let id = selected, currentOperationID != nil, sending[id] == nil else { return false }
+        guard canModifyHost, let id = selected, currentOperationID != nil, sending[id] == nil else { return false }
         return !mutations.contains(.conversation(id)) && !isCancelling(id)
     }
     /// The immutable approval the user actually saw, never a lookup at task entry.
@@ -324,14 +332,14 @@ extension RelayClient: RemoteTransport {}
         ApprovalTarget(snapshot: snapshot).map { canApprove($0) } ?? false
     }
     func canApprove(_ target: ApprovalTarget) -> Bool {
-        guard connected, selected == target.conversationID, sending[target.conversationID] == nil,
+        guard canModifyHost, selected == target.conversationID, sending[target.conversationID] == nil,
               ApprovalTarget(snapshot: snapshot) == target,
               snapshot["operation"]["id"].string == target.operationID,
               snapshot["operation"]["state"].string == "awaiting_approval" else { return false }
         return !mutations.contains(.conversation(target.conversationID)) && !isCancelling(target.conversationID)
     }
     func canDeleteConversation(_ value: RemoteJSON) -> Bool {
-        connected && !isUpdatingConversation(value.id) && sending[value.id] == nil
+        canModifyHost && !isUpdatingConversation(value.id) && sending[value.id] == nil
             && acceptedOperations[value.id] == nil && !RemoteMessageSubmission.isActive(value)
     }
     private func scope(for path: String) -> MutationScope {
@@ -414,17 +422,32 @@ extension RelayClient: RemoteTransport {}
         } catch { self.error = error.localizedDescription }
     }
     func connect(resetBackoff: Bool = true) async {
-        guard var host, canReconnect, !Task.isCancelled, !sceneIsBackground || backgroundEnd != nil else { return }
+        guard let host, canReconnect, !Task.isCancelled, !sceneIsBackground || backgroundEnd != nil else { return }
         cancelConversationReads()
         connectionGeneration += 1
         snapshotGeneration += 1
         let generation = connectionGeneration
         isConnecting = true; connected = false; connectionNeedsReset = false
         if connectionError { error = nil }
-        defer { isConnecting = false }
+        let task = Task {
+            defer { isConnecting = false; connectionWork = nil }
+            await runConnection(host, generation: generation, resetBackoff: resetBackoff)
+        }
+        connectionWork = task
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: { task.cancel() }
+    }
+
+    private func runConnection(_ credential: PairedHost, generation: Int, resetBackoff: Bool) async {
+        var host = credential
+        guard hostIsActive, generation == connectionGeneration, !Task.isCancelled else { return }
         do {
             // Only reads may be interrupted here; pending commands gate reconnect.
-            if await client.isConnected { await client.disconnect() }
+            let wasConnected = await client.isConnected
+            guard generation == connectionGeneration, !Task.isCancelled else { return }
+            if wasConnected { await client.disconnect() }
+            guard generation == connectionGeneration, !Task.isCancelled else { return }
             try await client.connect(host)
             guard generation == connectionGeneration, !Task.isCancelled else { return }
             hasConnectionFailure = false
@@ -442,7 +465,9 @@ extension RelayClient: RemoteTransport {}
             let models = try await client.request("GET", "/v1/models").array
             guard generation == connectionGeneration, !Task.isCancelled else { return }
             self.models = models
-            try await refresh()
+            // A reactivated Mac already has a usable catalog. Its first notice
+            // will catch up changed revisions; legacy peers fall back to polling.
+            if !needsHostCatchUp { try await refresh() }
             guard generation == connectionGeneration, !Task.isCancelled else { return }
             scheduleBufferedMessage()
             if resetBackoff { reconnectDelay = 1.5 }
@@ -458,9 +483,42 @@ extension RelayClient: RemoteTransport {}
     }
     enum SceneState { case active, inactive, background }
 
+    func activateHost() {
+        hostIsActive = true
+        // Cached rows can be displayed before they are safe mutation targets.
+        needsHostCatchUp = hasLoadedConversations
+        reconnectDelay = 1.5
+    }
+
+    func replaceCredential(_ credential: PairedHost) {
+        host = credential
+        cachedHostNotice = nil
+    }
+
+    /// Caches stay resident, but no work can reconnect this store while another
+    /// host is selected. Drain all socket owners before releasing the old host.
+    func deactivateHost() async {
+        hostIsActive = false
+        sceneGeneration += 1
+        observationGeneration += 1
+        let observation = observationTask, scene = sceneObserver
+        let setup = backgroundSetup, teardown = sceneDisconnect, connection = connectionWork
+        observation?.cancel(); scene?.cancel(); setup?.cancel(); connection?.cancel()
+        cancelPendingMessage() // Restore not-yet-sent text to this host's draft.
+        if let lastChangeNotification { cachedHostNotice = lastChangeNotification }
+        await disconnectConnection()
+        await observation?.value
+        await scene?.value
+        await setup?.value
+        await teardown?.value
+        await connection?.value
+        observationTask = nil; sceneObserver = nil; backgroundSetup = nil; sceneDisconnect = nil
+        disconnectScheduled = false; sceneIsBackground = false
+    }
+
     /// Synchronous scene intent; temporary inactivity does not replace the owner.
     func sceneChanged(_ state: SceneState) {
-        if state == .inactive { return }
+        guard hostIsActive, state != .inactive else { return }
         if state == .active {
             guard sceneIsBackground || sceneObserver == nil else { return }
             sceneIsBackground = false
@@ -546,7 +604,7 @@ extension RelayClient: RemoteTransport {}
         for task in sendTasks.values { task.cancel() }
     }
     private func disconnectIfBackgroundIdle() {
-        guard sceneIsBackground, backgroundEnd == nil, !disconnectScheduled else { return }
+        guard hostIsActive, sceneIsBackground, backgroundEnd == nil, !disconnectScheduled else { return }
         disconnectScheduled = true
         let generation = sceneGeneration, predecessor = sceneDisconnect
         sceneDisconnect = Task {
@@ -675,7 +733,8 @@ extension RelayClient: RemoteTransport {}
         selected = nil; snapshot = .null; conversations = []; drafts = [:]
         hasLoadedConversations = false
     }
-    func refresh() async throws {
+    @discardableResult func refresh() async throws -> Bool {
+        guard hostIsActive, !Task.isCancelled else { return false }
         let generation = hostGeneration, connection = connectionGeneration, readGeneration = snapshotGeneration
         // Prioritize the visible turn on explicit/full refreshes.
         let visibleID = selected
@@ -685,9 +744,10 @@ extension RelayClient: RemoteTransport {}
             catch { readFailure = error }
         }
         guard generation == hostGeneration, connection == connectionGeneration,
-              readGeneration == snapshotGeneration, !Task.isCancelled else { return }
-        guard try await refreshCatalog() else { return }
+              readGeneration == snapshotGeneration, !Task.isCancelled else { return false }
+        guard try await refreshCatalog() else { return false }
         if selected == visibleID, let readFailure { throw readFailure }
+        return true
     }
     @discardableResult private func refreshCatalog(invalidateToolAvailability: Bool = false) async throws -> Bool {
         let generation = hostGeneration, readGeneration = snapshotGeneration, connection = connectionGeneration
@@ -752,6 +812,7 @@ extension RelayClient: RemoteTransport {}
         return try await read.value()
     }
     private func readConversation(_ id: String, context: ConversationReadContext, ticket: Int) async throws -> Bool {
+        guard hostIsActive, context == conversationReadContext, !Task.isCancelled, ticket == readTickets[id] else { return false }
         let generation = context.host, connection = context.connection, readGeneration = context.snapshot
         loadingConversations.insert(id)
         defer {
@@ -827,7 +888,7 @@ extension RelayClient: RemoteTransport {}
         }
     }
     func observe() async {
-        guard !Task.isCancelled else { return }
+        guard hostIsActive, !Task.isCancelled else { return }
         let predecessor = observationTask
         predecessor?.cancel()
         observationGeneration += 1
@@ -882,16 +943,25 @@ extension RelayClient: RemoteTransport {}
                                 guard isObserving(generation) else { return }
                                 guard observedHost == hostGeneration, connection == connectionGeneration else { break }
                                 lastChangeNotification = notice
+                                finishHostCatchUp()
                                 reconnectDelay = 1.5
                             }
                             guard isObserving(generation) else { return }
                             throw RemoteFailure("Change notification stream ended.")
                         } else {
                             // Only an explicit unsupported capability/endpoint permits polling.
+                            guard isObserving(generation), connection == connectionGeneration else { continue }
                             reconnectDelay = 1.5
                             while isObserving(generation), connected,
                                   observedHost == hostGeneration, connection == connectionGeneration {
-                                await poll(reconnect: false)
+                                if needsHostCatchUp {
+                                    let refreshed = try await refresh()
+                                    guard isObserving(generation), connected,
+                                          observedHost == hostGeneration, connection == connectionGeneration else { break }
+                                    if refreshed { finishHostCatchUp() }
+                                } else {
+                                    await poll(reconnect: false)
+                                }
                                 guard isObserving(generation), connected,
                                       observedHost == hostGeneration, connection == connectionGeneration else { break }
                                 try await sleep(active || awaitingSendSnapshot ? 0.5 : 1.5)
@@ -915,12 +985,18 @@ extension RelayClient: RemoteTransport {}
             do { try await sleep(reconnectDelay) } catch { return }
         }
     }
+    private func finishHostCatchUp() {
+        guard needsHostCatchUp else { return }
+        needsHostCatchUp = false
+        cachedHostNotice = nil
+        scheduleBufferedMessage()
+    }
     private func consume(_ notice: RemoteChangeNotification, generation: Int) async throws {
         guard !notice.epoch.isEmpty, !notice.catalog.isEmpty,
               notice.conversations.allSatisfy({ !$0.key.isEmpty && !$0.value.isEmpty }) else {
             throw RemoteFailure("Invalid change notification.")
         }
-        let previous = lastChangeNotification
+        let previous = lastChangeNotification ?? cachedHostNotice
         // Only a read started after this notice can establish its revision. A
         // pre-existing baseline is still published before incremental catch-up.
         let minimumReadTickets = readTickets
@@ -944,7 +1020,8 @@ extension RelayClient: RemoteTransport {}
             }
             var applied = true
             deferredHistoryRefreshes = deferredHistoryRefreshes.intersection(residents)
-            for id in ordered where catchUp || deferredHistoryRefreshes.contains(id) || notice.conversations[id] != previous?.conversations[id] {
+            for id in ordered where catchUp || deferredHistoryRefreshes.contains(id)
+                || notice.conversations[id] != previous?.conversations[id] || (id == selected && syncStates[id] == nil) {
                 guard isObserving(generation), host == hostGeneration, connection == connectionGeneration else { return }
                 // Don't race a pending DELETE with a history read that could
                 // reject and disconnect its still-unacknowledged command.
@@ -963,7 +1040,7 @@ extension RelayClient: RemoteTransport {}
     // Legacy foreground recovery reads authoritative state, never commands.
     // A reconnect must re-probe changes(), rather than pinning fallback forever.
     func poll(reconnect: Bool = true) async {
-        guard host != nil, !isConnecting, !Task.isCancelled, !sceneIsBackground else { return }
+        guard hostIsActive, host != nil, !isConnecting, !Task.isCancelled, !sceneIsBackground else { return }
         let generation = connectionGeneration
         let transportConnected = await client.isConnected
         guard generation == connectionGeneration, !Task.isCancelled else { return }
@@ -983,7 +1060,9 @@ extension RelayClient: RemoteTransport {}
         }
     }
     @discardableResult func open(_ id: String) -> Task<Void, Never> {
+        guard hostIsActive else { return Task {} }
         selected = id
+        if needsHostCatchUp, !connected { return Task {} } // The resumed observer fills a cold selection.
         let generation = hostGeneration, connection = connectionGeneration
         // Store-owned reads can finish and warm the cache after navigation.
         // Cancelling a dispatched read only detaches its caller; the socket drains it.
@@ -1037,7 +1116,7 @@ extension RelayClient: RemoteTransport {}
     }
     func mutate(_ method: String, _ path: String, _ body: RemoteJSON, onSuccess: ((RemoteJSON) -> Void)? = nil) async {
         let scope = scope(for: path), generation = hostGeneration, connection = connectionGeneration
-        guard connected, !mutations.contains(scope) else { return }
+        guard canModifyHost, !mutations.contains(scope) else { return }
         if scope == .library, !canEditSharedSettings { return }
         if case .conversation(let id) = scope {
             // A queued-input save must not prevent explicit Stop or approval.
@@ -1119,7 +1198,7 @@ extension RelayClient: RemoteTransport {}
                                      conversationID: id, text: text, target: target)
         beginSendIntent(message.id)
         drafts[id] = ""
-        if connected, conversationConnections[id] == connectionGeneration, sending[id] == nil, target != .unresolved {
+        if canModifyHost, conversationConnections[id] == connectionGeneration, sending[id] == nil, target != .unresolved {
             // Reserve the slot synchronously so a second button action depends on it.
             sending[id] = message.id
             if target == .newTurn, let baseline = syncStates[id] {
@@ -1237,7 +1316,7 @@ extension RelayClient: RemoteTransport {}
     private var queuedInputUnsupportedConnection: Int?
 
     private func queuedInputTarget(rowID: String, conversationID id: String) -> (operationID: String, messageID: String)? {
-        guard selected == id, snapshot.id == id, host != nil, connected, !sceneIsBackground,
+        guard selected == id, snapshot.id == id, host != nil, canModifyHost, !sceneIsBackground,
               conversationConnections[id] == connectionGeneration,
               queuedInputUnsupportedConnection != connectionGeneration,
               !isUpdatingConversation(id), !isCancelling(id), sending[id] == nil,
@@ -1324,6 +1403,7 @@ extension RelayClient: RemoteTransport {}
     private func scheduleBufferedMessage() {
         guard let message = pendingMessage, connected, bufferTask == nil,
               !sceneIsBackground || backgroundEnd != nil,
+              canModifyHost || sceneIsBackground,
               sending[message.conversationID] == nil, !isUpdatingConversation(message.conversationID) else { return }
         guard bufferNow() < message.expiresAt else { cancelPendingMessage(); return }
         if case .afterSend = message.target { return }
