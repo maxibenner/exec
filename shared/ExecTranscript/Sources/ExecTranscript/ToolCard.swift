@@ -281,11 +281,18 @@ private struct ToolDisclosureHeader<Label: View>: View {
             if let detail = presentation.detail {
                 header.detailLabel(detail)
                     .padding(.leading, 8)
+                    .allowsHitTesting(false)
             }
             Spacer(minLength: 0)
         }
         .font(.callout)
         .padding(12)
+        .background {
+            // Toggle from the rest of the header without competing with its link or button.
+            Color.clear.contentShape(Rectangle())
+                .onTapGesture(perform: toggle)
+                .accessibilityHidden(true)
+        }
     }
 
     @ViewBuilder private func linkLabel(_ link: ToolHeaderLink) -> some View {
