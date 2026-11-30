@@ -28,6 +28,40 @@ private actor SuspendedMarkdownImageTransport: AgentTransport {
 }
 
 @MainActor struct MarkdownImageTests {
+    func onlinePlaceholdersShowNativeSpinnerOnlyForSlowLoads() async throws {
+        _ = NSApplication.shared
+        let url = "https://example.invalid/slow.png"
+        let source = MarkdownImageSource.https(url)
+        let document = MarkdownText.document(MarkdownDocument.parse("![Online](\(url))"))
+        let storage = NSTextStorage()
+        let layout = NSLayoutManager()
+        let container = MarkdownTextContainer(size: CGSize(width: 300, height: 250))
+        storage.addLayoutManager(layout)
+        layout.addTextContainer(container)
+        let bounds = CGRect(x: 0, y: 0, width: 300, height: 250)
+        let view = LinkedText.TextView(frame: bounds, textContainer: container)
+        let window = NSWindow(contentRect: bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = view
+        defer { window.contentView = nil }
+        view.update(document.text)
+
+        func spinners() -> [SmallProgressSpinner] { view.subviews.compactMap { $0 as? SmallProgressSpinner } }
+        let now = ProcessInfo.processInfo.systemUptime
+        view.updateDirectImages([source: .loading(since: now)], loader: nil)
+        try await Task.sleep(for: .milliseconds(30))
+        try expect(spinners().isEmpty, "A newly loading image should remain a blank tile")
+
+        view.updateDirectImages([source: .loading(since: now - 2)], loader: nil)
+        for _ in 0..<100 where spinners().isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        let spinner = try unwrap(spinners().first, "A slow load should mount the sidebar's native spinner")
+        try expect(spinners().count == 1 && spinner.style == .spinning && spinner.controlSize == .small,
+                   "A slow load should show just one small native spinner")
+
+        view.updateDirectImages([source: .unavailable], loader: nil)
+        for _ in 0..<100 where !spinners().isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        try expect(spinners().isEmpty, "A completed request must remove its spinner")
+    }
+
     func nativeRowsReflowImagesWithoutSplittingText() async throws {
         _ = NSApplication.shared
         let assets = ConversationImages()

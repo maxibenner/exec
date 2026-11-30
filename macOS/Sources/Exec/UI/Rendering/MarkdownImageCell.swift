@@ -58,7 +58,12 @@ final class MarkdownImageCell: NSTextAttachmentCell {
                 view.displayMarkdownImage(reference.source, in: rect)
                 NSColor.quaternarySystemFill.setFill()
                 NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
-                drawPlaceholder(for: reference, state: view.directImageState(reference.source), in: rect)
+                let state = view.directImageState(reference.source)
+                if case .https = reference.source {
+                    if case .unavailable = state { drawPlaceholder(for: reference, state: state, in: rect) }
+                } else {
+                    drawPlaceholder(for: reference, state: state, in: rect)
+                }
             }
         }
     }

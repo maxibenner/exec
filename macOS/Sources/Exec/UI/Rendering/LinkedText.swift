@@ -141,23 +141,29 @@ struct LinkedText: NSViewRepresentable {
         }
 
         private func imageCursorRects(in rect: CGRect) -> [CGRect] {
-            guard presentImage != nil, !decodedImages.isEmpty || !loadedDirectSources.isEmpty, !rect.isEmpty,
-                  let layout = layoutManager, let container = textContainer, let storage = textStorage else { return [] }
+            guard presentImage != nil, !decodedImages.isEmpty || !loadedDirectSources.isEmpty else { return [] }
+            return imageTiles(in: rect, excludingLinks: true).compactMap { _, reference, frame in
+                canActivateMarkdownImage(reference.source) ? frame : nil
+            }
+        }
+
+        private func imageTiles(in rect: CGRect, excludingLinks: Bool = false) -> [(ImageTileKey, MarkdownImageReference, CGRect)] {
+            guard !rect.isEmpty, let layout = layoutManager, let container = textContainer, let storage = textStorage else { return [] }
             let origin = textContainerOrigin
             let glyphs = layout.glyphRange(forBoundingRectWithoutAdditionalLayout: rect.offsetBy(dx: -origin.x, dy: -origin.y),
                                            in: container)
             guard glyphs.length > 0 else { return [] }
             let characters = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
-            var result: [CGRect] = []
+            var result: [(ImageTileKey, MarkdownImageReference, CGRect)] = []
             storage.enumerateAttribute(.attachment, in: characters) { value, range, _ in
                 guard let attachment = value as? NSTextAttachment,
                       let cell = attachment.attachmentCell as? MarkdownImageCell,
-                      storage.attribute(.link, at: range.location, effectiveRange: nil) == nil else { return }
+                      !excludingLinks || storage.attribute(.link, at: range.location, effectiveRange: nil) == nil else { return }
                 let glyph = layout.glyphIndexForCharacter(at: range.location)
                 let frame = layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
                     .offsetBy(dx: origin.x, dy: origin.y)
-                for (reference, frame) in cell.imageFrames(in: frame, container: container) {
-                    if frame.intersects(rect), canActivateMarkdownImage(reference.source) { result.append(frame) }
+                for (index, tile) in cell.imageFrames(in: frame, container: container).enumerated() where tile.1.intersects(rect) {
+                    result.append((ImageTileKey(character: range.location, index: index), tile.0, tile.1))
                 }
             }
             return result
@@ -309,7 +315,10 @@ struct LinkedText: NSViewRepresentable {
             let hasImages = !directImages.isEmpty || !images.isEmpty
             directImages = images
             directLoader = loader
-            if hasImages { needsDisplay = true }
+            if hasImages {
+                needsDisplay = true
+                if needsImageSpinnerRefresh { scheduleImageSpinnerRefresh() }
+            }
             let loaded = Set<MarkdownImageSource>(images.compactMap { source, state in
                 if case .loaded = state { return source }
                 return nil
@@ -335,6 +344,98 @@ struct LinkedText: NSViewRepresentable {
                       case .available = directImages[source] else { return }
                 loader.display(source)
             }
+        }
+
+        private struct ImageTileKey: Hashable {
+            let character: Int
+            let index: Int
+        }
+
+        private var imageSpinners: [ImageTileKey: SmallProgressSpinner] = [:]
+        private var spinnerRefresh: (deadline: TimeInterval, task: Task<Void, Never>)?
+
+        private var needsImageSpinnerRefresh: Bool {
+            !imageSpinners.isEmpty || directImages.contains { source, state in
+                if case (.https, .loading) = (source, state) { return true }
+                return false
+            }
+        }
+
+        override func draw(_ dirtyRect: NSRect) {
+            super.draw(dirtyRect)
+            // The visible tiles can change when the transcript scrolls. Update
+            // subviews after drawing, not from inside an attachment cell.
+            if needsImageSpinnerRefresh { scheduleImageSpinnerRefresh() }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil {
+                spinnerRefresh?.task.cancel()
+                spinnerRefresh = nil
+                clearImageSpinners()
+            }
+        }
+
+        private func scheduleImageSpinnerRefresh(at deadline: TimeInterval = 0) {
+            guard window != nil, spinnerRefresh.map({ deadline < $0.deadline }) ?? true else { return }
+            spinnerRefresh?.task.cancel()
+            spinnerRefresh = (deadline, Task { [weak self] in
+                let delay = deadline - ProcessInfo.processInfo.systemUptime
+                if delay > 0 {
+                    do { try await Task.sleep(for: .seconds(delay)) }
+                    catch { return }
+                }
+                guard let self, !Task.isCancelled else { return }
+                spinnerRefresh = nil
+                refreshImageSpinners()
+            })
+        }
+
+        private func refreshImageSpinners() {
+            guard window != nil, !isHiddenOrHasHiddenAncestor else {
+                clearImageSpinners()
+                return
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            var visible: Set<ImageTileKey> = []
+            var nextReveal = TimeInterval.infinity
+            for (key, reference, rect) in imageTiles(in: visibleRect) {
+                guard case .https = reference.source, case let .loading(since) = directImages[reference.source] else { continue }
+                let reveal = since + 1
+                guard now >= reveal else {
+                    nextReveal = min(nextReveal, reveal)
+                    continue
+                }
+                visible.insert(key)
+                let size = SmallProgressSpinner.diameter
+                let frame = CGRect(x: rect.midX - size / 2, y: rect.midY - size / 2, width: size, height: size)
+                if let spinner = imageSpinners[key] {
+                    if spinner.frame != frame { spinner.frame = frame }
+                } else {
+                    let spinner = SmallProgressSpinner(frame: frame)
+                    spinner.alphaValue = 0
+                    addSubview(spinner)
+                    spinner.startAnimation(nil)
+                    imageSpinners[key] = spinner
+                    NSAnimationContext.runAnimationGroup { context in
+                        context.duration = 0.2
+                        spinner.animator().alphaValue = 1
+                    }
+                }
+            }
+            for key in imageSpinners.keys.filter({ !visible.contains($0) }) { removeImageSpinner(key) }
+            if nextReveal.isFinite { scheduleImageSpinnerRefresh(at: nextReveal) }
+        }
+
+        private func removeImageSpinner(_ key: ImageTileKey) {
+            guard let spinner = imageSpinners.removeValue(forKey: key) else { return }
+            spinner.stopAnimation(nil)
+            spinner.removeFromSuperview()
+        }
+
+        private func clearImageSpinners() {
+            for key in Array(imageSpinners.keys) { removeImageSpinner(key) }
         }
 
         func canActivateMarkdownImage(_ source: MarkdownImageSource) -> Bool {

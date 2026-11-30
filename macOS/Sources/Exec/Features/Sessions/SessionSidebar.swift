@@ -293,11 +293,7 @@ private struct SidebarProgressSpinner: NSViewRepresentable {
     @Environment(\.colorScheme) private var colorScheme
 
     func makeNSView(context: Context) -> NSProgressIndicator {
-        let indicator = NSProgressIndicator()
-        indicator.style = .spinning
-        indicator.controlSize = .small
-        indicator.isIndeterminate = true
-        indicator.isDisplayedWhenStopped = false
+        let indicator = SmallProgressSpinner(frame: .zero)
         indicator.startAnimation(nil)
         return indicator
     }
