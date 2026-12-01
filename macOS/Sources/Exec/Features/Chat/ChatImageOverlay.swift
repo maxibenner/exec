@@ -159,9 +159,10 @@ struct ChatMediaOverlay: View {
         case .image(let image):
             let area = CGRect(x: 0, y: 0, width: min(width, image.image.size.width), height: height)
             return NSImage.imageRect(fitting: image.image.size, in: area).size
-        case .visual(_, let preferred):
-            // The Expand click already fixed this size. Only a smaller window limits it.
-            return CGSize(width: min(width, preferred.width), height: min(height, preferred.height))
+        case .visual(let visual, let preferred):
+            // Keep the click's width; refine height only after the live surface
+            // measures at popup width. Reserve room for the actions on resize.
+            return CGSize(width: min(width, preferred.width), height: min(height, visual.previewHeight ?? preferred.height))
         }
     }
 
@@ -279,7 +280,7 @@ struct ChatMediaDownloadFile {
     }
 
     @MainActor init(widget: VisualWidget) {
-        self.init(data: VisualWidgetDocument.portableHTML(widget: widget), filename: widget.title,
+        self.init(data: VisualWidgetDocument.portableHTML(widget: widget), filename: widget.authoredDocument?.name ?? widget.title,
                   type: .html, ext: "html", fallback: "Visual")
     }
 

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>com.apple.security.app-sandbox</key><true/>
+    <!-- WebKit requires this declaration to launch even for a local scheme.
+         Do not grant the host an outbound IP socket: override the matching
+         App Sandbox (remote ip) rule, not just its default disposition. -->
+    <key>com.apple.security.network.client</key><true/>
+    <key>com.apple.security.temporary-exception.sbpl</key>
+    <array><string>(deny network-outbound (remote ip))</string></array>
+</dict></plist>

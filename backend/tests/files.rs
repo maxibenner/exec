@@ -262,6 +262,7 @@ async fn files_are_shell_readable_owned_and_retained_until_last_fork_is_deleted(
                 ToolContext {
                     available_images: vec![],
                     available_files: vec![],
+                    html_drafts: Default::default(),
                     conversation_id: c.id.clone(),
                     capture_preview: None,
                     operation_id: new_id(),

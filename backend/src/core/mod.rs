@@ -22,6 +22,8 @@ pub use record::*;
 pub use settings::*;
 pub use types::*;
 
+mod html;
+pub use html::*;
 mod files;
 pub use files::*;
 mod images;

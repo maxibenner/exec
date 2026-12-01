@@ -524,6 +524,7 @@ mod tests {
         ToolContext {
             available_images: vec![],
             available_files: vec![],
+            html_drafts: Default::default(),
             conversation_id: new_id(),
             capture_preview: None,
             operation_id: new_id(),

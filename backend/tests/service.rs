@@ -562,36 +562,60 @@ async fn api_delete_is_durable_and_does_not_repeat() {
     service.close().await.unwrap();
 }
 
-#[tokio::test]
-async fn show_visual_respects_session_selection_without_workspace_tools() {
-    fn visual(id: &str, height: u16) -> ProviderEvent {
-        ProviderEvent::ToolCall(ToolCall {
-            id: id.into(),
-            name: "show_visual".into(),
-            arguments: json!({
-                "title":"Sales", "summary":"Sales doubled.", "preferred_height":height,
-                "html":"<canvas></canvas>", "css":"", "javascript":"throw new Error('client-only');"
-            })
-            .as_object()
-            .unwrap()
-            .clone(),
+const HTML_NAME: &str = "sales.html";
+fn html_call(id: &str, name: &str, args: Value) -> ProviderEvent {
+    ProviderEvent::ToolCall(ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments: args.as_object().unwrap().clone(),
+    })
+}
+fn write_html(id: &str, expected: &str, source: &str) -> ProviderEvent {
+    html_call(
+        id,
+        "write_html",
+        json!({"name":HTML_NAME,"expected_revision":expected,"html":source}),
+    )
+}
+fn show_html(id: &str, revision: &str) -> ProviderEvent {
+    html_call(
+        id,
+        "show_html",
+        json!({"name":HTML_NAME,"revision":revision,"title":"Sales","summary":"Sales doubled.","preferred_height":240}),
+    )
+}
+fn read_html(id: &str) -> ProviderEvent {
+    html_call(id, "read_html", json!({"name":HTML_NAME}))
+}
+fn html_result<'a>(
+    s: &'a ConversationSnapshot,
+    id: &str,
+    expected: ToolOutcome,
+) -> (&'a str, Value) {
+    s.messages
+        .iter()
+        .find_map(|m| match m {
+            Message::Tool {
+                call_id,
+                text,
+                details,
+                outcome,
+                ..
+            } if call_id == id => {
+                assert_eq!(*outcome, expected, "{id}: {text}");
+                Some((text.as_str(), serde_json::to_value(details).unwrap()))
+            }
+            _ => None,
         })
-    }
-    let profile = directory();
-    let workspace = directory();
-    let provider = FakeProvider::new(vec![
-        response(vec![
-            visual("ok", 240),
-            visual("invalid", 521),
-            ProviderEvent::Done,
-        ]),
-        answer(),
-        response(vec![visual("disabled", 240), ProviderEvent::Done]),
-        answer(),
-    ]);
+        .expect("missing HTML tool result")
+}
+async fn html_service(
+    profile: &std::path::Path,
+    provider: Arc<dyn ChatProvider>,
+) -> (Service, AgentClient) {
     let service = start_persistent_service(
-        profile.path(),
-        provider.clone(),
+        profile,
+        provider,
         false,
         "127.0.0.1:0".parse().unwrap(),
         http_access(),
@@ -599,14 +623,35 @@ async fn show_visual_respects_session_selection_without_workspace_tools() {
     .await
     .unwrap();
     let client = AgentClient::new(service.address).unwrap();
-    client
-        .call(
-            "PATCH",
-            "/v1/library",
-            Some(json!({"automaticTitles":false})),
-        )
-        .await
-        .unwrap();
+    let mut library = client.library().await.unwrap();
+    library.automatic_titles = false;
+    client.update_library(library).await.unwrap();
+    (service, client)
+}
+#[tokio::test]
+async fn html_tools_publish_exact_revision_without_workspace_tools_or_approval() {
+    // Raw byte cap, not encoded JSON length. Read returns even the longest draft intact.
+    let source = format!("<p>{}</p>!", "é\"\n".repeat((MAX_HTML_BYTES - 8) / 4));
+    assert_eq!(source.len(), MAX_HTML_BYTES);
+    let revision = exec_agent::tools::revision(source.as_bytes());
+    let profile = directory();
+    let workspace = directory();
+    let provider = FakeProvider::new(vec![
+        response(vec![
+            write_html("write", "new", &source),
+            read_html("read"),
+            show_html("show", &revision),
+            ProviderEvent::Done,
+        ]),
+        answer(),
+        response(vec![
+            show_html("disabled", &revision),
+            write_html("large", &revision, &(source.clone() + "x")),
+            ProviderEvent::Done,
+        ]),
+        answer(),
+    ]);
+    let (service, client) = html_service(profile.path(), provider.clone()).await;
     let c = client
         .create_with_settings(
             "fake",
@@ -619,61 +664,203 @@ async fn show_visual_respects_session_selection_without_workspace_tools() {
         .await
         .unwrap();
     assert_eq!(client.health().await.unwrap()["toolsEnabled"], false);
-    let status = client
+    let availability = client
         .call(
             "POST",
             "/v1/tools/availability",
-            Some(json!({"names":["show_visual", "shell"], "conversationID":c.id, "model":"fake"})),
+            Some(json!({"conversationID":c.id,"model":"fake","names":["write_html","read_html","inspect_html","show_html","show_visual"]})),
         )
         .await
         .unwrap();
-    assert_eq!(status["show_visual"]["available"], true);
-    assert_eq!(status["shell"]["available"], false);
-
-    client.submit(&c.id, "Show the data").await.unwrap();
-    terminal(&client, &c.id).await;
+    for name in ["write_html", "read_html", "show_html"] {
+        assert_eq!(availability[name]["available"], true, "{name}");
+    }
+    // Cargo tests do not run inside the signed app. The inspector is registered
+    // but unavailable, whereas the old bundled executor is no longer registered.
+    assert_eq!(availability["inspect_html"]["available"], false);
+    assert_eq!(availability["show_visual"]["available"], false);
+    assert_ne!(
+        availability["inspect_html"]["reason"],
+        availability["show_visual"]["reason"]
+    );
+    client.submit(&c.id, "Create and show").await.unwrap();
+    let s = terminal(&client, &c.id).await;
+    assert_eq!(s.resources.len(), 1);
+    let file = &s.resources[0];
+    assert_eq!(
+        (file.kind, file.call_id.as_str()),
+        (ResourceKind::File, "write")
+    );
+    let (text, details) = html_result(&s, "write", ToolOutcome::Completed);
+    assert!(text.contains(&revision) && !text.contains("<p>") && !text.contains(&file.id));
+    assert_eq!(
+        details,
+        json!({"type":"html_draft","name":HTML_NAME,"revision":revision,"fileId":file.id})
+    );
+    assert_eq!(
+        html_result(&s, "read", ToolOutcome::Completed),
+        (
+            format!("Revision: {revision}\n\n{source}").as_str(),
+            Value::Null
+        )
+    );
+    assert_eq!(
+        html_result(&s, "show", ToolOutcome::Completed),
+        (
+            "Sales doubled.",
+            json!({"type":"html","version":1,"name":HTML_NAME,"revision":revision,"source":source})
+        )
+    );
+    assert!(!workspace.path().join(HTML_NAME).exists());
+    let attach = client
+        .call(
+            "POST",
+            &format!("/v1/conversations/{}/turns", c.id),
+            Some(json!({"text":"attach", "files":[file.id]})),
+        )
+        .await;
+    assert!(attach.is_err(), "draft IDs are not user attachment IDs");
     client
         .call(
             "PATCH",
             &format!("/v1/conversations/{}", c.id),
-            Some(json!({"disabledTools":["show_visual"]})),
+            Some(json!({"disabledTools":["show_html"]})),
         )
         .await
         .unwrap();
     client.submit(&c.id, "Continue").await.unwrap();
-    let saved = terminal(&client, &c.id).await;
+    let s = terminal(&client, &c.id).await;
+    assert!(
+        html_result(&s, "disabled", ToolOutcome::NotExecuted)
+            .1
+            .is_null()
+    );
+    assert!(html_result(&s, "large", ToolOutcome::Failed).1.is_null());
+    assert_eq!(s.resources.len(), 1);
+    service.close().await.unwrap();
+    let requests = provider.requests.lock().unwrap();
+    for name in ["write_html", "read_html", "show_html"] {
+        assert!(requests[0].tools.iter().any(|t| t.name == name));
+    }
+    for name in ["inspect_html", "show_visual", "shell"] {
+        assert!(!requests[0].tools.iter().any(|t| t.name == name));
+    }
+    assert!(!requests[2].tools.iter().any(|t| t.name == "show_html"));
+}
+
+#[tokio::test]
+async fn html_ownership_is_rebuilt_from_history_after_fork_clear_and_restart() {
+    use ToolOutcome::{Completed, Failed};
+    let profile = directory();
+    let workspace = directory();
+    let a = "<p>First</p>";
+    let b = "<p>Replacement</p>";
+    let rev = exec_agent::tools::revision(a.as_bytes());
+    let provider = FakeProvider::new(vec![
+        response(vec![
+            write_html("original", "new", a),
+            show_html("original-show", &rev),
+            ProviderEvent::Done,
+        ]),
+        answer(),
+        response(vec![
+            write_html("update", &rev, b),
+            show_html("stale", &rev),
+            write_html("stale-write", &rev, a),
+            ProviderEvent::Done,
+        ]),
+        answer(),
+        response(vec![
+            read_html("attachment"),
+            show_html("foreign", &rev),
+            ProviderEvent::Done,
+        ]),
+        answer(),
+        response(vec![read_html("cleared"), ProviderEvent::Done]),
+        answer(),
+        response(vec![show_html("fork-show", &rev), ProviderEvent::Done]),
+        answer(),
+    ]);
+    let (service, client) = html_service(profile.path(), provider.clone()).await;
+    let folder = workspace.path().to_str().unwrap();
+    let c = client.create("fake", folder).await.unwrap();
+    client.submit(&c.id, "Draft").await.unwrap();
+    let s = terminal(&client, &c.id).await;
+    assert_eq!(
+        html_result(&s, "original", Completed).1["type"],
+        "html_draft"
+    );
+    let fork = client.fork(&c.id).await.unwrap();
+    assert_eq!(fork.resources, s.resources);
+    client.submit(&c.id, "Replace").await.unwrap();
+    let s = terminal(&client, &c.id).await;
+    assert_eq!(s.resources.len(), 2);
+    assert_ne!(s.resources[0].id, s.resources[1].id);
+    assert_eq!(html_result(&s, "original-show", Completed).1["source"], a);
+    assert_eq!(
+        html_result(&s, "update", Completed).1["revision"],
+        exec_agent::tools::revision(b.as_bytes())
+    );
+    for id in ["stale", "stale-write"] {
+        assert!(html_result(&s, id, Failed).1.is_null());
+    }
+    let other = client.create("fake", folder).await.unwrap();
+    let path = format!("/v1/conversations/{}", other.id);
+    let attachment = client
+        .call(
+            "POST",
+            &format!("{path}/files"),
+            Some(json!({"name":HTML_NAME,"base64":"YWJj"})),
+        )
+        .await
+        .unwrap();
+    client
+        .call(
+            "POST",
+            &format!("{path}/turns"),
+            Some(json!({"text":"Read and show","files":[attachment["id"]]})),
+        )
+        .await
+        .unwrap();
+    let other = terminal(&client, &other.id).await;
+    for id in ["attachment", "foreign"] {
+        assert!(html_result(&other, id, Failed).1.is_null());
+    }
+    client
+        .call(
+            "POST",
+            &format!("/v1/conversations/{}/clear", c.id),
+            Some(json!({})),
+        )
+        .await
+        .unwrap();
     service.close().await.unwrap();
 
-    let mut results = saved.messages.iter().filter_map(|m| match m {
-        Message::Tool {
-            call_id,
-            text,
-            outcome,
-            details,
-            ..
-        } => Some((call_id.as_str(), text.as_str(), *outcome, details.as_ref())),
-        _ => None,
-    });
-    let Some(("ok", "Sales doubled.", ToolOutcome::Completed, Some(marker))) = results.next()
-    else {
-        panic!("expected a completed visual with a plain-text fallback");
-    };
-    assert_eq!(
-        serde_json::to_string(marker).unwrap(),
-        r#"{"type":"visual","version":1}"#
+    let (service, client) = html_service(profile.path(), provider).await;
+    client.submit(&c.id, "Read cleared draft").await.unwrap();
+    assert!(
+        html_result(&terminal(&client, &c.id).await, "cleared", Failed)
+            .1
+            .is_null()
     );
-    assert!(matches!(
-        results.next(),
-        Some(("invalid", _, ToolOutcome::Failed, None))
-    ));
-    assert!(matches!(
-        results.next(),
-        Some(("disabled", _, ToolOutcome::NotExecuted, None))
-    ));
-    assert!(saved.resources.is_empty());
-    let requests = provider.requests.lock().unwrap();
-    assert!(requests[0].tools.iter().any(|t| t.name == "show_visual"));
-    assert!(!requests[2].tools.iter().any(|t| t.name == "show_visual"));
+    client.delete(&c.id).await.unwrap();
+    client
+        .submit(&fork.id, "Publish inherited draft")
+        .await
+        .unwrap();
+    let shown = terminal(&client, &fork.id).await;
+    assert_eq!(html_result(&shown, "fork-show", Completed).1["source"], a);
+    client.delete(&fork.id).await.unwrap();
+    for version in s.resources {
+        assert!(
+            !profile
+                .path()
+                .join("session-files")
+                .join(format!("{}.json", version.id))
+                .exists()
+        );
+    }
+    service.close().await.unwrap();
 }
 
 #[tokio::test]

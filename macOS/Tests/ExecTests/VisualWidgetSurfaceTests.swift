@@ -3,6 +3,53 @@ import Network
 import WebKit
 
 @MainActor struct VisualWidgetSurfaceTests {
+    func authoredDocumentRunsWithPolicyAndParserLifecycle() async throws {
+        let source = """
+            <!doctype html><html lang="fr"><head id="authored"><title>Étude</title>
+            <style>body{width:128px;height:60px;margin:0}</style>
+            <script>
+              const root = document.documentElement;
+              root.dataset.first = [document.readyState, document.body === null, self.origin,
+                typeof RTCPeerConnection, typeof window.webkit?.messageHandlers?.contentSize].join('/');
+              document.addEventListener('securitypolicyviolation', e => root.dataset.denied = e.effectiveDirective);
+              fetch('data:text/plain,blocked').catch(() => {});
+              document.addEventListener('DOMContentLoaded', () => document.querySelector('button').textContent += ' ready');
+              addEventListener('load', () => document.querySelector('button').textContent += ' loaded');
+            </script></head><body><button onclick="document.body.style.height='90px'">Go</button>
+            <script>document.querySelector('button').textContent += ' parsed';</script></body></html>
+            """
+        let widget = VisualWidget.document(name: "study.html", source: source, title: "Study", summary: "Summary", preferredHeight: 220)
+        let fixture = try await WidgetFixture(widget)
+        try await fixture.waitFor("document.querySelector('button')?.textContent === 'Go parsed ready loaded'")
+        let identity = try await fixture.string("[document.compatMode, document.documentElement.lang, document.head.id, document.title, document.documentElement.dataset.first].join('/')")
+        try expect(identity == "CSS1Compat/fr/authored/Étude/loading/true/null/undefined/undefined")
+        try await fixture.waitFor("document.documentElement.dataset.denied === 'connect-src'")
+        try await fixture.waitForSize { $0 == CGSize(width: 128, height: 60) }
+        _ = try await fixture.bool("document.querySelector('button').click(); true")
+        try await fixture.waitForSize { $0 == CGSize(width: 128, height: 90) }
+        _ = try await fixture.bool("location.assign('data:text/html,elsewhere'); true")
+        try await Task.sleep(for: .milliseconds(150))
+        let stayed = try await fixture.string("document.title")
+        try expect(stayed == "Étude" && fixture.webView.url == VisualWidgetDocument.shell)
+
+        let plain = try await WidgetFixture(.document(name: "plain.html", source: "<!doctype html><p>Plain</p>",
+                                                       title: "Plain", summary: "Plain", preferredHeight: 180))
+        try await plain.waitFor("!!getComputedStyle(document.documentElement).getPropertyValue('--exec-label')")
+
+        let hostStyle = """
+            [document.documentElement, document.body].every(el => {
+              const s = getComputedStyle(el);
+              return s.padding === '0px' && s.margin === '0px' && s.backgroundColor === 'rgba(0, 0, 0, 0)';
+            }) && !!getComputedStyle(document.documentElement).getPropertyValue('--exec-label')
+            """
+        try await plain.waitFor(hostStyle)
+        try await fixture.waitFor(hostStyle)
+
+        let unsafe = try await WidgetFixture(widget, simulateMissingLockdown: true)
+        let fallbackOnly = try await unsafe.bool("document.body.innerText.trim() === 'Summary' && !document.querySelector('#authored,button')")
+        try expect(fallbackOnly)
+    }
+
     func interactiveStateSurvivesAppearanceAndReparenting() async throws {
         let widget = VisualWidget(title: "Counter", summary: "A local counter.",
             html: "<button>Increment</button><output>0</output>",
@@ -98,6 +145,33 @@ import WebKit
         try expect(fixture.surface.inlineContentSize?.width == 360)
     }
 
+    func publishedGridMeasuresAtAvailableWidth() async throws {
+        let source = """
+            <!doctype html><style>
+            body {margin:0;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px}
+            article {height:60px}
+            </style><article>Fold</article><article>Sew</article><article>Glue</article><article>Press</article>
+            """
+        let fixture = try await WidgetFixture(.document(name: "bookbinding.html", source: source,
+            title: "Bookbinding", summary: "Four steps", preferredHeight: 400))
+        try await fixture.waitForSize { $0.height == 128 } // Two columns at 360, not the fit-content probe's one.
+        fixture.window.setContentSize(CGSize(width: 360, height: 80))
+        try await fixture.waitFor("innerHeight === 80 && (scrollTo(0, 40), scrollY === 40)")
+        fixture.window.setContentSize(CGSize(width: 600, height: 200))
+        try await fixture.waitForSize { $0.height == 60 }
+        _ = try await fixture.bool("document.body.append(document.createElement('article')); true")
+        try await fixture.waitForSize { $0.height == 128 }
+        _ = try await fixture.bool("document.body.lastElementChild.remove(); true")
+        try await fixture.waitForSize { $0.height == 60 }
+
+        // A published fragment without a doctype uses WebKit's quirks scroller,
+        // whose scrollHeight includes the viewport even when the grid is short.
+        let fragment = try await WidgetFixture(.document(name: "fragment.html",
+            source: source.replacingOccurrences(of: "<!doctype html>", with: ""),
+            title: "Bookbinding", summary: "Four steps", preferredHeight: 400))
+        try await fragment.waitForSize { $0.height == 128 }
+    }
+
     func responsiveMeasurementSettlesAndTracksChanges() async throws {
         let widget = VisualWidget(title: "Fluid", summary: "Viewport-relative chart",
             html: "<div></div>", css: "body {padding:0} div {width:80vw;height:50vh}", javascript: "", preferredHeight: 180)
@@ -106,14 +180,18 @@ import WebKit
         var updates = 0
         fixture.surface.onContentSizeChange = { size in
             updates += 1
-            fixture.window.setContentSize(size)
+            fixture.window.setContentSize(CGSize(width: fixture.surface.bounds.width, height: size.height))
         }
         defer { fixture.surface.onContentSizeChange = nil }
         fixture.window.setContentSize(CGSize(width: 400, height: 240))
         try await fixture.waitForSize { $0 == CGSize(width: 320, height: 120) }
-        try await fixture.waitFor("innerWidth === 320 && innerHeight === 120")
+        try await fixture.waitFor("innerWidth === 400 && innerHeight === 120")
         try await Task.sleep(for: .milliseconds(500))
         try expect(updates == 1)
+        _ = try await fixture.bool("document.querySelector('div').style.height = 'calc(100vh + 8px)'; true")
+        try await fixture.waitFor("innerHeight === 128")
+        try await Task.sleep(for: .milliseconds(350))
+        try expect(updates == 2 && fixture.surface.bounds.height == 128)
         _ = try await fixture.bool("document.querySelector('div').style.width = '20000px'; true")
         try await fixture.waitForSize { $0.width == 4096 }
     }
@@ -147,7 +225,7 @@ import WebKit
     private let frame: WKFrameInfo
     private let world = WKContentWorld.world(name: "VisualWidgetTest")
 
-    init(_ widget: VisualWidget) async throws {
+    init(_ widget: VisualWidget, simulateMissingLockdown: Bool = false) async throws {
         _ = NSApplication.shared
         let bounds = NSRect(x: 0, y: 0, width: 360, height: 200)
         window = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
@@ -162,6 +240,12 @@ import WebKit
         let probe = FrameProbe()
         let controller = view.configuration.userContentController
         let testWorld = world
+        if simulateMissingLockdown {
+            // Marker only, not a transport: the guard checks API presence and
+            // must leave even authored head markup unparsed when it fails.
+            controller.addUserScript(WKUserScript(source: "if (self !== top) self.WebTransport = null",
+                                                  injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        }
         controller.add(probe, contentWorld: testWorld, name: "frame")
         controller.addUserScript(WKUserScript(source: "if (self !== top) webkit.messageHandlers.frame.postMessage(0)",
                                              injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: testWorld))

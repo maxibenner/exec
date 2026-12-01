@@ -10,8 +10,9 @@ public enum RemoteSessionCreation {
     /// Flat configuration order matching macOS's visible Inspect/Modify/Execute
     /// groups. Display metadata does not grant capabilities or bypass approvals.
     public static let tools: [Tool] = [
-        "list_files", "read_file", "search_text", "web_search", "fetch_content", "take_screenshot",
-        "edit_file", "generate_image", "show_visual", "shell"
+        "list_files", "read_file", "search_text", "web_search", "fetch_content",
+        "read_html", "inspect_html", "show_html", "take_screenshot",
+        "edit_file", "generate_image", "write_html", "shell"
     ].map { ToolDisplayMetadata(name: $0) }
 
     /// The prospective configuration actually sent by `body`, with no provider
@@ -49,10 +50,19 @@ public enum RemoteSessionCreation {
 
     private static let alwaysEnabledTools: Set<String> = ["delegate", "wait"]
 
+    /// Older libraries and session snapshots can still carry the retired opt-out.
+    public static func migratedDisabledTools(_ names: [String]) -> [String] {
+        guard names.contains("show_visual") else { return names }
+        var disabled = Set(names)
+        disabled.remove("show_visual")
+        disabled.formUnion(["write_html", "read_html", "inspect_html", "show_html"])
+        return disabled.sorted()
+    }
+
     public struct ToolSelection: Sendable {
         private let supported: Set<String>
         private let initialDisabled: Set<String>
-        private let orchestrationOverride: [String]?
+        private let inheritanceOverride: [String]?
         public private(set) var disabledTools: Set<String>
 
         public init(library: RemoteJSON, supportedTools: [String] = RemoteSessionCreation.tools.map(\.id)) {
@@ -65,12 +75,13 @@ public enum RemoteSessionCreation {
                 defaults = ["shell"]
             }
             let inherited = Set(defaults)
-            let sessionDefaults = inherited.subtracting(RemoteSessionCreation.alwaysEnabledTools)
+            let sessionDefaults = Set(RemoteSessionCreation.migratedDisabledTools(defaults))
+                .subtracting(RemoteSessionCreation.alwaysEnabledTools)
             initialDisabled = sessionDefaults.intersection(supported)
             disabledTools = initialDisabled
-            // Untouched drafts must override disabled orchestration without
+            // Apply legacy opt-outs and keep orchestration enabled without
             // dropping other inherited names, including unavailable tools.
-            orchestrationOverride = inherited == sessionDefaults ? nil : sessionDefaults.sorted()
+            inheritanceOverride = inherited == sessionDefaults ? nil : sessionDefaults.sorted()
         }
 
         public func isEnabled(_ name: String) -> Bool {
@@ -84,11 +95,11 @@ public enum RemoteSessionCreation {
             else { disabledTools.insert(name) }
         }
 
-        /// Unchanged selections inherit defaults unless orchestration needs an
+        /// Unchanged selections inherit defaults unless migration or orchestration needs an
         /// override. Edited selections contain only supported names; [] is
         /// intentional and must not become null or omission.
         public var creationDisabledTools: [String]? {
-            disabledTools == initialDisabled ? orchestrationOverride : disabledTools.sorted()
+            disabledTools == initialDisabled ? inheritanceOverride : disabledTools.sorted()
         }
     }
 

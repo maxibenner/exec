@@ -33,12 +33,18 @@ import Observation
         let key = messageID as NSUUID
         if let existing = visualRows.object(forKey: key), existing.widget == widget { return existing }
         let visual = TranscriptVisual(widget: widget)
+        visual.inlineHeightDidChange = { [weak self, weak visual] in
+            guard let self, visualRows.object(forKey: key) === visual else { return }
+            scrollView?.invalidateVisualHeight(for: messageID)
+        }
         visualRows.setObject(visual, forKey: key)
         return visual
     }
 
     func showImage(_ image: ChatImagePreview) { show(.image(image)) }
     func showVisual(_ visual: TranscriptVisual, size: CGSize) {
+        guard preview == nil else { return }
+        visual.beginPreview()
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) { show(.visual(visual, size)) }
@@ -219,6 +225,12 @@ private struct VirtualTranscript: NSViewRepresentable {
             name: NSView.boundsDidChangeNotification, object: contentView)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    fileprivate func invalidateVisualHeight(for id: UUID) {
+        // Same batched fittingSize/anchor pass as disclosure and width reflow.
+        // A popup can outlive its row; never mount a host just to measure it.
+        rows[id]?.invalidateMeasurement()
+    }
 
     func updateHeaderInset(_ inset: CGFloat) {
         topInset = max(0, inset)
@@ -907,8 +919,7 @@ private final class MessageHost: NSView {
             var root = newValue
             root.heightDidChange = { [weak self] height in
                 guard let self, !self.needsMeasurement, height != self.measuredHeight else { return }
-                self.needsMeasurement = true
-                self.didInvalidateSize?()
+                self.invalidateMeasurement()
             }
             hosted.rootView = root
         }
@@ -940,6 +951,11 @@ private final class MessageHost: NSView {
             (view as? LinkedText.TextView) ?? view.subviews.lazy.compactMap { find(in: $0) }.first
         }
         return find(in: hosted)
+    }
+
+    func invalidateMeasurement() {
+        needsMeasurement = true
+        didInvalidateSize?()
     }
 
     func measureHeightIfNeeded() -> CGFloat? {

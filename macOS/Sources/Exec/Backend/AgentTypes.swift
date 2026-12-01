@@ -33,7 +33,8 @@ extension AgentLibraryConfiguration {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         automaticTitles = try values.decode(Bool.self, forKey: .automaticTitles)
         defaultModel = try values.decodeIfPresent(String.self, forKey: .defaultModel)
-        defaultDisabledTools = try values.decodeIfPresent([String].self, forKey: .defaultDisabledTools) ?? ["shell"]
+        defaultDisabledTools = RemoteSessionCreation.migratedDisabledTools(
+            try values.decodeIfPresent([String].self, forKey: .defaultDisabledTools) ?? ["shell"])
         settings = try values.decode(AgentSettings.self, forKey: .settings)
         order = try values.decode([UUID].self, forKey: .order)
     }
@@ -123,7 +124,11 @@ struct AgentSessionParent: Decodable, Equatable, Sendable {
     let toolCallId: String
 }
 struct AgentMetadata: Decodable, Sendable, Equatable {
-    let disabledTools: [String]?
+    private enum CodingKeys: String, CodingKey {
+        case storedDisabledTools = "disabledTools", parent, title, manuallyNamed, activityAt
+    }
+    private let storedDisabledTools: [String]?
+    var disabledTools: [String]? { storedDisabledTools.map(RemoteSessionCreation.migratedDisabledTools) }
     let parent: AgentSessionParent?
     let title: String?
     let manuallyNamed: Bool
@@ -215,13 +220,19 @@ extension AgentSnapshot {
                 var tool = ToolResult(call: call, text: message.text)
                 tool.outcome = message.outcome
                 if let details = message.details {
-                    switch details["type"].string {
-                    case "edit":
+                    switch (call.name, details["type"].string) {
+                    case ("show_html", "html"):
+                        tool.visual = VisualWidget.published(call: call, outcome: message.outcome, version: details["version"].number,
+                                                             name: details["name"].string, revision: details["revision"].string,
+                                                             source: details["source"].string)
+                    case ("show_html", _), ("read_html", _), ("write_html", _), ("inspect_html", _):
+                        break // No other result shape can render a draft, including older snapshots.
+                    case (_, "edit"):
                         tool.edit = .init(path: details["path"].string ?? "", diff: details["diff"].string ?? "")
-                    case "search": tool.webSearch = try details["result"].decoded(WebSearchResult.self)
-                    case "page": tool.pageText = details["content"]["text"].string
-                    case "visual": tool.visual = VisualWidget.completed(call: call, outcome: message.outcome, version: details["version"].number)
-                    case "image":
+                    case (_, "search"): tool.webSearch = try details["result"].decoded(WebSearchResult.self)
+                    case (_, "page"): tool.pageText = details["content"]["text"].string
+                    case (_, "visual"): tool.visual = VisualWidget.completed(call: call, outcome: message.outcome, version: details["version"].number)
+                    case (_, "image"):
                         let reference = try details["image"].decoded(AgentImage.self)
                         switch details["origin"].string {
                         case "screenshot": tool.screenshot = images[reference.id]

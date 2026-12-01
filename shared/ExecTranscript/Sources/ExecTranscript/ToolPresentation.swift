@@ -51,11 +51,12 @@ public struct ToolPresentation: Sendable {
             var title: String?
             var tasks: [DelegatedTask]?
         }
-        let arguments = rawArguments.utf8.count <= 32_768 ? try? JSONDecoder().decode(Arguments.self, from: Data(rawArguments.utf8)) : nil
+        lazy var arguments = rawArguments.utf8.count <= 32_768 ? try? JSONDecoder().decode(Arguments.self, from: Data(rawArguments.utf8)) : nil
         output = result?.text ?? ""
         let metadata = ToolDisplayMetadata(name: name)
         title = name == "delegate" && arguments?.tasks != nil ? "Sub-agents" : metadata.transcriptTitle
         icon = metadata.icon
+        var allowsRawArguments = true
         switch name {
         case "delegate":
             summary = arguments?.title ?? arguments?.task ?? arguments?.tasks?.map { $0.title ?? $0.task }.joined(separator: " · ")
@@ -112,11 +113,31 @@ public struct ToolPresentation: Sendable {
             summary = arguments?.source
             if let source = arguments?.source { inputs = [Field(title: "Source", text: source)] }
         case "generate_image":
+            allowsRawArguments = false
             summary = arguments?.prompt
             outputTitle = nil
             // References and background options remain in the request, not the card.
             if let prompt = arguments?.prompt { inputs.append(Field(title: "Prompt", text: prompt)) }
+        case "write_html", "read_html", "inspect_html", "show_html":
+            // Drafts can carry an entire document. Decode only display fields;
+            // malformed, oversized and pending calls never fall back to raw JSON.
+            struct Draft: Decodable {
+                let name: String?
+                let title: String?
+                let summary: String?
+            }
+            allowsRawArguments = false
+            // A 24 KiB document can grow sixfold when encoded as JSON.
+            let draft = rawArguments.utf8.count <= 160 * 1024
+                ? try? JSONDecoder().decode(Draft.self, from: Data(rawArguments.utf8)) : nil
+            summary = [draft?.title, draft?.name].compactMap { $0 }.joined(separator: " · ")
+            if summary?.isEmpty == true { summary = nil }
+            if result == nil, let fallback = draft?.summary {
+                inputs = [Field(title: "Summary", text: fallback)]
+            }
+            outputTitle = name == "read_html" ? "Draft source" : nil
         case "show_visual":
+            allowsRawArguments = false
             summary = arguments?.title
             outputTitle = nil
         case "take_screenshot":
@@ -129,7 +150,7 @@ public struct ToolPresentation: Sendable {
         default:
             break
         }
-        if name != "generate_image", name != "show_visual", inputs.isEmpty, outputTitle != nil || result == nil {
+        if allowsRawArguments, inputs.isEmpty, outputTitle != nil || result == nil {
             // Other pending cards expose the complete request, even for tools whose
             // finished presentation normally shows only an image, diff or page.
             inputs = [Field(title: "Arguments", text: rawArguments)]

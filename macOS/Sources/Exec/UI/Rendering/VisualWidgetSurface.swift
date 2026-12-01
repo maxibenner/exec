@@ -2,7 +2,7 @@ import AppKit
 import WebKit
 
 /// Owns one offline renderer for its lifetime. Moving this view between containers
-/// doesn't reload its document. Size (including preferredHeight) belongs to the caller.
+/// doesn't reload its document. The host chooses bounds from the reported content size.
 @MainActor final class VisualWidgetSurface: NSView {
     private enum Phase { case installingRules, expectingShell, expectingFrame, expectingFrameResponse, sealed, failed }
     private var phase = Phase.installingRules
@@ -14,13 +14,47 @@ import WebKit
     // Only the inline layout seeds the next popup; never feed expanded geometry
     // back into the next opening when a user quickly closes and reopens it.
     private(set) var inlineContentSize: CGSize?
-    private var isInPreview = false
+    private(set) var isInPreview = false
+    // Keep the feedback history for each containing block across reparenting.
+    // In particular a return from a wider preview is not a new inline resize.
+    private struct HeightSample {
+        let viewport: CGSize
+        let raw, offered: CGFloat
+        let contentRevision: Int
+
+        init(viewport: CGSize, raw: CGFloat, revision: Int, previous: Self?) {
+            self.viewport = viewport
+            self.raw = raw
+            contentRevision = revision
+            // Applying our own suggestion (possibly clamped by the host) can
+            // change vh/% layout. Don't apply that change a second time. An
+            // independent DOM edit or width reflow still gets a fresh measure.
+            if let last = previous, viewport.width == last.viewport.width,
+               raw == last.raw || (revision == last.contentRevision && viewport.height != last.viewport.height &&
+                    Self.between(viewport.height, last.viewport.height, last.offered)) {
+                offered = last.offered
+            } else {
+                offered = raw
+            }
+        }
+
+        private static func between(_ value: CGFloat, _ a: CGFloat, _ b: CGFloat) -> Bool {
+            (min(a, b) - 1...max(a, b) + 1).contains(value)
+        }
+    }
+    private var inlineSample: HeightSample?
+    private var previewSample: HeightSample?
+    private static let layoutWorld = WKContentWorld.world(name: "VisualWidgetLayout")
+    private var measuredFrame: WKFrameInfo?
+    private var needsSizeDelivery = true
     private var pendingReveal: UUID?
     private static let fadeKey = "widgetPreviewFade"
 
     func move(to slot: NSView?, expanding: Bool) {
         guard superview !== slot else { return }
+        let sameSize = slot?.bounds.size == bounds.size
         isInPreview = expanding
+        needsSizeDelivery = true
         let reveal = expanding && webView != nil ? UUID() : nil
         pendingReveal = reveal
         CATransaction.begin()
@@ -36,6 +70,12 @@ import WebKit
         }
         CATransaction.commit()
 
+        // Equal-size outlets don't produce a resize event. The content might
+        // have changed while clamped in the other outlet, so sample it afresh.
+        if sameSize, let measuredFrame {
+            webView?.evaluateJavaScript("globalThis.scheduleWidgetMeasurement()", in: measuredFrame,
+                                        in: Self.layoutWorld, completionHandler: nil)
+        }
         guard let reveal else { return }
         // A suspended renderer needn't service JS or animation frames.
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(500)) { [weak self] in
@@ -85,17 +125,28 @@ import WebKit
     }
 
     private func receiveMeasurement(_ message: WKScriptMessage) {
-        guard phase == .sealed, message.webView === webView, !message.frameInfo.isMainFrame,
+        guard phase == .sealed, superview != nil, message.webView === webView, !message.frameInfo.isMainFrame,
               message.frameInfo.request.url == VisualWidgetDocument.frame,
-              let metrics = message.body as? [NSNumber], metrics.count == 4,
-              metrics.allSatisfy({ CFGetTypeID($0) != CFBooleanGetTypeID() && (1...4096).contains($0.doubleValue) })
+              let metrics = message.body as? [NSNumber], metrics.count == 6,
+              metrics.prefix(3).allSatisfy({ CFGetTypeID($0) != CFBooleanGetTypeID() && (1...4096).contains($0.doubleValue) }),
+              metrics.suffix(3).allSatisfy({ CFGetTypeID($0) != CFBooleanGetTypeID() && $0.doubleValue.isFinite })
         else { return }
-        let size = CGSize(width: ceil(metrics[0].doubleValue), height: ceil(metrics[1].doubleValue))
-        if !isInPreview {
-            inlineContentSize = CGSize(width: max(size.width, ceil(metrics[2].doubleValue)),
-                                       height: max(size.height, ceil(metrics[3].doubleValue)))
+        let viewport = CGSize(width: metrics[3].doubleValue, height: metrics[4].doubleValue)
+        // WebKit can deliver the previous outlet's message after a move or resize.
+        guard viewport.width > 0, viewport.height > 0, abs(viewport.width - bounds.width) <= 1,
+              abs(viewport.height - bounds.height) <= 1 else { return }
+        measuredFrame = message.frameInfo
+        let sample = HeightSample(viewport: viewport, raw: ceil(metrics[1].doubleValue),
+                                  revision: metrics[5].intValue, previous: isInPreview ? previewSample : inlineSample)
+        let size = CGSize(width: ceil(metrics[0].doubleValue), height: sample.offered)
+        if isInPreview {
+            previewSample = sample
+        } else {
+            inlineSample = sample
+            inlineContentSize = CGSize(width: max(size.width, ceil(metrics[2].doubleValue)), height: size.height)
         }
-        guard size != measuredContentSize else { return }
+        guard needsSizeDelivery || measuredContentSize != size else { return }
+        needsSizeDelivery = false
         measuredContentSize = size
         onContentSizeChange?(size)
     }
@@ -138,7 +189,7 @@ import WebKit
                                           forURLScheme: VisualWidgetDocument.scheme)
         let observer = SizeObserver()
         observer.surface = self
-        let world = WKContentWorld.world(name: "VisualWidgetLayout")
+        let world = Self.layoutWorld
         configuration.userContentController.add(observer, contentWorld: world, name: "contentSize")
         configuration.userContentController.addUserScript(WKUserScript(source: Self.measurementScript,
             injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: world))
@@ -148,7 +199,7 @@ import WebKit
         view.navigationDelegate = self
         view.uiDelegate = self
         view.allowsLinkPreview = false
-        view.underPageBackgroundColor = .textBackgroundColor
+        view.underPageBackgroundColor = .clear
         view.setAllMediaPlaybackSuspended(true, completionHandler: nil)
         view.unregisterDraggedTypes()
         view.isHidden = true
@@ -177,14 +228,20 @@ import WebKit
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("Use init(widget:)") }
 
-    // Ask WebKit for a shrink-wrapped layout, including nested blocks and line boxes.
+    // Probe intrinsic width only for the Expand estimate. Height always comes
+    // from the live layout before this probe, including overflow and wrapping.
     // Restore the live containing block before yielding: no cloned DOM or second render.
     private static let measurementScript = """
     (() => {
       if (self === top || parent !== top || location.href !== '\(VisualWidgetDocument.frame.absoluteString)') return;
       const probe = new CSSStyleSheet();
       probe.replaceSync(':where(html) { width: fit-content }');
-      let pending = false, previous;
+      // Without a doctype WebKit stretches even an auto-height body/grid to
+      // the viewport. Remove just this UA floor during the height probe; any
+      // authored height wins, and the containing width never changes.
+      const quirks = new CSSStyleSheet();
+      quirks.replaceSync('@layer { :where(html,body) { height:fit-content } }');
+      let pending = false, resizing = false, revision = 0;
       const points = n => Math.min(4096, Math.max(1, Math.ceil(n)));
       function measure() {
         pending = false;
@@ -196,15 +253,24 @@ import WebKit
           const width = Math.max(box.width, body.scrollWidth);
           const insets = px('paddingLeft') + px('paddingRight') + px('borderLeftWidth') + px('borderRightWidth');
           return {hasWidth: width > insets,
-                  width: points(width + box.left + scrollX + px('marginRight')),
-                  height: points(Math.max(box.height, body.scrollHeight) + box.top + scrollY + px('marginBottom'))};
+                  width: points(width + box.left + scrollX + px('marginRight'))};
         }
         // Measure the visible content before shrink-wrapping it. Responsive charts
         // can draw much wider inline than their CSS min-content or fit-content size.
         const range = document.createRange(); range.selectNodeContents(body);
         const box = range.getBoundingClientRect();
         const inlineW = points(box.width + px('paddingLeft') + px('paddingRight'));
-        const inlineH = points(box.height + px('paddingTop') + px('paddingBottom'));
+        function liveHeight() {
+          const box = body.getBoundingClientRect();
+          const overflow = document.scrollingElement === body ? range.getBoundingClientRect().bottom + scrollY
+            : box.top + scrollY + body.scrollHeight;
+          return points(Math.max(document.documentElement.getBoundingClientRect().bottom + scrollY,
+            Math.max(box.bottom + scrollY, overflow) + px('marginBottom')));
+        }
+        const backCompat = document.compatMode === 'BackCompat';
+        if (backCompat) document.adoptedStyleSheets.push(quirks);
+        let height;
+        try { height = liveHeight(); } finally { if (backCompat) document.adoptedStyleSheets.pop(); }
         document.adoptedStyleSheets.push(probe);
         let size;
         try { size = bounds(); } finally { document.adoptedStyleSheets.pop(); }
@@ -212,27 +278,30 @@ import WebKit
         // available width and corresponding height rather than collapsing it.
         if (!size.hasWidth) size = bounds();
 
-        // If the host applied our suggestion, don't feed a viewport-relative change
-        // on that axis straight back into layout (e.g. 80vw or calc(100vh + 8px)).
-        // Independent resizes and subsequent actual changes to content still publish.
-        function axis(raw, viewport, last) {
-          const applied = last && viewport !== last.viewport && Math.abs(viewport - last.value) <= 1;
-          return {raw, viewport, value: applied || raw === last?.raw ? last.value : raw};
-        }
-        const x = axis(size.width, innerWidth, previous?.x), y = axis(size.height, innerHeight, previous?.y);
-        if (x.value !== previous?.x.value || y.value !== previous?.y.value || inlineW !== previous?.inlineW || inlineH !== previous?.inlineH)
-          webkit.messageHandlers.contentSize.postMessage([x.value, y.value, inlineW, inlineH]);
-        previous = {x, y, inlineW, inlineH};
+        webkit.messageHandlers.contentSize.postMessage([size.width, height, inlineW, innerWidth, innerHeight, revision]);
       }
       function schedule() {
         if (!pending) { pending = true; setTimeout(measure, 100); }
       }
-      new ResizeObserver(schedule).observe(document.body);
-      new MutationObserver(schedule).observe(document.documentElement,
-        {subtree:true, childList:true, attributes:true, characterData:true});
-      for (const event of ['resize', 'load', 'input', 'change', 'transitionend', 'animationend'])
-        addEventListener(event, schedule, true);
-      schedule();
+      globalThis.scheduleWidgetMeasurement = schedule; // Private to the isolated layout world.
+      // A published document may replace the bootstrap parser's entire tree
+      // at DOMContentLoaded. Observe the final body and install window listeners
+      // after document.open() has finished clearing the bootstrap listeners.
+      setTimeout(() => {
+        new ResizeObserver(schedule).observe(document.body);
+        // Resize-driven writes (e.g. resizing a canvas) are part of viewport
+        // feedback, not an independent edit to the document.
+        addEventListener('resize', () => {
+          resizing = true;
+          setTimeout(() => { resizing = false; }, 0);
+          schedule();
+        }, true);
+        new MutationObserver(() => { if (!resizing) ++revision; schedule(); }).observe(document,
+          {subtree:true, childList:true, attributes:true, characterData:true});
+        for (const event of ['load', 'input', 'change', 'transitionend', 'animationend'])
+          addEventListener(event, schedule, true);
+        schedule();
+      }, 0);
     })();
     """
 

@@ -5,8 +5,9 @@ import ExecTranscript
 final class RemoteSessionCreationTests: XCTestCase {
     func testCreationToolsFollowVisibleMacOrderWithSharedLabelsAndIcons() {
         XCTAssertEqual(RemoteSessionCreation.tools.map(\.id), [
-            "list_files", "read_file", "search_text", "web_search", "fetch_content", "take_screenshot",
-            "edit_file", "generate_image", "show_visual", "shell"
+            "list_files", "read_file", "search_text", "web_search", "fetch_content",
+            "read_html", "inspect_html", "show_html", "take_screenshot",
+            "edit_file", "generate_image", "write_html", "shell"
         ])
         XCTAssertFalse(RemoteSessionCreation.tools.contains { ["delegate", "wait"].contains($0.id) })
         for tool in RemoteSessionCreation.tools {
@@ -42,6 +43,17 @@ final class RemoteSessionCreationTests: XCTestCase {
     private func assertInherits(_ value: RemoteJSON, file: StaticString = #filePath, line: UInt = #line) {
         guard case .object(let fields) = value else { return XCTFail("Expected create object", file: file, line: line) }
         XCTAssertNil(fields["disabledTools"], "Inheritance requires omission, not null or []", file: file, line: line)
+    }
+
+    func testLegacyVisualOptOutDisablesAllSuccessorsUntilIndividuallyEdited() {
+        let defaults = library(["show_visual", "show_html", "future_tool"])
+        var tools = RemoteSessionCreation.ToolSelection(library: defaults)
+        XCTAssertEqual(tools.disabledTools, ["inspect_html", "read_html", "show_html", "write_html"])
+        XCTAssertFalse(tools.isEnabled("show_visual"))
+        XCTAssertEqual(tools.creationDisabledTools, ["future_tool", "inspect_html", "read_html", "show_html", "write_html"])
+        tools.setEnabled("read_html", true)
+        XCTAssertEqual(tools.creationDisabledTools, ["inspect_html", "show_html", "write_html"])
+        XCTAssertEqual(defaults, library(["show_visual", "show_html", "future_tool"]))
     }
 
     func testMissingOrNullLegacyDefaultsDisableOnlyShellAndKeepBackendInheritance() {

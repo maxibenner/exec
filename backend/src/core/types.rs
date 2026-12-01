@@ -485,6 +485,7 @@ pub struct ToolContext {
     pub available_images: Vec<super::ImageRef>,
     /// Consumed, conversation-owned attachments. This is never a model-supplied path list.
     pub available_files: Vec<super::FileRef>,
+    pub html_drafts: super::HtmlDrafts,
     pub conversation_id: String,
     /// Metadata preview only; runtime contexts must leave this unset.
     pub capture_preview: Option<CapturePreview>,
@@ -507,6 +508,7 @@ impl ToolContext {
         Self {
             available_images: vec![],
             available_files: vec![],
+            html_drafts: Default::default(),
             conversation_id,
             capture_preview,
             operation_id: String::new(),
@@ -613,7 +615,17 @@ pub enum ToolDetails {
     Page {
         content: super::FetchedContent,
     },
-    /// Successful display request; the visual source lives in the associated call arguments.
+    HtmlDraft {
+        #[serde(flatten)]
+        draft: super::HtmlDraftRef,
+    },
+    Html {
+        version: u8,
+        name: String,
+        revision: String,
+        source: String,
+    },
+    /// Historical successful display request; the visual source lives in the associated call arguments.
     Visual {
         version: u8,
     },

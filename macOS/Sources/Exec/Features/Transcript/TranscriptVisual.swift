@@ -5,9 +5,23 @@ import SwiftUI
 @MainActor @Observable final class TranscriptVisual {
     let widget: VisualWidget
     private(set) var contentSize: CGSize?
+    private(set) var previewHeight: CGFloat?
+    // Leave tall visuals scrollable inside WebKit instead of consuming many
+    // screens of the virtual document. Empty/viewport-only guests stay usable.
+    var inlineHeight: CGFloat { min(1536, max(48, contentSize?.height ?? CGFloat(widget.preferredHeight))) }
+    @ObservationIgnored var inlineHeightDidChange: (() -> Void)?
     @ObservationIgnored private lazy var surface: VisualWidgetSurface = {
         let surface = VisualWidgetSurface(widget: widget)
-        surface.onContentSizeChange = { [weak self] in self?.contentSize = $0 }
+        surface.onContentSizeChange = { [weak self, weak surface] size in
+            guard let self, let surface else { return }
+            if surface.isInPreview {
+                previewHeight = max(48, size.height)
+            } else {
+                let oldHeight = inlineHeight
+                contentSize = size
+                if inlineHeight != oldHeight { inlineHeightDidChange?() }
+            }
+        }
         return surface
     }()
     // Normally one slot per role. SwiftUI can briefly mount a replacement and
@@ -21,11 +35,14 @@ import SwiftUI
 
     init(widget: VisualWidget) { self.widget = widget }
 
-    /// Compute once for the click, not from the popup's first layout pass.
+    func beginPreview() { previewHeight = nil }
+
+    /// Compute the opening frame before moving WebKit. Only width is enlarged;
+    /// the first height estimate comes from the live inline content.
     var preferredExpandedSize: CGSize? {
         guard let measured = contentSize else { return nil }
         let inline = surface.inlineContentSize ?? measured
-        return CGSize(width: ceil(inline.width * 1.25), height: ceil(inline.height * 1.25))
+        return CGSize(width: ceil(inline.width * 1.25), height: max(48, inline.height))
     }
 
     fileprivate func attach(_ slot: NSView, preview: ChatMediaPreview?) {

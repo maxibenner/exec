@@ -188,6 +188,119 @@ async fn library_tool_defaults_persist_inherit_and_allow_explicit_empty_override
 }
 
 #[tokio::test]
+async fn bundled_catalog_migrates_saved_defaults_and_old_client_selections() {
+    let profile = directory();
+    let workspace = directory();
+    let records = profile.path().join("conversations");
+    let store = JsonConversationStore::open(&records).await.unwrap();
+    let defaults = LibraryConfiguration {
+        default_disabled_tools: vec![
+            "unavailable".into(),
+            "show_visual".into(),
+            "read_html".into(),
+        ],
+        ..Default::default()
+    };
+    store.save_library(defaults.clone()).await.unwrap();
+    store.close().await.unwrap();
+
+    let service = start_persistent_service(
+        profile.path(),
+        FakeProvider::new(vec![]),
+        false,
+        "127.0.0.1:0".parse().unwrap(),
+        http_access(),
+    )
+    .await
+    .unwrap();
+    let client = AgentClient::new(service.address).unwrap();
+    let expected_defaults = [
+        "inspect_html",
+        "read_html",
+        "show_html",
+        "unavailable",
+        "write_html",
+    ];
+    assert_eq!(
+        client.library().await.unwrap().default_disabled_tools,
+        expected_defaults
+    );
+    let saved: LibraryConfiguration =
+        serde_json::from_slice(&fs::read(records.join("library.json")).unwrap()).unwrap();
+    assert_eq!(saved.default_disabled_tools, expected_defaults);
+    let inherited = client
+        .create("fake", workspace.path().to_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(inherited.metadata.disabled_tools, expected_defaults);
+    assert_eq!(
+        client
+            .update_library(defaults)
+            .await
+            .unwrap()
+            .default_disabled_tools,
+        expected_defaults
+    );
+
+    let explicit = json!(["show_visual", "read_html", "delegate"]);
+    let expected = json!([
+        "delegate",
+        "inspect_html",
+        "read_html",
+        "show_html",
+        "write_html"
+    ]);
+    let patched = client
+        .call(
+            "PATCH",
+            "/v1/library",
+            Some(json!({"defaultDisabledTools": explicit})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patched["defaultDisabledTools"], expected);
+    let route = format!("/v1/conversations/{}", inherited.id);
+    for (method, path, body) in [
+        (
+            "POST",
+            "/v1/conversations".to_owned(),
+            json!({"model":"fake", "workspace":workspace.path(), "disabledTools":explicit}),
+        ),
+        (
+            "POST",
+            format!("{route}/fork"),
+            json!({"disabledTools":explicit}),
+        ),
+        ("PATCH", route.clone(), json!({"disabledTools":explicit})),
+    ] {
+        let updated = client.call(method, &path, Some(body)).await.unwrap();
+        assert_eq!(updated["metadata"]["disabledTools"], expected);
+    }
+    assert_eq!(
+        client
+            .call(
+                "PATCH",
+                &route,
+                Some(json!({"disabledTools":["show_visual", "unknown"]}))
+            )
+            .await
+            .unwrap_err(),
+        Error::Api(400)
+    );
+    service.close().await.unwrap();
+
+    let store = JsonConversationStore::open(&records).await.unwrap();
+    assert_eq!(
+        json!(store.load_library().await.unwrap().default_disabled_tools),
+        expected
+    );
+    for record in store.load().await.unwrap() {
+        assert_eq!(json!(record.metadata.disabled_tools), expected);
+    }
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn library_patch_rejects_invalid_disabled_tools_without_changing_defaults() {
     let profile = directory();
     let service = start_persistent_service(

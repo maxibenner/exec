@@ -905,24 +905,26 @@ import UIKit
         XCTAssertTrue(app.navigationBars["New Session"].waitForExistence(timeout: 5))
         let form = element("new-session-form", in: app)
         var identifiers: [String] = []
-        for scroll in 0..<3 {
+        for _ in 0..<5 {
             let toggles = descendants(try form.snapshot()).filter {
                 $0.elementType == .switch && $0.identifier.hasPrefix("new-session-tool-")
             }
             for toggle in toggles where !identifiers.contains(toggle.identifier) {
                 identifiers.append(toggle.identifier)
             }
-            for name in ["delegate", "wait"] {
+            for name in ["delegate", "wait", "show_visual"] {
                 XCTAssertFalse(app.switches["new-session-tool-\(name)"].exists)
             }
             for heading in ["Inspect", "Modify", "Execute"] {
                 XCTAssertFalse(app.staticTexts[heading].exists)
             }
-            if scroll < 2 { form.swipeUp() }
+            if app.switches["new-session-tool-shell"].isHittable { break }
+            form.swipeUp()
         }
         XCTAssertEqual(identifiers, [
-            "list_files", "read_file", "search_text", "web_search", "fetch_content", "take_screenshot",
-            "edit_file", "generate_image", "show_visual", "shell"
+            "list_files", "read_file", "search_text", "web_search", "fetch_content",
+            "read_html", "inspect_html", "show_html", "take_screenshot",
+            "edit_file", "generate_image", "write_html", "shell"
         ].map { "new-session-tool-\($0)" })
         XCTAssertTrue(app.switches["new-session-tool-shell"].isHittable)
     }

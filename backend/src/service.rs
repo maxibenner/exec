@@ -126,7 +126,8 @@ pub async fn start_persistent_service_with_native(
     };
     tools.extend(crate::tools::create_provider_tools(provider.clone()));
     tools.push(crate::tools::create_fetch_tool());
-    tools.push(crate::tools::create_visual_tool());
+    tools.extend(crate::tools::create_html_tools(files.clone()));
+    tools.push(crate::tools::create_inspect_html_tool(files.clone()));
     tools.push(crate::tools::create_wait_tool());
     tools.extend(crate::tools::create_image_tools(
         provider.clone(),
@@ -173,6 +174,10 @@ async fn start_service_with_remote(
 ) -> Result<Service> {
     let listener = tokio::net::TcpListener::bind(options.address).await?;
     let address = listener.local_addr()?;
+    options
+        .manager
+        .configure_library_tools(&options.tools)
+        .await?;
     let stop = CancellationToken::new();
     let host = Arc::new(Host {
         remote,
@@ -866,6 +871,10 @@ async fn handle(
                     | "generate_image"
                     | "take_screenshot"
                     | "show_visual"
+                    | "write_html"
+                    | "read_html"
+                    | "inspect_html"
+                    | "show_html"
                     | "wait"
             )
         });

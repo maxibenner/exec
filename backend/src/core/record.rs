@@ -1,7 +1,8 @@
 use super::*;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Append-only runtime policy at a safe request boundary, not a UI message.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -155,8 +156,9 @@ impl ConversationRecord {
             return Err(bad);
         }
         let active = self.operation.as_ref().is_some_and(|o| o.state.active());
+        HtmlDrafts::from_record(self)?;
         let mut ids = HashSet::new();
-        let mut calls = HashSet::new();
+        let mut calls = HashMap::new();
         let mut pending = VecDeque::new();
         let mut availability = self.tool_availability.iter().peekable();
         for (index, message) in self.messages.iter().enumerate() {
@@ -168,10 +170,9 @@ impl ConversationRecord {
                     if (self.version < 8 && !files.is_empty())
                         || validate_message_files(files).is_err()
                         || files.iter().any(|f| {
-                            !self
-                                .resources
-                                .iter()
-                                .any(|r| r.id == f.id && r.kind == ResourceKind::File)
+                            !self.resources.iter().any(|r| {
+                                r.id == f.id && r.kind == ResourceKind::File && r.call_id.is_empty()
+                            })
                         })
                     {
                         return Err(bad);
@@ -214,7 +215,7 @@ impl ConversationRecord {
                     for call in batch {
                         if call.id.trim().is_empty()
                             || call.name.trim().is_empty()
-                            || !calls.insert(call.id.as_str())
+                            || calls.insert(call.id.as_str(), call).is_some()
                             || !valid_json_depth(
                                 &serde_json::Value::Object(call.arguments.clone()),
                                 0,
@@ -231,6 +232,35 @@ impl ConversationRecord {
                     details,
                     ..
                 } => {
+                    // Validate the persisted publication itself. It must remain restorable
+                    // without reopening a draft (which may since have been replaced).
+                    if let Some(ToolDetails::Html {
+                        version,
+                        name,
+                        revision,
+                        source,
+                    }) = details
+                    {
+                        if *version != 1
+                            || !valid_html_name(name)
+                            || !valid_html_revision(revision)
+                            || source.len() > MAX_HTML_BYTES
+                            || source.trim().is_empty()
+                            || source.contains('\0')
+                            || *revision != format!("{:x}", Sha256::digest(source.as_bytes()))
+                            || !calls.get(call_id.as_str()).is_some_and(|call| {
+                                call.name == "show_html"
+                                    && call.arguments.get("name").and_then(|v| v.as_str())
+                                        == Some(name)
+                                    && call.arguments.get("revision").and_then(|v| v.as_str())
+                                        == Some(revision)
+                                    && call.arguments.get("summary").and_then(|v| v.as_str())
+                                        == Some(message.text())
+                            })
+                        {
+                            return Err(bad);
+                        }
+                    }
                     if let Some(ToolDetails::Windows { windows }) = details {
                         let mut ids = HashSet::new();
                         if windows.len() > 256
@@ -340,7 +370,7 @@ impl ConversationRecord {
             if !matches!(message, Message::User { text, images, files, .. }
                 if validate_message_input(text, images, files).is_ok()
                     && (self.version >= 8 || files.is_empty())
-                    && files.iter().all(|f| self.resources.iter().any(|r| r.id == f.id && r.kind == ResourceKind::File))
+                    && files.iter().all(|f| self.resources.iter().any(|r| r.id == f.id && r.kind == ResourceKind::File && r.call_id.is_empty()))
                     && images.iter().all(|image| self.resources.iter().any(|r| r.id == image.id && r.kind == ResourceKind::Image)))
                 || !valid_id(message.id())
                 || !ids.insert(message.id())
@@ -356,7 +386,7 @@ impl ConversationRecord {
                 .any(|r| !valid_id(&r.id) || !r.call_id.is_empty() || !resources.insert(&r.id))
             || self.resources.iter().any(|r| {
                 !valid_id(&r.id)
-                    || !(calls.contains(r.call_id.as_str())
+                    || !(calls.contains_key(r.call_id.as_str())
                         || (matches!(r.kind, ResourceKind::Image | ResourceKind::File)
                             && r.call_id.is_empty()))
                     || !resources.insert(&r.id)

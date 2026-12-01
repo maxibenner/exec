@@ -233,7 +233,15 @@ impl Conversation {
         options: ConversationOptions,
         initial: Option<ConversationRecord>,
     ) -> Result<Arc<Self>> {
-        let record = if let Some(record) = initial {
+        Ok(Self::new_with_migration(options, initial)?.0)
+    }
+
+    /// Report a policy migration so restore can checkpoint it even for idle sessions.
+    pub(crate) fn new_with_migration(
+        options: ConversationOptions,
+        initial: Option<ConversationRecord>,
+    ) -> Result<(Arc<Self>, bool)> {
+        let mut record = if let Some(record) = initial {
             let record = record.recover()?;
             if record.model != options.model || record.workspace != options.workspace {
                 return Err(Error::Invalid(
@@ -275,8 +283,10 @@ impl Conversation {
             definitions.push(definition);
         }
         definitions.sort_by(|a, b| a.name.cmp(&b.name));
+        let migration = VisualPolicyMigration::for_catalog(|name| tools.contains_key(name));
+        let migrated = migration.apply(&mut record.metadata.disabled_tools)?;
         let events = EventHub::default();
-        Ok(Arc::new(Self {
+        let conversation = Arc::new(Self {
             id: record.id.clone(),
             state: Mutex::new(State {
                 record,
@@ -299,7 +309,8 @@ impl Conversation {
             images: Mutex::new(options.images),
             events,
             input_arrived: Notify::new(),
-        }))
+        });
+        Ok((conversation, migrated))
     }
     fn state(&self) -> StateGuard<'_> {
         StateGuard {
@@ -611,7 +622,7 @@ impl Conversation {
     /// Tool policy uses the same idle-only, durable boundary as session settings.
     pub async fn update_disabled_tools(
         self: &Arc<Self>,
-        disabled_tools: Vec<String>,
+        mut disabled_tools: Vec<String>,
     ) -> Result<ConversationSnapshot> {
         self.mutate_record(move |record| {
             if record.metadata.parent.is_some() {
@@ -619,12 +630,9 @@ impl Conversation {
                     "Sub-agents inherit their parent's tool selection.",
                 ));
             }
-            if disabled_tools
-                .iter()
-                .any(|name| !self.tools.contains_key(name))
-            {
-                return Err(Error::Invalid("Unknown disabled tool."));
-            }
+            VisualPolicyMigration::apply_explicit(&mut disabled_tools, |name| {
+                self.tools.contains_key(name)
+            })?;
             record.metadata.disabled_tools = disabled_tools;
             Ok(())
         })
@@ -662,6 +670,7 @@ impl Conversation {
             let context = ToolContext {
                 available_images: vec![],
                 available_files: vec![],
+                html_drafts: Default::default(),
                 conversation_id: self.id.clone(),
                 capture_preview: None,
                 operation_id: record.operation.as_ref().unwrap().id.clone(),
@@ -1070,7 +1079,7 @@ impl Conversation {
             !s.record
                 .resources
                 .iter()
-                .any(|r| r.id == file.id && r.kind == ResourceKind::File)
+                .any(|r| r.id == file.id && r.kind == ResourceKind::File && r.call_id.is_empty())
         }) {
             return Err(Error::Invalid("File is not owned by this conversation."));
         }
@@ -1392,7 +1401,7 @@ impl Conversation {
             !s.record
                 .resources
                 .iter()
-                .any(|r| r.id == file.id && r.kind == ResourceKind::File)
+                .any(|r| r.id == file.id && r.kind == ResourceKind::File && r.call_id.is_empty())
         }) {
             return Err(Error::Invalid("File is not owned by this conversation."));
         }
@@ -2190,6 +2199,7 @@ impl Conversation {
                             ToolContext {
                                 available_images,
                                 available_files,
+                                html_drafts: HtmlDrafts::from_record(record)?,
                                 conversation_id: self.id.clone(),
                                 capture_preview: None,
                                 operation_id: record.operation.as_ref().unwrap().id.clone(),

@@ -622,7 +622,7 @@ not delegated to summary text. These changes facilitate prefix caching but do no
 provider cache hits, particularly across catalog/model/configuration changes.
 
 The bundled app's tool names are `list_files`, `read_file`, `search_text`, `edit_file`,
-`shell`, `web_search`, `fetch_content`, `generate_image`, `show_visual`, `take_screenshot`,
+`shell`, `web_search`, `fetch_content`, `generate_image`, `write_html`, `read_html`, `inspect_html`, `show_html`, `take_screenshot`,
 `delegate`, and `wait`.
 Names are exact and case-sensitive; a custom backend accepts only its registered tools.
 Enabling a tool does not install it, connect a provider, bypass approval, or grant screen
@@ -641,11 +641,22 @@ commands and direct edits, create with
 tools. Read `metadata.disabledTools` from the returned snapshot to display the saved choice.
 Auto/manual approval remains a separate setting.
 
-## Inline visuals
+## Session HTML drafts and inline visuals
 
-`show_visual` is a provider-neutral tool available without workspace tools. Select **Show visualization** under **Modify** in the session tools menu or in **Settings → Tools** for new sessions. It takes `title`, `summary` (a plain-text fallback), `html` (a fragment, including SVG or canvas), `css`, `javascript`, and `preferred_height` (180–520 points). All fields are required; CSS and JavaScript may be empty. Encoded arguments are limited to 24 KiB.
+Writing and publishing are separate. These tools do not require a workspace or shell access:
 
-The backend stores the source in the call and returns the summary with `details: {"type":"visual","version":1}` on success. It never executes widget code. The macOS transcript renders only completed, marked calls in a nonpersistent WebKit view without file, network, or native tool access. System fonts, controls, and `--exec-*` colors follow the current appearance. **Expand** sizes the card before opening: it requests 25% more width and height than the larger of the widget’s intrinsic and rendered inline content, capped to the available space. The native card appears immediately; only the HTML fades in after layout (without animation under Reduce Motion). Closing returns the same widget to the transcript without reloading it. **Download** opens a save sheet for a standalone HTML file containing the original interactive visual, not its current control values. Reopening the session reconstructs the widget from its saved source; other clients can display the summary.
+| Tool | Purpose |
+| --- | --- |
+| `write_html(name, expected_revision, html)` | Save an entire self-contained UTF-8 document (up to 24 KiB) as a session-owned `.html` file. Use `"new"` to create, then the returned SHA-256 revision to replace. Nothing is displayed. |
+| `read_html(name)` | Read the current source and revision, for example before editing a draft from an earlier turn. |
+| `inspect_html(name, revision)` | Optionally render the current revision privately in the packaged macOS app’s offline WebKit helper. Returns sampled text, layout dimensions, and observed error/policy-event counts, not a screenshot. Does not publish. |
+| `show_html(name, revision, title, summary, preferred_height)` | Publish an immutable snapshot of the exact current revision. `summary` is the plain-text fallback; `preferred_height` (180–520 points) is an opening estimate, not the final height. |
+
+For example, write `bindings.html`, optionally inspect the returned revision, revise it if needed, then publish the revision you want the reader to see. Stale revisions are rejected. Later edits do not change earlier publications. Drafts are stored with the session, not in the workspace or a temporary directory. Forks inherit the drafts in their copied history and can edit independently; clearing or deleting a session releases its ownership. Other clients can display the publication summary.
+
+In the macOS session tools menu and **Settings → Tools**, **Show HTML** is under **Inspect**; **Write HTML draft** is under **Modify**. Old `show_visual` messages remain readable. A saved opt-out for that tool disables its successors as well.
+
+The transcript and enlarged popup render published HTML in a nonpersistent WebKit view without file, network, or native tool access. Leave the page and outer wrapper transparent with zero outer margin and padding: the native tool card supplies the inset. Use spacing inside components and let the document grow with its content. System typography and `--exec-*` colors follow the current appearance. Both views measure height at their actual width, including after interaction. Very tall documents scroll (inline limit: 1,536 points; popup limit: available window space). Closing the popup returns the same live document to the transcript. **Download** saves a standalone HTML file of the published revision, not the current control state.
 
 ## Wait tool
 

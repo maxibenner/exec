@@ -101,7 +101,7 @@ struct ToolMessageView: View {
                     VStack(alignment: .trailing, spacing: 6) {
                         TranscriptVisualMount(visual: visual)
                             .frame(maxWidth: .infinity)
-                            .frame(height: CGFloat(visual.widget.preferredHeight))
+                            .frame(height: visual.inlineHeight)
                             .clipShape(.rect(cornerRadius: ChatImageAppearance.cornerRadius))
                         Button {
                             if let size = visual.preferredExpandedSize { state.showVisual(visual, size: size) }

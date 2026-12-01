@@ -62,19 +62,16 @@ impl ForkOverrides {
         if let Some(search_model) = search_model {
             settings.search_model = search_model;
         }
-        if let Some(names) = disabled_tools {
-            validate_explicit_tools(&names, tools)?;
+        if let Some(mut names) = disabled_tools {
+            normalize_explicit_tools(&mut names, tools)?;
             record.metadata.disabled_tools = names;
         }
         Ok(())
     }
 }
-fn validate_explicit_tools(names: &[String], tools: &[Arc<dyn Tool>]) -> Result<()> {
+fn normalize_explicit_tools(names: &mut Vec<String>, tools: &[Arc<dyn Tool>]) -> Result<()> {
     let available: HashSet<_> = tools.iter().map(|tool| tool.definition().name).collect();
-    if names.iter().any(|name| !available.contains(name)) {
-        return Err(Error::Invalid("Unknown disabled tool."));
-    }
-    Ok(())
+    VisualPolicyMigration::apply_explicit(names, |name| available.contains(name))
 }
 fn set_record_model(record: &mut ConversationRecord, model: String) {
     record.model = model;
@@ -94,6 +91,7 @@ struct Catalog {
     mutating: HashSet<String>,
     closed: bool,
     library: LibraryConfiguration,
+    library_policy_migration: VisualPolicyMigration,
     library_busy: bool,
     library_error: bool,
     credential_edit: Option<CredentialEdit>,
@@ -206,11 +204,12 @@ impl AgentManager {
                 let budget_changed = record.max_steps != options.max_steps;
                 record.max_steps = options.max_steps;
                 let active = record.operation.as_ref().is_some_and(|o| o.state.active());
-                let conversation = Conversation::new(options, Some(record))?;
+                let (conversation, policy_changed) =
+                    Conversation::new_with_migration(options, Some(record))?;
                 if deletions.contains_key(&conversation.id) {
                     // Recovery is explicit: never resume work or retry an uncertain deletion.
                     conversation.dispose()?;
-                } else if active || budget_changed {
+                } else if active || budget_changed || policy_changed {
                     store.save(conversation.record()).await?;
                 }
                 conversation.attach_changes(&manager.changes);
@@ -627,6 +626,24 @@ impl AgentManager {
         .await
         .map_err(|_| Error::Internal)?
     }
+    /// Unlike a restored record, library defaults have no catalog until the service
+    /// supplies one. Use the same durable mutation boundary as subsequent PUT/PATCH.
+    pub(crate) async fn configure_library_tools(&self, tools: &[Arc<dyn Tool>]) -> Result<()> {
+        let migration = VisualPolicyMigration::for_tools(tools);
+        let needed = {
+            let mut catalog = self.catalog.lock().unwrap();
+            if catalog.library_busy {
+                return Err(Error::Busy);
+            }
+            catalog.library_policy_migration = migration;
+            migration.needed(&catalog.library.default_disabled_tools)
+        };
+        if needed {
+            self.modify_library(|current| Ok(current.clone())).await?;
+        }
+        Ok(())
+    }
+
     pub fn library_configuration(&self) -> Result<LibraryConfiguration> {
         let c = self.catalog.lock().unwrap();
         if c.closed {
@@ -684,7 +701,7 @@ impl AgentManager {
         &self,
         change: impl FnOnce(&LibraryConfiguration) -> Result<LibraryConfiguration>,
     ) -> Result<LibraryConfiguration> {
-        let library;
+        let mut library;
         {
             let mut c = self.catalog.lock().unwrap();
             if c.closed {
@@ -697,6 +714,8 @@ impl AgentManager {
                 return Err(Error::Busy);
             }
             library = change(&c.library)?;
+            c.library_policy_migration
+                .apply(&mut library.default_disabled_tools)?;
             library.validate()?;
             c.library_busy = true;
         }
@@ -863,7 +882,7 @@ impl AgentManager {
         model: Option<String>,
         workspace: String,
         settings: Option<SessionSettings>,
-        disabled_tools: Option<Vec<String>>,
+        mut disabled_tools: Option<Vec<String>>,
     ) -> Result<Arc<Conversation>> {
         let defaults = self.library_configuration()?;
         let model = model.or(defaults.default_model).ok_or(Error::Invalid(
@@ -880,8 +899,8 @@ impl AgentManager {
         options.settings = settings;
         // Explicit selections must match the current catalog. Inherited defaults, like
         // persisted session selections, retain names while tools are unavailable.
-        if let Some(names) = &disabled_tools {
-            validate_explicit_tools(names, &options.tools)?;
+        if let Some(names) = &mut disabled_tools {
+            normalize_explicit_tools(names, &options.tools)?;
         }
         options.metadata.disabled_tools = disabled_tools.unwrap_or(defaults.default_disabled_tools);
         self.create(options).await
@@ -1173,7 +1192,7 @@ impl AgentManager {
             || ids.iter().any(|id| {
                 !resources
                     .iter()
-                    .any(|r| r.id == *id && r.kind == ResourceKind::File)
+                    .any(|r| r.id == *id && r.kind == ResourceKind::File && r.call_id.is_empty())
             })
         {
             return Err(Error::Invalid("File is not owned by this conversation."));

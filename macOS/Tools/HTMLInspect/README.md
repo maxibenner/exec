@@ -1,0 +1,9 @@
+# Private HTML preflight
+
+`build-app.sh` signs `Contents/Helpers/HTMLInspect.app` before building `exec-agent`, pinning the helper's SHA-256 into the packaged agent. There is no runtime override. Bare Cargo and non-macOS hosts are unavailable. A missing WindowServer, failed WebKit launch, or unenforced sandbox causes inspection to fail; no alternate renderer is tried. Rebuild the agent if re-signing the helper.
+
+The helper compiles only the shared `VisualWidget` value/factory, `VisualWidgetDocument`, `VisualWidgetSurface`, and its probe. WebKit requires a client entitlement even for local schemes. The helper sandbox overrides the **matching** `(remote ip)` rule to deny outbound IP. Before taking a draft it verifies the App Sandbox entitlement and kernel denial for both IP families using numeric UDP peer selection (no datagrams sent). No user-selected file, shared container, or Keychain access groups are requested. The nonpersistent web view additionally enforces the same Lockdown, scheme, CSP, and resource/navigation restrictions as chat.
+
+One request per process: UTF-8 `name NUL source` on stdin (255 + 1 + 24 KiB maximum); up to 8 KiB JSON on stdout. The caller clears the environment, runs in `/`, discards stderr, and kills/reaps on cancellation or deadline. An isolated content world samples a hidden 640×360 light-appearance viewport after load. The text is untrusted and clipped to 1,024 UTF-16 units. Counts are observed JS error/rejection and CSP events, **not** a comprehensive audit of denied loads. `nativeFallback` means the surface switched to its text fallback after the guest frame was observed. This is not a screenshot, pixel check, or guarantee that asynchronous content has settled.
+
+Offline native checks: from `macOS`, run `bash Tools/HTMLInspect/check.sh`. Run `cargo test --locked --offline --lib tools::inspect_html` from `backend`.

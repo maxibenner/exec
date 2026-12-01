@@ -484,6 +484,141 @@ async fn selections_survive_restart_forks_and_temporarily_missing_tools() {
     );
 }
 
+fn html_catalog() -> Vec<Arc<dyn Tool>> {
+    ["write_html", "read_html", "inspect_html", "show_html"]
+        .into_iter()
+        .map(|name| Probe::named(name) as Arc<dyn Tool>)
+        .collect()
+}
+
+#[tokio::test]
+async fn restore_and_fork_migrate_visual_policy_without_rewriting_history() {
+    use exec_agent::storage::ConversationStore;
+    let profile = directory();
+    let ProviderEvent::ToolCall(mut legacy_call) = call("old-call") else {
+        unreachable!()
+    };
+    legacy_call.name = "show_visual".into();
+    let provider = FakeProvider::new(vec![
+        response(vec![
+            ProviderEvent::ToolCall(legacy_call),
+            ProviderEvent::Done,
+        ]),
+        answer(),
+        answer(),
+    ]);
+    let store = JsonConversationStore::open(profile.path()).await.unwrap();
+    let manager = AgentManager::open(store, |_| {
+        (provider.clone(), vec![Probe::named("show_visual")])
+    })
+    .await
+    .unwrap();
+    let mut opts = options(provider.clone(), vec![Probe::named("show_visual")]);
+    opts.settings.auto_approve = true;
+    let source = manager.create(opts).await.unwrap();
+    complete(source.submit("render".into()).unwrap()).await;
+    source
+        .update_disabled_tools(vec!["show_visual".into()])
+        .await
+        .unwrap();
+    let mut expected = source.record();
+    assert_eq!(outcomes(&source), [ToolOutcome::Completed]);
+    assert_eq!(expected.tool_availability[0].enabled, ["show_visual"]);
+    expected.metadata.disabled_tools = ["inspect_html", "read_html", "show_html", "write_html"]
+        .map(String::from)
+        .to_vec();
+    manager.close().await.unwrap();
+
+    let store = JsonConversationStore::open(profile.path()).await.unwrap();
+    let manager = AgentManager::open(store.clone(), |_| (provider.clone(), html_catalog()))
+        .await
+        .unwrap();
+    assert_eq!(store.load().await.unwrap(), [expected.clone()]);
+    let restored = manager.get(&source.id).unwrap();
+    assert_eq!(restored.record(), expected);
+    let fork = manager
+        .fork(&source.id, provider.clone(), html_catalog())
+        .await
+        .unwrap();
+    assert_eq!(fork.record().tool_availability, expected.tool_availability);
+    assert_eq!(fork.record().messages, expected.messages);
+    assert_eq!(
+        fork.record().metadata.disabled_tools,
+        expected.metadata.disabled_tools
+    );
+    complete(fork.submit("continue".into()).unwrap()).await;
+    assert_eq!(
+        provider
+            .requests
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        ["delegate"]
+    );
+    manager.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_visual_only_service_does_not_report_workspace_tools() {
+    use exec_agent::service::{ServiceOptions, start_service};
+    let service = start_service(ServiceOptions {
+        access: http_access(),
+        manager: Arc::new(AgentManager::default()),
+        provider: FakeProvider::new(vec![]),
+        tools: vec![Probe::named("show_visual")],
+        address: "127.0.0.1:0".parse().unwrap(),
+    })
+    .await
+    .unwrap();
+    let client = client::AgentClient::new(service.address).unwrap();
+    assert_eq!(client.health().await.unwrap()["toolsEnabled"], false);
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn custom_catalogs_keep_visual_name_and_migration_preserves_full_legacy_policies() {
+    let provider = FakeProvider::new(vec![]);
+    let mut tools = html_catalog();
+    tools.push(Probe::named("show_visual"));
+    let c = conversation(provider.clone(), tools);
+    let legacy = vec!["show_visual".to_owned()];
+    assert_eq!(
+        c.update_disabled_tools(legacy.clone())
+            .await
+            .unwrap()
+            .metadata
+            .disabled_tools,
+        legacy
+    );
+    // A partial catalog can inherit a saved policy, but cannot explicitly select
+    // names it doesn't have. The installed successor must not become enabled.
+    let mut opts = options(provider.clone(), vec![Probe::named("read_html")]);
+    opts.metadata.disabled_tools = legacy.clone();
+    let partial = Conversation::new(opts, None).unwrap();
+    assert!(!partial.record().metadata.tool_enabled("read_html"));
+    assert_eq!(
+        partial
+            .update_disabled_tools(vec!["show_visual".into(), "inspect_html".into()])
+            .await
+            .unwrap_err(),
+        Error::Invalid("Unknown disabled tool.")
+    );
+
+    let mut opts = options(provider, html_catalog());
+    opts.metadata.disabled_tools = (0..255)
+        .map(|i| format!("missing_{i}"))
+        .chain(legacy)
+        .collect();
+    let migrated = Conversation::new(opts, None).unwrap().record();
+    assert_eq!(migrated.metadata.disabled_tools.len(), 259);
+    migrated.validate().unwrap();
+}
+
 #[test]
 fn old_records_default_to_all_tools_and_invalid_names_are_rejected() {
     let c = conversation(FakeProvider::new(vec![]), vec![]);

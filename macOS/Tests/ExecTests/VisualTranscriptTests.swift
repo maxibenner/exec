@@ -1,9 +1,15 @@
 import AppKit
 import SwiftUI
+import WebKit
 
 @MainActor struct VisualTranscriptTests {
-    private let widget = VisualWidget(title: "Trend", summary: "Rising", html: "<button>Inspect</button>",
-                                      css: "body{margin:0;padding:0}button{display:block;width:192px;height:72px}", javascript: "", preferredHeight: 220)
+    private let widget = VisualWidget(title: "Trend", summary: "Rising", html: "<button>Inspect</button>", css: """
+        body {margin:0;padding:0} button {display:block;width:432px;height:72px}
+        @media(max-width:550px) {button {height:96px}}
+        @media(max-width:480px) {button {height:128px}}
+        """, javascript: """
+        addEventListener('message', e => document.querySelector('button').style.height = e.data ? e.data + 'px' : '');
+        """, preferredHeight: 220)
 
     func recycledSlotsAndStaleDismissalsKeepOneOwner() throws {
         _ = NSApplication.shared
@@ -79,6 +85,7 @@ import SwiftUI
         let id = messages.last!.id
         let root = NSView(frame: NSRect(x: 0, y: 0, width: 760, height: 580))
         let host = NSHostingView(rootView: Host(messages: messages, state: state))
+        host.autoresizingMask = [.width, .height]
         host.frame = root.bounds
         root.addSubview(host)
         let origin = FocusTarget(frame: NSRect(x: 0, y: 0, width: 1, height: 1))
@@ -93,7 +100,7 @@ import SwiftUI
             return view.subviews.flatMap { views(type, in: $0) }
         }
         func wait(_ description: String, until ready: () -> Bool) async throws {
-            for _ in 0..<150 {
+            for _ in 0..<500 {
                 root.layoutSubtreeIfNeeded()
                 if ready() { return }
                 try await Task.sleep(for: .milliseconds(10))
@@ -104,9 +111,8 @@ import SwiftUI
             guard let transcript = state.scrollView else { return nil }
             return views(TranscriptVisualMount.Slot.self, in: transcript).first { transcript.rowID(containing: $0) == id }
         }
-        try await wait("Last inline widget did not mount at its preferred height") {
-            guard let surface = lastSlot()?.subviews.first as? VisualWidgetSurface else { return false }
-            return abs(surface.bounds.height - CGFloat(widget.preferredHeight)) <= 1
+        try await wait("Last inline widget did not settle to its content height") {
+            lastSlot()?.subviews.first?.bounds.height == 72
         }
         let transcript = state.scrollView!, surface = lastSlot()!.subviews[0]
         try expect(transcript.mountedRowCount < messages.count / 2)
@@ -116,9 +122,24 @@ import SwiftUI
         try expect(hit === surface || hit?.isDescendant(of: surface) == true) // Not a covering preview button.
         try expect(window.makeFirstResponder(origin))
         let owner = state.visual(for: id, widget: widget)
-        try await wait("Inline widget did not measure its real content") { owner.contentSize == CGSize(width: 192, height: 72) }
+        try await wait("Inline widget did not measure its real content") { owner.contentSize == CGSize(width: 432, height: 72) }
         guard let expected = owner.preferredExpandedSize else { throw CheckFailure(description: "Missing precalculated preview size") }
-        try expect(expected == CGSize(width: 240, height: 90))
+        try expect(expected == CGSize(width: 540, height: 72))
+        let web = views(WKWebView.self, in: surface)[0]
+        func setHeight(_ height: Int) async throws {
+            _ = try await web.evaluateJavaScript("frames[0].postMessage(\(height), '*'); true", in: nil, contentWorld: .page)
+        }
+        // Observe native document geometry, not just the representable's frame.
+        let shortRow = state.layout.heights.last!
+        try await setHeight(900)
+        try await wait("Growing inline HTML did not remeasure and pin the transcript") {
+            surface.bounds.height == 900 && state.layout.heights.last == shortRow + 828 &&
+                abs(transcript.contentView.bounds.maxY - transcript.documentView!.bounds.maxY) <= 1
+        }
+        try await setHeight(0)
+        try await wait("Shrinking inline HTML left stale row geometry") {
+            surface.bounds.height == 72 && state.layout.heights.last == shortRow
+        }
         // A final-frame-only assertion would miss a brief zero/full-window size on open.
         var openingSizes: [CGSize] = []
         surface.postsFrameChangedNotifications = true
@@ -130,10 +151,23 @@ import SwiftUI
         try await wait("Surface did not move to shared preview") {
             surface.window === window && !surface.isDescendant(of: transcript) && surface.bounds.size == expected
         }
-        try await Task.sleep(for: .milliseconds(200)) // Includes the WebKit reflow notification.
-        guard !openingSizes.isEmpty && openingSizes.allSatisfy({ $0 == expected }) else {
+        let reflowed = CGSize(width: expected.width, height: 96)
+        try await wait("Popup did not refine its opening height at the actual width") { surface.bounds.size == reflowed }
+        guard openingSizes.first == expected && openingSizes.allSatisfy({ $0 == expected || $0 == reflowed }) else {
             throw CheckFailure(description: "Unexpected opening frames: \(openingSizes)")
         }
+        window.setContentSize(CGSize(width: 540, height: 580))
+        try await wait("Popup did not reflow when the window narrowed") {
+            surface.bounds.size == CGSize(width: 460, height: 128)
+        }
+        window.setContentSize(CGSize(width: 760, height: 580))
+        try await wait("Popup did not recover its opening width") { surface.bounds.size == reflowed }
+        try await setHeight(210)
+        try await wait("Popup did not grow independently of inline placeholder") {
+            surface.bounds.size == CGSize(width: expected.width, height: 210) && lastSlot()?.bounds.height == 72
+        }
+        try await setHeight(104)
+        try await wait("Popup did not shrink") { surface.bounds.height == 104 }
         // Force real row recycling, then remount the source under the open popup.
         transcript.withReaderScroll { transcript.contentView.scroll(to: .zero) }
         transcript.refresh()
@@ -153,12 +187,20 @@ import SwiftUI
             state.preview == nil && surface.superview === lastSlot() && window.firstResponder === origin
         }
 
-        // The same layout clamps each axis, keeping the card chrome inside the window.
-        state.showVisual(owner, size: CGSize(width: 4_096, height: 4_096))
-        try await wait("Oversized preview was not bounded by the window") {
-            !surface.isDescendant(of: transcript) && surface.bounds.width == root.bounds.width - 80 &&
-                surface.bounds.height > 300 && surface.bounds.height <= root.bounds.height - 80
+        try await wait("Returned surface did not remeasure inline") {
+            surface.bounds.height == 104 && state.layout.heights.last == shortRow + 32
         }
+        try await setHeight(2000)
+        try await wait("Tall inline document did not reach cap") { surface.bounds.height == 1536 }
+        state.showVisual(owner, size: owner.preferredExpandedSize!)
+        func popupFitsWindow() -> Bool {
+            !surface.isDescendant(of: transcript) && surface.bounds.width == min(expected.width, root.bounds.width - 80) &&
+                surface.bounds.height == root.bounds.height - 80 - MediaPopupAppearance.actionGap - 26
+        }
+        try await wait("Reopened popup did not fit") { popupFitsWindow() }
+        window.setContentSize(CGSize(width: 600, height: 410))
+        try await wait("Tall popup did not follow smaller window") { root.bounds.height == 410 && popupFitsWindow() }
+        try expect(web.isDescendant(of: surface))
         state.closePreview(restoringFocus: false)
     }
 }

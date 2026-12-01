@@ -42,7 +42,7 @@ import WebKit
     private static func shellHTML(policy: String, frameSource: String) -> String {
         """
         \(head(policy: policy))
-        <style>html,body,iframe{border:0;margin:0;width:100%;height:100%;display:block}body{overflow:hidden}</style>
+        <style>html,body,iframe{border:0;margin:0;padding:0;background:transparent;width:100%;height:100%;display:block}body{overflow:hidden}</style>
         <title>Interactive visual</title></head><body><iframe title="Interactive visual" sandbox="allow-scripts" referrerpolicy="no-referrer"
         allow="\(deniedFeatures.map { "\($0) 'none'" }.joined(separator: "; "))" \(frameSource)></iframe></body></html>
         """
@@ -81,6 +81,39 @@ import WebKit
             if ('RTCPeerConnection' in self || 'webkitRTCPeerConnection' in self || 'WebTransport' in self) return;
             """
         func encoded(_ string: String) -> String { Data(string.utf8).base64EncodedString() }
+        let render: String
+        if let file = widget.authoredDocument {
+            // Start a fresh HTML parser, not innerHTML (which makes scripts inert).
+            // Wait for the bootstrap parser to finish: document.open() inside a
+            // parser-inserted script would be ignored. This is the same sandboxed
+            // Document/realm with the same CSP, not a navigation to a blob/file.
+            render = """
+            document.addEventListener('DOMContentLoaded', () => {
+              const source = decode('\(encoded(file.source))');
+              const theme = document.querySelector('style');
+              document.open();
+              document.write(source);
+              document.head?.prepend(theme);
+              document.close();
+            }, {once:true});
+            """
+        } else {
+            render = """
+            const summary = document.querySelector('p');
+            const style = document.createElement('style');
+            const showSummary = () => { style.remove(); document.body.replaceChildren(summary); };
+            window.addEventListener('error', showSummary);
+            window.addEventListener('unhandledrejection', showSummary);
+            try {
+              style.textContent = decode('\(encoded(widget.css))');
+              document.head.append(style);
+              document.body.innerHTML = decode('\(encoded(widget.html))');
+              const script = document.createElement('script');
+              script.textContent = decode('\(encoded(widget.javascript))');
+              document.body.append(script);
+            } catch { showSummary(); }
+            """
+        }
         return """
         \(head(policy: framePolicy))
         <style>\(theme)</style></head><body><p>\(escapeHTML(fallback))</p><script>
@@ -88,19 +121,7 @@ import WebKit
           if (self === top || self.origin !== 'null') return;
           \(transportGuard)
           const decode = s => new TextDecoder().decode(Uint8Array.from(atob(s), c => c.charCodeAt(0)));
-          const summary = document.querySelector('p');
-          const style = document.createElement('style');
-          const showSummary = () => { style.remove(); document.body.replaceChildren(summary); };
-          window.addEventListener('error', showSummary);
-          window.addEventListener('unhandledrejection', showSummary);
-          try {
-            style.textContent = decode('\(encoded(widget.css))');
-            document.head.append(style);
-            document.body.innerHTML = decode('\(encoded(widget.html))');
-            const script = document.createElement('script');
-            script.textContent = decode('\(encoded(widget.javascript))');
-            document.body.append(script);
-          } catch { showSummary(); }
+          \(render)
         })();
         </script></body></html>
         """
@@ -145,7 +166,7 @@ import WebKit
       --exec-series-3:-apple-system-purple; --exec-series-4:-apple-system-green;
     } }
     *,*::before,*::after { box-sizing:border-box }
-    body { margin:0; padding:8px }
+    :where(html,body) { margin:0; padding:0; background:transparent }
     button,input,select,textarea { font:inherit }
     :focus-visible { outline:2px solid var(--exec-accent); outline-offset:2px }
     @media (prefers-contrast:more) { :root { --exec-secondary-label:var(--exec-label); --exec-separator:var(--exec-label) } }

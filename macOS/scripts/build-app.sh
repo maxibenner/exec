@@ -48,10 +48,6 @@ cargo="${CARGO:-$(command -v cargo || true)}"
 if [[ -z "$cargo" && -x "$HOME/.cargo/bin/cargo" ]]; then cargo="$HOME/.cargo/bin/cargo"; fi
 if [[ -z "$cargo" ]]; then printf 'Rust/Cargo is required to bundle the Exec backend.\n' >&2; exit 1; fi
 agent_target="$PWD/.build/backend"
-# Rust 1.93's Mach-O debug stripping can produce unloadable proc-macro dylibs on
-# newer macOS. Keep symbols rather than modifying/re-signing compiler artifacts.
-MACOSX_DEPLOYMENT_TARGET="$minimum_macos" CARGO_TARGET_DIR="$agent_target" CARGO_PROFILE_RELEASE_STRIP=none \
-    "$cargo" build --manifest-path ../backend/Cargo.toml --locked --release --bin exec-agent
 # Keep the build SDK distinct from the deployment target. Some Swift toolchains
 # otherwise stamp the minimum OS as the SDK, opting into legacy system styling.
 build_options=(-c release --sdk "$sdk_path"
@@ -69,6 +65,14 @@ mkdir -p "$built/Contents/MacOS" "$built/Contents/Resources"
 cp "$bin/Exec" "$built/Contents/MacOS/$app_name"
 # SwiftPM's syntax queries and their license notices must travel with the app.
 ditto "$bin/ExecTranscript_ExecTranscript.bundle" "$built/Contents/Resources/ExecTranscript_ExecTranscript.bundle"
+bash Tools/HTMLInspect/build.sh "$built/Contents/Helpers/HTMLInspect.app" "$bundle_id.html-inspect" \
+    "$minimum_macos" "$identity" "${options[@]}"
+inspector="$built/Contents/Helpers/HTMLInspect.app/Contents/MacOS/exec-html-inspect"
+inspector_digest="$(shasum -a 256 "$inspector" | cut -d ' ' -f 1)"
+# Rust 1.93's Mach-O debug stripping can produce unloadable proc-macro dylibs on
+# newer macOS. Keep symbols rather than modifying/re-signing compiler artifacts.
+EXEC_HTML_INSPECT_SHA256="$inspector_digest" MACOSX_DEPLOYMENT_TARGET="$minimum_macos" CARGO_TARGET_DIR="$agent_target" CARGO_PROFILE_RELEASE_STRIP=none \
+    "$cargo" build --manifest-path ../backend/Cargo.toml --locked --release --bin exec-agent
 cp "$agent_target/release/exec-agent" "$built/Contents/MacOS/exec-agent"
 codesign "${options[@]}" --sign "$identity" --identifier "$helper_id" "$built/Contents/MacOS/exec-agent"
 cp Resources/Info.plist "$built/Contents/Info.plist"

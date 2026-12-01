@@ -2,8 +2,10 @@
 use crate::{Error, Result, core::*};
 use sha2::{Digest, Sha256};
 use std::{
+    ffi::CString,
     fs::{self, File, Metadata, OpenOptions},
     io::{Read, Write},
+    os::fd::{AsRawFd, FromRawFd},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Arc,
@@ -67,32 +69,10 @@ impl FileStore {
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(self.index(id)?)?;
-        let m = file.metadata()?;
-        if !m.is_file()
-            || m.len() > 8192
-            || m.mode() & 0o077 != 0
-            || m.uid() != unsafe { libc::getuid() }
-        {
-            return Err(invalid());
-        }
-        let mut bytes = Vec::new();
-        file.take(8193).read_to_end(&mut bytes)?;
-        let reference: FileRef = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-        reference.validate()?;
+        let reference = self.read_manifest(file, id)?;
         let path = Path::new(&reference.path);
         let asset = path.parent().ok_or_else(invalid)?;
         let session = asset.parent().ok_or_else(invalid)?;
-        if reference.id != id
-            || path.file_name().and_then(|s| s.to_str()) != Some(&reference.name)
-            || asset.file_name().and_then(|s| s.to_str()) != Some(id)
-            || session.parent() != Some(self.root.as_path())
-            || !session
-                .file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(valid_id)
-        {
-            return Err(invalid());
-        }
         for directory in [session, asset] {
             match fs::symlink_metadata(directory) {
                 Ok(m)
@@ -113,6 +93,92 @@ impl FileStore {
             _ => return Err(invalid()),
         }
         Ok(reference)
+    }
+    fn read_manifest(&self, file: File, id: &str) -> Result<FileRef> {
+        let m = file.metadata()?;
+        if !m.is_file()
+            || m.len() > 8192
+            || m.mode() & 0o077 != 0
+            || m.uid() != unsafe { libc::getuid() }
+        {
+            return Err(invalid());
+        }
+        let mut bytes = Vec::new();
+        (&file).take(8193).read_to_end(&mut bytes)?;
+        if bytes.len() != m.len() as usize || !crate::storage::unchanged(&m, &file.metadata()?) {
+            return Err(invalid());
+        }
+        let reference: FileRef = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        reference.validate()?;
+        let path = Path::new(&reference.path);
+        let asset = path.parent().ok_or_else(invalid)?;
+        let session = asset.parent().ok_or_else(invalid)?;
+        if reference.id != id
+            || path.file_name().and_then(|s| s.to_str()) != Some(&reference.name)
+            || asset.file_name().and_then(|s| s.to_str()) != Some(id)
+            || session.parent() != Some(self.root.as_path())
+            || !session
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(valid_id)
+        {
+            return Err(invalid());
+        }
+        Ok(reference)
+    }
+    /// Internal only. The caller must first select the current draft by authorized name.
+    pub(crate) async fn load_html(&self, draft: HtmlDraftRef) -> Result<String> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let root = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(&store.root)?;
+            let root_info = root.metadata()?;
+            if root_info.mode() & 0o077 != 0
+                || root_info.uid() != unsafe { libc::getuid() }
+                || !crate::storage::same_file(&root_info, &store.identity)
+                || !valid_id(&draft.file_id)
+            {
+                return Err(invalid());
+            }
+            let index = open_private_at(&root, &format!("{}.json", draft.file_id), false)?;
+            let reference = store.read_manifest(index, &draft.file_id)?;
+            if reference.name != draft.name
+                || reference.sha256 != draft.revision
+                || reference.byte_count > MAX_HTML_BYTES
+            {
+                return Err(invalid());
+            }
+            // read_manifest has validated root/session/id/name. Pin each directory; never
+            // reopen the absolute payload path or follow links during a replacement race.
+            let session_id = Path::new(&reference.path)
+                .strip_prefix(&store.root)
+                .ok()
+                .and_then(|p| p.iter().next())
+                .and_then(|s| s.to_str())
+                .filter(|s| valid_id(s))
+                .ok_or_else(invalid)?;
+            let session = open_private_at(&root, session_id, true)?;
+            let asset = open_private_at(&session, &draft.file_id, true)?;
+            let file = open_private_at(&asset, &draft.name, false)?;
+            let before = file.metadata()?;
+            if before.len() != reference.byte_count as u64 {
+                return Err(invalid());
+            }
+            let mut bytes = Vec::with_capacity(reference.byte_count);
+            (&file).take(before.len() + 1).read_to_end(&mut bytes)?;
+            if bytes.len() != reference.byte_count
+                || !crate::storage::unchanged(&before, &file.metadata()?)
+                || format!("{:x}", Sha256::digest(&bytes)) != draft.revision
+                || bytes.contains(&0)
+            {
+                return Err(invalid());
+            }
+            String::from_utf8(bytes).map_err(|_| invalid())
+        })
+        .await
+        .map_err(|_| Error::Internal)?
     }
     pub async fn resolve(&self, ids: Vec<String>) -> Result<Vec<FileRef>> {
         if ids.len() > 4 {
@@ -282,5 +348,81 @@ impl FileStore {
         })
         .await
         .map_err(|_| Error::Internal)?
+    }
+}
+
+/// All names are validated single components from a manifest or an owned reference.
+fn open_private_at(parent: &File, name: &str, directory: bool) -> Result<File> {
+    let name = CString::new(name).map_err(|_| invalid())?;
+    let flags = libc::O_RDONLY
+        | libc::O_CLOEXEC
+        | libc::O_NOFOLLOW
+        | libc::O_NONBLOCK
+        | libc::O_NOCTTY
+        | if directory { libc::O_DIRECTORY } else { 0 };
+    // SAFETY: parent and name remain valid for openat; File takes sole ownership on success.
+    let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(invalid());
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let m = file.metadata()?;
+    if (if directory { !m.is_dir() } else { !m.is_file() })
+        || m.uid() != unsafe { libc::getuid() }
+        || m.mode() & 0o077 != 0
+    {
+        return Err(invalid());
+    }
+    Ok(file)
+}
+
+#[cfg(test)]
+mod html_tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[tokio::test]
+    async fn draft_read_rejects_replaced_links_manifests_and_same_length_corruption() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = FileStore::open(temp.path().join("files")).await.unwrap();
+        let file = store
+            .put(
+                new_id(),
+                new_id(),
+                "figure.html".into(),
+                b"<p>OK</p>".to_vec(),
+            )
+            .await
+            .unwrap();
+        let draft = HtmlDraftRef {
+            name: file.name.clone(),
+            file_id: file.id.clone(),
+            revision: file.sha256.clone(),
+        };
+        let path = Path::new(&file.path);
+        let index = store.index(&file.id).unwrap();
+        let moved = temp.path().join("moved");
+        // Even a symlink to the correct bytes must fail, at any level of the walk.
+        for entry in [
+            &index,
+            path,
+            path.parent().unwrap(),
+            path.parent().unwrap().parent().unwrap(),
+        ] {
+            fs::rename(entry, &moved).unwrap();
+            symlink(&moved, entry).unwrap();
+            assert!(store.load_html(draft.clone()).await.is_err());
+            fs::remove_file(entry).unwrap();
+            fs::rename(&moved, entry).unwrap();
+        }
+        assert_eq!(store.load_html(draft.clone()).await.unwrap(), "<p>OK</p>");
+        let mut bad = file.clone();
+        bad.byte_count += 1;
+        fs::write(&index, serde_json::to_vec(&bad).unwrap()).unwrap();
+        assert!(store.load_html(draft.clone()).await.is_err());
+        fs::write(&index, serde_json::to_vec(&file).unwrap()).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(path, b"<p>NO</p>").unwrap();
+        assert!(store.load_html(draft).await.is_err());
     }
 }
