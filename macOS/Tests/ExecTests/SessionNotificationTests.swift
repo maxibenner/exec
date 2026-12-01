@@ -69,6 +69,52 @@ import UserNotifications
         try expect(requests.count == 4 && requests.last?.content.title == "Approval needed")
     }
 
+    func onlyClicksOpenTheNotifyingSession() async throws {
+        let fixture = try LifecycleFixture()
+        defer { fixture.close() }
+        try await fixture.start()
+        let windows = SessionWindows(library: fixture.library)
+        var presented: [UUID?] = []
+        windows.reopenMainWindow = { presented.append(fixture.library.currentSessionID) }
+        var requests: [UNNotificationRequest] = []
+        let notifications = SessionNotifications(isActive: { false }, post: { requests.append($0) })
+        notifications.windows = windows
+        fixture.library.didApplyCatalog = notifications.catalogDidChange
+
+        // Even identically titled alerts must open their own conversation, not the latest alert.
+        try await refresh(fixture, fixture.root, summary(fixture.child, "failed", title: "Same title"),
+                          summary(fixture.other, "failed", title: "Same title"))
+        let ids = requests.map { $0.content.userInfo["sessionID"] as? String }
+        try expect(ids == [fixture.childID.uuidString, fixture.otherID.uuidString])
+        notifications.handleResponse(actionIdentifier: UNNotificationDismissActionIdentifier, sessionID: ids[1])
+        try expect(fixture.library.sidebarSelectionID == fixture.parentID && presented.isEmpty)
+
+        notifications.handleResponse(actionIdentifier: UNNotificationDefaultActionIdentifier, sessionID: ids[0])
+        await fixture.library.waitForNavigation()
+        try expect(fixture.library.currentSessionID == fixture.childID && presented == [fixture.childID])
+    }
+
+    func launchClickWaitsForRestore() async throws {
+        let fixture = try LifecycleFixture()
+        defer { fixture.close() }
+        let notifications = SessionNotifications()
+        notifications.handleResponse(actionIdentifier: UNNotificationDefaultActionIdentifier, sessionID: fixture.otherID.uuidString)
+        try await fixture.start()
+        try expect(fixture.library.currentSessionID == fixture.parentID)
+
+        let windows = SessionWindows(library: fixture.library)
+        notifications.windows = windows
+        await fixture.library.waitForNavigation()
+        try expect(fixture.library.currentSessionID == fixture.otherID && windows.composerFocusRequest == 1)
+
+        // A window remount, a legacy notification, or a stale target must not reopen anything.
+        notifications.windows = windows
+        for id in [nil, "not-a-uuid", UUID().uuidString] {
+            notifications.handleResponse(actionIdentifier: UNNotificationDefaultActionIdentifier, sessionID: id)
+        }
+        try expect(!fixture.library.navigating && windows.composerFocusRequest == 1)
+    }
+
     func storageErrorsAreNotCompletions() async throws {
         let fixture = try LifecycleFixture()
         defer { fixture.close() }

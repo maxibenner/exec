@@ -1,7 +1,13 @@
 import AppKit
 import UserNotifications
 
-@MainActor final class SessionNotifications {
+@MainActor final class SessionNotifications: NSObject, UNUserNotificationCenterDelegate {
+    private nonisolated static let sessionIDKey = "sessionID"
+    private var pendingSessionID: UUID?
+    weak var windows: SessionWindows? {
+        didSet { openPendingSession() }
+    }
+
     private struct Alert: Equatable {
         let operationID: UUID?
         let title: String
@@ -37,6 +43,30 @@ import UserNotifications
         return .current()
     }
 
+    func registerForResponses() {
+        Self.center?.delegate = self
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        let sessionID = response.notification.request.content.userInfo[Self.sessionIDKey] as? String
+        await handleResponse(actionIdentifier: response.actionIdentifier, sessionID: sessionID)
+    }
+
+    func handleResponse(actionIdentifier: String, sessionID: String?) {
+        guard actionIdentifier == UNNotificationDefaultActionIdentifier,
+              let sessionID, let id = UUID(uuidString: sessionID) else { return }
+        // A click can launch Exec before the restored catalog and windows are ready.
+        pendingSessionID = id
+        openPendingSession()
+    }
+
+    private func openPendingSession() {
+        guard let windows, let id = pendingSessionID else { return }
+        pendingSessionID = nil
+        guard windows.library.sessionList.contains(where: { $0.id == id && !$0.unreadable }) else { return }
+        windows.openSession(id)
+    }
+
     func requestAuthorizationIfNeeded() {
         guard !requestedAuthorization, isActive(), let center = Self.center else { return }
         requestedAuthorization = true
@@ -52,6 +82,7 @@ import UserNotifications
             let content = UNMutableNotificationContent()
             content.title = alert.title
             content.body = summary.title
+            content.userInfo = [Self.sessionIDKey: summary.id.uuidString]
             post(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
         }
     }

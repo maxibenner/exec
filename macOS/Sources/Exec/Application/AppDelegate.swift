@@ -14,6 +14,15 @@ import AppKit
     private var readyToQuit = false
     var shutdownBackend: (@MainActor () async -> Void)?
 
+    func connect(to windows: SessionWindows?) {
+        store = windows?.library
+        sessionNotifications.windows = windows
+    }
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        sessionNotifications.registerForResponses()
+    }
+
     func applicationDidBecomeActive(_ notification: Notification) {
         sessionNotifications.requestAuthorizationIfNeeded()
     }

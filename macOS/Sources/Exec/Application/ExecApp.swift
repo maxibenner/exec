@@ -107,8 +107,8 @@ import SwiftUI
             .onChange(of: scenePhase, initial: true) { _, phase in
                 if phase == .active { updater.checkSilentlyIfNeeded() }
             }
-            .onChange(of: startup.store.map(ObjectIdentifier.init), initial: true) { _, _ in
-                delegate.store = startup.store
+            .onChange(of: startup.windows.map(ObjectIdentifier.init), initial: true) { _, _ in
+                delegate.connect(to: startup.windows)
             }
         }
         .defaultSize(width: 980, height: 700)
