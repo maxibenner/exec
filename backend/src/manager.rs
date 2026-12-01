@@ -10,6 +10,77 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+// An untagged struct variant requires an object (not positional fields).
+#[derive(serde::Deserialize)]
+#[serde(untagged, deny_unknown_fields, rename_all_fields = "camelCase")]
+pub(crate) enum ForkOverrides {
+    Fields {
+        #[serde(default, deserialize_with = "present")]
+        model: Option<String>,
+        #[serde(default, deserialize_with = "present")]
+        system_prompt: Option<String>,
+        #[serde(default, deserialize_with = "present")]
+        effort: Option<Option<String>>,
+        #[serde(default, deserialize_with = "present")]
+        search_model: Option<Option<String>>,
+        #[serde(default, deserialize_with = "present")]
+        disabled_tools: Option<Vec<String>>,
+    },
+}
+// Only omission defaults to None. A present null must be valid for T itself.
+fn present<'de, T: serde::Deserialize<'de>, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+impl ForkOverrides {
+    fn apply(self, record: &mut ConversationRecord, tools: &[Arc<dyn Tool>]) -> Result<()> {
+        let Self::Fields {
+            model,
+            system_prompt,
+            effort,
+            search_model,
+            disabled_tools,
+        } = self;
+        if let Some(model) = model {
+            if !valid_model_id(&model) {
+                return Err(Error::Invalid("Invalid model."));
+            }
+            set_record_model(record, model);
+        }
+        let settings = &mut record
+            .configuration
+            .as_mut()
+            .expect("validated configuration")
+            .settings;
+        if let Some(prompt) = system_prompt {
+            settings.system_prompt = prompt;
+        }
+        if let Some(effort) = effort {
+            settings.effort = effort;
+        }
+        if let Some(search_model) = search_model {
+            settings.search_model = search_model;
+        }
+        if let Some(names) = disabled_tools {
+            validate_explicit_tools(&names, tools)?;
+            record.metadata.disabled_tools = names;
+        }
+        Ok(())
+    }
+}
+fn validate_explicit_tools(names: &[String], tools: &[Arc<dyn Tool>]) -> Result<()> {
+    let available: HashSet<_> = tools.iter().map(|tool| tool.definition().name).collect();
+    if names.iter().any(|name| !available.contains(name)) {
+        return Err(Error::Invalid("Unknown disabled tool."));
+    }
+    Ok(())
+}
+fn set_record_model(record: &mut ConversationRecord, model: String) {
+    record.model = model;
+    record.usage = None;
+}
+
 #[derive(Default)]
 struct Catalog {
     native: Arc<crate::native::NativeHub>,
@@ -758,15 +829,8 @@ impl AgentManager {
         options.settings = settings;
         // Explicit selections must match the current catalog. Inherited defaults, like
         // persisted session selections, retain names while tools are unavailable.
-        if disabled_tools.as_ref().is_some_and(|names| {
-            names.iter().any(|name| {
-                !options
-                    .tools
-                    .iter()
-                    .any(|tool| tool.definition().name == *name)
-            })
-        }) {
-            return Err(Error::Invalid("Unknown disabled tool."));
+        if let Some(names) = &disabled_tools {
+            validate_explicit_tools(names, &options.tools)?;
         }
         options.metadata.disabled_tools = disabled_tools.unwrap_or(defaults.default_disabled_tools);
         self.create(options).await
@@ -780,8 +844,7 @@ impl AgentManager {
         }
         self.get(id)?
             .mutate_record(move |record| {
-                record.model = model;
-                record.usage = None;
+                set_record_model(record, model);
                 Ok(())
             })
             .await
@@ -875,7 +938,16 @@ impl AgentManager {
         provider: Arc<dyn ChatProvider>,
         tools: Vec<Arc<dyn Tool>>,
     ) -> Result<Arc<Conversation>> {
-        let record = {
+        self.fork_with_overrides(id, provider, tools, None).await
+    }
+    pub(crate) async fn fork_with_overrides(
+        self: &Arc<Self>,
+        id: &str,
+        provider: Arc<dyn ChatProvider>,
+        tools: Vec<Arc<dyn Tool>>,
+        overrides: Option<ForkOverrides>,
+    ) -> Result<Arc<Conversation>> {
+        let mut record = {
             let mut catalog = self.catalog.lock().unwrap();
             if catalog.closed || catalog.account_busy || catalog.mutating.contains(id) {
                 return Err(Error::Busy);
@@ -893,12 +965,16 @@ impl AgentManager {
         tokio::spawn(async move {
             let fork_id = record.id.clone();
             let result = AssertUnwindSafe(async {
+                let tools = manager.delegation_tools(provider.clone(), tools);
+                if let Some(overrides) = overrides {
+                    overrides.apply(&mut record, &tools)?;
+                }
                 let mut options = ConversationOptions::new(
                     provider,
                     record.model.clone(),
                     record.workspace.clone(),
                 );
-                options.tools = manager.delegation_tools(options.provider.clone(), tools);
+                options.tools = tools;
                 options.images = manager
                     .catalog
                     .lock()
@@ -907,6 +983,7 @@ impl AgentManager {
                     .clone()
                     .map(|s| s as Arc<dyn ImageReader>);
                 options.checkpoint = manager.store.clone().map(|s| s as Arc<dyn Checkpoint>);
+                // Construction validates the merged settings and metadata before the first save.
                 let conversation = Conversation::new(options, Some(record))?;
                 manager.save_conversation(conversation).await
             })

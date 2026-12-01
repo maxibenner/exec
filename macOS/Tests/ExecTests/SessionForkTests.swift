@@ -9,20 +9,25 @@ private actor ForkSnapshotTransport: AgentTransport {
     private var source: AgentJSON
     private let fork: AgentJSON
     private var updates: [String: AgentJSON] = [:]
+    private var forkCreated = false
 
     init(sourcePath: String, forkPath: String, source: AgentJSON, fork: AgentJSON) {
         self.sourcePath = sourcePath; self.forkPath = forkPath
         self.source = source; self.fork = fork
     }
     func save(_ snapshot: AgentJSON, at path: String) { updates[path] = snapshot }
+    func sessionWrites() async -> [FakeAgentTransport.Request] {
+        await responses.requests.filter { $0.method != "GET" && $0.path != "/v1/library" }
+    }
     func request(_ method: String, _ path: String, body: Data?) async throws -> Data {
         if method == "PUT" || method == "PATCH", let updated = updates.removeValue(forKey: path) {
             source = updated
             try await responses.reply(path, updated)
             try await responses.reply(sourcePath, updated)
-            try await responses.reply("/v1/conversations", .array([source]))
+            try await responses.reply("/v1/conversations", .array(forkCreated ? [source, fork] : [source]))
         }
         if method == "POST", path == sourcePath + "/fork" {
+            forkCreated = true
             try await responses.reply(path, fork)
             try await responses.reply(forkPath, fork)
             try await responses.reply("/v1/conversations", .array([source, fork]))
@@ -41,8 +46,8 @@ private actor ForkSnapshotTransport: AgentTransport {
                                                effort: "low", searchModel: "openai/session-search")
 
     private func snapshot(id: UUID, model: String = "openai/source", settings: AgentSettings,
-                          disabled: [String] = ["shell"]) throws -> AgentJSON {
-        guard case .object(var fields) = try AgentIntegrationTests.fixture(state: "completed", result: true),
+                          disabled: [String] = ["shell"], state: String = "completed") throws -> AgentJSON {
+        guard case .object(var fields) = try AgentIntegrationTests.fixture(state: state, result: state != "awaiting_approval"),
               case .object(var configuration) = fields["configuration"],
               case .object(var metadata) = fields["metadata"] else {
             throw CheckFailure(description: "Expected fork fixture")
@@ -80,7 +85,7 @@ private actor ForkSnapshotTransport: AgentTransport {
         try expect(store.currentSessionID == expected.id && store.workspace?.root.path == expected.workspace)
         try expect(store.selectedModel == expected.model && store.selectedEffort == expected.configuration.settings.effort)
         try expect(store.systemPrompt == expected.configuration.settings.systemPrompt)
-        try expect(store.searchModel == expected.configuration.settings.searchModel)
+        try expect(store.searchModel == (expected.configuration.settings.searchModel ?? ""))
         try expect(store.autoApproveTools == expected.configuration.settings.autoApprove)
         try expect(store.disabledTools == Set(expected.metadata.disabledTools ?? []))
         try expect(store.messages == expected.transcript(images: [:], pendingIDs: &pendingIDs))
@@ -110,7 +115,7 @@ private actor ForkSnapshotTransport: AgentTransport {
         try expect(library.openConversations.contains { $0 === source })
         // A later normal save must not replace copied settings with Settings defaults.
         try await fork.saveIfIdle()
-        let writes = await transport.responses.requests.filter { $0.method != "GET" && $0.path != "/v1/library" }
+        let writes = await transport.sessionWrites()
         try expect(writes.count == 1 && writes[0].method == "POST" && writes[0].path == sourcePath + "/fork")
     }
 
@@ -148,10 +153,11 @@ private actor ForkSnapshotTransport: AgentTransport {
             try expectSnapshot(source, saved)
             try expectSnapshot(library.current, copied)
             try expect(source.draft == "Keep the pending draft" && !library.current.hasUnsentDraft)
-            let writes = await transport.responses.requests.filter { $0.method != "GET" && $0.path != "/v1/library" }
+            let writes = await transport.sessionWrites()
             let expected = ["PUT " + sourcePath + "/model", "PUT " + sourcePath + "/settings"]
                 + (scheduled ? ["PATCH " + sourcePath] : []) + ["POST " + sourcePath + "/fork"]
             try expect(writes.map { $0.method + " " + $0.path } == expected)
+            try expect(try JSONDecoder().decode(AgentJSON.self, from: writes.last?.body ?? Data()) == .object([:]))
             let model = try JSONDecoder().decode(AgentJSON.self, from: writes[0].body!)
             try expect(model["model"].string == "openai/updated")
             try expect(try JSONDecoder().decode(AgentSettings.self, from: writes[1].body!) == settings)
@@ -159,6 +165,104 @@ private actor ForkSnapshotTransport: AgentTransport {
                 let tools = try JSONDecoder().decode(AgentJSON.self, from: writes[2].body!)
                 try expect(Set(tools["disabledTools"].array.compactMap(\.string)) == Set(disabled))
             }
+        }
+    }
+
+    private func withActiveSource(returning fork: AgentJSON,
+                                  _ run: @MainActor (ChatLibrary, ForkSnapshotTransport) async throws -> Void) async throws {
+        let initial = try snapshot(id: sourceID, settings: sourceSettings, disabled: ["delegate"], state: "awaiting_approval")
+        let transport = ForkSnapshotTransport(sourcePath: AgentAPI.path(sourceID), forkPath: AgentAPI.path(forkID), source: initial, fork: fork)
+        let suite = "exec-fork-active-\(UUID())"
+        let preferences = UserDefaults(suiteName: suite)!
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let library = try await makeLibrary(transport, source: initial, preferences: preferences)
+        defer { library.closePresentations() }
+        try await run(library, transport)
+    }
+
+    private func forkActiveSource(in library: ChatLibrary, transport: ForkSnapshotTransport,
+                                  expecting patch: [String: AgentJSON]) async throws -> ChatStore {
+        let source = library.current
+        library.forkConversation(source)
+        await library.waitForNavigation()
+        let fork = library.current
+        try expect(fork !== source && !fork.busy && source.isSending && library.error == nil)
+        await fork.waitForPendingSave()
+        let writes = await transport.sessionWrites()
+        try expect(writes.count == 1 && writes[0].method == "POST" && writes[0].path == AgentAPI.path(sourceID, "/fork"))
+        try expect(try JSONDecoder().decode(AgentJSON.self, from: writes[0].body ?? Data()) == .object(patch))
+        return fork
+    }
+
+    func activeForkInheritsCurrentSettingsWhenPickerEditsAreReverted() async throws {
+        var current = sourceSettings
+        current.autoApprove = true // The policy changed on the backend since the source's last read.
+        let copied = try snapshot(id: forkID, settings: current, disabled: ["delegate"])
+        try await withActiveSource(returning: copied) { library, transport in
+            let panel = ChatPanel(library: library, conversation: library.current)
+            panel.selectedEffort = "high"
+            panel.selectedEffort = sourceSettings.effort
+            let fork = try await forkActiveSource(in: library, transport: transport, expecting: [:])
+            try expectSnapshot(fork, copied)
+        }
+    }
+
+    func activeForkCopiesQueuedPickerSettingsWithoutSavingSource() async throws {
+        let model = "openai/updated", search = "openai/queued-search"
+        // The reply, not the source picker, supplies the fork's live Auto policy.
+        let settings = AgentSettings(systemPrompt: "Queued prompt", autoApprove: true, effort: "high", searchModel: search)
+        let copied = try snapshot(id: forkID, model: model, settings: settings, disabled: ["read_file"])
+        try await withActiveSource(returning: copied) { library, transport in
+            let source = library.current
+            let panel = ChatPanel(library: library, conversation: source)
+            let messages = source.messages
+            source.draft = "Continue in the source"
+            panel.selectedModel = model
+            panel.selectedEffort = settings.effort
+            source.systemPrompt = settings.systemPrompt
+            source.searchModel = search
+            source.setToolEnabled("delegate", true)
+            source.setToolEnabled("read_file", false)
+
+            let fork = try await forkActiveSource(in: library, transport: transport, expecting: [
+                "model": .string(model), "effort": .string("high"), "systemPrompt": .string(settings.systemPrompt),
+                "searchModel": .string(search), "disabledTools": .array([.string("read_file")])])
+            try expectSnapshot(fork, copied)
+            try expect(!fork.hasUnsentDraft && fork.tools.pendingApproval == nil)
+            try expect(library.openConversations.contains { $0 === source } && source.currentSessionID == sourceID)
+            try expect(source.summary?.operationID == AgentIntegrationTests.operationID && source.tools.pendingApproval?.id == AgentIntegrationTests.approvalID)
+            try expect(source.messages == messages && source.draft == "Continue in the source" && source.error == nil)
+            try expect(source.selectedModel == model && source.selectedEffort == settings.effort)
+            try expect(source.systemPrompt == settings.systemPrompt && source.searchModel == search)
+            try expect(source.disabledTools == ["read_file"] && source.autoApproveTools == sourceSettings.autoApprove)
+        }
+    }
+
+    func activeForkSendsExplicitClearsAndLeavesThemQueuedForIdle() async throws {
+        var cleared = sourceSettings
+        cleared.effort = nil
+        cleared.searchModel = nil
+        let copied = try snapshot(id: forkID, settings: cleared, disabled: ["delegate"])
+        try await withActiveSource(returning: copied) { library, transport in
+            let source = library.current
+            ChatPanel(library: library, conversation: source).selectedEffort = nil
+            source.searchModel = ""
+            source.setToolEnabled("delegate", true)
+            source.setToolEnabled("delegate", false) // Back to the saved selection; omit it from the patch.
+            let fork = try await forkActiveSource(in: library, transport: transport, expecting: ["effort": .null, "searchModel": .null])
+            try expectSnapshot(fork, copied)
+
+            // Finishing the original turn, without any further picker action, drains the same clears once.
+            let settingsPath = AgentAPI.path(sourceID, "/settings")
+            await transport.save(try snapshot(id: sourceID, settings: cleared, disabled: ["delegate"]), at: settingsPath)
+            try source.apply(snapshot(id: sourceID, settings: sourceSettings, disabled: ["delegate"]).decoded(AgentSnapshot.self))
+            let clock = ContinuousClock()
+            let deadline = clock.now.advanced(by: .seconds(2))
+            while source.busy && clock.now < deadline { await Task.yield() }
+            try expect(!source.busy && source.error == nil && source.selectedEffort == nil && source.searchModel.isEmpty)
+            let writes = await transport.sessionWrites()
+            try expect(writes.count == 2 && writes[1].method == "PUT" && writes[1].path == settingsPath)
+            try expect(try JSONDecoder().decode(AgentSettings.self, from: writes[1].body ?? Data()) == cleared)
         }
     }
 
@@ -183,7 +287,7 @@ private actor ForkSnapshotTransport: AgentTransport {
         try expect(source.messages == messages && source.draft == "Do not discard this draft on failure")
         library.forkConversation(source)
         await library.waitForNavigation()
-        let writes = await transport.responses.requests.filter { $0.method != "GET" && $0.path != "/v1/library" }
+        let writes = await transport.sessionWrites()
         try expect(writes.count == 1 && writes[0].method == "PUT" && writes[0].path == sourcePath + "/settings")
     }
 }

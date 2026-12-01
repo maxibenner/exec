@@ -1299,12 +1299,17 @@ async fn handle(
             ))
         }
         ("POST", Some("fork")) => {
-            let _: Empty = body(request, &request_cancel).await?;
+            let overrides = body(request, &request_cancel).await?;
             Ok(json_response(
                 201,
                 options
                     .manager
-                    .fork(parts[0], options.provider.clone(), options.tools.clone())
+                    .fork_with_overrides(
+                        parts[0],
+                        options.provider.clone(),
+                        options.tools.clone(),
+                        Some(overrides),
+                    )
                     .await?
                     .snapshot(),
             ))

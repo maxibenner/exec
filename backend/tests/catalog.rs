@@ -1,11 +1,19 @@
-use support::client::AgentClient;
+#[path = "support/gated_store.rs"]
+#[allow(dead_code)]
+mod gated_store;
 mod support;
 use exec_agent::{
-    Error, core::*, manager::AgentManager, service::*, storage::JsonConversationStore,
+    Error,
+    core::*,
+    manager::AgentManager,
+    service::*,
+    storage::{ConversationStore, JsonConversationStore},
+    tools::{create_fetch_tool, create_wait_tool},
 };
+use gated_store::{GatedStore, Write};
 use serde_json::json;
-use std::{fs, sync::Arc};
-use support::*;
+use std::{fs, path::Path, sync::Arc};
+use support::{client::AgentClient, *};
 use tokio_util::sync::CancellationToken;
 
 async fn settled(client: &AgentClient, id: &str) {
@@ -113,6 +121,173 @@ async fn defaults_order_rename_model_and_fork_survive_restart_without_mutating_s
     assert_eq!(client.library().await.unwrap(), order);
     assert_eq!(client.get(&c.id).await.unwrap(), source);
     assert_eq!(client.list().await.unwrap()[0]["id"], fork.id);
+    service.close().await.unwrap();
+}
+
+async fn fork_fixture(
+    workspace: &Path,
+    provider: Arc<FakeProvider>,
+) -> (Service, AgentClient, ConversationSnapshot, Arc<GatedStore>) {
+    let store = GatedStore::new(
+        JsonConversationStore::open(workspace.join("records"))
+            .await
+            .unwrap(),
+    );
+    let tools = vec![create_fetch_tool(), create_wait_tool()];
+    let manager = AgentManager::open(store.clone(), |_| (provider.clone(), tools.clone()))
+        .await
+        .unwrap();
+    manager
+        .update_library(LibraryConfiguration {
+            automatic_titles: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let service = start_service(ServiceOptions {
+        manager,
+        provider,
+        tools,
+        address: "127.0.0.1:0".parse().unwrap(),
+        access: http_access(),
+    })
+    .await
+    .unwrap();
+    let client = AgentClient::new(service.address).unwrap();
+    let body = json!({
+        "workspace": workspace, "model": "source-model", "disabledTools": ["fetch_content"],
+        "settings": {
+            "systemPrompt": "source prompt", "effort": "low",
+            "searchModel": "source-search", "autoApprove": true
+        }
+    });
+    let source = serde_json::from_value(
+        client
+            .call("POST", "/v1/conversations", Some(body))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    (service, client, source, store)
+}
+
+#[tokio::test]
+async fn running_fork_overrides_are_in_the_first_save_and_first_request() {
+    let workspace = directory();
+    let entered = CancellationToken::new();
+    let provider = FakeProvider::new(vec![waiting(entered.clone()), answer()]);
+    let (service, client, source, store) = fork_fixture(workspace.path(), provider.clone()).await;
+    client.submit(&source.id, "Source work").await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), entered.cancelled())
+        .await
+        .unwrap();
+    let path = format!("/v1/conversations/{}", source.id);
+    client
+        .call(
+            "PUT",
+            &format!("{path}/auto-approve"),
+            Some(json!({"autoApprove": false})),
+        )
+        .await
+        .unwrap();
+    let running = client.get(&source.id).await.unwrap();
+    assert!(running.operation.as_ref().unwrap().state.active());
+    assert!(!running.configuration.settings.auto_approve);
+
+    let route = format!("{path}/fork");
+    let overrides = json!({
+        "model": "fork-model", "systemPrompt": "fork prompt", "effort": "high",
+        "searchModel": "fork-search", "disabledTools": ["wait"]
+    });
+    // Inspect the first committed record, before a fork-then-update could patch it.
+    let gate = store.gate(Write::Record);
+    let request = client.call("POST", &route, Some(overrides));
+    tokio::pin!(request);
+    tokio::select! {
+        result = &mut request => panic!("fork returned before its first save: {result:?}"),
+        _ = gated_store::entered(&gate) => (),
+    }
+    let saved = store
+        .load()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id != source.id)
+        .unwrap();
+    gate.release.cancel();
+    let fork: ConversationSnapshot = serde_json::from_value(request.await.unwrap()).unwrap();
+    assert_eq!(saved.id, fork.id);
+    assert_eq!(saved.model, fork.model);
+    assert_eq!(saved.configuration.as_ref(), Some(&fork.configuration));
+    assert_eq!(saved.metadata.disabled_tools, fork.metadata.disabled_tools);
+    assert_eq!(fork.model, "fork-model");
+    assert_eq!(fork.metadata.disabled_tools, ["wait"]);
+    let settings = &fork.configuration.settings;
+    assert_eq!(settings.system_prompt, "fork prompt");
+    assert_eq!(settings.effort.as_deref(), Some("high"));
+    assert_eq!(settings.search_model.as_deref(), Some("fork-search"));
+    assert_eq!(
+        settings.auto_approve,
+        running.configuration.settings.auto_approve
+    );
+
+    assert_eq!(provider.count(), 1);
+    client.submit(&fork.id, "Fork work").await.unwrap();
+    settled(&client, &fork.id).await;
+    {
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(!requests[0].cancel.is_cancelled());
+        assert_eq!(requests[1].model, fork.model);
+        assert_eq!(requests[1].effort, settings.effort);
+        assert!(requests[1].instructions.contains("fork prompt"));
+    }
+    assert_eq!(client.get(&source.id).await.unwrap(), running);
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn fork_distinguishes_omission_from_null_and_rejects_invalid_overrides_without_creation() {
+    let workspace = directory();
+    let (service, client, source, store) =
+        fork_fixture(workspace.path(), FakeProvider::new(vec![])).await;
+    let route = format!("/v1/conversations/{}/fork", source.id);
+    let before = client.list().await.unwrap();
+    for invalid in [
+        json!({"model": null}),
+        json!({"systemPrompt": null}),
+        json!({"disabledTools": null}),
+        json!({"disabledTools": ["not-in-the-catalog"]}),
+        json!({"autoApprove": true}),
+        json!(["fork-model"]),
+        json!({"model": "fork-model", "effort": "not valid"}),
+    ] {
+        assert_eq!(
+            client
+                .call("POST", &route, Some(invalid))
+                .await
+                .unwrap_err(),
+            Error::Api(400)
+        );
+    }
+    assert_eq!(client.list().await.unwrap(), before);
+    assert_eq!(store.load().await.unwrap().len(), 1);
+
+    for (body, effort, search_model) in [
+        (json!({}), Some("low"), Some("source-search")),
+        (json!({"effort": null}), None, Some("source-search")),
+        (json!({"searchModel": null}), Some("low"), None),
+    ] {
+        let fork: ConversationSnapshot =
+            serde_json::from_value(client.call("POST", &route, Some(body)).await.unwrap()).unwrap();
+        let mut expected = source.configuration.settings.clone();
+        expected.effort = effort.map(str::to_owned);
+        expected.search_model = search_model.map(str::to_owned);
+        assert_eq!(fork.configuration.settings, expected);
+        assert_eq!(fork.model, source.model);
+        assert_eq!(fork.metadata.disabled_tools, source.metadata.disabled_tools);
+    }
+    assert_eq!(client.get(&source.id).await.unwrap(), source);
     service.close().await.unwrap();
 }
 

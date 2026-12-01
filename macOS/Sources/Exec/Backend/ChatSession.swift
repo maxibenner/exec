@@ -858,9 +858,32 @@ import CryptoKit
     }
     var canRequestFork: Bool { canFork }
     var canFork: Bool { canRequestCommands && !deletedRemotely && !isSaving && !hasUnsavedChanges && currentSessionID != nil }
+    // Omit unchanged fields so the backend inherits its current source snapshot, including live Auto mode.
+    private var pendingForkOverrides: [String: AgentJSON] {
+        guard let snapshot else { return [:] }
+        let saved = snapshot.configuration.settings
+        var overrides: [String: AgentJSON] = [:]
+        let modelChanged = selectedModel != snapshot.model
+        if modelChanged { overrides["model"] = .string(selectedModel) }
+        if selectedEffort != saved.effort { overrides["effort"] = selectedEffort.map { .string($0) } ?? .null }
+        if systemPrompt != saved.systemPrompt { overrides["systemPrompt"] = .string(systemPrompt) }
+        if modelChanged || searchModel != (saved.searchModel ?? ""), effectiveSearchModel != saved.searchModel {
+            overrides["searchModel"] = effectiveSearchModel.map { .string($0) } ?? .null
+        }
+        if disabledTools != Set(snapshot.metadata.disabledTools ?? []) {
+            overrides["disabledTools"] = .array(disabledTools.sorted().map { .string($0) })
+        }
+        return overrides
+    }
     func copyConversation(from source: ChatStore) async throws {
+        await source.waitForPendingSave()
+        try Task.checkCancellation()
+        if !source.busy && !source.pendingForkOverrides.isEmpty {
+            try await source.saveIfIdle()
+            try Task.checkCancellation()
+        }
         guard source.canFork, let id = source.currentSessionID else { throw ExecError("Cannot fork this conversation right now.") }
-        let value = try await api.request("POST", AgentAPI.path(id, "/fork"), .object([:]))
+        let value = try await api.request("POST", AgentAPI.path(id, "/fork"), .object(source.pendingForkOverrides))
         try apply(value.decoded(AgentSnapshot.self))
         observe()
     }

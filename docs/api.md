@@ -315,7 +315,7 @@ The server bounds TCP connections to 64 and separately admits at most 64 non-GET
 | PUT | `/v1/conversations/:id/model` | `{model}` → saved idle snapshot |
 | PUT | `/v1/conversations/:id/workspace` | `{workspace}` → saved idle snapshot, only before the first accepted turn; otherwise 409 |
 | POST | `/v1/conversations/:id/clear` | `{}` → `200 ConversationSnapshot`, after cancellation, settlement and durable context/transcript reset in the same session |
-| POST | `/v1/conversations/:id/fork` | `{}` → `201` independent saved snapshot of the transcript, including during an active turn |
+| POST | `/v1/conversations/:id/fork` | `{model?,systemPrompt?,effort?,searchModel?,disabledTools?}` → `201` independent saved snapshot, including during an active turn |
 | DELETE | `/v1/conversations/:id` | No body → `200 {deleted:true}` after cancelling and settling active work, then durably deleting the session and descendants; conflicting mutations return 409 |
 | GET | `/v1/conversations/:id/events` | Live NDJSON |
 | POST | `/v1/conversations/:id/turns` | `{text,images?,files?:[assetID]}` → `202 {operationID,messageID}` for the newly submitted user message |
@@ -399,6 +399,14 @@ configuration, settings, tool selection, workspace, and resource references, wit
 inference or replay. It gets a new ID and fork title and is not owned by the source's
 parent delegation. Active forks omit pending input and unfinished work, and discard
 opaque provider state that could reference omitted calls; they do not resume that work.
+
+With `{}`, a fork inherits the source's current settings, not the library defaults.
+To apply pending edits on the first save of the fork, supply only the changed fields:
+`model` and `systemPrompt` are strings, `disabledTools` is a list of tool names, and
+`effort` and `searchModel` each accept a string or `null` to clear. Omitted fields keep
+their source values at the time of the fork. Auto mode always inherits the live policy;
+it is not an override. A model override clears the copied token usage. No override
+changes the source turn or consumes edits queued there.
 
 ## Settings and instructions
 

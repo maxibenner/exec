@@ -550,9 +550,6 @@ import Observation
         guard canForkConversation(source) else { return }
         let commandDraft = source.draft
         navigate(reportingTo: source, onSuccess: onOpened) {
-            await source.waitForPendingSave()
-            try await source.saveIfIdle()
-            try Task.checkCancellation()
             let next = try self.makeConversation()
             self.loading = next
             try await next.copyConversation(from: source)
