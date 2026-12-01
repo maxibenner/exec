@@ -126,6 +126,7 @@ pub async fn start_persistent_service_with_native(
     };
     tools.extend(crate::tools::create_provider_tools(provider.clone()));
     tools.push(crate::tools::create_fetch_tool());
+    tools.push(crate::tools::create_visual_tool());
     tools.push(crate::tools::create_wait_tool());
     tools.extend(crate::tools::create_image_tools(
         provider.clone(),
@@ -860,7 +861,12 @@ async fn handle(
         let tools_enabled = options.tools.iter().any(|tool| {
             !matches!(
                 tool.definition().name.as_str(),
-                "web_search" | "fetch_content" | "generate_image" | "take_screenshot" | "wait"
+                "web_search"
+                    | "fetch_content"
+                    | "generate_image"
+                    | "take_screenshot"
+                    | "show_visual"
+                    | "wait"
             )
         });
         return Ok(json_response(

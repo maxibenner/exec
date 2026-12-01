@@ -220,6 +220,7 @@ extension AgentSnapshot {
                         tool.edit = .init(path: details["path"].string ?? "", diff: details["diff"].string ?? "")
                     case "search": tool.webSearch = try details["result"].decoded(WebSearchResult.self)
                     case "page": tool.pageText = details["content"]["text"].string
+                    case "visual": tool.visual = VisualWidget.completed(call: call, outcome: message.outcome, version: details["version"].number)
                     case "image":
                         let reference = try details["image"].decoded(AgentImage.self)
                         switch details["origin"].string {

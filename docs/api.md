@@ -612,7 +612,7 @@ not delegated to summary text. These changes facilitate prefix caching but do no
 provider cache hits, particularly across catalog/model/configuration changes.
 
 The bundled app's tool names are `list_files`, `read_file`, `search_text`, `edit_file`,
-`shell`, `web_search`, `fetch_content`, `generate_image`, `take_screenshot`,
+`shell`, `web_search`, `fetch_content`, `generate_image`, `show_visual`, `take_screenshot`,
 `delegate`, and `wait`.
 Names are exact and case-sensitive; a custom backend accepts only its registered tools.
 Enabling a tool does not install it, connect a provider, bypass approval, or grant screen
@@ -630,6 +630,12 @@ commands and direct edits, create with
 `{"disabledTools":["edit_file"]}` to restore shell, or `{"disabledTools":[]}` to restore all
 tools. Read `metadata.disabledTools` from the returned snapshot to display the saved choice.
 Auto/manual approval remains a separate setting.
+
+## Inline visuals
+
+`show_visual` is a provider-neutral tool available without workspace tools. Select **Show visualization** under **Modify** in the session tools menu or in **Settings → Tools** for new sessions. It takes `title`, `summary` (a plain-text fallback), `html` (a fragment, including SVG or canvas), `css`, `javascript`, and `preferred_height` (180–520 points). All fields are required; CSS and JavaScript may be empty. Encoded arguments are limited to 24 KiB.
+
+The backend stores the source in the call and returns the summary with `details: {"type":"visual","version":1}` on success. It never executes widget code. The macOS transcript renders only completed, marked calls in a nonpersistent WebKit view without file, network, or native tool access. System fonts, controls, and `--exec-*` colors follow the current appearance. **Expand** moves the live widget into the image-preview overlay and back without resetting its controls. Reopening the session reconstructs the widget from its saved source; other clients can display the summary.
 
 ## Wait tool
 

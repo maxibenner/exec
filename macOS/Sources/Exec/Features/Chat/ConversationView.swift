@@ -46,14 +46,14 @@ struct ConversationView: View {
         }
         .frame(minWidth: 400, minHeight: 480)
         .onExitCommand {
-            if presentation.imagePreview != nil { presentation.imagePreview = nil }
+            if let preview = presentation.preview { preview.dismiss() }
             else if panel.isWorking { panel.stop() }
         }
-        .onChange(of: presentation.imagePreview != nil) { _, presented in
+        .onChange(of: presentation.preview != nil) { _, presented in
             if presented { composerFocused = false }
         }
         .onDisappear {
-            presentation.imagePreview = nil
+            presentation.closePreview(restoringFocus: false)
             panel.current.conversationImages.direct.cancelPending()
         }
         .background(WindowReference { panel.window = $0 })
@@ -102,14 +102,15 @@ struct ConversationView: View {
                 .padding(.trailing, presentation.trailingInset)
                 .environment(\.showChatImage, presentation.showImage)
             }
-            .disabled(presentation.imagePreview != nil)
-            .allowsHitTesting(presentation.imagePreview == nil)
-            .accessibilityHidden(presentation.imagePreview != nil)
+            .disabled(presentation.preview != nil)
+            .allowsHitTesting(presentation.preview == nil)
+            .accessibilityHidden(presentation.preview != nil)
             .ignoresSafeArea(.container, edges: .top)
             // Keep the preview in the content area below the window title bar.
             .overlay {
-                if let preview = presentation.imagePreview {
-                    ChatImageOverlay(preview: preview) { presentation.imagePreview = nil }
+                if let preview = presentation.preview {
+                    ChatMediaOverlay(preview: preview)
+                        .id(preview.id)
                         .anchorPreference(key: TranscriptCursorOverlayBounds.self, value: .bounds) { [$0] }
                 }
             }

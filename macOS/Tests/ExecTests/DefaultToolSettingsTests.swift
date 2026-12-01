@@ -86,6 +86,13 @@ import Foundation
         try expect(reopened.defaultDisabledTools.isEmpty && reopened.current.disabledTools.isEmpty)
         reopened.newConversation()
         try expect(reopened.pendingNewConversation?.disabledTools.isEmpty == true)
+
+        try await transport.reply("/v1/library", configuration(["show_visual"]))
+        reopened.setDefaultToolEnabled("show_visual", false)
+        try await waitForDefaults(reopened)
+        reopened.newConversation()
+        try expect(reopened.pendingNewConversation?.disabledTools == ["show_visual"])
+        try expect(reopened.current.disabledTools.isEmpty) // Existing session selection is independent.
     }
 
     func sharedDefaultsOnlyAffectFutureConversations() async throws {

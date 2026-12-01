@@ -2,7 +2,7 @@ import XCTest
 @testable import ExecTranscript
 
 final class ToolDisplayMetadataTests: XCTestCase {
-    func testAllElevenToolsKeepSelectorLabelsAndConciseTranscriptTitles() {
+    func testToolsKeepSelectorLabelsAndConciseTranscriptTitles() {
         let expected = [
             ("list_files", "List files", "folder", "List"),
             ("read_file", "Read file", "doc.text", "Read"),
@@ -12,6 +12,7 @@ final class ToolDisplayMetadataTests: XCTestCase {
             ("web_search", "Search the web", "globe", "Web search"),
             ("fetch_content", "Fetch web page", "doc.text", "Fetch page"),
             ("generate_image", "Generate image", "photo", "Generate image"),
+            ("show_visual", "Show visualization", "chart.xyaxis.line", "Visualization"),
             ("take_screenshot", "Take screenshot", "camera", "Screenshot"),
             ("delegate", "Delegate to sub-agents", "person.2", "Sub-agent"),
             ("wait", "Wait", "stopwatch", "Wait")

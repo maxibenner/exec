@@ -15,6 +15,7 @@ struct ToolMessageView: View {
     let messageID: UUID
     let roundsTop: Bool
     let roundsBottom: Bool
+    private let visual: TranscriptVisual?
     @AppStorage(ToolDisplayPreferences.descriptiveShellTitlesKey) private var descriptiveShellTitles = false
     @State private var expanded: Bool?
 
@@ -28,12 +29,16 @@ struct ToolMessageView: View {
         self.messageID = messageID
         self.roundsTop = roundsTop
         self.roundsBottom = roundsBottom
+        if !isRunning, !isAwaitingApproval, let result, result.outcome == "completed", let widget = result.visual {
+            visual = state.visual(for: messageID, widget: widget)
+        } else {
+            visual = nil
+        }
         _expanded = State(initialValue: state.expanded[messageID])
     }
 
-    // Only edits and generated images open by default; other results wait for a click.
     var isExpanded: Bool {
-        expanded ?? (result?.edit != nil || result?.generatedImage != nil)
+        expanded ?? (result?.edit != nil || result?.generatedImage != nil || visual != nil)
     }
 
     var body: some View {
@@ -80,7 +85,18 @@ struct ToolMessageView: View {
             expanded = value
         }), isRunning: isRunning, roundsTop: roundsTop, roundsBottom: roundsBottom, headerLink: headerLink(presentation: presentation)) {
             VStack(alignment: .leading, spacing: 12) {
-                if let generated = result?.generatedImage {
+                if let visual {
+                    VStack(alignment: .trailing, spacing: 6) {
+                        TranscriptVisualMount(visual: visual)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: CGFloat(visual.widget.preferredHeight))
+                        Button { state.showVisual(visual) } label: {
+                            Label("Expand", systemImage: "arrow.up.left.and.arrow.down.right")
+                        }
+                        .buttonStyle(.borderless).controlSize(.small)
+                        .accessibilityLabel(Text("Expand \(visual.widget.title)"))
+                    }
+                } else if let generated = result?.generatedImage {
                     ForEach(presentation.inputs.indices, id: \.self) { index in
                         let field = presentation.inputs[index]
                         ToolTextSection(title: field.title, text: field.text)

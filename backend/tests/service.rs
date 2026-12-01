@@ -563,6 +563,120 @@ async fn api_delete_is_durable_and_does_not_repeat() {
 }
 
 #[tokio::test]
+async fn show_visual_respects_session_selection_without_workspace_tools() {
+    fn visual(id: &str, height: u16) -> ProviderEvent {
+        ProviderEvent::ToolCall(ToolCall {
+            id: id.into(),
+            name: "show_visual".into(),
+            arguments: json!({
+                "title":"Sales", "summary":"Sales doubled.", "preferred_height":height,
+                "html":"<canvas></canvas>", "css":"", "javascript":"throw new Error('client-only');"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        })
+    }
+    let profile = directory();
+    let workspace = directory();
+    let provider = FakeProvider::new(vec![
+        response(vec![
+            visual("ok", 240),
+            visual("invalid", 521),
+            ProviderEvent::Done,
+        ]),
+        answer(),
+        response(vec![visual("disabled", 240), ProviderEvent::Done]),
+        answer(),
+    ]);
+    let service = start_persistent_service(
+        profile.path(),
+        provider.clone(),
+        false,
+        "127.0.0.1:0".parse().unwrap(),
+        http_access(),
+    )
+    .await
+    .unwrap();
+    let client = AgentClient::new(service.address).unwrap();
+    client
+        .call(
+            "PATCH",
+            "/v1/library",
+            Some(json!({"automaticTitles":false})),
+        )
+        .await
+        .unwrap();
+    let c = client
+        .create_with_settings(
+            "fake",
+            workspace.path().to_str().unwrap(),
+            SessionSettings {
+                auto_approve: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(client.health().await.unwrap()["toolsEnabled"], false);
+    let status = client
+        .call(
+            "POST",
+            "/v1/tools/availability",
+            Some(json!({"names":["show_visual", "shell"], "conversationID":c.id, "model":"fake"})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status["show_visual"]["available"], true);
+    assert_eq!(status["shell"]["available"], false);
+
+    client.submit(&c.id, "Show the data").await.unwrap();
+    terminal(&client, &c.id).await;
+    client
+        .call(
+            "PATCH",
+            &format!("/v1/conversations/{}", c.id),
+            Some(json!({"disabledTools":["show_visual"]})),
+        )
+        .await
+        .unwrap();
+    client.submit(&c.id, "Continue").await.unwrap();
+    let saved = terminal(&client, &c.id).await;
+    service.close().await.unwrap();
+
+    let mut results = saved.messages.iter().filter_map(|m| match m {
+        Message::Tool {
+            call_id,
+            text,
+            outcome,
+            details,
+            ..
+        } => Some((call_id.as_str(), text.as_str(), *outcome, details.as_ref())),
+        _ => None,
+    });
+    let Some(("ok", "Sales doubled.", ToolOutcome::Completed, Some(marker))) = results.next()
+    else {
+        panic!("expected a completed visual with a plain-text fallback");
+    };
+    assert_eq!(
+        serde_json::to_string(marker).unwrap(),
+        r#"{"type":"visual","version":1}"#
+    );
+    assert!(matches!(
+        results.next(),
+        Some(("invalid", _, ToolOutcome::Failed, None))
+    ));
+    assert!(matches!(
+        results.next(),
+        Some(("disabled", _, ToolOutcome::NotExecuted, None))
+    ));
+    assert!(saved.resources.is_empty());
+    let requests = provider.requests.lock().unwrap();
+    assert!(requests[0].tools.iter().any(|t| t.name == "show_visual"));
+    assert!(!requests[2].tools.iter().any(|t| t.name == "show_visual"));
+}
+
+#[tokio::test]
 async fn api_create_stream_reconnect_and_durable_continuation() {
     let root = directory();
     let p = FakeProvider::new(vec![answer(), answer()]);

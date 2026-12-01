@@ -6,9 +6,8 @@ final class RemoteSessionCreationTests: XCTestCase {
     func testCreationToolsFollowVisibleMacOrderWithSharedLabelsAndIcons() {
         XCTAssertEqual(RemoteSessionCreation.tools.map(\.id), [
             "list_files", "read_file", "search_text", "web_search", "fetch_content", "take_screenshot",
-            "edit_file", "generate_image", "shell"
+            "edit_file", "generate_image", "show_visual", "shell"
         ])
-        XCTAssertEqual(RemoteSessionCreation.tools.count, 9)
         XCTAssertFalse(RemoteSessionCreation.tools.contains { ["delegate", "wait"].contains($0.id) })
         for tool in RemoteSessionCreation.tools {
             // The iOS approval disclosure looks up this same metadata by wire name.
