@@ -73,6 +73,48 @@ import WebKit
         try expect(!fixture.webView.configuration.websiteDataStore.isPersistent)
     }
 
+    func measuresFixedAndTextContentInPlace() async throws {
+        let widget = VisualWidget(title: "Sizes", summary: "Local layout",
+            html: "<div><svg width='480' height='90' viewBox='0 0 480 90'></svg></div>",
+            css: "body {padding:10px 12px; margin:0 auto} svg,canvas {display:block} p {margin:0;line-height:20px}",
+            javascript: "document.body.dataset.bridge = typeof window.webkit?.messageHandlers?.contentSize",
+            preferredHeight: 180)
+        let fixture = try await WidgetFixture(widget)
+        try await fixture.waitForSize { $0 == CGSize(width: 504, height: 110) }
+        let noGuestBridge = try await fixture.bool("document.body.dataset.bridge === 'undefined'")
+        try expect(noGuestBridge)
+
+        var updates: [CGSize] = []
+        fixture.surface.onContentSizeChange = { updates.append($0) }
+        _ = try await fixture.bool("document.querySelector('svg').style.cssText = 'max-width:100%;height:auto'; true")
+        try await fixture.waitForSize { $0 == CGSize(width: 360, height: 83) }
+        _ = try await fixture.bool("document.body.innerHTML = '<canvas width=140 height=60></canvas>'; true")
+        try await fixture.waitForSize { $0 == CGSize(width: 164, height: 80) }
+        _ = try await fixture.bool("document.body.innerHTML = '<div><p>Hello</p><p>World</p></div>'; true")
+        try await fixture.waitForSize { (40...100).contains($0.width) && $0.height == 60 }
+        try expect(updates.count == 3)
+    }
+
+    func responsiveMeasurementSettlesAndTracksChanges() async throws {
+        let widget = VisualWidget(title: "Fluid", summary: "Viewport-relative chart",
+            html: "<div></div>", css: "body {padding:0} div {width:80vw;height:50vh}", javascript: "", preferredHeight: 180)
+        let fixture = try await WidgetFixture(widget)
+        try await fixture.waitForSize { $0 == CGSize(width: 288, height: 100) }
+        var updates = 0
+        fixture.surface.onContentSizeChange = { size in
+            updates += 1
+            fixture.window.setContentSize(size)
+        }
+        defer { fixture.surface.onContentSizeChange = nil }
+        fixture.window.setContentSize(CGSize(width: 400, height: 240))
+        try await fixture.waitForSize { $0 == CGSize(width: 320, height: 120) }
+        try await fixture.waitFor("innerWidth === 320 && innerHeight === 120")
+        try await Task.sleep(for: .milliseconds(500))
+        try expect(updates == 1)
+        _ = try await fixture.bool("document.querySelector('div').style.width = '20000px'; true")
+        try await fixture.waitForSize { $0.width == 4096 }
+    }
+
     func failedWidgetsRetainPlainTextSummary() async throws {
         let widget = VisualWidget(title: "Example", summary: "Change < 2% & stable.", html: "<p>Rendering</p>", css: "",
                                   javascript: "throw new Error('test fixture')", preferredHeight: 180)
@@ -135,6 +177,14 @@ import WebKit
     func bool(_ expression: String) async throws -> Bool {
         try await webView.evaluateJavaScript(expression, in: frame, contentWorld: world) as? Bool == true
     }
+    func waitForSize(_ matches: (CGSize) -> Bool) async throws {
+        for _ in 0..<150 {
+            if let size = surface.measuredContentSize, matches(size) { return }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        throw CheckFailure(description: "Unexpected measured widget size: \(String(describing: surface.measuredContentSize))")
+    }
+
     func waitFor(_ condition: String) async throws {
         for _ in 0..<100 {
             if try await bool(condition) { return }

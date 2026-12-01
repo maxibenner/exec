@@ -183,6 +183,8 @@ import Foundation
             ("Visual widget denies connections and subresources", { try await VisualWidgetSurfaceTests().opaqueFrameDeniesConnectionsAndSubresources() }),
             ("Visual widget retains its fallback summary", { try await VisualWidgetSurfaceTests().failedWidgetsRetainPlainTextSummary() }),
             ("Visual widget slots retain a single live owner", { try VisualTranscriptTests().recycledSlotsAndStaleDismissalsKeepOneOwner() }),
+            ("Visual widget measures fixed and text content in place", { try await VisualWidgetSurfaceTests().measuresFixedAndTextContentInPlace() }),
+            ("Visual widget responsive measurement settles", { try await VisualWidgetSurfaceTests().responsiveMeasurementSettlesAndTracksChanges() }),
             ("Visual widget expands and restores focus", { try await VisualTranscriptTests().mountedRowMovesThroughTheOverlayAndRestoresFocus() }),
             ("Wait cards preserve inputs and outcomes", { try WaitTests().presentationPreservesInputsAndOutcomes() }),
             ("Wait activity sync preserves pending rows and clears waiting", { try await WaitTests().activityOnlySyncPreservesPendingRowAndClearsWaiting() }),

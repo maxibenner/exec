@@ -38,7 +38,11 @@ import Observation
     }
 
     func showImage(_ image: ChatImagePreview) { show(.image(image)) }
-    func showVisual(_ visual: TranscriptVisual) { show(.visual(visual)) }
+    func showVisual(_ visual: TranscriptVisual, size: CGSize) {
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { show(.visual(visual, size)) }
+    }
 
     private func show(_ content: ChatMediaPreview.Content) {
         guard preview == nil else { return }
@@ -50,7 +54,7 @@ import Observation
         pendingFocusReturn = restoringFocus ? preview : nil
         guard let preview else { return }
         self.preview = nil
-        if case .visual(let visual) = preview.content { visual.returnInline() }
+        if case .visual(let visual, _) = preview.content { visual.returnInline() }
     }
 
     func previewDidDisappear(_ preview: ChatMediaPreview) {

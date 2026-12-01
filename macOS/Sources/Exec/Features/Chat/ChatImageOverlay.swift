@@ -18,7 +18,7 @@ struct ChatImagePreview {
 @MainActor final class ChatMediaPreview: Identifiable {
     enum Content {
         case image(ChatImagePreview)
-        case visual(TranscriptVisual)
+        case visual(TranscriptVisual, CGSize)
     }
 
     let content: Content
@@ -61,7 +61,7 @@ struct ChatImagePreview {
     func handleWidgetEscape(_ event: NSEvent) -> Bool {
         guard event.keyCode == 53, event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
               isPresented, let window, event.window === window, window.attachedSheet == nil,
-              case .visual(let visual) = content, visual.hasPreviewFocus(in: window) else { return false }
+              case .visual(let visual, _) = content, visual.hasPreviewFocus(in: window) else { return false }
         dismiss()
         return true
     }
@@ -109,13 +109,14 @@ struct ChatMediaOverlay: View {
                     .onTapGesture(perform: preview.dismiss)
                     .accessibilityHidden(true)
                 VStack(spacing: spacing) {
-                    asset
+                    asset(size: size)
                         .frame(width: size.width, height: size.height)
                         .clipShape(.rect(cornerRadius: ChatImageAppearance.cornerRadius))
                     actions
                         .frame(height: actionsHeight)
                 }
-                .frame(width: max(size.width, min(width, 200)))
+                .frame(width: preview.isImage ? max(size.width, min(width, 200)) : nil)
+                .fixedSize(horizontal: !preview.isImage, vertical: false)
                 .padding(inset)
                 .background {
                     MediaPopupAppearance.background
@@ -158,18 +159,20 @@ struct ChatMediaOverlay: View {
         case .image(let image):
             let area = CGRect(x: 0, y: 0, width: min(width, image.image.size.width), height: height)
             return NSImage.imageRect(fitting: image.image.size, in: area).size
-        case .visual:
-            return CGSize(width: width, height: height)
+        case .visual(_, let measured):
+            // Freeze the intrinsic dimensions for this presentation. An HTML
+            // layout reacting to its own viewport must not resize the card again.
+            return CGSize(width: min(width, measured.width), height: min(height, measured.height))
         }
     }
 
-    @ViewBuilder private var asset: some View {
+    @ViewBuilder private func asset(size: CGSize) -> some View {
         switch preview.content {
         case .image(let image):
             Image(nsImage: image.image).resizable().scaledToFit()
                 .accessibilityLabel(Text(verbatim: image.label))
-        case .visual(let visual):
-            TranscriptVisualMount(visual: visual, preview: preview)
+        case .visual(let visual, _):
+            TranscriptVisualMount(visual: visual, preview: preview, previewSize: size)
         }
     }
 

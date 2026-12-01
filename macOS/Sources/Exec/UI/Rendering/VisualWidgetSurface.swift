@@ -8,6 +8,28 @@ import WebKit
     private var phase = Phase.installingRules
     private let fallback: NSTextField
     private var webView: WKWebView?
+    var onContentSizeChange: ((CGSize) -> Void)?
+    private(set) var measuredContentSize: CGSize?
+
+    private func receiveMeasurement(_ message: WKScriptMessage) {
+        guard phase == .sealed, message.webView === webView, !message.frameInfo.isMainFrame,
+              message.frameInfo.request.url == VisualWidgetDocument.frame,
+              let pair = message.body as? [NSNumber], pair.count == 2,
+              pair.allSatisfy({ CFGetTypeID($0) != CFBooleanGetTypeID() && (1...4096).contains($0.doubleValue) })
+        else { return }
+        let size = CGSize(width: ceil(pair[0].doubleValue), height: ceil(pair[1].doubleValue))
+        guard size != measuredContentSize else { return }
+        measuredContentSize = size
+        onContentSizeChange?(size)
+    }
+
+    // WebKit retains its handlers; the isolated world must not keep the surface alive.
+    private final class SizeObserver: NSObject, WKScriptMessageHandler {
+        weak var surface: VisualWidgetSurface?
+        func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+            surface?.receiveMeasurement(message)
+        }
+    }
 
     // Only the fixed, content-independent rule list is shared. In particular there
     // is no shared website store, user content controller, or widget scheme handler.
@@ -37,6 +59,12 @@ import WebKit
         configuration.allowsAirPlayForMediaPlayback = false
         configuration.setURLSchemeHandler(VisualWidgetDocument(widget: widget, fallback: summary),
                                           forURLScheme: VisualWidgetDocument.scheme)
+        let observer = SizeObserver()
+        observer.surface = self
+        let world = WKContentWorld.world(name: "VisualWidgetLayout")
+        configuration.userContentController.add(observer, contentWorld: world, name: "contentSize")
+        configuration.userContentController.addUserScript(WKUserScript(source: Self.measurementScript,
+            injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: world))
         let view = LocalWidgetWebView(frame: bounds, configuration: configuration)
         view.autoresizingMask = [.width, .height]
         view.navigationDelegate = self
@@ -71,8 +99,67 @@ import WebKit
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("Use init(widget:)") }
 
+    // Ask WebKit for a shrink-wrapped layout, including nested blocks and line boxes.
+    // Restore the live containing block before yielding: no cloned DOM or second render.
+    private static let measurementScript = """
+    (() => {
+      if (self === top || parent !== top || location.href !== '\(VisualWidgetDocument.frame.absoluteString)') return;
+      const probe = new CSSStyleSheet();
+      probe.replaceSync(':where(html) { width: fit-content }');
+      let pending = false, previous;
+      const points = n => Math.min(4096, Math.max(1, Math.ceil(n)));
+      function measure() {
+        pending = false;
+        const body = document.body;
+        if (!body || !innerWidth || !innerHeight) return;
+        const style = getComputedStyle(body), px = key => parseFloat(style[key]) || 0;
+        function bounds() {
+          const box = body.getBoundingClientRect();
+          const width = Math.max(box.width, body.scrollWidth);
+          const insets = px('paddingLeft') + px('paddingRight') + px('borderLeftWidth') + px('borderRightWidth');
+          return {hasWidth: width > insets,
+                  width: points(width + box.left + scrollX + px('marginRight')),
+                  height: points(Math.max(box.height, body.scrollHeight) + box.top + scrollY + px('marginBottom'))};
+        }
+        document.adoptedStyleSheets.push(probe);
+        let size;
+        try { size = bounds(); } finally { document.adoptedStyleSheets.pop(); }
+        // Percentage-only content may have no intrinsic width. Use its actual
+        // available width and corresponding height rather than collapsing it.
+        if (!size.hasWidth) size = bounds();
+
+        // If the host applied our suggestion, don't feed a viewport-relative change
+        // on that axis straight back into layout (e.g. 80vw or calc(100vh + 8px)).
+        // Independent resizes and subsequent actual changes to content still publish.
+        function axis(raw, viewport, last) {
+          const applied = last && viewport !== last.viewport && Math.abs(viewport - last.value) <= 1;
+          return {raw, viewport, value: applied || raw === last?.raw ? last.value : raw};
+        }
+        const x = axis(size.width, innerWidth, previous?.x), y = axis(size.height, innerHeight, previous?.y);
+        if (x.value !== previous?.x.value || y.value !== previous?.y.value)
+          webkit.messageHandlers.contentSize.postMessage([x.value, y.value]);
+        previous = {x, y};
+      }
+      function schedule() {
+        if (!pending) { pending = true; setTimeout(measure, 100); }
+      }
+      new ResizeObserver(schedule).observe(document.body);
+      new MutationObserver(schedule).observe(document.documentElement,
+        {subtree:true, childList:true, attributes:true, characterData:true});
+      for (const event of ['resize', 'load', 'input', 'change', 'transitionend', 'animationend'])
+        addEventListener(event, schedule, true);
+      schedule();
+    })();
+    """
+
     private func showFallback() {
         phase = .failed
+        // Keep the summary expandable even when WebKit cannot render the widget.
+        let width = max(1, bounds.width - 16)
+        let fit = fallback.cell?.cellSize(forBounds: CGRect(x: 0, y: 0, width: width, height: 4096)) ?? fallback.fittingSize
+        let size = CGSize(width: ceil(min(width, fit.width)) + 16, height: ceil(fit.height) + 16)
+        measuredContentSize = size
+        onContentSizeChange?(size)
         webView?.navigationDelegate = nil
         webView?.uiDelegate = nil
         webView?.stopLoading()

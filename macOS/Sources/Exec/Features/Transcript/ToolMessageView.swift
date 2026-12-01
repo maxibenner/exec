@@ -102,10 +102,13 @@ struct ToolMessageView: View {
                         TranscriptVisualMount(visual: visual)
                             .frame(maxWidth: .infinity)
                             .frame(height: CGFloat(visual.widget.preferredHeight))
-                        Button { state.showVisual(visual) } label: {
+                        Button {
+                            if let size = visual.contentSize { state.showVisual(visual, size: size) }
+                        } label: {
                             Label("Expand", systemImage: "arrow.up.left.and.arrow.down.right")
                         }
                         .buttonStyle(.borderless).controlSize(.small)
+                        .disabled(visual.contentSize == nil)
                         .accessibilityLabel(Text("Expand \(visual.widget.title)"))
                     }
                 } else if let generated = result?.generatedImage {

@@ -2,16 +2,21 @@ import SwiftUI
 
 /// Held by a mounted tool row and, while expanded, its preview. Neither outlet
 /// owns the other. The transcript only indexes these owners weakly.
-@MainActor final class TranscriptVisual {
+@MainActor @Observable final class TranscriptVisual {
     let widget: VisualWidget
-    private lazy var surface = VisualWidgetSurface(widget: widget)
+    private(set) var contentSize: CGSize?
+    @ObservationIgnored private lazy var surface: VisualWidgetSurface = {
+        let surface = VisualWidgetSurface(widget: widget)
+        surface.onContentSizeChange = { [weak self] in self?.contentSize = $0 }
+        return surface
+    }()
     // Normally one slot per role. SwiftUI can briefly mount a replacement and
     // dismantle either host first; fall back to the newest surviving slot.
     private struct Outlet {
         weak var view: NSView?
         let isPreview: Bool
     }
-    private var outlets: [Outlet] = []
+    @ObservationIgnored private var outlets: [Outlet] = []
     private var previewSlot: NSView? { outlets.last(where: \.isPreview)?.view }
 
     init(widget: VisualWidget) { self.widget = widget }
@@ -46,9 +51,13 @@ import SwiftUI
         let destination = previewSlot ?? outlets.last?.view
         guard surface.superview !== destination else { return }
         if let destination {
+            // Commit the new bounds and attachment together; never animate the
+            // web layer from its old inline dimensions into the popup.
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if destination.bounds.width > 0, destination.bounds.height > 0 { surface.frame = destination.bounds }
             destination.addSubview(surface)
-            surface.frame = destination.bounds
-            surface.autoresizingMask = [.width, .height]
+            CATransaction.commit()
         } else {
             surface.removeFromSuperview()
         }
@@ -60,26 +69,53 @@ struct TranscriptVisualMount: NSViewRepresentable {
     let visual: TranscriptVisual
     var preview: ChatMediaPreview? = nil
 
+    var previewSize: CGSize?
     func makeNSView(context: Context) -> Slot { Slot() }
-    func updateNSView(_ view: Slot, context: Context) { view.bind(visual, preview: preview) }
+    func updateNSView(_ view: Slot, context: Context) { view.bind(visual, preview: preview, size: previewSize) }
     static func dismantleNSView(_ view: Slot, coordinator: ()) { view.unbind() }
 
     final class Slot: NSView {
         private var visual: TranscriptVisual?
         private weak var preview: ChatMediaPreview?
 
-        func bind(_ visual: TranscriptVisual, preview: ChatMediaPreview? = nil) {
-            guard self.visual !== visual || self.preview !== preview else { return }
-            unbind()
-            self.visual = visual
-            self.preview = preview
-            visual.attach(self, preview: preview)
+        private var targetSize: CGSize?
+        private var attached = false
+
+        func bind(_ visual: TranscriptVisual, preview: ChatMediaPreview? = nil, size: CGSize? = nil) {
+            if self.visual !== visual || self.preview !== preview {
+                unbind()
+                self.visual = visual
+                self.preview = preview
+            }
+            targetSize = size
+            fitSurface()
+        }
+
+        // A newly installed, still-empty slot has no subviews to autoresize.
+        override func layout() { super.layout(); fitSurface() }
+        override func resizeSubviews(withOldSize oldSize: NSSize) { fitSurface() }
+
+        private func fitSurface() {
+            // SwiftUI can install this representable at zero size before its first
+            // layout pass. Leave the live widget inline until its final slot is ready.
+            guard let visual else { return }
+            if let targetSize, bounds.isEmpty || abs(bounds.width - targetSize.width) > 0.5 ||
+                abs(bounds.height - targetSize.height) > 0.5 { return }
+            if !attached {
+                attached = true
+                visual.attach(self, preview: preview)
+            }
+            if bounds.width > 0, bounds.height > 0, let surface = subviews.first, surface.frame != bounds {
+                surface.frame = bounds
+            }
         }
 
         func unbind() {
-            visual?.detach(self)
+            if attached { visual?.detach(self) }
+            attached = false
             visual = nil
             preview = nil
+            targetSize = nil
         }
     }
 }

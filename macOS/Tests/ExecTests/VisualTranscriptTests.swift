@@ -3,7 +3,7 @@ import SwiftUI
 
 @MainActor struct VisualTranscriptTests {
     private let widget = VisualWidget(title: "Trend", summary: "Rising", html: "<button>Inspect</button>",
-                                      css: "", javascript: "", preferredHeight: 220)
+                                      css: "body{margin:0;padding:0}button{display:block;width:192px;height:72px}", javascript: "", preferredHeight: 220)
 
     func recycledSlotsAndStaleDismissalsKeepOneOwner() throws {
         _ = NSApplication.shared
@@ -19,7 +19,7 @@ import SwiftUI
             replacement.bind(visual)
             replacement.unbind() // A temporary replacement can also disappear first.
             try expect(surface.superview === row)
-            state.showVisual(visual)
+            state.showVisual(visual, size: CGSize(width: 192, height: 72))
             let first = state.preview!
             popup.bind(visual, preview: first)
             let remounted = state.visual(for: id, widget: widget)
@@ -30,7 +30,7 @@ import SwiftUI
             state.closePreview(restoringFocus: false)
             try expect(surface.superview === replacement)
 
-            state.showVisual(visual)
+            state.showVisual(visual, size: CGSize(width: 192, height: 72))
             let second = state.preview!
             nextPopup.bind(visual, preview: second)
             popup.unbind() // Stale preview teardown after a second expansion.
@@ -41,7 +41,7 @@ import SwiftUI
             try expect(state.preview === second && state.imagePreview == nil)
             state.closePreview(restoringFocus: false)
             state.showImage(image)
-            state.showVisual(visual)
+            state.showVisual(visual, size: CGSize(width: 192, height: 72))
             try expect(state.imagePreview?.filename == image.filename)
             state.closePreview(restoringFocus: false)
             nextPopup.unbind()
@@ -115,10 +115,23 @@ import SwiftUI
         let hit = root.hitTest(center)
         try expect(hit === surface || hit?.isDescendant(of: surface) == true) // Not a covering preview button.
         try expect(window.makeFirstResponder(origin))
-        state.showVisual(state.visual(for: id, widget: widget))
+        let owner = state.visual(for: id, widget: widget)
+        let expected = CGSize(width: 192, height: 72)
+        try await wait("Inline widget did not measure its real content") { owner.contentSize == expected }
+        // A final-frame-only assertion would miss a brief zero/full-window size on open.
+        var openingSizes: [CGSize] = []
+        surface.postsFrameChangedNotifications = true
+        let token = NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification,
+            object: surface, queue: nil) { _ in MainActor.assumeIsolated { openingSizes.append(surface.frame.size) } }
+        defer { NotificationCenter.default.removeObserver(token) }
+        state.showVisual(owner, size: expected)
         let preview = state.preview!
         try await wait("Surface did not move to shared preview") {
-            surface.window === window && !surface.isDescendant(of: transcript) && surface.bounds.height > CGFloat(widget.preferredHeight)
+            surface.window === window && !surface.isDescendant(of: transcript) && surface.bounds.size == expected
+        }
+        try await Task.sleep(for: .milliseconds(200)) // Includes the WebKit reflow notification.
+        guard !openingSizes.isEmpty && openingSizes.allSatisfy({ $0 == expected }) else {
+            throw CheckFailure(description: "Unexpected opening frames: \(openingSizes)")
         }
         // Force real row recycling, then remount the source under the open popup.
         transcript.withReaderScroll { transcript.contentView.scroll(to: .zero) }
@@ -138,5 +151,13 @@ import SwiftUI
         try await wait("Dismissal did not restore the surface and originating focus") {
             state.preview == nil && surface.superview === lastSlot() && window.firstResponder === origin
         }
+
+        // The same layout clamps each axis, keeping the card chrome inside the window.
+        state.showVisual(owner, size: CGSize(width: 4_096, height: 4_096))
+        try await wait("Oversized preview was not bounded by the window") {
+            !surface.isDescendant(of: transcript) && surface.bounds.width == root.bounds.width - 80 &&
+                surface.bounds.height > 300 && surface.bounds.height <= root.bounds.height - 80
+        }
+        state.closePreview(restoringFocus: false)
     }
 }
