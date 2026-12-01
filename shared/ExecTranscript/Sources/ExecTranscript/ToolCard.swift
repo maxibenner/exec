@@ -126,7 +126,7 @@ public struct ToolHeaderLink {
 }
 
 private extension VerticalAlignment {
-    // Carry the title's baseline out of the toggle button without using the symbols' guides.
+    // Align the link with the title's baseline, not the surrounding symbols.
     static let toolHeaderTextBaseline = VerticalAlignment(ToolHeaderTextBaseline.self)
 
     private enum ToolHeaderTextBaseline: AlignmentID {
@@ -245,25 +245,21 @@ private struct ToolDisclosureHeader<Label: View>: View {
     private func linkedHeader(_ link: ToolHeaderLink) -> some View {
         let header = ToolCallHeader(presentation: presentation)
         return HStack(alignment: .toolHeaderTextBaseline, spacing: 0) {
-            Button(action: toggle) {
-                HStack(spacing: 8) {
-                    chevron
-                    header.icon
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        header.title
-                        if !link.prefix.isEmpty {
-                            Text(verbatim: link.prefix)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1).truncationMode(.middle)
-                        }
+            HStack(spacing: 8) {
+                chevron
+                header.icon
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    header.title
+                    if !link.prefix.isEmpty {
+                        Text(verbatim: link.prefix)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle)
                     }
                 }
-                .padding(.trailing, link.prefix.isEmpty ? 8 : 0)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(ToolHeaderButtonStyle())
-            .accessibilityLabel(Text(verbatim: presentation.title))
-            .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
+            .padding(.trailing, link.prefix.isEmpty ? 8 : 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
 
             Group {
                 switch link.destination {
@@ -283,15 +279,17 @@ private struct ToolDisclosureHeader<Label: View>: View {
                     .padding(.leading, 8)
                     .allowsHitTesting(false)
             }
-            Spacer(minLength: 0)
         }
         .font(.callout)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
         .background {
-            // Toggle from the rest of the header without competing with its link or button.
-            Color.clear.contentShape(Rectangle())
-                .onTapGesture(perform: toggle)
-                .accessibilityHidden(true)
+            // The link handles its own clicks; the disclosure owns the whole header behind it.
+            Button(action: toggle) { Color.clear.contentShape(Rectangle()) }
+                .buttonStyle(ToolHeaderButtonStyle())
+                .accessibilityLabel(Text(verbatim: presentation.title))
+                .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
+                .accessibilitySortPriority(1)
         }
     }
 
