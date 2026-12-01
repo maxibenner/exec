@@ -33,12 +33,13 @@ import Observation
     var isSending: Bool { current.isSending }
     var canEditDraft: Bool { canNavigate && current.canEditDraft }
     var models: [ChatModel] { library.models }
-    var modelUnavailableReason: String? {
+    var modelPickerPrompt: String? {
         if !library.hasConnectedProvider { return "Connect a provider in settings" }
-        return models.contains { $0.id == current.selectedModel } ? nil : "Model unavailable"
+        if models.isEmpty { return "No models available" }
+        return selectedModel.isEmpty ? "Choose model" : nil
     }
     var canSend: Bool {
-        canNavigate && current.hasUsableModel && modelUnavailableReason == nil && !isChoosingWorkspace
+        canNavigate && current.hasUsableModel && modelPickerPrompt == nil && !isChoosingWorkspace
     }
     var account: String? { current.account }
     var accountUsage: AccountUsage? { library.accountUsage }

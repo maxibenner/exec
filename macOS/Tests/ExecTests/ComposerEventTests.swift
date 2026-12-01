@@ -367,6 +367,45 @@ struct ComposerEventTests {
         try await h.checkNoRequests()
     }
 
+    func chooseModelPromptOpensPickerAndPreservesDraft() async throws {
+        let model = ChatModel(id: "openai/test", name: "OpenAI Test")
+        let h = try Harness(models: [model])
+        defer { h.close() }
+        let panel = h.model.panel
+        let draft = "Keep this unsent draft."
+        guard case .object(var snapshot) = try AgentIntegrationTests.fixture(state: "completed", result: true) else {
+            throw CheckFailure(description: "Expected a session snapshot")
+        }
+        snapshot["model"] = .string("exec-unconfigured/")
+        try panel.current.apply(AgentJSON.object(snapshot).decoded(AgentSnapshot.self))
+        panel.current.didCheckpoint = nil
+        panel.draft = draft
+        try await h.settle()
+        try h.check(panel.modelPickerPrompt == "Connect a provider in settings", "Missing provider should show setup guidance")
+        try await h.clickFooter("Connect a provider in settings")
+        try h.check(h.paletteFrame == nil, "Do not open the picker for cached models without a connected provider")
+
+        try await h.transport.reply("/v1/providers", .array([.object([
+            "id": .string("openai"), "name": .string("OpenAI"), "connected": .bool(true)
+        ])]))
+        try await h.provider.refreshConnections()
+        let path = AgentAPI.path(AgentIntegrationTests.conversationID)
+        snapshot["model"] = .string(model.id)
+        try await h.transport.reply(path + "/model", .object(snapshot))
+        try await h.transport.reply(path, .object(snapshot))
+        try await h.settle()
+        try h.check(panel.modelPickerPrompt == "Choose model" && !panel.canSend, "Unconfigured chat should ask for a model")
+        try await h.clickFooter("Choose model")
+        try h.check(h.paletteOptionIDs == [model.id] && panel.current.selectedModel == "exec-unconfigured/" && panel.draft == draft,
+                    "Clicking Choose model should open the model picker without changing the model or draft")
+        try await h.click(h.palettePoint(model.id))
+        await panel.current.waitForPendingSave()
+        let writes = await h.transport.requests.filter { $0.method == "PUT" && $0.path == path + "/model" }
+        try h.check(writes.count == 1 && panel.selectedModel == model.id && panel.canSend &&
+                    panel.draft == draft && h.paletteFrame == nil,
+                    "Selecting a model should save it, preserve the draft, and close the picker")
+    }
+
     func footerPickersAndSlashCommandsShareMouseAndKeyboardSelection() async throws {
         let efforts = [ChatEffort(id: "low", name: "Low"), ChatEffort(id: "medium", name: "Medium"),
                        ChatEffort(id: "high", name: "High")]

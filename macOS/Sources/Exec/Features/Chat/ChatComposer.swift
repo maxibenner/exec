@@ -40,14 +40,16 @@ struct ChatComposer: View {
         if let action = command?.page, !action.hasOptions { return action.commandName }
         return command?.query ?? ""
     }
-    private var modelName: String { store.models.first { $0.id == store.selectedModel }?.name ?? "Model unavailable" }
+    private var modelName: String {
+        store.modelPickerPrompt ?? store.models.first { $0.id == store.selectedModel }?.name ?? ""
+    }
     private var efforts: [ChatEffort] { store.current.model?.efforts ?? [] }
     private var activeEffort: ChatEffort? {
         let id = store.selectedEffort ?? store.current.model?.defaultEffort
         return efforts.first { $0.id == id }
     }
     private var canSelectModel: Bool {
-        store.canNavigate && store.current.canRequestCommands && !store.models.isEmpty
+        store.canNavigate && store.current.canRequestCommands && store.library.hasConnectedProvider && !store.models.isEmpty
     }
     private var canSelectEffort: Bool {
         store.canNavigate && store.current.canRequestCommands && !efforts.isEmpty
@@ -234,16 +236,13 @@ struct ChatComposer: View {
 
     private var footerControls: some View {
         HStack(spacing: 6) {
-            if let reason = store.modelUnavailableReason {
-                footerButton(reason, label: reason, enabled: canSelectModel) { open(.model) }
-                    .foregroundStyle(AppColors.unavailableRed)
-            } else {
-                footerButton(modelName, label: "Model: \(modelName)", enabled: canSelectModel) { open(.model) }
-                if !efforts.isEmpty {
-                    let name = activeEffort?.name
-                    footerButton(name ?? "Reasoning", label: name.map { "Reasoning: \($0)" } ?? "Reasoning", enabled: canSelectEffort) {
-                        open(.effort)
-                    }
+            let prompt = store.modelPickerPrompt
+            footerButton(modelName, label: prompt ?? "Model: \(modelName)", enabled: canSelectModel) { open(.model) }
+                .foregroundStyle(prompt == nil ? Color.secondary : AppColors.unavailableRed)
+            if prompt == nil && !efforts.isEmpty {
+                let name = activeEffort?.name
+                footerButton(name ?? "Reasoning", label: name.map { "Reasoning: \($0)" } ?? "Reasoning", enabled: canSelectEffort) {
+                    open(.effort)
                 }
             }
             let autoLabel = store.autoApproveTools ? "Auto on" : "Auto off"

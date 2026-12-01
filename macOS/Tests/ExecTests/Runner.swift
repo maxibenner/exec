@@ -27,6 +27,9 @@ import Foundation
                 ("Forked composers focus, select and replace through native events", {
                     try await SidebarCreationTests().forkFocusesMountedComposerAfterNavigation()
                 }),
+                ("Choose model opens the composer model picker without changing the draft", {
+                    try await ComposerEventTests().chooseModelPromptOpensPickerAndPreservesDraft()
+                }),
                 ("Composer footer pickers support clicks, hover and keyboard selection", {
                     try await ComposerEventTests().footerPickersAndSlashCommandsShareMouseAndKeyboardSelection()
                 }),

@@ -197,13 +197,13 @@ import Foundation
         try relaunched.current.apply(snapshot("completed"))
         let panel = ChatPanel(library: relaunched, conversation: relaunched.current)
         try expect(panel.selectedModel == model.id && panel.models == [model])
-        try expect(panel.modelUnavailableReason == nil && relaunched.current.model == model)
+        try expect(panel.modelPickerPrompt == nil && relaunched.current.model == model)
 
         // A failed discovery is not evidence that the selected model disappeared.
         await transport.fail("/v1/models")
         relaunched.refreshModels()
         try await wait { relaunched.error != nil }
-        try expect(panel.selectedModel == model.id && panel.modelUnavailableReason == nil)
+        try expect(panel.selectedModel == model.id && panel.modelPickerPrompt == nil)
 
         // A successful empty catalog, unlike a failed request, is authoritative.
         let refreshedTransport = FakeAgentTransport()
@@ -220,7 +220,7 @@ import Foundation
         refreshed.refreshModels()
         try await wait { refreshed.models.isEmpty }
         try expect(refreshed.current.selectedModel == model.id)
-        try expect(refreshedPanel.selectedModel.isEmpty && refreshedPanel.modelUnavailableReason == "Model unavailable")
+        try expect(refreshedPanel.selectedModel.isEmpty && refreshedPanel.modelPickerPrompt == "No models available")
         let nextLaunch = ChatLibrary(provider: refreshedProvider, preferences: preferences)
         defer { nextLaunch.closePresentations() }
         try expect(nextLaunch.models.isEmpty)
