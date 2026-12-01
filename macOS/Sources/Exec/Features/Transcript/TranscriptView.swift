@@ -8,7 +8,13 @@ import Observation
     var jumpRequest = 0
     var trailingInset: CGFloat = 0
     var workspaceRoot: URL?
-    var imagePreview: ChatImagePreview?
+    private(set) var preview: ChatMediaPreview?
+    var imagePreview: ChatImagePreview? {
+        guard case .image(let image) = preview?.content else { return nil }
+        return image
+    }
+    @ObservationIgnored private let visualRows = NSMapTable<NSUUID, TranscriptVisual>.strongToWeakObjects()
+    @ObservationIgnored private weak var pendingFocusReturn: ChatMediaPreview?
     @ObservationIgnored weak var scrollView: TranscriptScrollView?
     @ObservationIgnored var anchor: TranscriptLayout.Anchor?
     // Keep a consumed receipt from retriggering a jump on updates or remounts.
@@ -21,9 +27,41 @@ import Observation
     @ObservationIgnored let composerEditingState = ComposerEditingState()
     func jumpToLatest() { followsLatest = true; jumpRequest += 1 }
 
-    func showImage(_ preview: ChatImagePreview) {
-        guard imagePreview == nil else { return }
-        imagePreview = preview
+    // Called by mounted rows only. A remount during expansion finds the same
+    // owner, but scrolling through the transcript doesn't build a web-view cache.
+    func visual(for messageID: UUID, widget: VisualWidget) -> TranscriptVisual {
+        let key = messageID as NSUUID
+        if let existing = visualRows.object(forKey: key), existing.widget == widget { return existing }
+        let visual = TranscriptVisual(widget: widget)
+        visualRows.setObject(visual, forKey: key)
+        return visual
+    }
+
+    func showImage(_ image: ChatImagePreview) { show(.image(image)) }
+    func showVisual(_ visual: TranscriptVisual) { show(.visual(visual)) }
+
+    private func show(_ content: ChatMediaPreview.Content) {
+        guard preview == nil else { return }
+        pendingFocusReturn = nil
+        preview = ChatMediaPreview(content, owner: self)
+    }
+
+    func closePreview(restoringFocus: Bool) {
+        pendingFocusReturn = restoringFocus ? preview : nil
+        guard let preview else { return }
+        self.preview = nil
+        if case .visual(let visual) = preview.content { visual.returnInline() }
+    }
+
+    func previewDidDisappear(_ preview: ChatMediaPreview) {
+        guard pendingFocusReturn === preview else { return }
+        // The popup has left its focus scope. Finish the current SwiftUI update
+        // before restoring a native responder in the re-enabled row or composer.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.pendingFocusReturn === preview else { return }
+            self.pendingFocusReturn = nil
+            preview.restoreFocus()
+        }
     }
 }
 
@@ -363,11 +401,18 @@ private struct VirtualTranscript: NSViewRepresentable {
         refresh()
     }
 
+    func rowID(containing view: NSView) -> UUID? {
+        rows.first { view === $0.value || view.isDescendant(of: $0.value) }?.key
+    }
+
     func detach() {
         cancelScrollAnimation()
         cancelGrowthMotion()
         detached = true
-        if state.scrollView === self { state.scrollView = nil }
+        if state.scrollView === self {
+            state.closePreview(restoringFocus: false)
+            state.scrollView = nil
+        }
         selectionClearing?.stop()
         selectionClearing = nil
         rememberAnchor()

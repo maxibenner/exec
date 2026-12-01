@@ -17,8 +17,28 @@ struct ToolResult: Codable, Sendable, Equatable {
     var webSearch: WebSearchResult?
     var screenshot: ImageAttachment?
     var generatedImage: ImageAttachment?
+    var visual: VisualWidget?
     var outcome: String?
     var pageText: String?
+}
+
+/// The saved call owns the source. Ordinary Markdown, pending calls, and legacy
+/// results without the backend's successful v1 marker are never renderable.
+struct VisualWidget: Codable, Equatable, Sendable {
+    let title, summary, html, css, javascript: String
+    let preferredHeight: Int
+
+    enum CodingKeys: String, CodingKey {
+        case title, summary, html, css, javascript
+        case preferredHeight = "preferred_height"
+    }
+
+    static func completed(call: ToolCall, outcome: String?, version: Double?) -> Self? {
+        guard call.name == "show_visual", outcome == "completed", version == 1,
+              let visual = try? CodingTools.decode(Self.self, call), (180...520).contains(visual.preferredHeight)
+        else { return nil }
+        return visual
+    }
 }
 
 enum CodingTools {

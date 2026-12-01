@@ -116,6 +116,9 @@ public struct ToolPresentation: Sendable {
             outputTitle = nil
             // References and background options remain in the request, not the card.
             if let prompt = arguments?.prompt { inputs.append(Field(title: "Prompt", text: prompt)) }
+        case "show_visual":
+            summary = arguments?.title
+            outputTitle = nil
         case "take_screenshot":
             summary = Self.screenshotSummary(rawArguments)
             outputTitle = nil
@@ -126,7 +129,7 @@ public struct ToolPresentation: Sendable {
         default:
             break
         }
-        if name != "generate_image", inputs.isEmpty, outputTitle != nil || result == nil {
+        if name != "generate_image", name != "show_visual", inputs.isEmpty, outputTitle != nil || result == nil {
             // Other pending cards expose the complete request, even for tools whose
             // finished presentation normally shows only an image, diff or page.
             inputs = [Field(title: "Arguments", text: rawArguments)]

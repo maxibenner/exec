@@ -613,6 +613,10 @@ pub enum ToolDetails {
     Page {
         content: super::FetchedContent,
     },
+    /// Successful display request; the visual source lives in the associated call arguments.
+    Visual {
+        version: u8,
+    },
 }
 pub struct ToolOutput {
     pub text: String,

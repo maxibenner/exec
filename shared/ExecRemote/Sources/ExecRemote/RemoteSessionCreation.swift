@@ -11,7 +11,7 @@ public enum RemoteSessionCreation {
     /// groups. Display metadata does not grant capabilities or bypass approvals.
     public static let tools: [Tool] = [
         "list_files", "read_file", "search_text", "web_search", "fetch_content", "take_screenshot",
-        "edit_file", "generate_image", "shell"
+        "edit_file", "generate_image", "show_visual", "shell"
     ].map { ToolDisplayMetadata(name: $0) }
 
     /// The prospective configuration actually sent by `body`, with no provider

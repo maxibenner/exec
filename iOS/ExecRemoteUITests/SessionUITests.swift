@@ -922,7 +922,7 @@ import UIKit
         }
         XCTAssertEqual(identifiers, [
             "list_files", "read_file", "search_text", "web_search", "fetch_content", "take_screenshot",
-            "edit_file", "generate_image", "shell"
+            "edit_file", "generate_image", "show_visual", "shell"
         ].map { "new-session-tool-\($0)" })
         XCTAssertTrue(app.switches["new-session-tool-shell"].isHittable)
     }

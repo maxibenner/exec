@@ -15,6 +15,58 @@ struct ChatImagePreview {
     let filename: String
 }
 
+@MainActor final class ChatMediaPreview: Identifiable {
+    enum Content {
+        case image(ChatImagePreview)
+        case visual(TranscriptVisual)
+    }
+
+    let content: Content
+    fileprivate weak var owner: TranscriptState?
+    private weak var transcript: TranscriptScrollView?
+    private weak var window: NSWindow?
+    private weak var previousFocus: NSView?
+    private let focusedRow: UUID?
+
+    init(_ content: Content, owner: TranscriptState) {
+        self.content = content
+        self.owner = owner
+        let transcript = owner.scrollView
+        self.transcript = transcript
+        window = transcript?.window
+        let focus = window?.firstResponder as? NSView
+        previousFocus = focus
+        focusedRow = focus.flatMap { transcript?.rowID(containing: $0) }
+    }
+
+    var isPresented: Bool { owner?.preview === self }
+    var isImage: Bool {
+        if case .image = content { return true }
+        return false
+    }
+
+    func dismiss() {
+        if isPresented { owner?.closePreview(restoringFocus: true) }
+    }
+
+    func restoreFocus() {
+        guard let transcript, owner?.scrollView === transcript, let window, transcript.window === window,
+              let previousFocus, previousFocus.window === window, !previousFocus.isHiddenOrHasHiddenAncestor,
+              transcript.rowID(containing: previousFocus) == focusedRow else { return }
+        window.makeFirstResponder(previousFocus)
+    }
+
+    // A native responder inside the live widget can consume Escape before it
+    // reaches SwiftUI's cancel action. Only intercept that case, in this window.
+    func handleWidgetEscape(_ event: NSEvent) -> Bool {
+        guard event.keyCode == 53, event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+              isPresented, let window, event.window === window, window.attachedSheet == nil,
+              case .visual(let visual) = content, visual.hasPreviewFocus(in: window) else { return false }
+        dismiss()
+        return true
+    }
+}
+
 private struct ConversationImagesKey: EnvironmentKey {
     static let defaultValue: ConversationImages? = nil
 }
@@ -35,11 +87,11 @@ extension EnvironmentValues {
     }
 }
 
-struct ChatImageOverlay: View {
-    let preview: ChatImagePreview
-    let dismiss: () -> Void
+struct ChatMediaOverlay: View {
+    let preview: ChatMediaPreview
     @FocusState private var cancelFocused: Bool
     @State private var download = ChatImageDownload()
+    @State private var widgetEscapeMonitor: Any?
 
     var body: some View {
         GeometryReader { geometry in
@@ -49,19 +101,17 @@ struct ChatImageOverlay: View {
             let actionsHeight = PreviewActionStyle.height
             let width = max(1, geometry.size.width - 2 * (inset + margin))
             let height = max(1, geometry.size.height - 2 * (inset + margin) - spacing - actionsHeight)
-            let area = CGRect(x: 0, y: 0, width: min(width, preview.image.size.width), height: height)
-            let size = NSImage.imageRect(fitting: preview.image.size, in: area).size
+            let size = previewSize(width: width, height: height)
 
             ZStack {
                 Color.black.opacity(0.3)
                     .contentShape(Rectangle())
-                    .onTapGesture(perform: dismiss)
+                    .onTapGesture(perform: preview.dismiss)
                     .accessibilityHidden(true)
                 VStack(spacing: spacing) {
-                    Image(nsImage: preview.image).resizable().scaledToFit()
+                    asset
                         .frame(width: size.width, height: size.height)
                         .clipShape(.rect(cornerRadius: ChatImageAppearance.cornerRadius))
-                        .accessibilityLabel(Text(verbatim: preview.label))
                     actions
                         .frame(height: actionsHeight)
                 }
@@ -75,9 +125,21 @@ struct ChatImageOverlay: View {
             }
         }
         .background(WindowReference { download.setWindow($0) })
-        .onAppear { cancelFocused = true }
-        .onDisappear { download.cancel() }
-        .onExitCommand(perform: dismiss)
+        .onAppear {
+            cancelFocused = true
+            if !preview.isImage, widgetEscapeMonitor == nil {
+                widgetEscapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak item = preview] event in
+                    item?.handleWidgetEscape(event) == true ? nil : event
+                }
+            }
+        }
+        .onDisappear {
+            if let widgetEscapeMonitor { NSEvent.removeMonitor(widgetEscapeMonitor) }
+            widgetEscapeMonitor = nil
+            download.cancel()
+            preview.owner?.previewDidDisappear(preview)
+        }
+        .onExitCommand(perform: preview.dismiss)
         .onChange(of: download.isPresenting) { _, isPresenting in
             if !isPresenting { cancelFocused = true }
         }
@@ -91,17 +153,39 @@ struct ChatImageOverlay: View {
         }
     }
 
+    private func previewSize(width: CGFloat, height: CGFloat) -> CGSize {
+        switch preview.content {
+        case .image(let image):
+            let area = CGRect(x: 0, y: 0, width: min(width, image.image.size.width), height: height)
+            return NSImage.imageRect(fitting: image.image.size, in: area).size
+        case .visual:
+            return CGSize(width: width, height: height)
+        }
+    }
+
+    @ViewBuilder private var asset: some View {
+        switch preview.content {
+        case .image(let image):
+            Image(nsImage: image.image).resizable().scaledToFit()
+                .accessibilityLabel(Text(verbatim: image.label))
+        case .visual(let visual):
+            TranscriptVisualMount(visual: visual, preview: preview)
+        }
+    }
+
     private var actions: some View {
         HStack(spacing: 8) {
             Spacer(minLength: 0)
-            Button("Cancel", role: .cancel, action: dismiss)
+            Button(preview.isImage ? "Cancel" : "Close", role: .cancel, action: preview.dismiss)
                 .buttonStyle(PreviewActionStyle(prominent: false))
                 .keyboardShortcut(.cancelAction)
                 .focused($cancelFocused)
-            Button("Download") { download.begin(preview) }
-                .buttonStyle(PreviewActionStyle(prominent: true))
-                .keyboardShortcut(.defaultAction)
-                .disabled(download.isPresenting)
+            if case .image(let image) = preview.content {
+                Button("Download") { download.begin(image) }
+                    .buttonStyle(PreviewActionStyle(prominent: true))
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(download.isPresenting)
+            }
         }
     }
 }
