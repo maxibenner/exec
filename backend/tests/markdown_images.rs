@@ -422,9 +422,13 @@ async fn legacy_imported_assets_still_load_and_fork_but_new_attach_calls_fail() 
             for guidance in [
                 "asset:<uuid>",
                 "figures/plot%20final.png",
-                "explicit user click",
+                "https://example.com/image.png",
+                "contacts the host automatically when the image comes into view",
             ] {
-                assert!(request.instructions.contains(guidance));
+                assert!(
+                    request.instructions.contains(guidance),
+                    "missing: {guidance}"
+                );
             }
         }
     }
