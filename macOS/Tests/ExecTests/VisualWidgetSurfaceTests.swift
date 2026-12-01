@@ -93,6 +93,9 @@ import WebKit
         _ = try await fixture.bool("document.body.innerHTML = '<div><p>Hello</p><p>World</p></div>'; true")
         try await fixture.waitForSize { (40...100).contains($0.width) && $0.height == 60 }
         try expect(updates.count == 3)
+        // The text shrink-wraps, but its block wrapper is laid out at the full
+        // inline width: Expand must not accidentally pick the tiny text width.
+        try expect(fixture.surface.inlineContentSize?.width == 360)
     }
 
     func responsiveMeasurementSettlesAndTracksChanges() async throws {

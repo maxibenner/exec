@@ -21,6 +21,13 @@ import SwiftUI
 
     init(widget: VisualWidget) { self.widget = widget }
 
+    /// Compute once for the click, not from the popup's first layout pass.
+    var preferredExpandedSize: CGSize? {
+        guard let measured = contentSize else { return nil }
+        let inline = surface.inlineContentSize ?? measured
+        return CGSize(width: ceil(inline.width * 1.25), height: ceil(inline.height * 1.25))
+    }
+
     fileprivate func attach(_ slot: NSView, preview: ChatMediaPreview?) {
         if let preview, !preview.isPresented { return }
         outlets.append(Outlet(view: slot, isPreview: preview != nil))
@@ -49,18 +56,7 @@ import SwiftUI
         // address, never the displayed surface. No queued moves or reloads.
         outlets.removeAll { $0.view == nil }
         let destination = previewSlot ?? outlets.last?.view
-        guard surface.superview !== destination else { return }
-        if let destination {
-            // Commit the new bounds and attachment together; never animate the
-            // web layer from its old inline dimensions into the popup.
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            if destination.bounds.width > 0, destination.bounds.height > 0 { surface.frame = destination.bounds }
-            destination.addSubview(surface)
-            CATransaction.commit()
-        } else {
-            surface.removeFromSuperview()
-        }
+        surface.move(to: destination, expanding: previewSlot != nil)
     }
 }
 
@@ -76,7 +72,9 @@ struct TranscriptVisualMount: NSViewRepresentable {
 
     final class Slot: NSView {
         private var visual: TranscriptVisual?
-        private weak var preview: ChatMediaPreview?
+        // A dismissed preview waiting for its target size must still be a
+        // preview (and fail isPresented), never bind later as an inline slot.
+        private var preview: ChatMediaPreview?
 
         private var targetSize: CGSize?
         private var attached = false

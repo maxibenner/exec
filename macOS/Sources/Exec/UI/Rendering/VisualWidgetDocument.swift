@@ -37,31 +37,56 @@ import WebKit
         """
     }
 
-    // Intentionally independent of *every* field in the widget. No host scripts,
-    // srcdoc interpolation, message listener, file base URL, or navigation targets.
-    private static let shellHTML = """
-    \(head(policy: shellPolicy))
-    <style>html,body,iframe{border:0;margin:0;width:100%;height:100%;display:block}body{overflow:hidden}</style>
-    </head><body><iframe title="Interactive visual" sandbox="allow-scripts" referrerpolicy="no-referrer"
-    allow="\(deniedFeatures.map { "\($0) 'none'" }.joined(separator: "; "))" src="\(frame.absoluteString)"></iframe></body></html>
-    """
+    // The in-app shell never incorporates guest data. In the portable shell the
+    // only guest document is a quoted, HTML-escaped srcdoc (never a file URL).
+    private static func shellHTML(policy: String, frameSource: String) -> String {
+        """
+        \(head(policy: policy))
+        <style>html,body,iframe{border:0;margin:0;width:100%;height:100%;display:block}body{overflow:hidden}</style>
+        <title>Interactive visual</title></head><body><iframe title="Interactive visual" sandbox="allow-scripts" referrerpolicy="no-referrer"
+        allow="\(deniedFeatures.map { "\($0) 'none'" }.joined(separator: "; "))" \(frameSource)></iframe></body></html>
+        """
+    }
 
+    private static let shellHTML = shellHTML(policy: shellPolicy, frameSource: "src=\"\(frame.absoluteString)\"")
     private let frameHTML: Data
 
     init(widget: VisualWidget, fallback: String) {
-        // Only base64 enters script literals, and only in the opaque guest. Even HTML
-        // end tags in CSS/JS are ordinary bytes. CSP and the outer document are fixed.
-        func encoded(_ string: String) -> String { Data(string.utf8).base64EncodedString() }
-        let text = fallback.replacingOccurrences(of: "&", with: "&amp;")
+        frameHTML = Data(Self.guestHTML(widget: widget, fallback: fallback, portable: false).utf8)
+    }
+
+    static func portableHTML(widget: VisualWidget) -> Data {
+        let title = widget.title.isEmpty ? "Interactive visual" : widget.title
+        let guest = guestHTML(widget: widget, fallback: widget.summary.isEmpty ? title : widget.summary, portable: true)
+        // srcdoc inherits the parent's CSP: permit inline code, but only the opaque
+        // child contains any script. No host listeners, navigation URLs or bridge.
+        return Data(shellHTML(policy: framePolicy, frameSource: "srcdoc=\"\(escapeHTML(guest))\"").utf8)
+    }
+
+    private static func escapeHTML(_ string: String) -> String {
+        string.replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
-        frameHTML = Data("""
-        \(Self.head(policy: Self.framePolicy))
-        <style>\(Self.theme)</style></head><body><p>\(text)</p><script>
+            .replacingOccurrences(of: "\"", with: "&quot;")
+    }
+
+    private static func guestHTML(widget: VisualWidget, fallback: String, portable: Bool) -> String {
+        // Native rendering requires Lockdown's restricted environment before parsing
+        // guest markup. A browser file has no Lockdown/content rules; suppress known
+        // peer constructors in this realm in addition to CSP (support varies).
+        let transportGuard = portable ? """
+            for (const key of ['RTCPeerConnection','webkitRTCPeerConnection','mozRTCPeerConnection','WebTransport']) {
+              if (key in self) Object.defineProperty(self, key, {value:undefined, writable:false, configurable:false});
+            }
+            """ : """
+            if ('RTCPeerConnection' in self || 'webkitRTCPeerConnection' in self || 'WebTransport' in self) return;
+            """
+        func encoded(_ string: String) -> String { Data(string.utf8).base64EncodedString() }
+        return """
+        \(head(policy: framePolicy))
+        <style>\(theme)</style></head><body><p>\(escapeHTML(fallback))</p><script>
         (() => {
-          // Peer transports are not ordinary URL loads. Require Lockdown WebKit's
-          // restricted environment *before* parsing any guest markup or running JS.
-          if (self === top || self.origin !== 'null' || 'RTCPeerConnection' in self ||
-              'webkitRTCPeerConnection' in self || 'WebTransport' in self) return;
+          if (self === top || self.origin !== 'null') return;
+          \(transportGuard)
           const decode = s => new TextDecoder().decode(Uint8Array.from(atob(s), c => c.charCodeAt(0)));
           const summary = document.querySelector('p');
           const style = document.createElement('style');
@@ -78,7 +103,7 @@ import WebKit
           } catch { showSummary(); }
         })();
         </script></body></html>
-        """.utf8)
+        """
     }
 
     func webView(_ webView: WKWebView, start task: any WKURLSchemeTask) {
@@ -109,14 +134,16 @@ import WebKit
     private static let theme = """
     :root {
       color-scheme:light dark;
-      --exec-accent:-apple-system-control-accent;
-      --exec-label:-apple-system-label;
-      --exec-secondary-label:-apple-system-secondary-label;
-      --exec-separator:-apple-system-separator;
-      --exec-series-1:-apple-system-blue; --exec-series-2:-apple-system-orange;
-      --exec-series-3:-apple-system-purple; --exec-series-4:-apple-system-green;
+      --exec-accent:#006adb; --exec-label:CanvasText; --exec-secondary-label:GrayText; --exec-separator:#888;
+      --exec-series-1:#2879d0; --exec-series-2:#d87716; --exec-series-3:#a65ad2; --exec-series-4:#278657;
       font:13px -apple-system,system-ui,sans-serif; color:var(--exec-label); accent-color:var(--exec-accent);
     }
+    @supports (color:-apple-system-label) and (color:-apple-system-control-accent) { :root {
+      --exec-accent:-apple-system-control-accent; --exec-label:-apple-system-label;
+      --exec-secondary-label:-apple-system-secondary-label; --exec-separator:-apple-system-separator;
+      --exec-series-1:-apple-system-blue; --exec-series-2:-apple-system-orange;
+      --exec-series-3:-apple-system-purple; --exec-series-4:-apple-system-green;
+    } }
     *,*::before,*::after { box-sizing:border-box }
     body { margin:0; padding:8px }
     button,input,select,textarea { font:inherit }

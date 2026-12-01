@@ -116,8 +116,9 @@ import SwiftUI
         try expect(hit === surface || hit?.isDescendant(of: surface) == true) // Not a covering preview button.
         try expect(window.makeFirstResponder(origin))
         let owner = state.visual(for: id, widget: widget)
-        let expected = CGSize(width: 192, height: 72)
-        try await wait("Inline widget did not measure its real content") { owner.contentSize == expected }
+        try await wait("Inline widget did not measure its real content") { owner.contentSize == CGSize(width: 192, height: 72) }
+        guard let expected = owner.preferredExpandedSize else { throw CheckFailure(description: "Missing precalculated preview size") }
+        try expect(expected == CGSize(width: 240, height: 90))
         // A final-frame-only assertion would miss a brief zero/full-window size on open.
         var openingSizes: [CGSize] = []
         surface.postsFrameChangedNotifications = true

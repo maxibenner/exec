@@ -90,7 +90,7 @@ extension EnvironmentValues {
 struct ChatMediaOverlay: View {
     let preview: ChatMediaPreview
     @FocusState private var cancelFocused: Bool
-    @State private var download = ChatImageDownload()
+    @State private var download = ChatMediaDownload()
     @State private var widgetEscapeMonitor: Any?
 
     var body: some View {
@@ -144,7 +144,7 @@ struct ChatMediaOverlay: View {
         .onChange(of: download.isPresenting) { _, isPresenting in
             if !isPresenting { cancelFocused = true }
         }
-        .alert("Couldn't Download Image", isPresented: Binding(
+        .alert(preview.isImage ? "Couldn't Download Image" : "Couldn't Download Visual", isPresented: Binding(
             get: { download.error != nil },
             set: { if !$0 { download.error = nil } }
         ), presenting: download.error) { _ in
@@ -159,10 +159,9 @@ struct ChatMediaOverlay: View {
         case .image(let image):
             let area = CGRect(x: 0, y: 0, width: min(width, image.image.size.width), height: height)
             return NSImage.imageRect(fitting: image.image.size, in: area).size
-        case .visual(_, let measured):
-            // Freeze the intrinsic dimensions for this presentation. An HTML
-            // layout reacting to its own viewport must not resize the card again.
-            return CGSize(width: min(width, measured.width), height: min(height, measured.height))
+        case .visual(_, let preferred):
+            // The Expand click already fixed this size. Only a smaller window limits it.
+            return CGSize(width: min(width, preferred.width), height: min(height, preferred.height))
         }
     }
 
@@ -179,16 +178,14 @@ struct ChatMediaOverlay: View {
     private var actions: some View {
         HStack(spacing: 8) {
             Spacer(minLength: 0)
-            Button(preview.isImage ? "Cancel" : "Close", role: .cancel, action: preview.dismiss)
+            Button("Cancel", role: .cancel, action: preview.dismiss)
                 .buttonStyle(PreviewActionStyle(prominent: false))
                 .keyboardShortcut(.cancelAction)
                 .focused($cancelFocused)
-            if case .image(let image) = preview.content {
-                Button("Download") { download.begin(image) }
-                    .buttonStyle(PreviewActionStyle(prominent: true))
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(download.isPresenting)
-            }
+            Button("Download") { download.begin(preview.content) }
+                .buttonStyle(PreviewActionStyle(prominent: true))
+                .keyboardShortcut(.defaultAction)
+                .disabled(download.isPresenting)
         }
     }
 }
@@ -210,7 +207,7 @@ private struct PreviewActionStyle: ButtonStyle {
 }
 
 @MainActor @Observable
-private final class ChatImageDownload {
+private final class ChatMediaDownload {
     @ObservationIgnored private weak var window: NSWindow?
     private var panel: NSSavePanel?
     var error: String?
@@ -221,11 +218,18 @@ private final class ChatImageDownload {
         self.window = window
     }
 
-    func begin(_ preview: ChatImagePreview) {
+    func begin(_ content: ChatMediaPreview.Content) {
         guard panel == nil else { return }
-        guard let file = ChatImageDownloadFile(data: preview.data, filename: preview.filename) else {
-            error = "The original image is not a PNG or JPEG."
-            return
+        let file: ChatMediaDownloadFile
+        switch content {
+        case .image(let image):
+            guard let imageFile = ChatMediaDownloadFile(data: image.data, filename: image.filename) else {
+                error = "The original image is not a PNG or JPEG."
+                return
+            }
+            file = imageFile
+        case .visual(let visual, _):
+            file = ChatMediaDownloadFile(widget: visual.widget)
         }
         guard let window, window.attachedSheet == nil else {
             error = "The save dialog couldn't open in this window."
@@ -261,7 +265,7 @@ private final class ChatImageDownload {
     }
 }
 
-private struct ChatImageDownloadFile {
+struct ChatMediaDownloadFile {
     private let data: Data
     let type: UTType
     let filename: String
@@ -270,21 +274,29 @@ private struct ChatImageDownloadFile {
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               let identifier = CGImageSourceGetType(source) as String?,
               let type = UTType(identifier), type == .png || type == .jpeg,
-              let preferredExtension = type.preferredFilenameExtension else { return nil }
+              let ext = type.preferredFilenameExtension else { return nil }
+        self.init(data: data, filename: filename, type: type, ext: ext, fallback: "Image")
+    }
 
+    @MainActor init(widget: VisualWidget) {
+        self.init(data: VisualWidgetDocument.portableHTML(widget: widget), filename: widget.title,
+                  type: .html, ext: "html", fallback: "Visual")
+    }
+
+    private init(data: Data, filename: String, type: UTType, ext: String, fallback: String) {
         let leaf = filename.components(separatedBy: CharacterSet(charactersIn: "/\\")).last ?? ""
         let trim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "."))
-        let invalid = CharacterSet.controlCharacters.union(.newlines).union(.init(charactersIn: ":"))
+        let invalid = CharacterSet.controlCharacters.union(.newlines).union(.init(charactersIn: ":*?\"<>|"))
         let name = leaf.components(separatedBy: invalid)
             .joined(separator: "_").trimmingCharacters(in: trim) as NSString
         let proposedExtension = name.pathExtension.lowercased()
-        let ext = type == .jpeg && proposedExtension == "jpg" ? "jpg" : preferredExtension
+        let suffix = type == .jpeg && proposedExtension == "jpg" ? "jpg" : ext
         let stem = name.deletingPathExtension.trimmingCharacters(in: trim)
         // Bound the suggestion in bytes, leaving room for the real extension.
         let boundedStem = String(decoding: stem.utf8.prefix(240), as: UTF8.self)
         self.data = data
         self.type = type
-        self.filename = "\(boundedStem.isEmpty ? "Image" : boundedStem).\(ext)"
+        self.filename = "\(boundedStem.isEmpty ? fallback : boundedStem).\(suffix)"
     }
 
     func write(to url: URL) throws {

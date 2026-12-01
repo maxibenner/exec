@@ -104,7 +104,7 @@ struct ToolMessageView: View {
                             .frame(height: CGFloat(visual.widget.preferredHeight))
                             .clipShape(.rect(cornerRadius: ChatImageAppearance.cornerRadius))
                         Button {
-                            if let size = visual.contentSize { state.showVisual(visual, size: size) }
+                            if let size = visual.preferredExpandedSize { state.showVisual(visual, size: size) }
                         } label: {
                             Label("Expand", systemImage: "arrow.up.left.and.arrow.down.right")
                         }

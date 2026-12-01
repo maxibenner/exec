@@ -21,6 +21,7 @@ import Foundation
         }
         Task { @MainActor in
             let allChecks: [(String, @MainActor () async throws -> Void)] = [
+                ("Visual preview reveals only the current HTML", { try await VisualPreviewFadeTests().reparentRevealsOnlyTheCurrentHTML() }),
                 ("Fork native event routing control", {
                     try await ForkComposerRoutingTests().postedKeysFollowTheKeyWindow()
                 }),
@@ -178,6 +179,7 @@ import Foundation
             ("Incremental delegation keeps one active result card", { try DelegationProgressTests().projectsIncrementalResultsInOneActiveCard() }),
             ("Delegation preserves results through cleanup and disclosure changes", { try DelegationProgressTests().preservesResultsThroughCleanupFailureAndDisclosureChanges() }),
             ("Delegation sync replaces results without replaying work", { try await DelegationProgressTests().syncReplacesPartialAndFinalResultsWithoutReplayingWork() }),
+            ("Visual widget export runs offline in an opaque frame", { try await VisualWidgetExportTests().portableFileRunsOriginalWidgetInOpaqueFrame() }),
             ("Visual widget only renders successful v1 tool results", { try VisualResultTests().onlyCompletedVisualsRender() }),
             ("Visual widget preserves interaction and appearance", { try await VisualWidgetSurfaceTests().interactiveStateSurvivesAppearanceAndReparenting() }),
             ("Visual widget denies connections and subresources", { try await VisualWidgetSurfaceTests().opaqueFrameDeniesConnectionsAndSubresources() }),
