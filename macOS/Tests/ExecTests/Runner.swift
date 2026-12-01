@@ -251,6 +251,7 @@ import Foundation
             ("Backend compaction snapshots preserve activity and status", { try AgentIntegrationTests().compactionSnapshotsPreserveActivity() }),
             ("Compaction rows remain visible without assistant text", { try TranscriptTests().compactionRowsRemainVisibleWithoutAssistantText() }),
             ("Read file headers show actual line ranges", { try ReadFileSummaryTests().showsActualReturnedLines() }),
+            ("Tool file links route executable targets to the text editor at click time", { try ToolFileTargetTests().routesFileLinksAtClickTime() }),
             ("Account usage remaining allowance and expiry", { try AccountUsageLabelTests().remainingAllowanceAndExpiry() }),
             ("Remote settings cache survives reentry and stays backend-scoped", { try await RemoteAccessSettingsCacheTests().stateSurvivesReentryAndStaysBackendScoped() }),
             ("Remote refresh publishes only changes and preserves relay drafts", { try await RemoteAccessSettingsCacheTests().refreshPublishesOnlyChangesAndPreservesRelayDraft() }),

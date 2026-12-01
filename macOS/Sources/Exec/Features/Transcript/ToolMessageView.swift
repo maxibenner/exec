@@ -63,9 +63,21 @@ struct ToolMessageView: View {
         }
         guard let path, let target = ToolFileTarget(path: path) else { return nil }
         return ToolHeaderLink(prefix: target.directory, text: target.filename, color: AppColors.blue) {
-            guard let url = target.openableURL(in: root), NSWorkspace.shared.open(url) else {
+            let workspace = NSWorkspace.shared
+            switch target.openAction(in: root) {
+            case .defaultApp(let file):
+                if !workspace.open(file) { NSSound.beep() }
+            case .textEditor(let file):
+                // The file's own default app might run it. Ask for the plain-text handler instead.
+                guard let editor = workspace.urlForApplication(toOpen: .plainText) else {
+                    NSSound.beep()
+                    return
+                }
+                workspace.open([file], withApplicationAt: editor, configuration: .init()) { @Sendable _, error in
+                    if error != nil { DispatchQueue.main.async { NSSound.beep() } }
+                }
+            case nil:
                 NSSound.beep()
-                return
             }
         }
     }

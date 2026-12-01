@@ -18,18 +18,25 @@ struct ToolFileTarget {
         directory = path.lastIndex(of: "/").map { String(path[...$0]) } ?? ""
     }
 
-    func openableURL(in workspace: URL) -> URL? {
+    enum OpenAction: Equatable {
+        case defaultApp(URL)
+        case textEditor(URL)
+    }
+
+    func openAction(in workspace: URL) -> OpenAction? {
         guard workspace.isFileURL else { return nil }
         let root = workspace.resolvingSymlinksInPath().standardizedFileURL
         let file = components.reduce(root) { $0.appendingPathComponent(String($1)) }
         // Match workspace tools: do not follow symlinks inside the workspace.
         guard file.resolvingSymlinksInPath().standardizedFileURL.path == file.standardizedFileURL.path,
               let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .isAliasFileKey, .contentTypeKey]),
-              values.isRegularFile == true, values.isAliasFile != true,
-              values.contentType?.conforms(to: .executable) != true,
-              !Self.launcherExtensions.contains(file.pathExtension.lowercased()),
-              !FileManager.default.isExecutableFile(atPath: file.path) else { return nil }
-        return file
+              values.isRegularFile == true, values.isAliasFile != true else { return nil }
+        if values.contentType?.conforms(to: .executable) == true ||
+            Self.launcherExtensions.contains(file.pathExtension.lowercased()) ||
+            FileManager.default.isExecutableFile(atPath: file.path) {
+            return .textEditor(file)
+        }
+        return .defaultApp(file)
     }
 
     private static let launcherExtensions: Set<String> = [
