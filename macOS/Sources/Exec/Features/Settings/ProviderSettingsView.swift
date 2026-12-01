@@ -7,8 +7,8 @@ struct ProviderSettingsView: View {
     @State private var selection: String?
     @State private var adding: ProviderConnection?
 
-    private var connected: [ProviderConnection] { store.connections.filter { $0.account != nil } }
-    private var available: [ProviderConnection] { store.connections.filter { $0.account == nil } }
+    private var connected: [ProviderConnection] { store.connectedProviders }
+    private var available: [ProviderConnection] { store.connectableProviders }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -34,7 +34,7 @@ struct ProviderSettingsView: View {
         }
         .sheet(item: $adding) { connection in
             ProviderConnectionSheet(providerName: connection.name, authentication: connection.authentication,
-                                    canConnect: !store.accountBusy && store.canNavigate) { key in
+                                    canConnect: available.contains { $0.id == connection.id }) { key in
                 store.connect(providerID: connection.id, credential: key)
             }
         }
@@ -102,7 +102,7 @@ struct ProviderSettingsView: View {
                     guard let selection else { return }
                     store.disconnect(providerID: selection)
                 } label: { Image(systemName: "minus").frame(width: 16, height: 18) }
-                .disabled(!store.canDisconnectProvider || !connected.contains { $0.id == selection })
+                .disabled(!store.canManageProviders || !connected.contains { $0.id == selection })
                 .help("Remove Provider")
                 .accessibilityLabel("Remove Provider")
                 Group {
@@ -123,7 +123,6 @@ struct ProviderSettingsView: View {
                         .menuIndicator(.hidden)
                     }
                 }
-                .disabled(store.accountBusy || !store.canNavigate)
                 .help("Add Provider")
                 .accessibilityLabel("Add Provider")
             }

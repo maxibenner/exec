@@ -68,14 +68,14 @@ impl ChatProvider for Account {
         request.cancel.cancelled().await;
         Err(Error::Cancelled)
     }
-    async fn set_credential(&self, _: &str, _: Option<String>) -> Result<()> {
+    async fn set_credential(&self, _: &str, credential: Option<String>) -> Result<()> {
         self.writes.fetch_add(1, Ordering::SeqCst);
         self.entered.cancel();
         self.release.cancelled().await;
         if self.fail.load(Ordering::SeqCst) {
             return Err(Error::Storage);
         }
-        self.connected.store(false, Ordering::SeqCst);
+        self.connected.store(credential.is_some(), Ordering::SeqCst);
         Ok(())
     }
 }
@@ -342,6 +342,63 @@ async fn registry_waits_for_inflight_requests_and_blocks_new_target_requests_onl
     ));
     a.release.cancel();
     change.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn api_key_addition_but_not_replacement_can_overlap_an_unrelated_turn() {
+    use exec_agent::service::{ServiceOptions, start_service};
+    use support::client::AgentClient;
+
+    let entered = CancellationToken::new();
+    let release = CancellationToken::new();
+    let active = Account::new("alpha", vec![held_answer(entered.clone(), release.clone())]);
+    let new_account = Account::new("beta", vec![]);
+    new_account.connected.store(false, Ordering::SeqCst);
+    new_account.release.cancel();
+    let provider = registry(active.clone(), new_account.clone());
+    let manager = Arc::new(AgentManager::default());
+    let session = create(&manager, provider.clone(), "alpha/chat", "/tmp", vec![]).await;
+    let service = start_service(ServiceOptions {
+        manager,
+        provider,
+        tools: vec![],
+        address: "127.0.0.1:0".parse().unwrap(),
+        access: http_access(),
+    })
+    .await
+    .unwrap();
+    let client = AgentClient::new(service.address).unwrap();
+    let run = session.submit("keep streaming".into()).unwrap();
+    signal(&entered).await;
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let connections = client
+            .connect_api_key("beta", "synthetic-key")
+            .await
+            .unwrap();
+        assert!(connections.iter().any(|c| c.id == "beta" && c.connected));
+        // Neither the streaming provider nor the newly connected one is a first add now.
+        for id in ["alpha", "beta"] {
+            assert_eq!(
+                client.connect_api_key(id, "replacement").await.unwrap_err(),
+                Error::Api(409),
+                "unexpected overwrite result for {id}"
+            );
+        }
+        assert_eq!(active.writes.load(Ordering::SeqCst), 0);
+        assert_eq!(new_account.writes.load(Ordering::SeqCst), 1);
+    })
+    .await
+    .expect("credential decisions must not wait for the running turn to end");
+
+    release.cancel();
+    assert_eq!(complete(run).await.state, OperationState::Completed);
+    assert_eq!(
+        session.snapshot().messages.last().unwrap().text(),
+        "Before after"
+    );
+    assert_eq!(active.inference.count(), 1);
+    service.close().await.unwrap();
 }
 
 #[tokio::test]

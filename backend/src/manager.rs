@@ -81,6 +81,12 @@ fn set_record_model(record: &mut ConversationRecord, model: String) {
     record.usage = None;
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CredentialEdit {
+    Adding,
+    Exclusive,
+}
+
 #[derive(Default)]
 struct Catalog {
     native: Arc<crate::native::NativeHub>,
@@ -90,7 +96,7 @@ struct Catalog {
     library: LibraryConfiguration,
     library_busy: bool,
     library_error: bool,
-    account_busy: bool,
+    credential_edit: Option<CredentialEdit>,
     disconnecting_sessions: HashSet<String>,
     account_epoch: u64,
     connection_attempt: Option<ConnectionAttempt>,
@@ -102,6 +108,28 @@ struct Catalog {
     forking: usize,
     images: Option<Arc<crate::images::ImageStore>>,
     files: Option<Arc<crate::files::FileStore>>,
+}
+impl CredentialEdit {
+    fn for_connection(statuses: &[ProviderConnection], id: &str) -> Self {
+        // Missing status, external credentials, or a reconnect are not proof of a first add.
+        if statuses
+            .iter()
+            .any(|c| c.id == id && !c.connected && !c.blocked && c.manageable)
+        {
+            Self::Adding
+        } else {
+            Self::Exclusive
+        }
+    }
+}
+impl Catalog {
+    fn blocks_sessions(&self) -> bool {
+        self.credential_edit == Some(CredentialEdit::Exclusive)
+    }
+    fn set_credential_edit(&mut self, edit: Option<CredentialEdit>) {
+        self.credential_edit = edit;
+        self.account_epoch = self.account_epoch.wrapping_add(1);
+    }
 }
 #[derive(Clone)]
 pub struct AgentManager {
@@ -218,7 +246,7 @@ impl AgentManager {
         if let Some(store) = &self.store {
             options.checkpoint = Some(store.clone());
         }
-        if self.catalog.lock().unwrap().account_busy {
+        if self.catalog.lock().unwrap().blocks_sessions() {
             return Err(Error::Busy);
         }
         let conversation = Conversation::new(options, None)?;
@@ -233,7 +261,7 @@ impl AgentManager {
             if c.closed {
                 return Err(Error::Invalid("Agent manager is closed."));
             }
-            if c.account_busy {
+            if c.blocks_sessions() {
                 return Err(Error::Busy);
             }
             c.mutating.insert(conversation.id.clone());
@@ -283,12 +311,14 @@ impl AgentManager {
             .fetch(url, cancel)
             .await
     }
+    // Account reads can cover multiple providers. Keep their stale-result fence
+    // separate from admission of session work on an unrelated provider.
     fn provider_epoch(&self) -> Result<u64> {
         let catalog = self.catalog.lock().unwrap();
         if catalog.closed {
             return Err(Error::Closed);
         }
-        if catalog.account_busy {
+        if catalog.credential_edit.is_some() {
             return Err(Error::Busy);
         }
         Ok(catalog.account_epoch)
@@ -298,7 +328,7 @@ impl AgentManager {
         if catalog.closed {
             return Err(Error::Closed);
         }
-        if catalog.account_busy || catalog.account_epoch != epoch {
+        if catalog.credential_edit.is_some() || catalog.account_epoch != epoch {
             return Err(Error::Cancelled);
         }
         Ok(())
@@ -396,17 +426,20 @@ impl AgentManager {
         };
         {
             let mut c = self.catalog.lock().unwrap();
-            if c.closed
-                || c.account_busy
-                || !c.mutating.is_empty()
-                || c.conversations.values().any(|c| c.busy())
+            if c.closed || c.credential_edit.is_some() {
+                return Err(Error::Busy);
+            }
+            let edit = CredentialEdit::for_connection(&provider.connections(), id);
+            if edit == CredentialEdit::Exclusive
+                && (!c.mutating.is_empty()
+                    || c.forking > 0
+                    || c.conversations.values().any(|c| c.busy()))
             {
                 return Err(Error::Busy);
             }
-            c.account_busy = true;
+            c.set_credential_edit(Some(edit));
             c.connection_attempt = Some(attempt.clone());
             c.connection_cancel = Some(cancel.clone());
-            c.account_epoch = c.account_epoch.wrapping_add(1);
         }
         let (challenge, receiver) = tokio::sync::oneshot::channel();
         let manager = self.clone();
@@ -418,8 +451,7 @@ impl AgentManager {
                 .await
                 .unwrap_or(Err(Error::Internal));
             let mut c = manager.catalog.lock().unwrap();
-            c.account_busy = false;
-            c.account_epoch = c.account_epoch.wrapping_add(1);
+            c.set_credential_edit(None);
             c.connection_cancel = None;
             if let Some(attempt) = &mut c.connection_attempt {
                 attempt.state = if result.is_ok() {
@@ -491,11 +523,23 @@ impl AgentManager {
             if catalog.closed {
                 return Err(Error::Closed);
             }
-            if catalog.account_busy || !catalog.mutating.is_empty() || catalog.forking > 0 {
+            if catalog.credential_edit.is_some() {
                 return Err(Error::Busy);
             }
-            let removing = credential.is_none();
             let connections = provider.connections();
+            let removing = credential.is_none();
+            let edit = if removing {
+                CredentialEdit::Exclusive
+            } else {
+                CredentialEdit::for_connection(&connections, id)
+            };
+            if edit == CredentialEdit::Exclusive
+                && (!catalog.mutating.is_empty()
+                    || catalog.forking > 0
+                    || (!removing && catalog.conversations.values().any(|c| c.busy())))
+            {
+                return Err(Error::Busy);
+            }
             if removing && !connections.is_empty() {
                 let connection = connections
                     .iter()
@@ -507,37 +551,43 @@ impl AgentManager {
                     ));
                 }
             }
-            if !removing && catalog.conversations.values().any(|c| c.busy()) {
-                return Err(Error::Busy);
-            }
-            // Reserve before inspecting identity/activity, excluding submissions and
-            // model changes through retained handles as well as manager entry points.
-            let reserved = catalog
-                .conversations
-                .values()
-                .map(|c| Ok((c.clone(), c.reserve_delete()?)))
-                .collect::<Result<Vec<_>>>()?;
-            let (affected, reservations): (Vec<_>, Vec<_>) = reserved
-                .into_iter()
-                .filter(|(c, _)| c.uses_provider(id))
-                .unzip();
-            if removing
-                && !stop_running
+            let (affected, reservations): (Vec<_>, Vec<_>) = if edit == CredentialEdit::Adding {
+                // No existing credential to invalidate, even if a saved session references this provider.
+                (Vec::new(), Vec::new())
+            } else {
+                // Reserve before inspecting identity/activity, excluding submissions and
+                // model changes through retained handles as well as manager entry points.
+                let reserved = catalog
+                    .conversations
+                    .values()
+                    .map(|c| Ok((c.clone(), c.reserve_delete()?)))
+                    .collect::<Result<Vec<_>>>()?;
+                reserved
+                    .into_iter()
+                    .filter(|(c, _)| c.uses_provider(id))
+                    .unzip()
+            };
+            if !stop_running
                 && affected
                     .iter()
                     .any(|c| c.snapshot().operation.is_some_and(|op| op.state.active()))
             {
-                return Err(Error::ProviderInUse);
+                return Err(if removing {
+                    Error::ProviderInUse
+                } else {
+                    Error::Busy
+                });
             }
             let provider_reservation = removing
                 .then(|| provider.reserve_disconnect(id))
                 .transpose()?;
             catalog.disconnecting_sessions = affected.iter().map(|c| c.id.clone()).collect();
-            catalog.account_busy = true;
-            catalog.account_epoch = catalog.account_epoch.wrapping_add(1);
-            for conversation in &affected {
-                if let Some(op) = conversation.snapshot().operation {
-                    conversation.cancel(&op.id);
+            catalog.set_credential_edit(Some(edit));
+            if stop_running {
+                for conversation in &affected {
+                    if let Some(op) = conversation.snapshot().operation {
+                        conversation.cancel(&op.id);
+                    }
                 }
             }
             (affected, reservations, provider_reservation)
@@ -547,8 +597,10 @@ impl AgentManager {
         // The accepted transaction owns cleanup even if its HTTP caller detaches.
         tokio::spawn(async move {
             let result = AssertUnwindSafe(async {
-                for conversation in &affected {
-                    conversation.settle_active().await;
+                if credential.is_none() {
+                    for conversation in &affected {
+                        conversation.settle_active().await;
+                    }
                 }
                 if affected
                     .iter()
@@ -566,8 +618,7 @@ impl AgentManager {
                 drop(provider_reservation);
                 drop(reservations);
                 catalog.disconnecting_sessions.clear();
-                catalog.account_busy = false;
-                catalog.account_epoch = catalog.account_epoch.wrapping_add(1);
+                catalog.set_credential_edit(None);
                 manager.changes.provider_metadata_changed();
             }
             result?;
@@ -764,7 +815,7 @@ impl AgentManager {
         let parent = {
             let catalog = self.catalog.lock().unwrap();
             if catalog.closed
-                || catalog.account_busy
+                || catalog.blocks_sessions()
                 || catalog.mutating.contains(&context.conversation_id)
             {
                 return Err(Error::Busy);
@@ -878,7 +929,7 @@ impl AgentManager {
     pub async fn clear(self: &Arc<Self>, id: &str) -> Result<ConversationSnapshot> {
         let (conversation, family, reservations) = {
             let catalog = self.catalog.lock().unwrap();
-            if catalog.closed || catalog.account_busy {
+            if catalog.closed || catalog.blocks_sessions() {
                 return Err(Error::Busy);
             }
             let conversation = catalog
@@ -949,7 +1000,7 @@ impl AgentManager {
     ) -> Result<Arc<Conversation>> {
         let mut record = {
             let mut catalog = self.catalog.lock().unwrap();
-            if catalog.closed || catalog.account_busy || catalog.mutating.contains(id) {
+            if catalog.closed || catalog.blocks_sessions() || catalog.mutating.contains(id) {
                 return Err(Error::Busy);
             }
             let record = catalog
@@ -1020,7 +1071,7 @@ impl AgentManager {
         file_ids: Vec<String>,
     ) -> Result<Submission> {
         let files = self.resolve_files(id, file_ids).await?;
-        if self.catalog.lock().unwrap().account_busy {
+        if self.catalog.lock().unwrap().blocks_sessions() {
             return Err(Error::Busy);
         }
         let conversation = self.get(id)?;
@@ -1035,7 +1086,7 @@ impl AgentManager {
             crate::workspace_instructions::load(snapshot.workspace.clone()).await?
         };
         let catalog = self.catalog.lock().unwrap();
-        if catalog.closed || catalog.account_busy {
+        if catalog.closed || catalog.blocks_sessions() {
             return Err(Error::Busy);
         }
         conversation.submit_attachments_with_naming(
@@ -1070,7 +1121,7 @@ impl AgentManager {
     pub fn compact(&self, id: &str) -> Result<Submission> {
         self.check_delegation_owner(self.get(id)?.as_ref())?;
         let catalog = self.catalog.lock().unwrap();
-        if catalog.closed || catalog.account_busy {
+        if catalog.closed || catalog.blocks_sessions() {
             return Err(Error::Busy);
         }
         catalog
@@ -1148,7 +1199,7 @@ impl AgentManager {
         self.get(id)?;
         let files = {
             let c = self.catalog.lock().unwrap();
-            if c.closed || c.account_busy || c.mutating.contains(id) {
+            if c.closed || c.blocks_sessions() || c.mutating.contains(id) {
                 return Err(Error::Busy);
             }
             c.files
@@ -1286,7 +1337,7 @@ impl AgentManager {
         self.get(id)?;
         let images = {
             let c = self.catalog.lock().unwrap();
-            if c.closed || c.account_busy || c.mutating.contains(id) {
+            if c.closed || c.blocks_sessions() || c.mutating.contains(id) {
                 return Err(Error::Busy);
             }
             c.images
@@ -1485,7 +1536,7 @@ impl AgentManager {
             }
             let ids = Self::deletion_family(&catalog, id);
             if catalog.closed
-                || (catalog.account_busy && returned_child.is_none())
+                || (catalog.blocks_sessions() && returned_child.is_none())
                 || catalog.forking > 0
                 || ids.iter().any(|id| catalog.mutating.contains(id))
             {
@@ -1730,7 +1781,7 @@ impl AgentManager {
                 return Err(Error::Invalid("Agent manager is closed."));
             }
             if c.forking > 0
-                || c.account_busy
+                || c.credential_edit.is_some()
                 || c.library_busy
                 || !c.mutating.is_empty()
                 || c.conversations.values().any(|c| c.busy())
@@ -1757,7 +1808,7 @@ impl AgentManager {
                 cancel.cancel();
             }
         }
-        while self.catalog.lock().unwrap().account_busy {
+        while self.catalog.lock().unwrap().credential_edit.is_some() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
 

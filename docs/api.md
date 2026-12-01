@@ -282,12 +282,14 @@ deletion and requires storage recovery; no write is replayed. Session records an
 available; a different provider/model can be selected once idle. Affected child records are retained when
 delegation settles during removal. Unrelated providers' running sessions are not cancelled.
 
-Duplicate account mutations return 409 while the transaction is pending; new manager operations remain
-blocked until it settles. The registry excludes new target-provider requests throughout the disconnect
-transaction and awaits existing requests before deleting credentials. Credential writes keep their existing
-private, atomic storage and rotating-token serialization. No inference, token exchange or uncertain removal
-is retried. A failed response may follow cancellation or even local disconnection: inspect state rather than
-resubmitting. Authentication/credential replacement retains its existing idle-only policy. Provider
+Account changes are serialized: another credential write or sign-in returns 409 until the first settles.
+Adding a disconnected provider by API key or browser/device sign-in does not reserve, cancel, or wait for
+conversations. Other providers' sessions can continue and accept new turns while sign-in is pending.
+Changing an existing credential through the API still requires idle sessions; in macOS Settings you must
+remove the provider and add it again. During removal, new manager submissions remain blocked and the
+registry waits for existing target-provider requests before deleting credentials. No inference, token
+exchange or uncertain removal is retried. A failed response may follow cancellation or even local
+disconnection: inspect state rather than resubmitting. Provider
 administration is still excluded from the iOS remote allowlist; iOS observes interrupted sessions through
 the existing sync contract and can select a remaining model. This is one administrator/profile boundary,
 not new per-client tenant isolation.
@@ -938,8 +940,8 @@ request. `connected` means a credential is configured, not that the service veri
 Statuses contain `id`, `name`, `connected`, `source` (`json` or `environment`), `manageable`
 and `blocked`. Environment credentials override JSON and cannot be changed through the API.
 
-The manager rejects account mutations while any conversation/catalog mutation is active
-(409), and excludes new manager submissions/creation during a credential mutation. Writes
+The manager checks provider status before admitting a credential write during active work: a blocked,
+externally managed, or unknown account is not a new connection. Credential writes
 remain owned after client disconnect. Failed write acknowledgements block that credential
 source until reload; no retry or permission repair is performed. Requests containing keys
 must never be logged. Keys never appear in snapshots, events, provider statuses or errors.

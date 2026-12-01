@@ -64,6 +64,21 @@ pub fn script(
 ) -> Script {
     Box::new(f)
 }
+pub fn held_answer(entered: CancellationToken, release: CancellationToken) -> Script {
+    script(move |request| {
+        Box::pin(async_stream::try_stream! {
+            yield ProviderEvent::Text("Before".into());
+            entered.cancel();
+            tokio::select! {
+                biased;
+                _ = request.cancel.cancelled() => Err(Error::Cancelled),
+                _ = release.cancelled() => Ok(()),
+            }?;
+            yield ProviderEvent::Text(" after".into());
+            yield ProviderEvent::Done;
+        })
+    })
+}
 pub fn waiting(entered: CancellationToken) -> Script {
     script(move |r| {
         Box::pin(

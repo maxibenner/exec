@@ -72,7 +72,7 @@ private actor ProviderRemovalTransport: AgentTransport {
         let (library, preferences, suite) = try await fixture(transport)
         defer { library.closePresentations(); preferences.removePersistentDomain(forName: suite) }
         let original = library.current.messages
-        try expect(library.accountBusy && library.canDisconnectProvider)
+        try expect(library.current.busy && library.canManageProviders)
         library.settingsTab = .accounts
         library.disconnect(providerID: "deepseek"); library.disconnect(providerID: "deepseek")
         try await wait { !library.authenticating }
@@ -80,7 +80,7 @@ private actor ProviderRemovalTransport: AgentTransport {
         try expect(library.current.busy && library.current.messages == original && library.canNavigate)
         library.settingsTab = .modelsAndTools; library.settingsTab = .accounts
         library.cancelProviderRemoval()
-        try expect(library.pendingProviderRemoval == nil && library.canDisconnectProvider)
+        try expect(library.pendingProviderRemoval == nil && library.canManageProviders)
         let writes = await transport.requests.filter { $0.method != "GET" }
         try expect(writes.count == 1 && writes[0].method == "DELETE")
         try expect(try JSONDecoder().decode(AgentJSON.self, from: writes[0].body!)["stopRunning"] == .bool(false))
@@ -101,7 +101,7 @@ private actor ProviderRemovalTransport: AgentTransport {
             library.cancelProviderRemoval()
             library.confirmProviderRemoval(providerID: id); library.confirmProviderRemoval(providerID: id)
             try await wait { await transport.removalPending }
-            try expect(!library.current.canRequestCommands && !library.canDisconnectProvider)
+            try expect(!library.current.canRequestCommands && !library.canManageProviders)
             let interrupted = try AgentIntegrationTests.fixture(state: "interrupted", result: true)
             await transport.installSession(interrupted)
             try library.current.apply(interrupted.decoded(AgentSnapshot.self))

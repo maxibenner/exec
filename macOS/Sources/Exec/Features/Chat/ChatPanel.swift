@@ -25,11 +25,10 @@ import Observation
     var hasConversation: Bool { library.hasConversation(current) }
     var navigating: Bool { library.navigating }
     var canNavigate: Bool {
-        !library.navigating && !library.authenticating && library.openConversations.contains { $0 === current }
+        library.canModify && library.openConversations.contains { $0 === current }
     }
     var busy: Bool { !canNavigate || current.busy }
-    // Account restoration blocks edits, but is not conversation activity.
-    var isWorking: Bool { !library.authenticating && current.isWorking }
+    var isWorking: Bool { !library.removingProvider && current.isWorking }
     var isSending: Bool { current.isSending }
     var canEditDraft: Bool { canNavigate && current.canEditDraft }
     var models: [ChatModel] { library.models }
@@ -199,7 +198,7 @@ import Observation
     func setAutoApproveTools(_ enabled: Bool) { if canNavigate { current.setAutoApproveTools(enabled) } }
     func stop() {
         guard !navigating else { return }
-        if library.authenticating { library.stop() }
+        if library.removingProvider { library.stop() }
         else { current.stop() }
     }
 }

@@ -445,7 +445,13 @@ impl ChatProvider for ProviderRegistry {
             .providers
             .get(id)
             .ok_or(Error::Invalid("Unknown provider."))?;
-        let _access = self.access[id].write().await;
+        // Cancelling before the challenge must not wait for an in-flight target request.
+        // Once the provider starts, it owns cancellation and settlement of any exchange.
+        let _access = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            access = self.access[id].write() => access,
+        };
         self.invalidate(id);
         let result = provider.connect(id, method, challenge, cancel).await;
         self.invalidate(id);

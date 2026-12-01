@@ -1,14 +1,38 @@
-use support::client::AgentClient;
+use support::{FakeProvider, client::AgentClient, complete, held_answer};
 mod support;
-use exec_agent::{Error, Result, core::*, manager::AgentManager, service::*};
+use exec_agent::{
+    Error, Result, core::*, manager::AgentManager, providers::ProviderRegistry, service::*,
+};
 use futures_util::stream::BoxStream;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
-struct Provider;
+
+#[derive(Default)]
+struct Provider {
+    finish_login: tokio::sync::Notify,
+    connected: AtomicBool,
+}
 #[async_trait::async_trait]
 impl ChatProvider for Provider {
     fn stream(&self, _: ProviderRequest) -> BoxStream<'static, Result<ProviderEvent>> {
         panic!("sign-in/history must never invoke inference")
+    }
+    fn connections(&self) -> Vec<ProviderConnection> {
+        vec![ProviderConnection {
+            id: "openai".into(),
+            name: "Fake browser provider".into(),
+            connected: self.connected.load(Ordering::SeqCst),
+            email: None,
+            source: "fake".into(),
+            manageable: true,
+            blocked: false,
+        }]
     }
     async fn connect(
         &self,
@@ -28,32 +52,101 @@ impl ChatProvider for Provider {
                 }),
             })
             .map_err(|_| Error::Cancelled)?;
-        cancel.cancelled().await;
-        Err(Error::Cancelled)
+        tokio::select! {
+            _ = cancel.cancelled() => Err(Error::Cancelled),
+            _ = self.finish_login.notified() => {
+                self.connected.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
     }
 }
+
+fn registry(chat: Arc<FakeProvider>, login: Arc<Provider>) -> Arc<ProviderRegistry> {
+    Arc::new(
+        ProviderRegistry::new(
+            "chat",
+            vec![("chat".into(), chat), ("openai".into(), login)],
+        )
+        .unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn browser_sign_in_completes_while_another_provider_is_streaming() {
+    let entered = CancellationToken::new();
+    let release = CancellationToken::new();
+    let chat = FakeProvider::new(vec![held_answer(entered.clone(), release.clone())]);
+    let login = Arc::new(Provider::default());
+    let registry = registry(chat.clone(), login.clone());
+    let manager = Arc::new(AgentManager::default());
+    let session = manager
+        .create(ConversationOptions::new(
+            registry.clone(),
+            "chat/test",
+            "/tmp",
+        ))
+        .await
+        .unwrap();
+    let run = session.submit("keep streaming".into()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered.cancelled())
+        .await
+        .unwrap();
+
+    let mut changes = manager.subscribe_changes();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let challenge = manager.connect(registry.clone(), "openai").await.unwrap();
+        login.finish_login.notify_one();
+        loop {
+            let attempt = manager.connection_attempt().unwrap();
+            if attempt.state != "running" {
+                assert_eq!(attempt.id, challenge.attempt.id);
+                assert_eq!(attempt.state, "completed");
+                break;
+            }
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("browser sign-in must not wait for the unrelated turn to end");
+    assert!(
+        registry
+            .connections()
+            .iter()
+            .any(|c| c.id == "openai" && c.connected)
+    );
+
+    release.cancel();
+    assert_eq!(complete(run).await.state, OperationState::Completed);
+    assert_eq!(
+        session.snapshot().messages.last().unwrap().text(),
+        "Before after"
+    );
+    assert_eq!(chat.count(), 1);
+    manager.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn browser_authentication_is_manager_owned_targeted_and_settles_before_shutdown() {
     let root = support::directory();
+    let workspace = root.path().to_str().unwrap();
     let manager = Arc::new(AgentManager::default());
     let service = start_service(ServiceOptions {
         access: support::http_access(),
         manager: manager.clone(),
-        provider: Arc::new(Provider),
+        provider: registry(FakeProvider::new(vec![]), Arc::new(Provider::default())),
         tools: vec![],
         address: "127.0.0.1:0".parse().unwrap(),
     })
     .await
     .unwrap();
     let client = AgentClient::new(service.address).unwrap();
-    let c = client
-        .create("test", root.path().to_str().unwrap())
-        .await
-        .unwrap();
+    let c = client.create("chat/test", workspace).await.unwrap();
     let challenge = client.connect_browser("openai").await.unwrap();
     assert!(client.get(&c.id).await.is_ok());
+    client.create("chat/test", workspace).await.unwrap();
     assert!(matches!(
-        client.create("test", root.path().to_str().unwrap()).await,
+        client.connect_browser("openai").await,
         Err(Error::Api(409))
     ));
     assert!(client.cancel_connection(&new_id()).await.is_err());
@@ -84,7 +177,7 @@ async fn device_login_is_explicit_and_keeps_the_existing_browser_wire_contract()
     let service = start_service(ServiceOptions {
         access: support::http_access(),
         manager: manager.clone(),
-        provider: Arc::new(Provider),
+        provider: Arc::new(Provider::default()),
         tools: vec![],
         address: "127.0.0.1:0".parse().unwrap(),
     })

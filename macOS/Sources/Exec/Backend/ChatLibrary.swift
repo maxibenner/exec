@@ -11,7 +11,10 @@ import Observation
     private(set) var pendingProviderRemoval: ProviderConnection?
     private(set) var openingSessionID: UUID?
     private(set) var navigating = false
-    private(set) var authenticating = false
+    private enum ProviderChange { case adding, removing }
+    private var providerChange: ProviderChange?
+    var authenticating: Bool { providerChange != nil }
+    var removingProvider: Bool { providerChange == .removing }
     private var navigationError: String?
     private var modelRefreshError: String?
     private var savedSummaries: [SessionSummary] = []
@@ -210,15 +213,18 @@ import Observation
     func providerName(for model: String) -> String { connections.first { $0.id == provider.providerID(for: model) }?.name ?? "" }
     var currentSessionID: UUID? { current.currentSessionID }
     var sidebarSelectionID: UUID? { openingSessionID ?? currentSessionID }
-    var canNavigate: Bool { !authenticating && (!navigating || openingSessionID != nil) }
-    private var canModify: Bool { !navigating && !authenticating }
+    var canNavigate: Bool { !removingProvider && (!navigating || openingSessionID != nil) }
+    var canModify: Bool { !navigating && !removingProvider }
     var canReorderSessions: Bool { canModify }
-    var canDisconnectProvider: Bool { canModify && defaultsTask == nil && pendingProviderRemoval == nil }
-    var accountBusy: Bool { authenticating || defaultsTask != nil || conversations.contains { $0.busy || $0.isSaving } }
+    var accountBusy: Bool { authenticating || defaultsTask != nil }
+    var canManageProviders: Bool { !navigating && !accountBusy && pendingProviderRemoval == nil }
+    var connectableProviders: [ProviderConnection] {
+        canManageProviders ? connections.filter { $0.account == nil } : []
+    }
     var hasUnsavedChanges: Bool { conversations.contains { $0.hasUnsavedChanges } }
     var hasUnsentDrafts: Bool { conversations.contains { $0.hasUnsentDraft } }
     var hasRunningOperations: Bool {
-        navigating || authenticating || defaultsTask != nil || conversations.contains { $0.busy || $0.isSaving } ||
+        navigating || accountBusy || conversations.contains { $0.busy || $0.isSaving } ||
             savedSummaries.contains { conversation($0.id) == nil && $0.isRunning }
     }
     var error: String? {
@@ -276,7 +282,7 @@ import Observation
         (destination ?? current).send()
     }
     func stop() {
-        if authenticating { Task { await provider.cancelConnection() } }
+        if removingProvider || (authenticating && !current.busy) { Task { await provider.cancelConnection() } }
         else { current.stop() }
     }
     func stopAll() {
@@ -347,20 +353,20 @@ import Observation
         return true
     }
     func connect(providerID: String, credential: String? = nil) {
-        accountOperation { try await self.provider.connect(id: providerID, credential: credential) }
+        // A menu or credential sheet can outlive the status it was opened with.
+        guard connectableProviders.contains(where: { $0.id == providerID }) else { return }
+        accountOperation(.adding) { try await self.provider.connect(id: providerID, credential: credential) }
     }
     func disconnect(providerID: String) {
-        guard canDisconnectProvider else { return }
         removeProvider(providerID, stopRunning: false)
     }
     func cancelProviderRemoval() { pendingProviderRemoval = nil }
     func confirmProviderRemoval(providerID: String) {
         pendingProviderRemoval = nil
-        guard canDisconnectProvider else { return }
         removeProvider(providerID, stopRunning: true)
     }
     private func removeProvider(_ id: String, stopRunning: Bool) {
-        accountOperation(allowRunning: true) {
+        accountOperation(.removing) {
             let paused = stopRunning ? self.conversations.filter { $0.pauseForProviderRemoval(id) } : []
             defer { for item in paused { item.finishProviderRemoval() } }
             // A send may still be uploading or awaiting its single acceptance receipt.
@@ -374,14 +380,14 @@ import Observation
             }
         }
     }
-    private func accountOperation(allowRunning: Bool = false, _ operation: @escaping @MainActor () async throws -> Void) {
-        guard canModify, allowRunning || !accountBusy else { return }
-        authenticating = true
+    private func accountOperation(_ change: ProviderChange, _ operation: @escaping @MainActor () async throws -> Void) {
+        guard canManageProviders else { return }
+        providerChange = change
         accountGeneration += 1
         modelTask?.cancel()
         connectionError = nil
         accountTask = Task {
-            defer { authenticating = false; accountTask = nil; refreshModels() }
+            defer { providerChange = nil; accountTask = nil; refreshModels() }
             do { try await operation() }
             catch { connectionError = error.localizedDescription }
             try? await provider.refreshConnections()
