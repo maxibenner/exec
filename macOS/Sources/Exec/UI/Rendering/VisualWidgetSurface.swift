@@ -395,6 +395,16 @@ extension VisualWidgetSurface: WKNavigationDelegate, WKUIDelegate {
 
 /// Don't expose WebKit's open/download/share menu, or files from native drops or paste.
 @MainActor private final class LocalWidgetWebView: WKWebView {
+    override func scrollWheel(with event: NSEvent) {
+        // Forward the original event, including trackpad phase and momentum.
+        // The enlarged viewer has its own viewport and keeps WebKit scrolling.
+        if let surface = superview as? VisualWidgetSurface, !surface.isInPreview,
+           let scrollView = surface.enclosingScrollView {
+            scrollView.scrollWheel(with: event)
+        } else {
+            super.scrollWheel(with: event)
+        }
+    }
     override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) { menu.removeAllItems() }
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation { [] }
     override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation { [] }
