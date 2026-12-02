@@ -7,10 +7,25 @@ final class TranscriptSyncTests: XCTestCase {
     private func message(_ id: String, text: String = "") -> RemoteJSON {
         .object(["id": .string(id), "role": .string("assistant"), "text": .string(text)])
     }
-    private func page(_ messages: [RemoteJSON], offset: Int, total: Int, reset: Bool) -> RemoteJSON {
-        .object(["snapshot": .object(["id": .string("session"), "messages": .array(messages)]),
-                 "offset": .number(Double(offset)), "total": .number(Double(total)),
-                 "reset": .bool(reset), "prefix": total == 0 ? .null : .string(proof)])
+    private func page(_ messages: [RemoteJSON], offset: Int, total: Int, reset: Bool, generatingArguments: Bool? = nil) -> RemoteJSON {
+        var snapshot: [String: RemoteJSON] = ["id": .string("session"), "messages": .array(messages)]
+        snapshot["generatingToolArguments"] = generatingArguments.map(RemoteJSON.bool)
+        return .object(["snapshot": .object(snapshot),
+                        "offset": .number(Double(offset)), "total": .number(Double(total)),
+                        "reset": .bool(reset), "prefix": total == 0 ? .null : .string(proof)])
+    }
+
+    func testArgumentGenerationFollowsLatestSnapshotNotMessageChangesOrHistoryPages() throws {
+        let tail = [message("b", text: "I'll check the file.")]
+        let writing = try RemoteTranscriptSync.initial(page(tail, offset: 1, total: 2, reset: true, generatingArguments: true))
+        let prepended = try writing.prepending(page([message("a")], offset: 0, total: 2, reset: false))
+        XCTAssertEqual(prepended.snapshot["generatingToolArguments"], .bool(true))
+        let cleared = try prepended.refreshed(page(tail, offset: 1, total: 2, reset: false, generatingArguments: false))
+        XCTAssertEqual(cleared.snapshot["generatingToolArguments"], .bool(false))
+        let resumed = try cleared.refreshed(page(tail, offset: 1, total: 2, reset: false, generatingArguments: true))
+        XCTAssertEqual(resumed.snapshot["generatingToolArguments"], .bool(true))
+        let omitted = try resumed.refreshed(page(tail, offset: 1, total: 2, reset: false))
+        XCTAssertEqual(omitted.snapshot["generatingToolArguments"], .null, "An omitted flag is not an unchanged delta")
     }
 
     func testOverlapReplacesStreamingTailAndPrependingPreservesNewerState() throws {

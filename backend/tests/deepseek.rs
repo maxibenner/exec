@@ -67,6 +67,7 @@ async fn fragmented_calls_assembled_by_index_withheld_until_completion() {
         let held = held.clone();
         async move {
             let body = async_stream::try_stream! {
+                yield bytes::Bytes::from(event(delta(json!({"content":"A paragraph about Atlantis."}), None)));
                 yield bytes::Bytes::from(event(delta(json!({"tool_calls":[{"index":1,"id":"second","type":"function","function":{"name":"read_file","arguments":"{\"path\":"}},{"index":0,"id":"first","type":"function","function":{"name":"list_files","arguments":"{\"path\":\""}}]}),None)));
                 ready.cancel();held.cancelled().await;
                 yield bytes::Bytes::from(event(delta(json!({"tool_calls":[{"index":0,"function":{"arguments":".\"}"}},{"index":1,"function":{"arguments":"\"x\",\"start_line\":1,\"end_line\":2}"}}]}),Some("tool_calls")))+&event(json!("[DONE]")));
@@ -88,16 +89,21 @@ async fn fragmented_calls_assembled_by_index_withheld_until_completion() {
         }
     });
     first.cancelled().await;
-    assert!(seen.lock().unwrap().is_empty());
+    let public = [
+        ProviderEvent::Text("A paragraph about Atlantis.".into()),
+        ProviderEvent::ToolArgumentActivity,
+    ];
+    assert_eq!(*seen.lock().unwrap(), public);
     release.cancel();
     task.await.unwrap();
     let events = seen.lock().unwrap();
-    assert_eq!(events.len(), 3);
+    assert_eq!(events.len(), 5);
+    let completed = &events[public.len()..];
     assert!(
-        matches!(&events[0],ProviderEvent::ToolCall(c) if c.id=="first"&&c.name=="list_files"&&c.arguments["path"]==".")
+        matches!(&completed[0],ProviderEvent::ToolCall(c) if c.id=="first"&&c.name=="list_files"&&c.arguments["path"]==".")
     );
     assert!(
-        matches!(&events[1],ProviderEvent::ToolCall(c) if c.id=="second"&&c.arguments["end_line"]==2)
+        matches!(&completed[1],ProviderEvent::ToolCall(c) if c.id=="second"&&c.arguments["end_line"]==2)
     );
 }
 async fn invalid_response(case: usize) {

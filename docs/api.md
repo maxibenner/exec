@@ -306,7 +306,7 @@ The server bounds TCP connections to 64 and separately admits at most 64 non-GET
 | PUT | `/v1/library` | `{defaultModel,settings,order}` → saved configuration |
 | GET | `/v1/models` | Neutral model array: `id`, `name`, optional `contextWindow`, `maxOutputTokens` |
 | POST | `/v1/tools/availability` | `{names:[string],conversationID?:string,captureFrontendID?:string|null,model:string,searchModel?:string|null}` → object keyed by requested names, each `{available:boolean,reason?:string}` |
-| GET | `/v1/conversations` | Summary array, omitting `messages` and `approval` |
+| GET | `/v1/conversations` | Summary array, omitting `messages`, `approval`, and `generatingToolArguments` |
 | POST | `/v1/conversations` | `{model,workspace,settings?,disabledTools?:[string]}` → `201 ConversationSnapshot`, after durable creation |
 | PATCH | `/v1/conversations/:id` | `{disabledTools:[string]}` → `200 ConversationSnapshot`, after durable idle-only replacement |
 | PUT | `/v1/conversations/:id/settings` | `{systemPrompt,autoApprove}` → `200 ConversationSnapshot`, after durable idle-only replacement |
@@ -348,7 +348,7 @@ Image uploads are fully decoded and validated (PNG/JPEG, nonempty, at most 8 MiB
 
 Missing conversations return 404; catalog reservations (including pending deletion), busy/storage-blocked submissions and stale approvals/cancellations return 409, not 404. Read-only snapshots, sync and events remain available during reservations until actual removal. A closed/stopping service returns 503; unexpected internal/storage failures return 500 unless a route explicitly reports a storage-recovery conflict. Invalid requests return 400. Approval decisions are single use, including races. Cancellation acceptance is not cleanup completion; the acknowledgement echoes the exact operation accepted for cancellation.
 
-A snapshot has `id`, `model`, `workspace`, `canChangeWorkspace`, `configuration`, `messages`, `pendingInput`, `metadata`, `usage`, `contextUsage`, `resources`, `operation`, `approval`, `activeToolCallID`, optional `activeToolName`, and `storageError`. Nullable fields are serialized explicitly as null, except `activeToolName`, which is omitted when no tool is executing. Operation states are `running`, `awaiting_approval`, `cancelling`, `completed`, `failed`, `interrupted`. Messages retain the original user/assistant/tool tagged JSON shapes, assistant completion status, finalized calls and paired tool outcomes. Rust declarations are in [`backend/src/core/types.rs`](../backend/src/core/types.rs); command validation is in [`backend/src/service.rs`](../backend/src/service.rs).
+A snapshot has `id`, `model`, `workspace`, `canChangeWorkspace`, `configuration`, `messages`, `pendingInput`, `metadata`, `usage`, `contextUsage`, `resources`, `operation`, `approval`, optional `generatingToolArguments`, `activeToolCallID`, optional `activeToolName`, and `storageError`. Nullable fields are serialized explicitly as null, except `activeToolName`, which is omitted when no tool is executing. Operation states are `running`, `awaiting_approval`, `cancelling`, `completed`, `failed`, `interrupted`. Messages retain the original user/assistant/tool tagged JSON shapes, assistant completion status, finalized calls and paired tool outcomes. Rust declarations are in [`backend/src/core/types.rs`](../backend/src/core/types.rs); command validation is in [`backend/src/service.rs`](../backend/src/service.rs).
 
 `GET /v1/models` may partially refresh provider metadata before another provider stalls or fails. Discovery invalidates the catalog and all conversation revisions on completion, failure, disconnect or its 120-second timeout, including conversations created during discovery. Clients must re-read provider-derived snapshots after that invalidation; a failed discovery response does not imply the caches were unchanged. Discovery is not automatically retried.
 
@@ -641,7 +641,7 @@ commands and direct edits, create with
 tools. Read `metadata.disabledTools` from the returned snapshot to display the saved choice.
 Auto/manual approval remains a separate setting.
 
-In the chat UI, routine tool calls and their logs do not appear as transcript messages. During a call, the thinking indicator shows the current action. Shell activity uses the call’s description, or “Running shell command” if none was supplied; the raw command remains available in the approval prompt. This is display-only: stored calls, results, approvals, and provider context are unchanged. Explicit publications remain visible as content.
+In the chat UI, routine tool calls and their logs do not appear as transcript messages. If the provider streams tool arguments after visible prose, **Reasoning** can reappear after the usual 500 ms delay. Silence alone does not trigger it. During actual tool execution, the indicator shows the current action. Shell activity uses the call’s description, or “Running shell command” if none was supplied; the raw command remains available in the approval prompt. This is display-only: stored calls, results, approvals, and provider context are unchanged. Explicit publications remain visible as content.
 
 ## Session files: edit, inspect, and show
 
@@ -701,6 +701,8 @@ Runtime events always contain `conversationID` and `operationID`:
 | `approval` | `approvalID` (null when withdrawn/resolved) |
 | `tool_started` | `callID` |
 | `tool_finished` | `callID`, `messageID`, `outcome` |
+
+`generatingToolArguments` is present on live transcript snapshots only while true. Treat an absent flag as false, including on older hosts. It is set only when a streaming provider supplies a nonempty argument fragment. It does not expose a tool name, arguments, or an executable call. The flag clears on resumed visible text, retry, cancellation or response finalization; it is never restored from disk. A phase transition refreshes the existing assistant message, including for clients reading a paged transcript.
 
 `activeToolCallID` identifies live executor ownership, including cancellation cleanup. It is null while preparing, awaiting approval, saving intent, and after settlement. Resolve a non-null ID against finalized assistant calls. Null does not imply the whole operation is idle. This field is never restored from durable intent.
 

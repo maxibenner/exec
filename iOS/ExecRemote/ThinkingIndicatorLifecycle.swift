@@ -19,19 +19,21 @@ import ExecRemote
     }
 
     static func operation(in snapshot: RemoteJSON) -> String? {
-        guard snapshot["operation"]["state"].string == "running",
-              snapshot["approval"] == .null,
-              snapshot["activeToolCallID"].string != nil || !snapshot["messages"].array.contains(where: {
-                  $0["role"].string == "assistant" && $0["status"].string == "streaming" &&
-                      !($0["text"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-              }) else { return nil }
-        return snapshot["operation"]["id"].string
+        guard snapshot["operation"]["state"].string == "running", snapshot["approval"] == .null,
+              let operationID = snapshot["operation"]["id"].string else { return nil }
+        // A paused paragraph or a proposed call is not evidence that arguments are being written.
+        if snapshot["generatingToolArguments"].bool || snapshot["activeToolCallID"].string?.isEmpty == false { return operationID }
+        let hasStreamingText = snapshot["messages"].array.contains {
+            $0["role"].string == "assistant" && $0["status"].string == "streaming" &&
+                !($0["text"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        return hasStreamingText ? nil : operationID
     }
 
     func update(_ snapshot: RemoteJSON, suppressed: Bool = false) {
         guard let id = snapshot["id"].string else { return }
         let operation = suppressed ? nil : Self.operation(in: snapshot)
-        if let operation, snapshot["activeToolCallID"].string != nil {
+        if let operation, snapshot["activeToolCallID"].string?.isEmpty == false {
             if gaps[id]?.operationID != operation || !visible.contains(id) {
                 remove(id)
                 gaps[id] = Gap(operationID: operation, token: UUID(), task: nil)

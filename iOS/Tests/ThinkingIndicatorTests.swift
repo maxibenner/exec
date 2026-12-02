@@ -49,6 +49,40 @@ private actor ThinkingClock {
         XCTAssertTrue(lifecycle.visible.isEmpty)
     }
 
+    func testVisibleParagraphNeedsArgumentSignalAndOnlyExecutionSkipsDelay() async {
+        let clock = ThinkingClock(), lifecycle = ThinkingIndicatorLifecycle(sleep: { await clock.sleep($0) })
+        let call: RemoteJSON = .object(["id": .string("call"), "name": .string("read_file")])
+        let paragraph: RemoteJSON = .object(["id": .string("reply"), "role": .string("assistant"), "status": .string("streaming"),
+                                             "text": .string("I'll check the file."), "calls": .array([call])])
+        let paused = snapshot(messages: [paragraph]) // Also an older host: no flag, even with a proposed call.
+        XCTAssertNil(ThinkingIndicatorLifecycle.operation(in: paused))
+        let writing = snapshot(messages: [paragraph], fields: ["generatingToolArguments": .bool(true)])
+        let executing = snapshot(messages: [paragraph], fields: ["activeToolCallID": .string("call")])
+
+        lifecycle.update(paused)
+        lifecycle.update(writing)
+        await settle { await clock.delays.count == 1 }
+        let delays = await clock.delays
+        XCTAssertEqual(delays, [0.5])
+        XCTAssertTrue(lifecycle.visible.isEmpty)
+        await clock.release()
+        await settle { lifecycle.visible == ["one"] }
+        lifecycle.update(executing)
+        XCTAssertEqual(lifecycle.visible, ["one"])
+        lifecycle.update(snapshot(messages: [paragraph], fields: ["generatingToolArguments": .bool(false)]))
+        XCTAssertTrue(lifecycle.visible.isEmpty, "Resumed prose has no indicator")
+
+        lifecycle.update(writing)
+        await settle { await clock.delays.count == 2 }
+        XCTAssertTrue(lifecycle.visible.isEmpty, "A short argument phase should not flash")
+        lifecycle.update(executing)
+        XCTAssertEqual(lifecycle.visible, ["one"], "Execution must not wait out the argument delay")
+        lifecycle.update(snapshot(state: "completed", messages: [paragraph], fields: ["generatingToolArguments": .bool(true)]))
+        await clock.release()
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertTrue(lifecycle.visible.isEmpty, "A stale delay must not resurrect a terminal turn")
+    }
+
     func testTerminalToolApprovalAndLocalCancellationHideImmediately() async {
         let clock = ThinkingClock(), lifecycle = ThinkingIndicatorLifecycle(sleep: { await clock.sleep($0) })
         lifecycle.update(snapshot(fields: ["activeToolCallID": .string("tool")]))
@@ -56,8 +90,9 @@ private actor ThinkingClock {
         lifecycle.update(snapshot())
         XCTAssertTrue(lifecycle.visible.contains("one"), "No blink when a tool settles into thinking")
         lifecycle.remove("one")
-        let blocked = [snapshot(state: "failed"), snapshot(state: "interrupted"), snapshot(state: "cancelling"),
-                       snapshot(state: "awaiting_approval"), snapshot(fields: ["approval": .object([:])])]
+        let writing: [String: RemoteJSON] = ["generatingToolArguments": .bool(true)]
+        let blocked = ["failed", "interrupted", "cancelling", "awaiting_approval"].map { snapshot(state: $0, fields: writing) }
+            + [snapshot(fields: ["generatingToolArguments": .bool(true), "approval": .object([:])])]
         for (index, value) in blocked.enumerated() {
             lifecycle.update(snapshot())
             await settle { await clock.delays.count == index + 1 }
@@ -66,9 +101,9 @@ private actor ThinkingClock {
             lifecycle.update(value)
             XCTAssertTrue(lifecycle.visible.isEmpty)
         }
-        lifecycle.update(snapshot())
+        lifecycle.update(snapshot(fields: writing))
         await settle { await clock.delays.count == blocked.count + 1 }
-        lifecycle.update(snapshot(), suppressed: true)
+        lifecycle.update(snapshot(fields: writing), suppressed: true)
         await clock.release()
         for _ in 0..<20 { await Task.yield() }
         XCTAssertTrue(lifecycle.visible.isEmpty)

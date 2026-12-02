@@ -67,6 +67,7 @@ struct State {
     record: ConversationRecord,
     active: Option<Active>,
     pending: Option<Pending>,
+    generating_tool_arguments: bool,
     active_tool: Option<String>,
     storage_error: Option<String>,
     disposed: bool,
@@ -132,6 +133,7 @@ impl State {
         self.summary(provider).with_messages(
             self.record.messages[range].to_vec(),
             self.pending.as_ref().map(|p| p.approval.clone()),
+            self.generating_tool_arguments,
         )
     }
     fn summary(&self, provider: &dyn ChatProvider) -> ConversationSummary {
@@ -292,6 +294,7 @@ impl Conversation {
                 record,
                 active: None,
                 pending: None,
+                generating_tool_arguments: false,
                 active_tool: None,
                 storage_error: None,
                 disposed: false,
@@ -918,6 +921,9 @@ impl Conversation {
         }));
     }
     fn set_state(&self, s: &mut State, state: OperationState) {
+        // In particular, publish Cancelling with the phase already cleared, even
+        // if the provider has not yielded to the runner since the stop request.
+        s.generating_tool_arguments = false;
         if let Some(op) = &mut s.record.operation {
             op.state = state;
         }
@@ -1754,6 +1760,7 @@ impl Conversation {
                 .collect();
             let intent = s.record.executing_tool_id.take();
             finish_missing_results(&mut s.record.messages, intent.as_deref());
+            s.generating_tool_arguments = false;
             s.active_tool = None;
             s.pending = None;
             s.active.as_mut().unwrap().finishing = true;
@@ -1912,8 +1919,21 @@ impl Conversation {
                         };
                         check_cancel(cancel)?;
                         match event? {
+                            ProviderEvent::ToolArgumentActivity => {
+                                let mut s = self.text_state();
+                                // Linearize with cancel(): a late fragment must not re-enter the phase.
+                                check_cancel(cancel)?;
+                                if !s.generating_tool_arguments {
+                                    s.generating_tool_arguments = true;
+                                    self.changed(&s, index);
+                                }
+                            }
                             ProviderEvent::TextSnapshot(value) => {
                                 let mut s = self.text_state();
+                                // A final snapshot can repeat or trim the paragraph preceding a call.
+                                if s.generating_tool_arguments && !s.record.messages[index].text().starts_with(value.trim_end()) {
+                                    s.generating_tool_arguments = false;
+                                }
                                 s.prefixes.invalidate(index);
                                 let Message::Assistant { text, .. } = &mut s.record.messages[index] else {
                                     unreachable!()
@@ -1924,6 +1944,7 @@ impl Conversation {
                             ProviderEvent::Text(delta) => {
                                 {
                                     let mut s = self.text_state();
+                                    let resumed_text = s.generating_tool_arguments && !delta.trim().is_empty();
                                     s.prefixes.invalidate(index);
                                     let Message::Assistant { id, text, .. } = &mut s.record.messages[index]
                                     else {
@@ -1932,6 +1953,11 @@ impl Conversation {
                                     text.push_str(&delta);
                                     let message_id = id.clone();
                                     self.emit(&s, EventKind::Text { message_id, delta });
+                                    if resumed_text {
+                                        // Text events are delta-only; publish the cleared phase once.
+                                        s.generating_tool_arguments = false;
+                                        self.changed(&s, index);
+                                    }
                                 }
                                 if last_save.is_none_or(|time| time.elapsed() >= Duration::from_secs(1)) {
                                     self.checkpoint(None).await?;
@@ -1998,6 +2024,7 @@ impl Conversation {
                 metadata = None;
                 {
                     let mut s = self.text_state();
+                    s.generating_tool_arguments = false;
                     s.prefixes.invalidate(index);
                     let Message::Assistant { text, .. } = &mut s.record.messages[index] else {
                         unreachable!()
@@ -2016,6 +2043,8 @@ impl Conversation {
         .await;
         {
             let mut s = self.state();
+            // End argument generation with this attempt, before any approval or execution.
+            s.generating_tool_arguments = false;
             // Provider state and the finalized reply must be visible atomically:
             // a concurrent checkpoint must not pair completed opaque output with
             // a streaming reply that recovery would mark incomplete.

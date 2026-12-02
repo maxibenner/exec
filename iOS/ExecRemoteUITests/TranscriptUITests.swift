@@ -89,6 +89,15 @@ import XCTest
         XCTAssertTrue(table.cells["transcript-message-tool-question"].waitForExistence(timeout: 5))
         XCTAssertEqual(table.cells.count, 1)
         XCTAssertTrue(app.staticTexts["Print active"].waitForExistence(timeout: 5))
+        let reasoning = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Reasoning"))
+        XCTAssertEqual(reasoning.count, 0, "The dots beside a tool label are decorative")
+
+        app.navigationBars.buttons.firstMatch.tap()
+        app.buttons["session-fixture-2"].tap()
+        XCTAssertTrue(table.cells["transcript-message-tool-calls"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Reasoning"].waitForExistence(timeout: 5))
+        XCTAssertEqual(reasoning.count, 1, "Expose the visible reasoning label only once")
+        XCTAssertFalse(app.staticTexts["Print active"].exists, "Proposed calls have no tool activity label")
     }
 
     func testSendReservesResponseSpaceAndManualReadingSurvivesStreaming() {

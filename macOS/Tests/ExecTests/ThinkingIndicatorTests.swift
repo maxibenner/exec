@@ -5,6 +5,7 @@ import AppKit
         guard case .object(var fields) = try AgentIntegrationTests.fixture(state: "running") else {
             throw CheckFailure(description: "Invalid thinking fixture")
         }
+        let approval = fields["approval"]
         fields["approval"] = .null
         fields["activeToolCallID"] = .null
         fields["activeToolName"] = .null
@@ -38,12 +39,91 @@ import AppKit
         try expect(visible()) // Hidden interim results do not suppress the footer.
         assistant("", status: "streaming")
         try expect(visible()) // Tool settled, next inference has no text yet.
+        // Neither a pending approval nor a non-running operation may be overridden by argument generation.
+        fields["generatingToolArguments"] = .bool(true)
+        fields["approval"] = approval
+        try expect(!visible())
+        fields["approval"] = .null
         for state in ["awaiting_approval", "cancelling", "completed", "failed", "interrupted"] {
             fields["operation"] = .object(["id": .string(UUID().uuidString), "state": .string(state)])
             try expect(!visible())
         }
         fields["operation"] = .null
         try expect(!visible())
+    }
+
+    func observesArgumentsAfterAtlantisParagraph() async throws {
+        let id = AgentIntegrationTests.conversationID
+        let paragraph = "I’ll add the history of Atlantis to the guide."
+        guard case .object(var fields) = try snapshotJSON(text: paragraph),
+              case .object(var assistant) = fields["messages"]?.array.first else {
+            throw CheckFailure(description: "Invalid Atlantis fixture")
+        }
+        // A tool name without an entered call must not supply a specific label.
+        fields["activeToolName"] = .string("edit_file")
+        let transport = NotificationTestTransport()
+        func publish(_ revision: String) async throws {
+            try await transport.responses.reply(AgentAPI.path(id), .object(fields))
+            try await transport.emit(.init(epoch: "test", catalog: "1", conversations: [id.uuidString.lowercased(): revision]))
+        }
+        try await publish("0")
+        let store = ChatStore(provider: AgentAccounts(api: AgentAPI(transport: transport)))
+        defer { store.closePresentation() }
+        try await store.loadSession(id)
+        let prose = store.messages
+        try expect(prose.last?.text == paragraph && !store.showsThinkingIndicator && store.toolActivityLabel == nil)
+
+        // The args revision arrives during an in-flight paragraph read. Its /sync suffix
+        // has identical messages; only the header changes, and no later nudge should be needed.
+        await transport.hold(AgentAPI.path(id, "/sync?after="))
+        try await publish("1")
+        try await SessionLifecycleTests.wait("in-flight paragraph refresh") { await transport.isHolding }
+        fields["generatingToolArguments"] = .bool(true)
+        try await publish("2")
+        await transport.release()
+        try await SessionLifecycleTests.wait("reasoning during edit arguments") { store.showsThinkingIndicator }
+        try expect(store.messages == prose && store.toolActivityLabel == nil)
+
+        let call = AgentJSON.object(["id": .string("edit"), "name": .string("edit_file"), "arguments": .object([
+            "path": .string("guide.md"), "expected_revision": .string("new"), "old_text": .string(""), "new_text": .string("Atlantis")])])
+        assistant["status"] = .string("completed")
+        assistant["calls"] = .array([call])
+        fields["messages"] = .array([.object(assistant)])
+        fields["generatingToolArguments"] = .bool(false)
+        fields["activeToolCallID"] = .string("edit")
+        try await publish("3")
+        try await SessionLifecycleTests.wait("entered edit") { store.toolActivityLabel == "Editing file" }
+        try expect(store.showsThinkingIndicator && store.messages.last?.pendingTool?.call.id == "edit")
+
+        fields["messages"] = .array([.object(assistant), .object([
+            "id": .string(AgentIntegrationTests.toolID.uuidString), "role": .string("tool"), "callID": .string("edit"),
+            "text": .string("Edited guide.md"), "outcome": .string("completed")])])
+        fields["activeToolCallID"] = .null
+        fields["activeToolName"] = .null
+        fields["operation"] = .object(["id": .string(AgentIntegrationTests.operationID.uuidString), "state": .string("completed")])
+        try await publish("4")
+        try await SessionLifecycleTests.wait("terminal edit snapshot") { !store.busy }
+        try expect(!store.showsThinkingIndicator && store.toolActivityLabel == nil && store.messages.last?.toolResult?.outcome == "completed")
+    }
+
+    func silenceAndBriefArgumentsStayHidden() async throws {
+        guard case .object(var fields) = try snapshotJSON(text: "A visible streaming paragraph.") else {
+            throw CheckFailure(description: "Invalid streaming fixture")
+        }
+        let store = ChatStore(provider: AgentAccounts(api: AgentAPI(transport: FakeAgentTransport())))
+        defer { store.closePresentation() }
+        func apply(_ generating: Bool?) throws {
+            fields["generatingToolArguments"] = generating.map(AgentJSON.bool)
+            try store.apply(AgentJSON.object(fields).decoded(AgentSnapshot.self))
+        }
+        try apply(nil) // A full snapshot from an older backend, with no further text or events.
+        try await Task.sleep(for: .milliseconds(650))
+        try expect(!store.showsThinkingIndicator)
+        try apply(true)
+        try expect(!store.showsThinkingIndicator) // Argument generation does not bypass the ordinary delay.
+        try apply(false)
+        try await Task.sleep(for: .milliseconds(650))
+        try expect(!store.showsThinkingIndicator) // No delayed flash after the brief phase ends.
     }
 
     func activeShellContinuity() throws {

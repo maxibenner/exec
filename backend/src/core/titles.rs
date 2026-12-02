@@ -34,7 +34,7 @@ pub(super) async fn generate(
                 ProviderEvent::TextSnapshot(snapshot) => text = snapshot,
                 ProviderEvent::Done => done = true,
                 ProviderEvent::ToolCall(_) | ProviderEvent::Continue => return None,
-                ProviderEvent::Metadata { .. } => {}
+                ProviderEvent::ToolArgumentActivity | ProviderEvent::Metadata { .. } => {}
             }
             if text.len() > 4096 {
                 return None;

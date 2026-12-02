@@ -28,7 +28,9 @@ import ExecRemote
         }
         let tools = ProcessInfo.processInfo.arguments.contains("--transcript-tools")
         let markdown = ProcessInfo.processInfo.arguments.contains("--transcript-markdown")
-        let messages = tools ? toolMessages : markdown ? markdownMessages : scrollMessages(id)
+        // Two stable phases for accessibility checks, independent of poll timing.
+        let generatingArguments = tools && id == "fixture-2"
+        let messages = tools ? toolMessages(generatingArguments: generatingArguments) : markdown ? markdownMessages : scrollMessages(id)
         let query = URLComponents(string: "https://fixture.invalid\(path)")?.queryItems ?? []
         let before = query.first { $0.name == "before" }?.value
         let after = query.first { $0.name == "after" }?.value
@@ -57,7 +59,8 @@ import ExecRemote
             "operation": .object(["id": .string(turns[id] == nil ? "transcript-idle-\(id)" : "transcript-operation-\(id)"),
                                    "state": .string(active ? "running" : "completed")])
         ]
-        if tools { snapshot["activeToolCallID"] = .string("active") }
+        if generatingArguments { snapshot["generatingToolArguments"] = .bool(true) }
+        else if tools { snapshot["activeToolCallID"] = .string("active") }
         return .object(["snapshot": .object(snapshot), "offset": .number(Double(start)), "total": .number(Double(messages.count)),
                         "reset": .bool(reset), "prefix": messages.isEmpty ? .null : .string(String(repeating: "a", count: 64))])
     }
@@ -100,17 +103,22 @@ import ExecRemote
                 .object(["id": .string("markdown-answer"), "role": .string("assistant"),
                          "text": .string(answer), "status": .string("completed")])]
     }
-    private static var toolMessages: [RemoteJSON] {
+    private static func toolMessages(generatingArguments: Bool) -> [RemoteJSON] {
         let calls: [RemoteJSON] = ["first", "second", "active"].map { id in
             .object(["id": .string(id), "name": .string("shell"),
                      "arguments": .object(["command": .string("printf '\(id)'"), "description": .string("Print \(id)")])])
         }
-        return [.object(["id": .string("tool-question"), "role": .string("user"), "text": .string("Check joined tools")]),
-                .object(["id": .string("tool-calls"), "role": .string("assistant"), "calls": .array(calls)])]
-            + ["first", "second"].map { id in
-                .object(["id": .string("result-\(id)"), "role": .string("tool"), "callID": .string(id),
-                         "outcome": .string("completed"), "text": .string("Isolated \(id) output")])
-            }
+        let messages: [RemoteJSON] = [
+            .object(["id": .string("tool-question"), "role": .string("user"), "text": .string("Check joined tools")]),
+            .object(["id": .string("tool-calls"), "role": .string("assistant"), "calls": .array(calls),
+                     "status": .string(generatingArguments ? "streaming" : "completed"),
+                     "text": .string(generatingArguments ? "I'll check the workspace." : "")])
+        ]
+        if generatingArguments { return messages }
+        return messages + ["first", "second"].map { id in
+            .object(["id": .string("result-\(id)"), "role": .string("tool"), "callID": .string(id),
+                     "outcome": .string("completed"), "text": .string("Isolated \(id) output")])
+        }
     }
 }
 #endif

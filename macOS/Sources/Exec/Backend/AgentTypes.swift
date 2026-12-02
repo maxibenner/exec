@@ -232,6 +232,7 @@ struct AgentSnapshot: Decodable, Sendable, Equatable {
     let approval: AgentApproval?
     let activeToolCallID: String?
     let activeToolName: String?
+    let generatingToolArguments: Bool?
     let storageError: String?
     let contextUsage: ContextUsage?
 }
@@ -239,11 +240,12 @@ struct AgentSnapshot: Decodable, Sendable, Equatable {
 extension AgentSnapshot {
     var completedTurnID: UUID? { storageError == nil ? operation?.completedTurnID : nil }
 
-    /// Empty or whitespace-only streaming bodies cover reasoning and the gaps between tool rounds.
-    /// Visible streaming text is active output; do not infer pauses with timers.
     var showsThinkingIndicator: Bool {
-        operation?.state == "running" && approval == nil &&
-            (activeToolCallID != nil || !messages.contains { $0.role == "assistant" && $0.status == "streaming" && Message.hasNonWhitespaceText($0.text) })
+        guard operation?.state == "running", approval == nil else { return false }
+        // Arguments can stream after visible prose, before a tool has actually started.
+        if activeToolCallID != nil || generatingToolArguments == true { return true }
+        // Otherwise visible streaming text stays output, however long it is silent.
+        return !messages.contains { $0.role == "assistant" && $0.status == "streaming" && Message.hasNonWhitespaceText($0.text) }
     }
 
     var toolActivityLabel: String? {

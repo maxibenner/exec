@@ -38,7 +38,7 @@ public struct MobileWorkingIndicator: UIViewRepresentable {
                 }
             }
             isAccessibilityElement = true
-            accessibilityLabel = "Thinking"
+            accessibilityLabel = "Reasoning"
             NotificationCenter.default.addObserver(self, selector: #selector(updateAnimations), name: UIApplication.didEnterBackgroundNotification, object: nil)
             NotificationCenter.default.addObserver(self, selector: #selector(updateAnimations), name: UIApplication.didBecomeActiveNotification, object: nil)
             registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitAccessibilityContrast.self]) { (view: NeuralActivityView, _: UITraitCollection) in
