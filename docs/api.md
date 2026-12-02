@@ -185,7 +185,7 @@ and `body`; causes are `timeout`, `connect`, `request`, `body`, `decode` or `oth
 classified only from the HTTP client's typed predicates. These are not raw exception
 messages: URLs, headers and response bodies are never logged. A connect failure does
 not establish whether DNS, TLS or another connection step failed. Older entries without
-`detail` remain readable. User-facing error categories and no-retry behavior are unchanged.
+`detail` remain readable. For invalid or incomplete chat responses, diagnostics record both attempts against the same message ID. The user sees an operation error only if the retry also fails.
 
 Insecure/symlinked profile directories are refused, never silently made private.
 
@@ -1030,8 +1030,10 @@ completed assistant tool calls in later requests. Reasoning streams are bounded 
 combined opaque state is bounded at 8 MiB. Partial/failed streams cannot commit staged
 provider state or measurements. Versions 1–11 remain readable; new records start at
 version 9 and upgrade for delegation progress (10) or runtime tool availability (11).
-Thinking and non-thinking responses still require supported completion and `[DONE]`; no
-inference or rotating-token retries are introduced. Mock transport tests do not verify
+Thinking and non-thinking responses still require supported completion and `[DONE]`. The
+chat runner retries an invalid or incomplete response once using the same request, without
+committing partial output or rerunning prior tools. Transport, authentication, rate-limit
+and rotating-token exchange failures are not retried by this policy. Mock transport tests do not verify
 live model effort availability or service compatibility.
 
 ## Provider routing
