@@ -129,11 +129,11 @@ impl Tool for ShowFile {
         ToolDefinition {
             name: "show_file".into(),
             description: concat!(
-                "Display an immutable inline snapshot of a nonblank .html or .svg session file created with edit_file, or show an existing managed PNG or JPEG without creating a copy. ",
+                "Display an immutable inline snapshot of a supported nonblank session document created with edit_file, or show an existing managed PNG or JPEG without creating a copy. ",
                 "Use self-contained documents; no network or remote assets. For HTML, Exec automatically applies its native stylesheet: do not copy, link, or reset it. ",
                 "Prefer semantic headings, tables, captions and form controls; use .exec-card for grouping. Keep the outer page transparent with zero margin and padding and natural height. ",
                 "Use inline CSS for layout and optional inline JS for interaction. Theme colors: --exec-label, --exec-secondary-label, --exec-separator, --exec-accent and --exec-series-1 through --exec-series-4. ",
-                "Embedded SVG can inherit currentColor; standalone SVG renders as an isolated image. Optionally inspect the revision with inspect_file before publishing. ",
+                "Optionally inspect the revision with inspect_file before publishing. ",
                 "Supply a short title, a plain-text fallback conveying the takeaway, and optionally an initial height in points (default 320)."
             ).into(),
             parameters: schema(
