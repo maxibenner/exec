@@ -286,6 +286,40 @@ fn assert_last_outcome(snapshot: &ConversationSnapshot, expected: ToolOutcome) {
 }
 
 #[tokio::test]
+async fn generation_reports_inline_display_without_suggesting_a_duplicate_embed() {
+    let f = Fixture::new(true, Generation::Success).await;
+    let image = generated(&f.generate(None, &[]).await);
+    {
+        let requests = f.provider.requests.lock().unwrap();
+        let request = requests.last().unwrap();
+        let tool = request
+            .tools
+            .iter()
+            .find(|t| t.name == "generate_image")
+            .unwrap();
+        let result = request
+            .messages
+            .iter()
+            .find_map(|m| match m {
+                ContextMessage::Tool {
+                    text,
+                    outcome: ToolOutcome::Completed,
+                    ..
+                } => Some(text),
+                _ => None,
+            })
+            .unwrap();
+        for guidance in [&request.instructions, &tool.description, result] {
+            assert!(guidance.contains("already displays the image"));
+        }
+        assert!(!result.contains("!["));
+        assert!(result.contains(&format!("asset:{}", image.id)));
+        assert!(result.contains(&image.sha256));
+    }
+    f.close().await;
+}
+
+#[tokio::test]
 async fn ordered_uploads_and_generated_sources_produce_reusable_immutable_fork_assets() {
     let f = Fixture::new(true, Generation::Success).await;
     // All three backwards-compatible text-only forms must reach generation with no inputs.
