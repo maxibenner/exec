@@ -32,18 +32,21 @@ enum TranscriptItem: Equatable {
         var owners: [String: UUID] = [:]
         var calls: [(owner: UUID, call: ToolCall, message: Message)] = []
         var indices: [String: Int] = [:]
+        var runStart = 0
         func flush() {
             // Backfilling an older page can prepend calls to an already-open run.
             guard let last = calls.last else { return }
             let id = traceID("run", owner: last.owner, call: last.call.id)
             let expanded = expandedRuns.contains(id)
-            rows.append(.run(id: id, count: calls.count, expanded: expanded))
+            var trace: [Self] = [.run(id: id, count: calls.count, expanded: expanded)]
             if expanded {
                 for (i, entry) in calls.enumerated() {
-                    rows.append(.card(id: traceID("card", owner: entry.owner, call: entry.call.id),
-                                      call: entry.call, message: entry.message, first: i == 0, last: i == calls.count - 1))
+                    trace.append(.card(id: traceID("card", owner: entry.owner, call: entry.call.id),
+                                       call: entry.call, message: entry.message, first: i == 0, last: i == calls.count - 1))
                 }
             }
+            // Publications appear immediately; once the run ends, its history introduces them.
+            rows.insert(contentsOf: trace, at: runStart)
             calls.removeAll(keepingCapacity: true)
             indices.removeAll(keepingCapacity: true)
         }
@@ -51,6 +54,7 @@ enum TranscriptItem: Equatable {
             if message.role == .tool, message.compaction == nil,
                let call = message.toolResult?.call ?? message.pendingTool?.call,
                !(call.name == "compact" && call.id.hasPrefix("compaction:")) {
+                if calls.isEmpty { runStart = rows.endIndex }
                 // Plans alone do not prove a call was entered. A pending card and its
                 // result refer to the same entry, in the order the calls were entered.
                 if let index = indices[call.id] {

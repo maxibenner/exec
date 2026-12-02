@@ -20,19 +20,20 @@ import AppKit
         }
         // No premature pill during the blank inference gap (even without a visible footer).
         try expect(rows(active: true) == [.message(user), .message(plan), .message(artifact)])
-        guard case .run(let id, 2, false) = rows(active: false).last else {
-            throw CheckFailure(description: "A tool-only terminal turn needs one collapsed two-call trace")
+        let terminal = rows(active: false)
+        guard terminal.last == .message(artifact), case .run(let id, 2, false) = terminal.dropLast().last else {
+            throw CheckFailure(description: "A tool-only terminal turn needs one collapsed two-call trace before its chart")
         }
         let reply = Message(role: .assistant, text: "Here's the chart.", status: .streaming)
         history.append(reply)
         let first = rows(active: true, open: [id])
         try expect(first.count == 7 && Set(first.map(\.id)).count == 7)
-        try expect(first.prefix(4) == [.message(user), .message(plan), .message(artifact), .run(id: id, count: 2, expanded: true)])
-        guard case .card(_, read, result, first: true, last: false) = first[4],
-              case .card(_, show, artifact, first: false, last: true) = first[5] else {
+        try expect(first.prefix(3) == [.message(user), .message(plan), .run(id: id, count: 2, expanded: true)])
+        guard case .card(_, read, result, first: true, last: false) = first[3],
+              case .card(_, show, artifact, first: false, last: true) = first[4] else {
             throw CheckFailure(description: "Expected each original call and its settled result, in order")
         }
-        try expect(first.last == .message(reply))
+        try expect(first.suffix(2) == [.message(artifact), .message(reply)])
         history.removeAll { $0.id == pending.id } // Cold history doesn't contain the temporary pending row.
         try expect(rows(active: false, open: [id]) == first)
         history.removeAll { $0.id == result.id || $0.id == plan.id } // Older page not loaded yet.

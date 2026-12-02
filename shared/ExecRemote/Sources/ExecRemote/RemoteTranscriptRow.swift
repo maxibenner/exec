@@ -42,20 +42,23 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
         var calls: [String: RemoteJSON] = [:]
         var run: [(id: String, call: RemoteJSON, result: RemoteJSON)] = []
         var seen: Set<String> = []
+        var runStart = 0
 
         func finishRun() {
             // Anchor to the last result: prepending older tools to a loaded run
             // changes its count, not the identity of its disclosure.
             guard let last = run.last else { return }
             let id = "tool-run:\(last.id)", open = expanded.contains(id)
-            rows.append(Self(id: id, content: .toolRun(count: run.count, expanded: open)))
+            var trace = [Self(id: id, content: .toolRun(count: run.count, expanded: open))]
             if open {
                 for (index, tool) in run.enumerated() {
                     let id = "tool:\(tool.id)"
-                    rows.append(Self(id: id, content: .tool(call: tool.call, result: tool.result,
+                    trace.append(Self(id: id, content: .tool(call: tool.call, result: tool.result,
                         expanded: expanded.contains(id), first: index == 0, last: index == run.count - 1)))
                 }
             }
+            // Keep live publications visible, with the settled trace above them.
+            rows.insert(contentsOf: trace, at: runStart)
             run.removeAll(keepingCapacity: true)
         }
 
@@ -80,6 +83,7 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
                 // sync replaces mutable delegate results in place by message ID.
                 guard let callID = message["callID"].string, let call = calls.removeValue(forKey: callID),
                       !(callID.hasPrefix("compaction:") && call["name"].string == "compact") else { continue }
+                if run.isEmpty { runStart = rows.endIndex }
                 run.append((id, call, message))
                 if let text = publicationText(call: call, result: message) {
                     let publication: RemoteJSON = .object(["id": .string(id), "role": .string("assistant"), "text": .string(text)])

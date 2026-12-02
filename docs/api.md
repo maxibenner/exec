@@ -643,7 +643,7 @@ Auto/manual approval remains a separate setting.
 
 During tool execution, the chat indicator shows the current action instead of inserting a log entry for each call. Shell activity uses the call’s description, or “Running shell command” if none was supplied. If the provider streams tool arguments after visible prose, **Reasoning** can reappear after the usual 500 ms delay. A recognized **Create Illustration** call uses **Creating illustration** while the draft is being written. Silence alone does not trigger it.
 
-When assistant text resumes, a collapsed **Ran N tools** pill precedes it. A tool-only turn that ends without text keeps its pill too. Open it to inspect each call and its result, and close it to return to the compact view. Explicit publications remain inline and are not repeated inside the trace. This is display-only: stored calls, results, approvals, and provider context are unchanged.
+Published outputs appear inline as they become available. When assistant text resumes or the turn ends, a collapsed **Ran N tools** pill appears above the first output from that run, or just before the reply if the run produced no inline output. Tool-only turns keep their pill even without a reply. Open the pill to inspect the calls and their results directly beneath it; the publications stay below those details and are not duplicated. This is display-only: stored calls, results, approvals, and provider context are unchanged.
 
 ## Session files: create an illustration, edit, inspect, and show
 

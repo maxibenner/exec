@@ -20,12 +20,12 @@ final class TranscriptProjectionTests: XCTestCase {
             RemoteTranscriptRow.project(.object(["messages": .array(messages), "operation": .object(["state": .string("running")])]), expanded: expanded)
         }
         let pill = "tool-run:result-b"
-        XCTAssertEqual(rows(suffix, expanded: [pill]).map(\.id), ["result-b", pill, "tool:result-b", "plan-c"])
+        XCTAssertEqual(rows(suffix, expanded: [pill]).map(\.id), [pill, "tool:result-b", "result-b", "plan-c"])
         let history = earlier + suffix
-        XCTAssertEqual(rows(history).map(\.id), ["plan-a", "result-b", pill, "plan-c"])
+        XCTAssertEqual(rows(history).map(\.id), ["plan-a", pill, "result-b", "plan-c"])
         let expanded = rows(history, expanded: [pill])
-        XCTAssertEqual(expanded.map(\.id), ["plan-a", "result-b", pill, "tool:result-a", "tool:result-b", "plan-c"])
-        XCTAssertEqual(expanded[2].content, .toolRun(count: 2, expanded: true))
+        XCTAssertEqual(expanded.map(\.id), ["plan-a", pill, "tool:result-a", "tool:result-b", "result-b", "plan-c"])
+        XCTAssertEqual(expanded[1].content, .toolRun(count: 2, expanded: true))
         let user: RemoteJSON = .object(["role": .string("user"), "id": .string("next-user")])
         XCTAssertEqual(rows(history + [user]).suffix(3).map(\.id), ["plan-c", "tool-run:result-c", "next-user"])
     }
