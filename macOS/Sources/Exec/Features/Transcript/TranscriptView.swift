@@ -347,9 +347,11 @@ private struct VirtualTranscript: NSViewRepresentable {
             }
         }
         // Use the same committed geometry as the message rows.
-        thinkingFooter?.frame = CGRect(x: (contentSize.width - state.layout.width) / 2,
-                                      y: state.layout.totalHeight - 8 + topInset,
-                                      width: max(28, state.layout.width), height: 16)
+        if let footer = thinkingFooter {
+            footer.frame = CGRect(x: (contentSize.width - state.layout.width) / 2,
+                                  y: state.layout.totalHeight - 8 + topInset,
+                                  width: max(28, state.layout.width), height: max(16, ceil(footer.intrinsicContentSize.height)))
+        }
     }
 
     override func tile() {
@@ -877,7 +879,7 @@ private struct ThinkingFooter: View {
         let title = label ?? "Reasoning"
         HStack(spacing: 7) {
             WorkingIndicator().frame(width: 28, height: 16)
-            Text(verbatim: title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            Text(verbatim: title).font(.body).foregroundStyle(.secondary).lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .ignore)

@@ -467,7 +467,7 @@ private struct MobileToolCard: View {
     private var readerViewportSize = CGSize.zero
     private var readerInsets = UIEdgeInsets.zero
     private var thinkingView: UIView?
-    private var thinkingHeight: CGFloat { thinkingView == nil ? 0 : 36 }
+    private var thinkingHeight: CGFloat { thinkingView.map { $0.frame.maxY + 8 } ?? 0 }
     private var lastReaderOffset: CGFloat = 0
     private var reduceMotion: Bool {
         #if DEBUG && targetEnvironment(simulator)
@@ -618,11 +618,11 @@ private struct MobileToolCard: View {
                 HStack(spacing: 6) {
                     MobileWorkingIndicator(tintColor: blue).frame(width: 28, height: 16)
                         .accessibilityHidden(true) // The visible status text is the single spoken label.
-                    Text(verbatim: label ?? "Reasoning").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text(verbatim: label ?? "Reasoning").font(.body).foregroundStyle(.secondary).lineLimit(1)
                     Spacer(minLength: 0)
                 }
             }.margins(.all, 0).makeContentView()
-            view.frame = CGRect(x: 16, y: 10, width: max(28, bounds.width - 32), height: 18)
+            view.frame = CGRect(x: 16, y: 10, width: max(28, bounds.width - 32), height: max(16, ceil(view.intrinsicContentSize.height)))
             view.autoresizingMask = [.flexibleWidth]
             view.accessibilityIdentifier = "transcript-thinking"
             let footer = tableFooterView ?? UIView()
@@ -720,6 +720,14 @@ private struct MobileToolCard: View {
     }
     override func layoutSubviews() {
         super.layoutSubviews()
+        if let thinkingView {
+            // Dynamic Type can change while the same status remains on screen.
+            let height = max(16, ceil(thinkingView.intrinsicContentSize.height))
+            if thinkingView.bounds.height != height {
+                thinkingView.frame.size.height = height
+                scheduleAlignment()
+            }
+        }
         didLayoutRows?()
         let viewportChanged = previousSize != bounds.size || previousInsets != adjustedContentInset
         let contentChanged = abs(previousContentHeight - contentSize.height) > 0.5
