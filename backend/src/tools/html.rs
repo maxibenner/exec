@@ -118,7 +118,7 @@ impl Tool for CreateIllustration {
                 "Keep the page, outer wrapper, and drawing surface transparent. Use zero outer margin and padding (the viewer supplies the inset). Let content set the natural height; avoid a fixed page height or 100vh. ",
                 "Use meaningful semantic elements such as headings, figures with captions, tables with headers, and labeled form controls. Inherit system fonts, including for drawing labels. ",
                 "For grouped components use .exec-card, or tint their backgrounds with color-mix(in srgb, var(--exec-label) 4%, transparent). Use currentColor or var(--exec-label) for labels, var(--exec-secondary-label) for captions, and var(--exec-separator) for rules. ",
-                "Use var(--exec-accent) or var(--exec-series-1) through var(--exec-series-4) for marks. Inline CSS and optional local inline JavaScript are supported; no external assets, file access, or network requests. ",
+                "When the user hasn't specified colors, prefer var(--exec-accent) for interactive marks, selections, and primary emphasis, and var(--exec-series-1) through var(--exec-series-4) for multiple data series. Follow the user's requested palette or styling instead when specified. Inline CSS and optional local inline JavaScript are supported; no external assets, file access, or network requests. ",
                 "If inspect_file is enabled, you may inspect the saved revision privately. Use show_file separately with that exact revision to publish."
             ).into(),
             parameters: schema(

@@ -193,6 +193,7 @@ import Foundation
             ("Visual widget preserves page transparency and authored colors", { try await VisualWidgetSurfaceTests().unpaintedCanvasPreservesTransparency() }),
             ("Visual widget measures a published grid at its available width", { try await VisualWidgetSurfaceTests().publishedGridMeasuresAtAvailableWidth() }),
             ("Visual widget only renders successful v1 tool results", { try VisualResultTests().onlyCompletedVisualsRender() }),
+            ("Visual widget repaints SVG on live accent change", { try await VisualWidgetSurfaceTests().liveAccentChangeRepaintsAuthoredSVG() }),
             ("Visual widget preserves interaction and appearance", { try await VisualWidgetSurfaceTests().interactiveStateSurvivesAppearanceAndReparenting() }),
             ("Visual widget denies connections and subresources", { try await VisualWidgetSurfaceTests().opaqueFrameDeniesConnectionsAndSubresources() }),
             ("Visual widget retains its fallback summary", { try await VisualWidgetSurfaceTests().failedWidgetsRetainPlainTextSummary() }),

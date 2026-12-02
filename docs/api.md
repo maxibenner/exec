@@ -657,6 +657,8 @@ Subsequent edits supply the returned SHA-256 revision and a unique `old_text`. `
 
 `create_illustration(path, expected_revision, html)` saves a complete, nonblank HTML document (up to 24 KiB of UTF-8) as a private session file. Use a single `.html` basename and `"new"` for a new file or the exact current SHA-256 to replace one. Manual mode requires approval. The result gives the path and revision, not a publication. The authoring tool supplies the native styling guidance when the model creates the drawing; the publishing tool does not.
 
+The macOS system accent (`var(--exec-accent)`) is the default recommendation for interactive marks and selections, not a required palette. HTML that uses the variable follows accent changes in place; a prompt can request other colors or styling, and authored overrides keep their colors.
+
 In the bundled catalog, old `inspect_html` or `show_html` opt-outs migrate to **Show File**, `read_html` to **Read File**, and `write_html` to both **Edit File** and **Create Illustration**. A legacy `show_visual` opt-out covers all four. An already-migrated `edit_file` setting remains edit-only; its original spelling is no longer available. Old publications remain readable.
 
 Inspection and publication take `path` and an exact `revision`. For documents use a session `.html` or `.svg` basename; for an already consumed, owned PNG or JPEG use `asset:<UUID>` and the `sha256` from its image metadata. Neither tool accepts a URL, workspace path, unsubmitted attachment, or another session’s asset.

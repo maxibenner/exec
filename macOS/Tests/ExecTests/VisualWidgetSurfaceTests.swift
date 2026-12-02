@@ -146,22 +146,41 @@ import WebKit
             fixture.window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
             try await fixture.waitFor("document.body.id === 'stripes' && matchMedia('(prefers-color-scheme:dark)').matches === \(dark)")
             // Sample the renderer, not computed CSS: the page can report transparent while WebKit paints behind it.
-            guard let image = try await fixture.surface.inspectionSnapshot(of: fixture.webView),
-                  let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
-                  let space = CGColorSpace(name: CGColorSpace.sRGB) else { throw CheckFailure(description: "Missing widget image") }
-            var rgba = [UInt8](repeating: 0, count: 12)
-            try rgba.withUnsafeMutableBytes { pixels in
-                guard let context = CGContext(data: pixels.baseAddress, width: 3, height: 1, bitsPerComponent: 8, bytesPerRow: 12,
-                                              space: space, bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue)
-                else { throw CheckFailure(description: "Cannot sample widget pixels") }
-                context.interpolationQuality = .none
-                context.setBlendMode(.copy)
-                context.draw(cg, in: CGRect(x: 0, y: 0, width: 3, height: 1))
-            }
+            let rgba = try await fixture.snapshotSamples()
             try expect(rgba[0..<4].elementsEqual([255, 0, 0, 255]))
             try expect((127...128).contains(rgba[7]) && rgba[4..<7].elementsEqual([0, rgba[7], 0]))
             try expect(rgba[11] == 0)
         }
+    }
+
+    func liveAccentChangeRepaintsAuthoredSVG() async throws {
+        let source = """
+            <!doctype html><button style="position:absolute" onclick="this.textContent = Number(this.textContent) + 1">0</button>
+            <svg width="100%" height="100vh" viewBox="0 0 2 1" preserveAspectRatio="none">
+              <rect width="1" height="1" fill="var(--exec-accent)"/>
+              <rect x="1" width="1" height="1" style="--exec-accent:lime" fill="var(--exec-accent)"/>
+            </svg>
+            """
+        @MainActor final class Palette { var accent = NSColor(srgbRed: 1, green: 0, blue: 0, alpha: 1) }
+        let palette = Palette()
+        let fixture = try await WidgetFixture(.document(name: "accent.html", source: source, title: "Accent",
+            summary: "Two swatches", preferredHeight: 200), accentColor: { palette.accent })
+        let fill = "getComputedStyle(document.querySelector('rect')).fill"
+        let click = "document.querySelector('button').click(); document.querySelector('button').textContent"
+        let first = try await fixture.string(click)
+        try expect(first == "1")
+        let originalFill = try await fixture.string(fill)
+        let before = try await fixture.snapshotSamples()
+        try expect(before[0..<4].elementsEqual([255, 0, 0, 255]) && before[8..<12].elementsEqual([0, 255, 0, 255]))
+
+        // Keep the window appearance fixed: only the system-color notification should be needed.
+        palette.accent = NSColor(srgbRed: 0, green: 0, blue: 1, alpha: 1)
+        NotificationCenter.default.post(name: NSColor.systemColorsDidChangeNotification, object: nil)
+        try await fixture.waitFor("\(fill) !== '\(originalFill)'")
+        let after = try await fixture.snapshotSamples()
+        try expect(after[0..<4].elementsEqual([0, 0, 255, 255]) && after[8..<12] == before[8..<12])
+        let second = try await fixture.string(click)
+        try expect(second == "2")
     }
 
     func interactiveStateSurvivesAppearanceAndReparenting() async throws {
@@ -336,12 +355,13 @@ import WebKit
     private let frame: WKFrameInfo
     private let world = WKContentWorld.world(name: "VisualWidgetTest")
 
-    init(_ widget: VisualWidget, simulateMissingLockdown: Bool = false) async throws {
+    init(_ widget: VisualWidget, simulateMissingLockdown: Bool = false,
+         accentColor: @escaping @MainActor () -> NSColor = { .controlAccentColor }) async throws {
         _ = NSApplication.shared
         let bounds = NSRect(x: 0, y: 0, width: 360, height: 200)
         window = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
         window.appearance = NSAppearance(named: .aqua)
-        surface = VisualWidgetSurface(widget: widget)
+        surface = VisualWidgetSurface(widget: widget, accentColor: accentColor)
         surface.frame = bounds
         window.contentView = surface
         guard let view = surface.subviews.compactMap({ $0 as? WKWebView }).first else {
@@ -367,6 +387,23 @@ import WebKit
             try await Task.sleep(for: .milliseconds(20))
         }
         throw CheckFailure(description: "Isolated widget frame did not finish loading")
+    }
+
+    // Sample the center of each horizontal third in premultiplied sRGB RGBA.
+    func snapshotSamples() async throws -> [UInt8] {
+        guard let image = try await surface.inspectionSnapshot(of: webView),
+              let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let space = CGColorSpace(name: CGColorSpace.sRGB) else { throw CheckFailure(description: "Missing widget image") }
+        var rgba = [UInt8](repeating: 0, count: 12)
+        try rgba.withUnsafeMutableBytes { pixels in
+            guard let context = CGContext(data: pixels.baseAddress, width: 3, height: 1, bitsPerComponent: 8, bytesPerRow: 12,
+                                          space: space, bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { throw CheckFailure(description: "Cannot sample widget pixels") }
+            context.interpolationQuality = .none
+            context.setBlendMode(.copy)
+            context.draw(cg, in: CGRect(x: 0, y: 0, width: 3, height: 1))
+        }
+        return rgba
     }
 
     func string(_ expression: String) async throws -> String {

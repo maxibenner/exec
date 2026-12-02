@@ -8,6 +8,37 @@ import WebKit
     private var phase = Phase.installingRules
     private let fallback: NSTextField
     private var webView: WKWebView?
+    private let accentColor: @MainActor () -> NSColor
+    private var accentFrame: WKFrameInfo?
+    private var appliedAccent: String?
+    private static let layoutWorld = WKContentWorld.world(name: "VisualWidgetLayout")
+
+    private func resolvedAccent() -> String {
+        var hex = "#007aff"
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            guard let c = accentColor().usingColorSpace(.sRGB) else { return }
+            func byte(_ value: CGFloat) -> Int { Int((min(1, max(0, value)) * 255).rounded()) }
+            hex = String(format: "#%02x%02x%02x", byte(c.redComponent), byte(c.greenComponent), byte(c.blueComponent))
+        }
+        return hex
+    }
+
+    @objc private func systemColorsDidChange(_ notification: Notification) { updateAccent() }
+
+    private func updateAccent() {
+        guard phase == .sealed, let frame = accentFrame, let webView else { return }
+        let accent = resolvedAccent()
+        guard accent != appliedAccent else { return }
+        appliedAccent = accent
+        webView.callAsyncJavaScript("document.documentElement.style.setProperty('--exec-native-accent', accent)",
+            arguments: ["accent": accent], in: frame, in: Self.layoutWorld, completionHandler: nil)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAccent()
+    }
+
     // A snapshot is valid only for this surface's live, sealed renderer. A load failure
     // or WebContent termination can switch to fallback even while WebKit is snapshotting.
     func inspectionSnapshot(of view: WKWebView) async throws -> NSImage? {
@@ -63,6 +94,11 @@ import WebKit
               metrics.allSatisfy({ CFGetTypeID($0) != CFBooleanGetTypeID() && $0.doubleValue.isFinite }),
               (1...Self.maxMeasuredWidth).contains(metrics[0].doubleValue),
               (1...Self.maxMeasuredHeight).contains(metrics[1].doubleValue) else { return }
+        // The layout observer identifies the live, opaque guest without exposing a page-world bridge.
+        if accentFrame == nil {
+            accentFrame = message.frameInfo
+            updateAccent() // The native color may have changed while the document was loading.
+        }
         let viewport = CGSize(width: metrics[2].doubleValue, height: metrics[3].doubleValue)
         // WebKit can deliver a stale measurement after a resize.
         guard viewport.width > 0, viewport.height > 0, abs(viewport.width - bounds.width) <= 1,
@@ -91,7 +127,8 @@ import WebKit
             forIdentifier: "Exec-Offline-Visual-v1", encodedContentRuleList: VisualWidgetDocument.resourceRules)
     }
 
-    init(widget: VisualWidget) {
+    init(widget: VisualWidget, accentColor: @escaping @MainActor () -> NSColor = { .controlAccentColor }) {
+        self.accentColor = accentColor
         let title = widget.title.isEmpty ? "Interactive visual" : widget.title
         let summary = widget.summary.isEmpty ? title : widget.summary
         fallback = NSTextField(wrappingLabelWithString: summary)
@@ -110,14 +147,17 @@ import WebKit
         configuration.preferences.inactiveSchedulingPolicy = .suspend
         configuration.mediaTypesRequiringUserActionForPlayback = .all
         configuration.allowsAirPlayForMediaPlayback = false
-        configuration.setURLSchemeHandler(VisualWidgetDocument(widget: widget, fallback: summary),
+        let accent = resolvedAccent()
+        appliedAccent = accent
+        NotificationCenter.default.addObserver(self, selector: #selector(systemColorsDidChange(_:)),
+            name: NSColor.systemColorsDidChangeNotification, object: nil)
+        configuration.setURLSchemeHandler(VisualWidgetDocument(widget: widget, fallback: summary, accent: accent),
                                           forURLScheme: VisualWidgetDocument.scheme)
         let observer = SizeObserver()
         observer.surface = self
-        let world = WKContentWorld.world(name: "VisualWidgetLayout")
-        configuration.userContentController.add(observer, contentWorld: world, name: "contentSize")
+        configuration.userContentController.add(observer, contentWorld: Self.layoutWorld, name: "contentSize")
         configuration.userContentController.addUserScript(WKUserScript(source: Self.measurementScript,
-            injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: world))
+            injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: Self.layoutWorld))
         let view = LocalWidgetWebView(frame: bounds, configuration: configuration)
         view.autoresizingMask = [.width, .height]
         view.navigationDelegate = self
@@ -234,6 +274,7 @@ import WebKit
 
     private func showFallback() {
         phase = .failed
+        accentFrame = nil
         let width = max(1, bounds.width - 16)
         let fit = fallback.cell?.cellSize(forBounds: CGRect(x: 0, y: 0, width: width, height: Self.maxMeasuredHeight)) ?? fallback.fittingSize
         let size = CGSize(width: min(Self.maxMeasuredWidth, ceil(min(width, fit.width)) + 16),

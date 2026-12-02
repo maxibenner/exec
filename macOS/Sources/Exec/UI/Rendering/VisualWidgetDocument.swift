@@ -48,12 +48,12 @@ import WebKit
     private let frameHTML: Data
     private let frameResponsePolicy: String
 
-    init(widget: VisualWidget, fallback: String) {
+    init(widget: VisualWidget, fallback: String, accent: String) {
         let isSVG = widget.authoredDocument?.format == .svg
         // WebKit's isolated-world layout observer needs timers, even for an
         // image. Keep the opaque sandbox; CSP forbids *all page scripts* for SVG.
         frameResponsePolicy = (isSVG ? Self.svgPolicy : Self.framePolicy) + "; sandbox allow-scripts"
-        frameHTML = Data(Self.guestHTML(widget: widget, fallback: fallback).utf8)
+        frameHTML = Data(Self.guestHTML(widget: widget, fallback: fallback, accent: accent).utf8)
     }
 
     private static func escapeHTML(_ string: String) -> String {
@@ -72,7 +72,7 @@ import WebKit
         """
     }
 
-    private static func guestHTML(widget: VisualWidget, fallback: String) -> String {
+    private static func guestHTML(widget: VisualWidget, fallback: String, accent: String) -> String {
         if let file = widget.authoredDocument, file.format == .svg { return svgHTML(source: file.source, fallback: fallback) }
         func encoded(_ string: String) -> String { Data(string.utf8).base64EncodedString() }
         let render: String
@@ -113,7 +113,8 @@ import WebKit
         }
         return """
         \(head(policy: framePolicy))
-        <style>\(theme)</style></head><body><p>\(escapeHTML(fallback))</p><script>
+        <style>:where(:root) { --exec-native-accent:\(accent) }
+        \(theme)</style></head><body><p>\(escapeHTML(fallback))</p><script>
         (() => {
           if (self === top || self.origin !== 'null') return;
           if ('RTCPeerConnection' in self || 'webkitRTCPeerConnection' in self || 'WebTransport' in self) return;
@@ -146,21 +147,20 @@ import WebKit
 
     func webView(_ webView: WKWebView, stop task: any WKURLSchemeTask) {} // No asynchronous tasks to cancel.
 
-    // Semantic macOS colors (control accent like AppColors.systemAccent), rather
-    // than a one-time RGB snapshot. WebKit re-resolves these and the accessibility
-    // media queries in place when the system settings or enclosing window change.
+    // Seed first paint from AppKit. Mounted surfaces update the private variable in
+    // place; authored overrides of the public --exec-accent still win normally.
     private static let theme = """
     @layer exec-defaults {
       :where(:root) {
         color-scheme:light dark;
-        --exec-accent:#006adb; --exec-label:CanvasText; --exec-secondary-label:GrayText; --exec-separator:#888;
+        --exec-accent:var(--exec-native-accent); --exec-label:CanvasText; --exec-secondary-label:GrayText; --exec-separator:#888;
         --exec-series-1:#2879d0; --exec-series-2:#d87716; --exec-series-3:#a65ad2; --exec-series-4:#278657;
         font:13px/1.4 -apple-system,system-ui,sans-serif; color:var(--exec-label); accent-color:var(--exec-accent);
         /* Inherited by inline SVG; explicit SVG paint (including fill="none") still wins. */
         fill:currentColor;
       }
-      @supports (color:-apple-system-label) and (color:-apple-system-control-accent) { :where(:root) {
-        --exec-accent:-apple-system-control-accent; --exec-label:-apple-system-label;
+      @supports (color:-apple-system-label) { :where(:root) {
+        --exec-label:-apple-system-label;
         --exec-secondary-label:-apple-system-secondary-label; --exec-separator:-apple-system-separator;
         --exec-series-1:-apple-system-blue; --exec-series-2:-apple-system-orange;
         --exec-series-3:-apple-system-purple; --exec-series-4:-apple-system-green;
