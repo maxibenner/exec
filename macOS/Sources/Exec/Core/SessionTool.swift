@@ -29,6 +29,7 @@ struct SessionTool: Identifiable, Sendable {
         .init(name: "web_search", group: .inspect),
         .init(name: "fetch_content", group: .inspect),
         .init(name: "generate_image", group: .modify),
+        .init(name: "create_illustration", group: .modify),
         .init(name: "show_file", group: .inspect),
         .init(name: "take_screenshot", group: .inspect),
         .init(name: "delegate", group: nil),

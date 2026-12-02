@@ -907,7 +907,7 @@ import UIKit
             for toggle in toggles where !identifiers.contains(toggle.identifier) {
                 identifiers.append(toggle.identifier)
             }
-            for name in ["delegate", "wait", "show_visual"] {
+            for name in ["delegate", "wait", "show_visual", "inspect_file"] {
                 XCTAssertFalse(app.switches["new-session-tool-\(name)"].exists)
             }
             for heading in ["Inspect", "Modify", "Execute"] {
@@ -919,7 +919,7 @@ import UIKit
         XCTAssertEqual(identifiers, [
             "list_files", "read_file", "search_text", "web_search", "fetch_content",
             "show_file", "take_screenshot",
-            "edit_file", "generate_image", "shell"
+            "edit_file", "generate_image", "create_illustration", "shell"
         ].map { "new-session-tool-\($0)" })
         XCTAssertTrue(app.switches["new-session-tool-shell"].isHittable)
     }

@@ -31,7 +31,7 @@ import Foundation
         try expect(AgentLibraryConfiguration().defaultDisabledTools == ["shell"])
         try expect(library.defaultDisabledTools == ["shell"] && library.current.disabledTools == ["shell"])
         let legacy = try configuration()
-        let successors = ["edit_file", "read_file", "show_file"]
+        let successors = ["create_illustration", "edit_file", "read_file", "show_file"]
         let optOut = try configuration(["show_visual", "read_html"])
         try expect(try optOut.decoded(AgentLibraryConfiguration.self).defaultDisabledTools == successors)
         let metadata: AgentJSON = .object(["disabledTools": .array([.string("show_visual")]),
@@ -94,11 +94,27 @@ import Foundation
         reopened.newConversation()
         try expect(reopened.pendingNewConversation?.disabledTools.isEmpty == true)
 
-        try await transport.reply("/v1/library", configuration(["show_file"]))
-        reopened.setDefaultToolEnabled("show_file", false)
-        try await waitForDefaults(reopened)
-        reopened.newConversation()
-        try expect(reopened.pendingNewConversation?.disabledTools == ["show_file"])
+        for (name, enabled, disabled) in [
+            ("create_illustration", false, ["create_illustration"]),
+            ("show_file", false, ["create_illustration", "show_file"]),
+            ("create_illustration", true, ["show_file"])
+        ] {
+            try await transport.reply("/v1/library", configuration(disabled))
+            reopened.setDefaultToolEnabled(name, enabled)
+            try await waitForDefaults(reopened)
+            guard let body = await transport.requests.last(where: { $0.method == "PATCH" })?.body else {
+                throw CheckFailure(description: "Missing default selection patch")
+            }
+            let patch = try JSONDecoder().decode(AgentJSON.self, from: body)
+            try expect(patch["defaultDisabledTools"] == .array(disabled.map(AgentJSON.string)))
+            reopened.newConversation()
+            try expect(reopened.pendingNewConversation?.disabledTools == Set(disabled))
+        }
+        let session = reopened.pendingNewConversation!
+        session.setToolEnabled("create_illustration", false)
+        session.setToolEnabled("show_file", true)
+        await session.waitForPendingSave()
+        try expect(session.disabledTools == ["create_illustration"] && reopened.defaultDisabledTools == ["show_file"])
         try expect(reopened.current.disabledTools.isEmpty) // Existing session selection is independent.
     }
 

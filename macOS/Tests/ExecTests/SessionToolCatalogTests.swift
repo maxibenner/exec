@@ -4,7 +4,7 @@ struct SessionToolCatalogTests {
     func preservesNamesGroupsAndTranscriptIcons() throws {
         try expect(SessionTool.names == [
             "list_files", "read_file", "search_text", "edit_file", "shell",
-            "web_search", "fetch_content", "generate_image", "show_file",
+            "web_search", "fetch_content", "generate_image", "create_illustration", "show_file",
             "take_screenshot", "delegate", "wait"
         ])
         try expect(Set(SessionTool.all.map(\.id)).count == SessionTool.names.count)
@@ -14,7 +14,7 @@ struct SessionToolCatalogTests {
             "show_file", "take_screenshot"
         ])
         try expect(SessionTool.all.filter { $0.group == .modify }.map(\.name) == [
-            "edit_file", "generate_image"
+            "edit_file", "generate_image", "create_illustration"
         ])
         try expect(SessionTool.all.filter { $0.group == .execute }.map(\.name) == [
             "shell"
@@ -28,7 +28,7 @@ struct SessionToolCatalogTests {
         try expect(visible.map(\.name) == [
             "list_files", "read_file", "search_text", "web_search", "fetch_content",
             "show_file", "take_screenshot",
-            "edit_file", "generate_image", "shell"
+            "edit_file", "generate_image", "create_illustration", "shell"
         ])
         try expect(visible.map(\.name) == RemoteSessionCreation.tools.map(\.id))
         try expect(SessionTool.names == ToolDisplayMetadata.all.map(\.id))

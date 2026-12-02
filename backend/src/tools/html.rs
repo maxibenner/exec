@@ -101,6 +101,71 @@ pub async fn authorized_html_snapshot(
     session_snapshot(files, context, name, revision).await
 }
 
+struct CreateIllustration(Arc<FileStore>);
+
+pub fn create_illustration_tool(files: Arc<FileStore>) -> Arc<dyn Tool> {
+    Arc::new(CreateIllustration(files))
+}
+
+#[async_trait]
+impl Tool for CreateIllustration {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: ILLUSTRATION_TOOL_NAME.into(),
+            description: concat!(
+                "Save a private illustration draft in this conversation without displaying it. Supply the entire self-contained HTML document (up to 24 KiB UTF-8). Use expected_revision 'new' to create it or its exact current SHA-256 to replace it. Manual mode requires approval before saving. ",
+                "Exec supplies its native macOS stylesheet when rendering; do not link, copy, or reset it. Unless the user explicitly requests a different style, follow the app's light and dark appearance. ",
+                "Keep the page, outer wrapper, and drawing surface transparent. Use zero outer margin and padding (the viewer supplies the inset). Let content set the natural height; avoid a fixed page height or 100vh. ",
+                "Use meaningful semantic elements such as headings, figures with captions, tables with headers, and labeled form controls. Inherit system fonts, including for drawing labels. ",
+                "For grouped components use .exec-card, or tint their backgrounds with color-mix(in srgb, var(--exec-label) 4%, transparent). Use currentColor or var(--exec-label) for labels, var(--exec-secondary-label) for captions, and var(--exec-separator) for rules. ",
+                "Use var(--exec-accent) or var(--exec-series-1) through var(--exec-series-4) for marks. Inline CSS and optional local inline JavaScript are supported; no external assets, file access, or network requests. ",
+                "If inspect_file is enabled, you may inspect the saved revision privately. Use show_file separately with that exact revision to publish."
+            ).into(),
+            parameters: schema(
+                json!({
+                    "path":{"type":"string","maxLength":255,"pattern":"^[A-Za-z0-9][A-Za-z0-9._-]*\\.html$","description":"A single safe ASCII .html basename, never a workspace path or URL."},
+                    "expected_revision":{"type":"string","pattern":"^(new|[0-9a-f]{64})$"},
+                    "html":{"type":"string","minLength":1,"maxLength":MAX_HTML_BYTES,"description":"The complete nonblank document, at most 24 KiB of UTF-8."}
+                }),
+                &["path", "expected_revision", "html"],
+            ),
+        }
+    }
+
+    async fn prepare(
+        &self,
+        args: Arguments,
+        context: ToolContext,
+    ) -> Result<Box<dyn PreparedTool>> {
+        fields(&args, &["path", "expected_revision", "html"])?;
+        check_cancel(&context.cancel)?;
+        let path = string(&args, "path", 255)?;
+        if !valid_html_name(&path) {
+            return Err(failure("Use a single safe .html basename."));
+        }
+        let expected = string(&args, "expected_revision", 64)?;
+        let current = context.session_files.current(&path);
+        if current.map_or("new", |file| file.revision.as_str()) != expected {
+            return Err(failure(
+                "Session file revision mismatch. Use 'new' to create a draft or read_file with scope 'session' for the current revision.",
+            ));
+        }
+        let html = string(&args, "html", MAX_HTML_BYTES)?;
+        if html.trim().is_empty() {
+            return Err(failure("html must be a nonblank document."));
+        }
+        let (verb, before) = match current {
+            Some(file) => ("Replace", files::load_session_source(&self.0, file).await?),
+            None => ("Create", String::new()),
+        };
+        let approval = format!(
+            "{verb} private illustration \"{path}\"\nRevision: {expected}\nWhole document:\n{html}"
+        );
+        let proposal = files::Proposal::new(format!("session:{path}"), &before, html, approval);
+        files::prepare_session_write(&self.0, context, path, proposal).await
+    }
+}
+
 struct ShowFile {
     files: Arc<FileStore>,
     images: Option<Arc<ImageStore>>,
@@ -129,11 +194,7 @@ impl Tool for ShowFile {
         ToolDefinition {
             name: "show_file".into(),
             description: concat!(
-                "Display an immutable inline snapshot of a supported nonblank session document created with edit_file, or show an existing managed PNG or JPEG without creating a copy. ",
-                "Use self-contained documents; no network or remote assets. For HTML, Exec automatically applies its native stylesheet: do not copy, link, or reset it. ",
-                "Prefer semantic headings, tables, captions and form controls; use .exec-card for grouping. Keep the outer page transparent with zero margin and padding and natural height. ",
-                "Use inline CSS for layout and optional inline JS for interaction. Theme colors: --exec-label, --exec-secondary-label, --exec-separator, --exec-accent and --exec-series-1 through --exec-series-4. ",
-                "Optionally inspect the revision with inspect_file before publishing. ",
+                "Publish an immutable inline snapshot of a nonblank session document at its exact current revision, or display an existing managed PNG or JPEG without creating a copy. ",
                 "Supply a short title, a plain-text fallback conveying the takeaway, and optionally an initial height in points (default 320)."
             ).into(),
             parameters: schema(
@@ -216,32 +277,122 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn html_authoring_guidance_belongs_to_show_file_not_edit_file() {
+    async fn illustration_provides_the_authoring_contract_without_prescribing_a_drawing_format() {
         let temp = tempfile::tempdir().unwrap();
         let files = FileStore::open(temp.path().join("files")).await.unwrap();
-        let edit_description = |tools: Vec<Arc<dyn Tool>>| {
-            tools
-                .into_iter()
-                .map(|t| t.definition())
-                .find(|d| d.name == "edit_file")
-                .unwrap()
-                .description
-        };
-        let workspace = edit_description(create_file_tools());
-        let images = ImageStore::open(temp.path().join("images")).await.unwrap();
-        let publisher = create_show_file_tool(files.clone(), images)
-            .definition()
-            .description;
-        assert!(!workspace.contains("stylesheet") && !workspace.contains("show_file"));
-        assert!(publisher.contains("automatically applies its native stylesheet"));
-        assert!(publisher.contains(".exec-card") && publisher.contains("--exec-accent"));
-        for workspace_enabled in [false, true] {
-            let edit = edit_description(create_persistent_file_tools(
-                workspace_enabled,
-                files.clone(),
-            ));
-            assert!(!edit.contains("stylesheet") && !edit.contains("show_file"));
+        let publisher = create_html_tools(files.clone()).pop().unwrap().definition();
+        for authoring_hint in [
+            "stylesheet",
+            "--exec-",
+            ".exec-card",
+            "transparent",
+            "inline CSS",
+        ] {
+            assert!(!publisher.description.contains(authoring_hint));
         }
+        let tool = create_illustration_tool(files);
+        assert!(!tool.supports_workspace());
+        let def = tool.definition();
+        assert_eq!(def.name, "create_illustration");
+        assert_eq!(
+            def.parameters["required"],
+            json!(["path", "expected_revision", "html"])
+        );
+        assert_eq!(def.parameters["additionalProperties"], false);
+        assert_eq!(
+            def.parameters["properties"]["html"]["maxLength"],
+            MAX_HTML_BYTES
+        );
+        for term in [
+            "stylesheet",
+            "transparent",
+            "drawing surface",
+            ".exec-card",
+            "currentColor",
+            "--exec-series-1",
+            "inspect_file",
+            "show_file",
+        ] {
+            assert!(def.description.contains(term), "missing {term}");
+        }
+        let guidance = def.description.to_lowercase();
+        for format in ["svg", "canvas"] {
+            assert!(!guidance.contains(format));
+        }
+    }
+
+    #[tokio::test]
+    async fn illustration_only_stores_a_validated_private_document_after_approval() {
+        let temp = tempfile::tempdir().unwrap();
+        let files = FileStore::open(temp.path().join("files")).await.unwrap();
+        let tool = create_illustration_tool(files.clone());
+        let path = "plot.v2-dark_1.html";
+        let workspace_file = temp.path().join(path);
+        std::fs::write(&workspace_file, "workspace original").unwrap();
+        let mut context = ToolContext::idle(
+            new_id(),
+            "fake".into(),
+            None,
+            temp.path().to_str().unwrap().into(),
+            None,
+        );
+        context.call_id = "author".into();
+        let prepare = |args: serde_json::Value| {
+            tool.prepare(args.as_object().unwrap().clone(), context.clone())
+        };
+        let args =
+            |path: &str, html: &str| json!({"path":path,"expected_revision":"new","html":html});
+        let mut html = "<!doctype html><title>Café</title><p>Unchanged bytes</p>".to_owned();
+        html.push_str(&" ".repeat(MAX_HTML_BYTES - html.len()));
+        for name in [
+            "../plot.html",
+            "a/b.html",
+            "https://example.org/a.html",
+            "plot.svg",
+            "plot.HTML",
+            ".html",
+        ] {
+            assert!(prepare(args(name, "<p>X</p>")).await.is_err(), "{name}");
+        }
+        for invalid in ["", " \t\n", "x\0y", &format!("{html}x")] {
+            assert!(prepare(args(path, invalid)).await.is_err());
+        }
+        let mut extra = args(path, &html);
+        extra["scope"] = json!("workspace");
+        assert!(prepare(extra).await.is_err());
+        let mut stale = args(path, &html);
+        stale["expected_revision"] = json!("a".repeat(64));
+        assert!(prepare(stale).await.is_err());
+
+        let action = prepare(args(path, &html)).await.unwrap();
+        assert!(action.approval().unwrap().contains(path));
+        assert!(
+            matches!(action.details(), Some(ToolDetails::Edit { path: label, .. }) if label == format!("session:{path}"))
+        );
+        let resources = action.resources();
+        let [resource] = resources.as_slice() else {
+            panic!("expected one reservation")
+        };
+        assert_eq!(resource.kind, ResourceKind::File);
+        assert_eq!(resource.call_id, context.call_id);
+        assert!(files.resolve(vec![resource.id.clone()]).await.is_err());
+        let result = action.execute_output().await.unwrap();
+        let Some(ToolDetails::SessionFile { file }) = result.details else {
+            panic!("expected a private file reference")
+        };
+        assert_eq!(file.name, path);
+        assert_eq!(file.file_id, resource.id);
+        assert_eq!(file.revision, revision(html.as_bytes()));
+        assert!(
+            result.text.contains(&file.revision)
+                && !result.text.contains(&file.file_id)
+                && !result.text.contains("<p>")
+        );
+        assert_eq!(files.load_session_file(file).await.unwrap(), html);
+        assert_eq!(
+            std::fs::read_to_string(workspace_file).unwrap(),
+            "workspace original"
+        );
     }
 
     #[tokio::test]

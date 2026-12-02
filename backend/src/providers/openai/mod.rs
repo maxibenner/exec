@@ -254,6 +254,19 @@ struct Decoder {
     items: BTreeMap<usize, Value>,
 }
 impl Decoder {
+    fn argument_activity(&self, delta: &Value) -> ToolArgumentActivity {
+        // Use the item already tracked by the response decoder, never the argument payload.
+        let item = delta["output_index"]
+            .as_u64()
+            .and_then(|index| usize::try_from(index).ok())
+            .and_then(|index| self.items.get(&index))
+            .filter(|item| {
+                item["type"] == "function_call"
+                    && delta["item_id"].as_str().is_none_or(|id| item["id"] == id)
+            });
+        ToolArgumentActivity::for_name(item.and_then(|item| item["name"].as_str()))
+    }
+
     fn decode(&mut self, event: &Value) -> Result<Option<(Vec<Value>, Option<TokenUsage>)>> {
         match event["type"].as_str() {
             Some("response.output_item.added" | "response.output_item.done") => {
@@ -511,19 +524,22 @@ impl OpenAIProvider {
                 if response.content_type.as_deref().is_some_and(|s| s.split(';').next().is_none_or(|t| !t.trim().eq_ignore_ascii_case("text/event-stream"))){return Err(Error::Provider(Failure::UnexpectedContentType));}Ok(response.body)
             };
             let bytes=tokio::select!{biased;_=cancel.cancelled()=>Err(Error::Cancelled),r=tokio::time::timeout(Duration::from_secs(120),work)=>r.unwrap_or(Err(Error::Provider(Failure::Timeout)))}?;
-            let mut source=super::response_stream::read_sse_bounded(bytes,5*1024*1024,Failure::MalformedResponse);let mut decoder=Decoder::default();let deadline=tokio::time::sleep(Duration::from_secs(600));tokio::pin!(deadline);let mut text_bytes=0; let mut streaming_arguments=false;
+            let mut source=super::response_stream::read_sse_bounded(bytes,5*1024*1024,Failure::MalformedResponse);let mut decoder=Decoder::default();let deadline=tokio::time::sleep(Duration::from_secs(600));tokio::pin!(deadline);let mut text_bytes=0; let mut streaming_arguments=None;
             loop {let next=tokio::select!{biased;_=cancel.cancelled()=>Err(Error::Cancelled),_=&mut deadline=>Err(Error::Provider(Failure::Timeout)),r=source.next()=>Ok(r)}?;let Some(next)=next else {Err(Error::Provider(Failure::StreamEnded))?;unreachable!()};let event:Value=serde_json::from_str(&next?).map_err(|_|Error::Provider(Failure::MalformedResponse))?;
                 match event["type"].as_str() {
                     Some("response.output_text.delta" | "response.refusal.delta") => {
                         let delta = event["delta"].as_str().ok_or_else(invalid)?;
                         text_bytes += delta.len();
                         if text_bytes > 4*1024*1024 { Err(invalid())?; }
-                        if !delta.trim().is_empty() { streaming_arguments = false; }
+                        if !delta.trim().is_empty() { streaming_arguments = None; }
                         yield ResponseEvent::Text(delta.into());
                     }
-                    Some("response.function_call_arguments.delta") if !streaming_arguments && event["delta"].as_str().is_some_and(|s| !s.is_empty()) => {
-                        streaming_arguments = true;
-                        yield ResponseEvent::ToolArgumentActivity;
+                    Some("response.function_call_arguments.delta") if event["delta"].as_str().is_some_and(|s| !s.is_empty()) => {
+                        let activity = decoder.argument_activity(&event);
+                        if streaming_arguments != Some(activity) {
+                            streaming_arguments = Some(activity);
+                            yield ResponseEvent::ToolArgumentActivity(activity);
+                        }
                     }
                     _ => {}
                 }
@@ -534,7 +550,7 @@ impl OpenAIProvider {
 }
 enum ResponseEvent {
     Text(String),
-    ToolArgumentActivity,
+    ToolArgumentActivity(ToolArgumentActivity),
     Completed(Vec<Value>, Option<TokenUsage>),
 }
 #[async_trait]
@@ -776,7 +792,7 @@ impl ChatProvider for OpenAIProvider {
             let session=authentication.credentials(request.cancel.clone()).await?;let mut state=restore(request.provider_state.clone(),&session)?;
             let body=body(&request,&state)?;let mut source=Self::response(transport,session,body,request.cancel.clone());
             while let Some(event)=source.next().await {match event? {ResponseEvent::Text(delta)=>yield ProviderEvent::Text(delta),
-                ResponseEvent::ToolArgumentActivity => yield ProviderEvent::ToolArgumentActivity,
+                ResponseEvent::ToolArgumentActivity(activity) => yield ProviderEvent::ToolArgumentActivity(activity),
                 ResponseEvent::Completed(output,usage)=>{
                 let needs_continuation=needs_continuation(&output);
                 let calls=calls(&output)?;let final_text=text(&output);if final_text.is_empty()&&calls.is_empty(){Err(Error::Provider(Failure::EmptyResponse))?;}
@@ -965,6 +981,25 @@ impl ChatProvider for OpenAIProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn argument_deltas_only_label_a_matching_illustration_item() {
+        let mut decoder = Decoder::default();
+        decoder
+            .decode(
+                &json!({"type":"response.output_item.added", "output_index":1,
+            "item":{"id":"draft", "type":"function_call", "name":"create_illustration"}}),
+            )
+            .unwrap();
+        let classify = |index, id| {
+            decoder.argument_activity(&json!({
+            "type":"response.function_call_arguments.delta", "output_index":index, "item_id":id, "delta":"create_illustration"
+        }))
+        };
+        assert_eq!(classify(1, "draft"), ToolArgumentActivity::Illustration);
+        assert_eq!(classify(0, "draft"), ToolArgumentActivity::Generic);
+        assert_eq!(classify(1, "unrelated"), ToolArgumentActivity::Generic);
+    }
 
     #[test]
     fn availability_uses_trusted_roles_and_survives_opaque_replay_and_compaction() {

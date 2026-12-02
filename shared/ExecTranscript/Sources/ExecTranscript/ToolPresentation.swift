@@ -124,6 +124,12 @@ public struct ToolPresentation: Sendable {
             outputTitle = nil
             // References and background options remain in the request, not the card.
             if let prompt = arguments?.prompt { inputs.append(Field(title: "Prompt", text: prompt)) }
+        case "create_illustration":
+            // Drafting is activity only. Neither partial arguments nor a result are a publication.
+            output = ""
+            outputTitle = nil
+            showsOutput = false
+            return
         case "inspect_file", "show_file":
             allowsRawArguments = false
             summary = arguments?.path

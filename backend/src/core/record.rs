@@ -484,6 +484,17 @@ impl<'a> FileResultSources<'a> {
     ) -> bool {
         let arg = |key| call.arguments.get(key).and_then(serde_json::Value::as_str);
         let mut reserved = resources.iter().filter(|r| r.call_id == call.id);
+        if call.name == ILLUSTRATION_TOOL_NAME {
+            // SessionFiles binds the path and reservation. A whole-document writer
+            // also lets us verify both sides of the revision change on restore.
+            let ToolDetails::SessionFile { file } = details else {
+                return false;
+            };
+            return only_args(call, &["path", "expected_revision", "html"])
+                && arg("expected_revision")
+                    == Some(self.files.get(file.name.as_str()).copied().unwrap_or("new"))
+                && arg("html").is_some_and(|html| source_matches_revision(html, &file.revision));
+        }
         let legacy = call.name == "show_html";
         let path = arg(if legacy { "name" } else { "path" });
         let revision = arg("revision");
@@ -519,10 +530,7 @@ impl<'a> FileResultSources<'a> {
                     && path == Some(name)
                     && revision == Some(digest)
                     && current_file()
-                    && source.len() <= MAX_SESSION_FILE_BYTES
-                    && !source.trim().is_empty()
-                    && !source.contains('\0')
-                    && *digest == format!("{:x}", Sha256::digest(source.as_bytes()))
+                    && source_matches_revision(source, digest)
                     && reserved.next().is_none()
             }
             ToolDetails::ShownImage { image } => {
@@ -561,6 +569,13 @@ impl<'a> FileResultSources<'a> {
             ),
         }
     }
+}
+
+fn source_matches_revision(source: &str, digest: &str) -> bool {
+    source.len() <= MAX_SESSION_FILE_BYTES
+        && !source.trim().is_empty()
+        && !source.contains('\0')
+        && format!("{:x}", Sha256::digest(source.as_bytes())) == digest
 }
 
 fn only_args(call: &ToolCall, keys: &[&str]) -> bool {

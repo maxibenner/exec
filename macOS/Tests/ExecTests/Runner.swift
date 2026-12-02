@@ -100,6 +100,7 @@ import Foundation
             ("Provider removal preserves history and permits another model", { try await ProviderRemovalTests().confirmedRemovalDiscardsOnlyAffectedQueuedWorkAndAllowsModelChange() }),
             ("Provider removal leaves unrelated running sessions alone", { try await ProviderRemovalTests().unrelatedRunningSessionsDoNotPromptOrStop() }),
             ("Thinking immediately shows only the active shell description and preserves continuity", { try ThinkingIndicatorTests().activeShellContinuity() }),
+            ("Thinking labels illustration drafting and execution without a tool row", { try await ThinkingIndicatorTests().illustrationIsOnlyLiveActivity() }),
             ("Thinking footer follows response gaps and terminal states", { try ThinkingIndicatorTests().responseActivity() }),
             ("Reasoning follows the Atlantis paragraph, argument generation, active edit and completion", { try await ThinkingIndicatorTests().observesArgumentsAfterAtlantisParagraph() }),
             ("Reasoning never appears from text silence or a brief argument phase", { try await ThinkingIndicatorTests().silenceAndBriefArgumentsStayHidden() }),

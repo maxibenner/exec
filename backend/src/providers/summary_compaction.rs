@@ -489,7 +489,7 @@ async fn infer(provider: &dyn ChatProvider, mut request: ProviderRequest) -> Res
                 text.push_str(&delta);
             }
             ProviderEvent::TextSnapshot(snapshot) => text = snapshot,
-            ProviderEvent::ToolArgumentActivity | ProviderEvent::Metadata { .. } => {}
+            ProviderEvent::ToolArgumentActivity(_) | ProviderEvent::Metadata { .. } => {}
             ProviderEvent::Done => done = true,
             ProviderEvent::ToolCall(_) | ProviderEvent::Continue => return Err(invalid_response()),
         }

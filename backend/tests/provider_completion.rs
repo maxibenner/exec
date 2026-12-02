@@ -147,49 +147,68 @@ async fn unfinished_stream_retries_the_same_step_without_partial_output() {
 
 #[tokio::test]
 async fn argument_activity_ends_on_visible_text_or_cancellation_without_publishing_a_call() {
-    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
-    let provider = FakeProvider::new(vec![script(move |r| {
-        Box::pin(async_stream::try_stream! {
-            loop {
-                tokio::select! {
-                    _ = r.cancel.cancelled() => break,
-                    event = receive.recv() => match event { Some(event) => yield event, None => break },
+    use exec_agent::{files::FileStore, tools::create_illustration_tool};
+    let root = directory();
+    let files = FileStore::open(root.path().join("files")).await.unwrap();
+    for enabled in [true, false] {
+        let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+        let provider = FakeProvider::new(vec![script(move |r| {
+            Box::pin(async_stream::try_stream! {
+                loop {
+                    tokio::select! {
+                        _ = r.cancel.cancelled() => break,
+                        event = receive.recv() => match event { Some(event) => yield event, None => break },
+                    }
                 }
-            }
+            })
+        })]);
+        let chat = conversation(provider, vec![create_illustration_tool(files.clone())]);
+        if !enabled {
+            chat.update_disabled_tools(vec!["create_illustration".into()])
+                .await
+                .unwrap();
+        }
+        let run = chat.submit("Illustrate".into()).unwrap();
+        send.send(ProviderEvent::Text("Atlantis".into())).unwrap();
+        let prose = until(&chat, |s| {
+            s.messages.last().is_some_and(|m| m.text() == "Atlantis")
         })
-    })]);
-    let chat = conversation(provider, vec![]);
-    let run = chat.submit("Illustrate".into()).unwrap();
-    send.send(ProviderEvent::Text("Atlantis".into())).unwrap();
-    let prose = until(&chat, |s| {
-        s.messages.last().is_some_and(|m| m.text() == "Atlantis")
-    })
-    .await;
-    assert!(!prose.generating_tool_arguments);
-    send.send(ProviderEvent::ToolArgumentActivity).unwrap();
-    until(&chat, |s| s.generating_tool_arguments).await;
-    send.send(ProviderEvent::Text(" was an island.".into()))
+        .await;
+        assert!(!prose.generating_tool_arguments);
+        send.send(ProviderEvent::ToolArgumentActivity(
+            ToolArgumentActivity::Illustration,
+        ))
         .unwrap();
-    let resumed = until(&chat, |s| {
-        s.messages
-            .last()
-            .is_some_and(|m| m.text().ends_with("island."))
-    })
-    .await;
-    assert!(!resumed.generating_tool_arguments);
-    send.send(ProviderEvent::ToolArgumentActivity).unwrap();
-    until(&chat, |s| s.generating_tool_arguments).await;
-    assert!(chat.cancel(&run.operation_id));
-    assert!(!chat.snapshot().generating_tool_arguments);
-    assert_eq!(complete(run).await.state, OperationState::Interrupted);
-    assert!(outcomes(&chat).is_empty());
+        let drafting = until(&chat, |s| s.generating_tool_arguments).await;
+        assert_eq!(drafting.generating_illustration, enabled);
+        assert!(drafting.active_tool_call_id.is_none() && drafting.resources.is_empty());
+        send.send(ProviderEvent::Text(" was an island.".into()))
+            .unwrap();
+        let resumed = until(&chat, |s| {
+            s.messages
+                .last()
+                .is_some_and(|m| m.text().ends_with("island."))
+        })
+        .await;
+        assert!(!resumed.generating_tool_arguments && !resumed.generating_illustration);
+        send.send(ProviderEvent::ToolArgumentActivity(
+            ToolArgumentActivity::Illustration,
+        ))
+        .unwrap();
+        until(&chat, |s| s.generating_tool_arguments).await;
+        assert!(chat.cancel(&run.operation_id));
+        let stopped = chat.snapshot();
+        assert!(!stopped.generating_tool_arguments && !stopped.generating_illustration);
+        assert_eq!(complete(run).await.state, OperationState::Interrupted);
+        assert!(outcomes(&chat).is_empty());
+    }
 }
 
 #[tokio::test]
 async fn cancellation_at_retry_checkpoint_sends_no_second_request() {
     let provider = FakeProvider::new(vec![response(vec![
         ProviderEvent::Text("Partial".into()),
-        ProviderEvent::ToolArgumentActivity,
+        ProviderEvent::ToolArgumentActivity(ToolArgumentActivity::Generic),
     ])]);
     let entered = CancellationToken::new();
     let release = CancellationToken::new();

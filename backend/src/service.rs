@@ -123,6 +123,7 @@ pub async fn start_persistent_service_with_native(
     }
     tools.extend(crate::tools::create_provider_tools(provider.clone()));
     tools.push(crate::tools::create_fetch_tool());
+    tools.push(crate::tools::create_illustration_tool(files.clone()));
     tools.push(crate::tools::create_show_file_tool(
         files.clone(),
         images.clone(),

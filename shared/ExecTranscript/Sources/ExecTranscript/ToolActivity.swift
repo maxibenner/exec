@@ -1,9 +1,15 @@
 import Foundation
 
-/// Display-only status for an entered tool. Never use a command, prompt, or other payload as a fallback.
+/// Display-only status for the thinking indicator. Never use a command, prompt, or other payload as a fallback.
 public enum ToolActivity {
+    /// Before execution, only an explicitly identified illustration draft replaces generic reasoning.
+    public static func argumentGenerationLabel(generatingToolArguments: Bool, generatingIllustration: Bool) -> String? {
+        generatingToolArguments && generatingIllustration ? label(name: "create_illustration", description: nil) : nil
+    }
+
     public static func label(name: String, description: String?) -> String {
         switch name {
+        case "create_illustration": return "Creating illustration"
         case "shell":
             if let description, description.utf8.count <= 1024 {
                 let text = description.components(separatedBy: .whitespacesAndNewlines.union(.controlCharacters)).filter { !$0.isEmpty }.joined(separator: " ")

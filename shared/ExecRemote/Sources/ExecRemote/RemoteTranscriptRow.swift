@@ -1,3 +1,7 @@
+#if canImport(ExecTranscript)
+import ExecTranscript
+#endif
+
 /// Display projection only. Never filter the stored/synchronized wire history.
 public struct RemoteTranscriptRow: Equatable, Sendable {
     public let id: String
@@ -9,6 +13,18 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
             if let call = message["calls"].array.first(where: { $0["id"].string == id }) { return call }
         }
         return nil
+    }
+
+    public static func toolActivityLabel(in snapshot: RemoteJSON) -> String? {
+        guard snapshot["operation"]["state"].string == "running", snapshot["approval"] == .null else { return nil }
+        guard snapshot["activeToolCallID"].string?.isEmpty == false else {
+            return ToolActivity.argumentGenerationLabel(generatingToolArguments: snapshot["generatingToolArguments"].bool,
+                                                        generatingIllustration: snapshot["generatingIllustration"].bool)
+        }
+        let call = activeCall(in: snapshot)
+        // The executing call can be outside the loaded page.
+        return ToolActivity.label(name: call?["name"].string ?? snapshot["activeToolName"].string ?? "",
+                                  description: call?["arguments"]["description"].string)
     }
 
     public static func project(_ snapshot: RemoteJSON) -> [Self] {

@@ -40,16 +40,21 @@ import AppKit
         assistant("", status: "streaming")
         try expect(visible()) // Tool settled, next inference has no text yet.
         // Neither a pending approval nor a non-running operation may be overridden by argument generation.
+        func suppressed() throws -> Bool {
+            let snapshot = try AgentJSON.object(fields).decoded(AgentSnapshot.self)
+            return !snapshot.showsThinkingIndicator && snapshot.toolActivityLabel == nil
+        }
         fields["generatingToolArguments"] = .bool(true)
+        fields["generatingIllustration"] = .bool(true)
         fields["approval"] = approval
-        try expect(!visible())
+        try expect(suppressed())
         fields["approval"] = .null
         for state in ["awaiting_approval", "cancelling", "completed", "failed", "interrupted"] {
             fields["operation"] = .object(["id": .string(UUID().uuidString), "state": .string(state)])
-            try expect(!visible())
+            try expect(suppressed())
         }
         fields["operation"] = .null
-        try expect(!visible())
+        try expect(suppressed())
     }
 
     func observesArgumentsAfterAtlantisParagraph() async throws {
@@ -124,6 +129,41 @@ import AppKit
         try apply(false)
         try await Task.sleep(for: .milliseconds(650))
         try expect(!store.showsThinkingIndicator) // No delayed flash after the brief phase ends.
+    }
+
+    func illustrationIsOnlyLiveActivity() async throws {
+        guard case .object(var fields) = try snapshotJSON(text: "I'll draw a chart.") else {
+            throw CheckFailure(description: "Invalid illustration fixture")
+        }
+        let store = ChatStore(provider: AgentAccounts(api: AgentAPI(transport: FakeAgentTransport())))
+        defer { store.closePresentation() }
+        func apply() throws { try store.apply(AgentJSON.object(fields).decoded(AgentSnapshot.self)) }
+
+        fields["activeToolName"] = .string("create_illustration")
+        fields["generatingIllustration"] = .bool(true)
+        try apply()
+        try expect(!store.showsThinkingIndicator && store.toolActivityLabel == nil)
+        fields["generatingToolArguments"] = .bool(true)
+        try apply()
+        try expect(!store.showsThinkingIndicator) // Drafting uses the ordinary reasoning delay.
+        try await SessionLifecycleTests.wait("illustration drafting") { store.showsThinkingIndicator }
+        try expect(store.toolActivityLabel == "Creating illustration")
+        fields["activeToolCallID"] = .string("show")
+        fields["activeToolName"] = .string("show_file") // Entered call outside the loaded page wins.
+        try apply()
+        try expect(store.toolActivityLabel == "Showing file")
+
+        fields["generatingToolArguments"] = nil
+        fields["generatingIllustration"] = nil
+        fields["activeToolCallID"] = .string("draw")
+        fields["activeToolName"] = nil
+        let call: AgentJSON = .object(["id": .string("draw"), "name": .string("create_illustration"), "arguments": .object([
+            "path": .string("chart.html"), "expected_revision": .string("new"), "html": .string("<output>draft</output>")])])
+        fields["messages"] = .array([.object(["id": .string(AgentIntegrationTests.assistantID.uuidString), "role": .string("assistant"),
+                                             "text": .string(""), "calls": .array([call])])])
+        try apply()
+        try expect(store.showsThinkingIndicator && store.toolActivityLabel == "Creating illustration")
+        try expect(!store.messages.contains(where: \.isVisibleInTranscript)) // No call-only assistant or pending tool row.
     }
 
     func activeShellContinuity() throws {

@@ -188,10 +188,24 @@ enum Scope {
     Workspace,
     Session,
 }
-struct Proposal {
+pub(super) struct Proposal {
     data: Vec<u8>,
     details: ToolDetails,
     approval: String,
+}
+impl Proposal {
+    pub(super) fn new(label: String, before: &str, after: String, approval: String) -> Self {
+        let (diff, truncated) = edit_diff(&label, before, &after);
+        Self {
+            data: after.into_bytes(),
+            details: ToolDetails::Edit {
+                path: label,
+                diff,
+                truncated,
+            },
+            approval,
+        }
+    }
 }
 /// Both scopes use the same revision precondition, unique replacement and approval preview.
 fn propose(args: &Arguments, path: &str, before: Option<&str>, scope: Scope) -> Result<Proposal> {
@@ -259,7 +273,6 @@ fn propose(args: &Arguments, path: &str, before: Option<&str>, scope: Scope) -> 
             format!("session:{path}")
         }
     };
-    let (diff, truncated) = edit_diff(&label, original, &after);
     let approval = format!(
         "{}{} {}\nRevision: {expected}\nReplace exact text:\n{}\nWith:\n{}{}",
         if before.is_some() { "Edit" } else { "Create" },
@@ -280,15 +293,7 @@ fn propose(args: &Arguments, path: &str, before: Option<&str>, scope: Scope) -> 
     if approval.len() > 65536 {
         return Err(failure("Approval exceeds 64 KiB. Propose a smaller edit."));
     }
-    Ok(Proposal {
-        data: after.into_bytes(),
-        details: ToolDetails::Edit {
-            path: label,
-            diff,
-            truncated,
-        },
-        approval,
-    })
+    Ok(Proposal::new(label, original, after, approval))
 }
 fn prepare_edit(
     args: Arguments,
@@ -445,32 +450,43 @@ async fn prepare_session(
                 None => None,
                 Some(file) => Some(load_session_source(files, file).await?),
             };
-            let Proposal {
-                data,
-                details,
-                approval,
-            } = propose(args, &name, before.as_deref(), Scope::Session)?;
-            let resource = ResourceRef {
-                id: new_id(),
-                kind: ResourceKind::File,
-                call_id: context.call_id,
-            };
-            // Prepare in memory only. The runner must accept approval and checkpoint
-            // this resource before execute_output can publish the immutable version.
-            let prepared = files
-                .prepare(context.conversation_id, resource.id.clone(), name, data)
-                .await?;
-            Ok(Box::new(SessionEdit {
-                files: files.clone(),
-                prepared,
-                details,
-                approval,
-                resource,
-                cancel: context.cancel,
-            }))
+            let proposal = propose(args, &name, before.as_deref(), Scope::Session)?;
+            prepare_session_write(files, context, name, proposal).await
         }
         Kind::List | Kind::Search => unreachable!(),
     }
+}
+
+/// Prepare in memory only. The runner must accept approval and checkpoint this
+/// resource before execute_output can store the immutable version.
+pub(super) async fn prepare_session_write(
+    files: &Arc<FileStore>,
+    context: ToolContext,
+    name: String,
+    proposal: Proposal,
+) -> Result<Box<dyn PreparedTool>> {
+    check_cancel(&context.cancel)?;
+    let resource = ResourceRef {
+        id: new_id(),
+        kind: ResourceKind::File,
+        call_id: context.call_id,
+    };
+    let prepared = files
+        .prepare(
+            context.conversation_id,
+            resource.id.clone(),
+            name,
+            proposal.data,
+        )
+        .await?;
+    Ok(Box::new(SessionEdit {
+        files: files.clone(),
+        prepared,
+        details: proposal.details,
+        approval: proposal.approval,
+        resource,
+        cancel: context.cancel,
+    }))
 }
 struct SessionEdit {
     files: Arc<FileStore>,

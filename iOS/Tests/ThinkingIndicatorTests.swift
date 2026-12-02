@@ -51,16 +51,24 @@ private actor ThinkingClock {
 
     func testVisibleParagraphNeedsArgumentSignalAndOnlyExecutionSkipsDelay() async {
         let clock = ThinkingClock(), lifecycle = ThinkingIndicatorLifecycle(sleep: { await clock.sleep($0) })
-        let call: RemoteJSON = .object(["id": .string("call"), "name": .string("read_file")])
+        let call: RemoteJSON = .object(["id": .string("call"), "name": .string("create_illustration")])
         let paragraph: RemoteJSON = .object(["id": .string("reply"), "role": .string("assistant"), "status": .string("streaming"),
-                                             "text": .string("I'll check the file."), "calls": .array([call])])
+                                             "text": .string("I'll draw a chart."), "calls": .array([call])])
         let paused = snapshot(messages: [paragraph]) // Also an older host: no flag, even with a proposed call.
         XCTAssertNil(ThinkingIndicatorLifecycle.operation(in: paused))
         let writing = snapshot(messages: [paragraph], fields: ["generatingToolArguments": .bool(true)])
+        let drafting: [String: RemoteJSON] = ["generatingToolArguments": .bool(true), "generatingIllustration": .bool(true)]
+        let illustration = snapshot(messages: [paragraph], fields: drafting)
         let executing = snapshot(messages: [paragraph], fields: ["activeToolCallID": .string("call")])
+        XCTAssertNil(RemoteTranscriptRow.toolActivityLabel(in: writing), "A proposed call does not label generic arguments")
+        XCTAssertNil(RemoteTranscriptRow.toolActivityLabel(in: snapshot(fields: ["generatingIllustration": .bool(true)])))
+        XCTAssertEqual(RemoteTranscriptRow.toolActivityLabel(in: illustration), "Creating illustration")
+        XCTAssertEqual(RemoteTranscriptRow.toolActivityLabel(in: executing), "Creating illustration")
+        let outsidePage = drafting.merging(["activeToolCallID": .string("other"), "activeToolName": .string("show_file")]) { $1 }
+        XCTAssertEqual(RemoteTranscriptRow.toolActivityLabel(in: snapshot(messages: [paragraph], fields: outsidePage)), "Showing file")
 
         lifecycle.update(paused)
-        lifecycle.update(writing)
+        lifecycle.update(illustration)
         await settle { await clock.delays.count == 1 }
         let delays = await clock.delays
         XCTAssertEqual(delays, [0.5])
@@ -90,10 +98,11 @@ private actor ThinkingClock {
         lifecycle.update(snapshot())
         XCTAssertTrue(lifecycle.visible.contains("one"), "No blink when a tool settles into thinking")
         lifecycle.remove("one")
-        let writing: [String: RemoteJSON] = ["generatingToolArguments": .bool(true)]
-        let blocked = ["failed", "interrupted", "cancelling", "awaiting_approval"].map { snapshot(state: $0, fields: writing) }
-            + [snapshot(fields: ["generatingToolArguments": .bool(true), "approval": .object([:])])]
+        let writing: [String: RemoteJSON] = ["generatingToolArguments": .bool(true), "generatingIllustration": .bool(true)]
+        let blocked = ["completed", "failed", "interrupted", "cancelling", "awaiting_approval"].map { snapshot(state: $0, fields: writing) }
+            + [snapshot(fields: writing.merging(["approval": .object([:])]) { $1 })]
         for (index, value) in blocked.enumerated() {
+            XCTAssertNil(RemoteTranscriptRow.toolActivityLabel(in: value))
             lifecycle.update(snapshot())
             await settle { await clock.delays.count == index + 1 }
             await clock.release()

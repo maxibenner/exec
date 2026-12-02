@@ -12,7 +12,7 @@ public enum RemoteSessionCreation {
     public static let tools: [Tool] = [
         "list_files", "read_file", "search_text", "web_search", "fetch_content",
         "show_file", "take_screenshot",
-        "edit_file", "generate_image", "shell"
+        "edit_file", "generate_image", "create_illustration", "shell"
     ].map { ToolDisplayMetadata(name: $0) }
 
     /// The prospective configuration actually sent by `body`, with no provider
@@ -53,9 +53,11 @@ public enum RemoteSessionCreation {
     /// Older libraries and session snapshots can still carry the retired opt-out.
     public static func migratedDisabledTools(_ names: [String]) -> [String] {
         var disabled = Set(names)
-        if disabled.remove("show_visual") != nil { disabled.formUnion(["edit_file", "read_file", "show_file"]) }
-        for (old, current) in [("write_html", "edit_file"), ("read_html", "read_file"),
-                               ("inspect_html", "show_file"), ("show_html", "show_file"), ("inspect_file", "show_file")] {
+        // Only a recognizable legacy opt-out fans out. Modern editing, authoring and showing stay independent.
+        if disabled.remove("show_visual") != nil { disabled.formUnion(["create_illustration", "edit_file", "read_file", "show_file"]) }
+        if disabled.remove("write_html") != nil { disabled.formUnion(["create_illustration", "edit_file"]) }
+        for (old, current) in [("read_html", "read_file"), ("inspect_html", "show_file"),
+                               ("show_html", "show_file"), ("inspect_file", "show_file")] {
             if disabled.remove(old) != nil { disabled.insert(current) }
         }
         return disabled == Set(names) ? names : disabled.sorted()

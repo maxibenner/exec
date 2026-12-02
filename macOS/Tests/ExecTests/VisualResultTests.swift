@@ -90,7 +90,11 @@ import Foundation
             }
             let expected: VisualWidget = kind == "svg" ? .svg(name: name, source: source, title: "Chart", summary: fallback, preferredHeight: 320)
                 : .document(name: name, source: source, title: "Chart", summary: fallback, preferredHeight: 320)
-            try expect(try project().visual == expected)
+            let shown = try project()
+            try expect(shown.visual == expected && Message(role: .tool, text: shown.text, toolResult: shown).isVisibleInTranscript)
+            // Even publication-shaped details aren't display authority on an authoring result.
+            let draft = try result("create_illustration", "completed", .object(details), .object(args))
+            try expect(!Message(role: .tool, text: draft.text, toolResult: draft).isVisibleInTranscript)
             try expect(try project(["preferred_height": .null]).visual == expected)
             try expect(try project(["preferred_height": .number(180)]).visual?.preferredHeight == 180)
             for row in try [project(outcome: "failed"), project(["path": .string("other." + kind)]),

@@ -63,11 +63,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
             let sendPin: TranscriptSendPin?
             let showsThinkingIndicator: Bool
             var activityLabel: String? {
-                guard showsThinkingIndicator, snapshot["activeToolCallID"].string?.isEmpty == false else { return nil }
-                let call = RemoteTranscriptRow.activeCall(in: snapshot)
-                // The assistant call may be outside the loaded page.
-                return ToolActivity.label(name: call?["name"].string ?? snapshot["activeToolName"].string ?? "",
-                                          description: call?["arguments"]["description"].string)
+                showsThinkingIndicator ? RemoteTranscriptRow.toolActivityLabel(in: snapshot) : nil
             }
             let viewState: TranscriptViewState?
         }

@@ -4,9 +4,8 @@ use serde::{Deserialize, Serialize};
 pub const INSTRUCTION_LIMIT: usize = 64 * 1024;
 
 const CHAT_ILLUSTRATION_GUIDANCE: &str = concat!(
-    "When authoring a temporary illustration for display with show_file, follow the app's light and dark appearance unless the user requests a specific style. ",
-    "Exec automatically applies its native macOS stylesheet to session HTML; do not link, copy, or reset it. ",
-    "Prefer transparent backgrounds, inherited system fonts, currentColor for labels, and theme colors such as var(--exec-series-1) for shapes."
+    "For a new temporary chat illustration, use create_illustration when enabled and follow its authoring guidance. ",
+    "It saves a private draft. To display the saved revision or an existing file, use show_file when enabled."
 );
 
 pub fn valid_input(text: &str) -> bool {

@@ -3,7 +3,8 @@ import XCTest
 
 final class TranscriptProjectionTests: XCTestCase {
     func testPublicationFallbackRequiresCompletedExplicitCall() {
-        for (name, kind, visible) in [("show_file", "html", true), ("generate_image", "image", true), ("inspect_file", "file_inspection", false)] {
+        for (name, kind, visible) in [("show_file", "html", true), ("create_illustration", "html", false),
+                                      ("generate_image", "image", true), ("inspect_file", "file_inspection", false)] {
             let call: RemoteJSON = .object(["id": .string("c"), "name": .string(name)])
             let assistant: RemoteJSON = .object(["role": .string("assistant"), "id": .string("a"), "calls": .array([call])])
             for outcome in ["completed", "running", "failed"] {

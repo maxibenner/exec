@@ -7,7 +7,7 @@ final class RemoteSessionCreationTests: XCTestCase {
         XCTAssertEqual(RemoteSessionCreation.tools.map(\.id), [
             "list_files", "read_file", "search_text", "web_search", "fetch_content",
             "show_file", "take_screenshot",
-            "edit_file", "generate_image", "shell"
+            "edit_file", "generate_image", "create_illustration", "shell"
         ])
         XCTAssertFalse(RemoteSessionCreation.tools.contains { ["delegate", "wait"].contains($0.id) })
         for tool in RemoteSessionCreation.tools {
@@ -48,12 +48,34 @@ final class RemoteSessionCreationTests: XCTestCase {
     func testLegacyVisualOptOutDisablesAllSuccessorsUntilIndividuallyEdited() {
         let defaults = library(["show_visual", "show_html", "future_tool"])
         var tools = RemoteSessionCreation.ToolSelection(library: defaults)
-        XCTAssertEqual(tools.disabledTools, ["edit_file", "read_file", "show_file"])
+        XCTAssertEqual(tools.disabledTools, ["create_illustration", "edit_file", "read_file", "show_file"])
         XCTAssertFalse(tools.isEnabled("show_visual"))
-        XCTAssertEqual(tools.creationDisabledTools, ["edit_file", "future_tool", "read_file", "show_file"])
+        XCTAssertEqual(tools.creationDisabledTools, ["create_illustration", "edit_file", "future_tool", "read_file", "show_file"])
         tools.setEnabled("read_file", true)
-        XCTAssertEqual(tools.creationDisabledTools, ["edit_file", "show_file"])
+        XCTAssertEqual(tools.creationDisabledTools, ["create_illustration", "edit_file", "show_file"])
         XCTAssertEqual(defaults, library(["show_visual", "show_html", "future_tool"]))
+    }
+
+    func testOnlyRetiredWriteOptOutDisablesEditingAndAuthoringTogether() {
+        let migrated = RemoteSessionCreation.ToolSelection(library: library(["write_html"]))
+        XCTAssertEqual(migrated.creationDisabledTools, ["create_illustration", "edit_file"])
+        let modern = RemoteSessionCreation.ToolSelection(library: library(["edit_file"]))
+        assertInherits(body(modern))
+        XCTAssertTrue(modern.isEnabled("create_illustration"))
+    }
+
+    func testSessionCanAuthorWithoutShowingOrShowWithoutAuthoring() {
+        var tools = RemoteSessionCreation.ToolSelection(library: library(["show_file"]))
+        assertInherits(body(tools))
+        XCTAssertTrue(tools.isEnabled("create_illustration"))
+        XCTAssertFalse(tools.isEnabled("inspect_file"))
+
+        tools.setEnabled("create_illustration", false)
+        XCTAssertEqual(body(tools)["disabledTools"], .array([.string("create_illustration"), .string("show_file")]))
+        tools.setEnabled("show_file", true)
+        XCTAssertTrue(tools.isEnabled("inspect_file"))
+        XCTAssertFalse(tools.isEnabled("create_illustration"))
+        XCTAssertEqual(body(tools)["disabledTools"], .array([.string("create_illustration")]))
     }
 
     func testInspectorHasNoIndependentPermission() {

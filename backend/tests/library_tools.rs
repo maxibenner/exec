@@ -91,8 +91,8 @@ async fn library_tool_defaults_persist_inherit_and_allow_explicit_empty_override
     let provider = FakeProvider::new(vec![]);
     let mut existing = Vec::<ConversationSnapshot>::new();
     for defaults in [
-        json!(["shell"]),
-        json!(["delegate", "unavailable"]),
+        json!(["edit_file"]),
+        json!(["create_illustration", "delegate", "unavailable"]),
         json!([]),
     ] {
         let service = start_persistent_service(
@@ -187,10 +187,16 @@ async fn library_tool_defaults_persist_inherit_and_allow_explicit_empty_override
     }
 }
 
-// Deliberately request both bundled executors even though neither was offered.
-fn unsolicited_previews(phase: &str) -> Script {
+// Deliberately request the bundled writers and previews even though none was offered.
+const LEGACY_DENIED: &[&str] = &[
+    "create_illustration",
+    "edit_file",
+    "inspect_file",
+    "show_file",
+];
+fn unsolicited_calls(phase: &str) -> Script {
     let mut events = Vec::new();
-    for name in ["inspect_file", "show_file"] {
+    for &name in LEGACY_DENIED {
         events.push(ProviderEvent::ToolCall(ToolCall {
             name: name.into(),
             id: format!("{phase}-{name}"),
@@ -201,7 +207,7 @@ fn unsolicited_previews(phase: &str) -> Script {
     response(events)
 }
 
-async fn assert_previews_denied(client: &AgentClient, id: &str, phase: &str) {
+async fn assert_calls_denied(client: &AgentClient, id: &str, phase: &str) {
     let operation = client.submit(id, "preview").await.unwrap();
     let snapshot = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
@@ -218,7 +224,7 @@ async fn assert_previews_denied(client: &AgentClient, id: &str, phase: &str) {
     .await
     .unwrap();
     assert_eq!(snapshot.operation.unwrap().state, OperationState::Completed);
-    for name in ["inspect_file", "show_file"] {
+    for &name in LEGACY_DENIED {
         let id = format!("{phase}-{name}");
         assert!(
             snapshot.messages.iter().any(|m| matches!(m,
@@ -249,7 +255,7 @@ async fn bundled_catalog_migrates_saved_defaults_and_old_client_selections() {
 
     let scripts = ["defaults", "create", "fork", "patch"]
         .into_iter()
-        .flat_map(|phase| [unsolicited_previews(phase), answer()])
+        .flat_map(|phase| [unsolicited_calls(phase), answer()])
         .collect();
     let service = start_persistent_service(
         profile.path(),
@@ -261,7 +267,13 @@ async fn bundled_catalog_migrates_saved_defaults_and_old_client_selections() {
     .await
     .unwrap();
     let client = AgentClient::new(service.address).unwrap();
-    let expected_defaults = ["edit_file", "read_file", "show_file", "unavailable"];
+    let expected_defaults = [
+        "create_illustration",
+        "edit_file",
+        "read_file",
+        "show_file",
+        "unavailable",
+    ];
     assert_eq!(
         client.library().await.unwrap().default_disabled_tools,
         expected_defaults
@@ -274,7 +286,7 @@ async fn bundled_catalog_migrates_saved_defaults_and_old_client_selections() {
         .await
         .unwrap();
     assert_eq!(inherited.metadata.disabled_tools, expected_defaults);
-    assert_previews_denied(&client, &inherited.id, "defaults").await;
+    assert_calls_denied(&client, &inherited.id, "defaults").await;
     assert_eq!(
         client
             .update_library(defaults)
@@ -294,7 +306,13 @@ async fn bundled_catalog_migrates_saved_defaults_and_old_client_selections() {
         "show_html",
         "delegate"
     ]);
-    let expected = json!(["delegate", "edit_file", "read_file", "show_file"]);
+    let expected = json!([
+        "create_illustration",
+        "delegate",
+        "edit_file",
+        "read_file",
+        "show_file"
+    ]);
     let patched = client
         .call(
             "PATCH",
@@ -322,7 +340,7 @@ async fn bundled_catalog_migrates_saved_defaults_and_old_client_selections() {
         }
         let updated = client.call(method, &path, Some(body)).await.unwrap();
         assert_eq!(updated["metadata"]["disabledTools"], expected);
-        assert_previews_denied(&client, updated["id"].as_str().unwrap(), phase).await;
+        assert_calls_denied(&client, updated["id"].as_str().unwrap(), phase).await;
     }
     assert_eq!(
         client
@@ -386,5 +404,33 @@ async fn library_patch_rejects_invalid_disabled_tools_without_changing_defaults(
         );
         assert_eq!(client.library().await.unwrap(), original);
     }
+    // A formerly full policy must still fit after write_html takes two slots,
+    // without relaxing the limit for another unrelated name.
+    let mut full: Vec<String> = (0..255).map(|i| format!("tool{i}")).collect();
+    full.push("write_html".into());
+    let saved = client
+        .call(
+            "PATCH",
+            "/v1/library",
+            Some(json!({"defaultDisabledTools":full})),
+        )
+        .await
+        .unwrap();
+    full.pop();
+    full.extend(["edit_file".into(), "create_illustration".into()]);
+    full.sort_unstable();
+    assert_eq!(saved["defaultDisabledTools"], json!(full));
+    full.push("one_too_many".into());
+    assert_eq!(
+        client
+            .call(
+                "PATCH",
+                "/v1/library",
+                Some(json!({"defaultDisabledTools":full}))
+            )
+            .await
+            .unwrap_err(),
+        Error::Api(400)
+    );
     service.close().await.unwrap();
 }

@@ -306,7 +306,7 @@ The server bounds TCP connections to 64 and separately admits at most 64 non-GET
 | PUT | `/v1/library` | `{defaultModel,settings,order}` → saved configuration |
 | GET | `/v1/models` | Neutral model array: `id`, `name`, optional `contextWindow`, `maxOutputTokens` |
 | POST | `/v1/tools/availability` | `{names:[string],conversationID?:string,captureFrontendID?:string|null,model:string,searchModel?:string|null}` → object keyed by requested names, each `{available:boolean,reason?:string}` |
-| GET | `/v1/conversations` | Summary array, omitting `messages`, `approval`, and `generatingToolArguments` |
+| GET | `/v1/conversations` | Summary array, omitting `messages`, `approval`, `generatingToolArguments`, and `generatingIllustration` |
 | POST | `/v1/conversations` | `{model,workspace,settings?,disabledTools?:[string]}` → `201 ConversationSnapshot`, after durable creation |
 | PATCH | `/v1/conversations/:id` | `{disabledTools:[string]}` → `200 ConversationSnapshot`, after durable idle-only replacement |
 | PUT | `/v1/conversations/:id/settings` | `{systemPrompt,autoApprove}` → `200 ConversationSnapshot`, after durable idle-only replacement |
@@ -348,7 +348,7 @@ Image uploads are fully decoded and validated (PNG/JPEG, nonempty, at most 8 MiB
 
 Missing conversations return 404; catalog reservations (including pending deletion), busy/storage-blocked submissions and stale approvals/cancellations return 409, not 404. Read-only snapshots, sync and events remain available during reservations until actual removal. A closed/stopping service returns 503; unexpected internal/storage failures return 500 unless a route explicitly reports a storage-recovery conflict. Invalid requests return 400. Approval decisions are single use, including races. Cancellation acceptance is not cleanup completion; the acknowledgement echoes the exact operation accepted for cancellation.
 
-A snapshot has `id`, `model`, `workspace`, `canChangeWorkspace`, `configuration`, `messages`, `pendingInput`, `metadata`, `usage`, `contextUsage`, `resources`, `operation`, `approval`, optional `generatingToolArguments`, `activeToolCallID`, optional `activeToolName`, and `storageError`. Nullable fields are serialized explicitly as null, except `activeToolName`, which is omitted when no tool is executing. Operation states are `running`, `awaiting_approval`, `cancelling`, `completed`, `failed`, `interrupted`. Messages retain the original user/assistant/tool tagged JSON shapes, assistant completion status, finalized calls and paired tool outcomes. Rust declarations are in [`backend/src/core/types.rs`](../backend/src/core/types.rs); command validation is in [`backend/src/service.rs`](../backend/src/service.rs).
+A snapshot has `id`, `model`, `workspace`, `canChangeWorkspace`, `configuration`, `messages`, `pendingInput`, `metadata`, `usage`, `contextUsage`, `resources`, `operation`, `approval`, optional `generatingToolArguments` and `generatingIllustration`, `activeToolCallID`, optional `activeToolName`, and `storageError`. Nullable fields are serialized explicitly as null, except `activeToolName`, which is omitted when no tool is executing. Operation states are `running`, `awaiting_approval`, `cancelling`, `completed`, `failed`, `interrupted`. Messages retain the original user/assistant/tool tagged JSON shapes, assistant completion status, finalized calls and paired tool outcomes. Rust declarations are in [`backend/src/core/types.rs`](../backend/src/core/types.rs); command validation is in [`backend/src/service.rs`](../backend/src/service.rs).
 
 `GET /v1/models` may partially refresh provider metadata before another provider stalls or fails. Discovery invalidates the catalog and all conversation revisions on completion, failure, disconnect or its 120-second timeout, including conversations created during discovery. Clients must re-read provider-derived snapshots after that invalidation; a failed discovery response does not imply the caches were unchanged. Discovery is not automatically retried.
 
@@ -622,7 +622,7 @@ not delegated to summary text. These changes facilitate prefix caching but do no
 provider cache hits, particularly across catalog/model/configuration changes.
 
 The bundled app's tool names are `list_files`, `read_file`, `search_text`, `edit_file`,
-`shell`, `web_search`, `fetch_content`, `generate_image`, `inspect_file`, `show_file`, `take_screenshot`,
+`shell`, `web_search`, `fetch_content`, `generate_image`, `create_illustration`, `inspect_file`, `show_file`, `take_screenshot`,
 `delegate`, and `wait`.
 Names are exact and case-sensitive; a custom backend accepts only its registered tools.
 Enabling a tool does not install it, connect a provider, bypass approval, or grant screen
@@ -641,9 +641,9 @@ commands and direct edits, create with
 tools. Read `metadata.disabledTools` from the returned snapshot to display the saved choice.
 Auto/manual approval remains a separate setting.
 
-In the chat UI, routine tool calls and their logs do not appear as transcript messages. If the provider streams tool arguments after visible prose, **Reasoning** can reappear after the usual 500 ms delay. Silence alone does not trigger it. During actual tool execution, the indicator shows the current action. Shell activity uses the call’s description, or “Running shell command” if none was supplied; the raw command remains available in the approval prompt. This is display-only: stored calls, results, approvals, and provider context are unchanged. Explicit publications remain visible as content.
+In the chat UI, routine tool calls and their logs do not appear as transcript messages. If the provider streams tool arguments after visible prose, **Reasoning** can reappear after the usual 500 ms delay. A recognized **Create Illustration** call uses **Creating illustration** on that same indicator while the draft is being written; no draft source or result row is shown. Silence alone does not trigger it. During actual tool execution, the indicator shows the current action. Shell activity uses the call’s description, or “Running shell command” if none was supplied; the raw command remains available in the approval prompt. This is display-only: stored calls, results, approvals, and provider context are unchanged. Explicit publications remain visible as content.
 
-## Session files: edit, inspect, and show
+## Session files: create an illustration, edit, inspect, and show
 
 `edit_file` and `read_file` accept `scope: "workspace" | "session"`. Omitting scope or sending `null` retains workspace behavior. Session scope addresses a private, conversation-owned UTF-8 file (up to 24 KiB) by a single ASCII basename, not an arbitrary path into the profile. It works even when workspace tools are off. Scope never falls back to the other location. Editing uses the same approval policy and unique exact replacement as a workspace edit. For example:
 
@@ -653,14 +653,18 @@ In the chat UI, routine tool calls and their logs do not appear as transcript me
 
 Subsequent edits supply the returned SHA-256 revision and a unique `old_text`. `read_file` with `scope:"session"` and the usual line range returns the current text and revision. Forks inherit the versions in their copied history and can edit independently; clearing or deleting a session releases its ownership. An edit does not publish the file.
 
-**Show File** is under **Inspect** in both the session menu and **Settings → Tools**. It is the single permission for `show_file` and `inspect_file`: disabling it blocks both tools before execution. Inspection has no separate toggle. Global defaults apply to new sessions; existing sessions retain their own selection. Old `inspect_html` or `show_html` opt-outs migrate to `show_file`. `write_html` and `read_html` opt-outs migrate to `edit_file` and `read_file`, respectively; `show_visual` conservatively disables all three. Old publications remain readable.
+**Create Illustration** (under **Modify**) and **Show File** (under **Inspect**) are independent switches in the macOS session menu and **Settings → Tools**. Global defaults apply to new sessions; existing sessions retain their selection. You can draft without permission to publish, or publish an existing file without permission to draft. **Show File** also controls `inspect_file`, which has no separate toggle. General file editing remains a separate permission.
 
-Both tools take `path` and an exact `revision`. For documents use a session `.html` or `.svg` basename; for an already consumed, owned PNG or JPEG use `asset:<UUID>` and the `sha256` from its image metadata. Neither tool accepts a URL, workspace path, unsubmitted attachment, or another session’s asset.
+`create_illustration(path, expected_revision, html)` saves a complete, nonblank HTML document (up to 24 KiB of UTF-8) as a private session file. Use a single `.html` basename and `"new"` for a new file or the exact current SHA-256 to replace one. Manual mode requires approval. The result gives the path and revision, not a publication. The authoring tool supplies the native styling guidance when the model creates the drawing; the publishing tool does not.
+
+In the bundled catalog, old `inspect_html` or `show_html` opt-outs migrate to **Show File**, `read_html` to **Read File**, and `write_html` to both **Edit File** and **Create Illustration**. A legacy `show_visual` opt-out covers all four. An already-migrated `edit_file` setting remains edit-only; its original spelling is no longer available. Old publications remain readable.
+
+Inspection and publication take `path` and an exact `revision`. For documents use a session `.html` or `.svg` basename; for an already consumed, owned PNG or JPEG use `asset:<UUID>` and the `sha256` from its image metadata. Neither tool accepts a URL, workspace path, unsubmitted attachment, or another session’s asset.
 
 - **`inspect_file(path, revision, width?)`** inspects without publishing. For PNG/JPEG the model gets image metadata and, if it supports vision, the original pixels. For HTML/SVG the packaged macOS helper samples its own offline WebKit view and returns text, layout dimensions, observed error/policy-event counts and a viewport image for vision models. Width is 240–1,440 CSS pixels (default 640), height 360. There is no desktop or window capture. Turning off Show File stops private inspection pixels from being attached to later requests; it cannot retract content previously sent to a provider.
 - **`show_file(path, revision, title, summary, preferred_height?)`** publishes that immutable revision directly in the macOS transcript, not as executable Markdown. `summary` is a plain-text fallback. `preferred_height` (180–520 points, default 320) is only the opening estimate. Later edits cannot alter a publication. Managed raster images reuse the original asset; SVG is rendered as an image, not active markup.
 
-HTML runs in a nonpersistent WebKit view without file, network, or native tool access. For session HTML intended for `show_file`, the viewer and private inspector automatically apply Exec’s stylesheet before authored scripts run. Use semantic headings, tables, captions, and form controls; use `.exec-card` for optional grouping. There is no stylesheet to link or copy, and the saved file is unchanged. For custom layouts, leave the page and outer wrapper transparent with zero outer margin and padding. Inline SVG in HTML can use `currentColor` and `--exec-series-1` through `--exec-series-4`; a standalone `.svg` is an isolated image and retains its own colors.
+HTML runs in a nonpersistent WebKit view without file, network, or native tool access. For session HTML the viewer and private inspector apply Exec’s stylesheet before authored scripts run. There is no stylesheet to link or copy, and the saved file is unchanged.
 
 HTML and SVG are inline-only: they have no Expand or Download action. Their rows follow measured content height (up to 32,768 points), and wheel and trackpad gestures scroll the transcript. PNG/JPEG controls and Markdown images are unchanged.
 
@@ -702,7 +706,7 @@ Runtime events always contain `conversationID` and `operationID`:
 | `tool_started` | `callID` |
 | `tool_finished` | `callID`, `messageID`, `outcome` |
 
-`generatingToolArguments` is present on live transcript snapshots only while true. Treat an absent flag as false, including on older hosts. It is set only when a streaming provider supplies a nonempty argument fragment. It does not expose a tool name, arguments, or an executable call. The flag clears on resumed visible text, retry, cancellation or response finalization; it is never restored from disk. A phase transition refreshes the existing assistant message, including for clients reading a paged transcript.
+`generatingToolArguments` is present on live transcript snapshots only while true. Treat an absent flag as false, including on older hosts. It is set only when a streaming provider supplies a nonempty argument fragment. The optional `generatingIllustration` flag additionally identifies streaming arguments for an offered `create_illustration` call. Unknown or other calls remain generic; neither flag contains partial arguments, a call ID, or an executable call. The phase clears on resumed visible text, retry, cancellation or response finalization; it is never restored from disk. A phase transition refreshes the existing assistant message, including for clients reading a paged transcript.
 
 `activeToolCallID` identifies live executor ownership, including cancellation cleanup. It is null while preparing, awaiting approval, saving intent, and after settlement. Resolve a non-null ID against finalized assistant calls. Null does not imply the whole operation is idle. This field is never restored from durable intent.
 

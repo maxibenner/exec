@@ -91,7 +91,7 @@ async fn fragmented_calls_assembled_by_index_withheld_until_completion() {
     first.cancelled().await;
     let public = [
         ProviderEvent::Text("A paragraph about Atlantis.".into()),
-        ProviderEvent::ToolArgumentActivity,
+        ProviderEvent::ToolArgumentActivity(ToolArgumentActivity::Generic),
     ];
     assert_eq!(*seen.lock().unwrap(), public);
     release.cancel();
@@ -106,6 +106,37 @@ async fn fragmented_calls_assembled_by_index_withheld_until_completion() {
         matches!(&completed[1],ProviderEvent::ToolCall(c) if c.id=="second"&&c.arguments["end_line"]==2)
     );
 }
+#[tokio::test]
+async fn drafting_activity_uses_the_accumulated_call_name_not_argument_text() {
+    let fragments = [
+        json!({"index":0,"id":"draft","function":{"name":"create_","arguments":"{"}}),
+        json!({"index":0,"function":{"name":"illustration","arguments":"\"html\":"}}),
+        json!({"index":0,"function":{"arguments":"\"page\"}"}}),
+        json!({"index":1,"id":"other","function":{"name":"read_file","arguments":"{\"path\":\"create_illustration\"}"}}),
+    ];
+    let mut data = String::new();
+    for fragment in fragments {
+        data += &event(delta(json!({"tool_calls":[fragment]}), None));
+    }
+    data += &event(delta(json!({}), Some("tool_calls")));
+    data += &event(json!("[DONE]"));
+    let t = Transport::new(move |_| {
+        let data = data.clone();
+        async move { Ok(wire(data)) }
+    });
+    let phases: Vec<_> = collect(&provider(t), request())
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e {
+            ProviderEvent::ToolArgumentActivity(kind) => Some(kind),
+            _ => None,
+        })
+        .collect();
+    use ToolArgumentActivity::{Generic, Illustration};
+    assert_eq!(phases, [Generic, Illustration, Generic]);
+}
+
 async fn invalid_response(case: usize) {
     let finish = event(delta(json!({}), Some("tool_calls")));
     let done = event(json!("[DONE]"));

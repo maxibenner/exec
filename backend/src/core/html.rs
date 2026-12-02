@@ -37,6 +37,13 @@ pub struct SessionFileRef {
 /// Historical name for the reference carried by a `write_html` result.
 pub type HtmlDraftRef = SessionFileRef;
 
+/// The call determines the permitted result type as well as the basename.
+#[derive(PartialEq, Eq)]
+enum WriteTarget<'a> {
+    SessionFile(&'a str),
+    LegacyHtmlDraft(&'a str),
+}
+
 /// Constructed only from consumed history and the current (not cleanup) ownership ledger.
 #[derive(Default, Clone)]
 pub struct SessionFiles(HashMap<String, SessionFileRef>);
@@ -63,14 +70,19 @@ impl SessionFiles {
                     for call in calls {
                         let arg = |key| call.arguments.get(key).and_then(serde_json::Value::as_str);
                         let target = match call.name.as_str() {
-                            "edit_file" if arg("scope") == Some("session") => {
-                                arg("path").filter(|p| valid_session_file_name(p))
-                            }
-                            "write_html" => arg("name").filter(|n| valid_html_name(n)),
+                            "edit_file" if arg("scope") == Some("session") => arg("path")
+                                .filter(|p| valid_session_file_name(p))
+                                .map(WriteTarget::SessionFile),
+                            ILLUSTRATION_TOOL_NAME => arg("path")
+                                .filter(|p| valid_html_name(p))
+                                .map(WriteTarget::SessionFile),
+                            "write_html" => arg("name")
+                                .filter(|n| valid_html_name(n))
+                                .map(WriteTarget::LegacyHtmlDraft),
                             _ => None,
                         };
                         if let Some(target) = target {
-                            writes.insert(call.id.as_str(), (call.name.as_str(), target));
+                            writes.insert(call.id.as_str(), target);
                         }
                     }
                 }
@@ -80,13 +92,17 @@ impl SessionFiles {
                     details: Some(details),
                     ..
                 } => {
-                    let (writer, file) = match details {
-                        ToolDetails::SessionFile { file } => ("edit_file", file),
-                        ToolDetails::HtmlDraft { draft } => ("write_html", draft),
+                    let (target, file) = match details {
+                        ToolDetails::SessionFile { file } => {
+                            (WriteTarget::SessionFile(file.name.as_str()), file)
+                        }
+                        ToolDetails::HtmlDraft { draft } => {
+                            (WriteTarget::LegacyHtmlDraft(draft.name.as_str()), draft)
+                        }
                         _ => continue,
                     };
                     if files.get(file.file_id.as_str()).copied() != Some(call_id.as_str())
-                        || writes.remove(call_id.as_str()) != Some((writer, file.name.as_str()))
+                        || writes.remove(call_id.as_str()) != Some(target)
                         || !valid_session_file_revision(&file.revision)
                         || !valid_id(&file.file_id)
                     {
@@ -104,7 +120,27 @@ impl SessionFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
+
+    fn write_fixture(tool: &str, arguments: Value, file: &SessionFileRef) -> Value {
+        json!({
+            "version": 12, "id": new_id(), "model": "fake", "workspace": "/tmp", "maxSteps": 8,
+            "configuration": ConversationConfiguration::legacy(),
+            "operation": {"id":new_id(), "state":"completed"}, "executingToolID":null,
+            "resources":[{"id":file.file_id, "kind":"file", "callID":"edit"}],
+            "messages":[
+                {"role":"user", "id":new_id(), "text":"edit"},
+                {"role":"assistant", "id":new_id(), "text":"", "status":"completed", "calls":[{
+                    "name":tool, "id":"edit", "arguments":arguments
+                }]},
+                {"role":"tool", "id":new_id(), "callID":"edit", "text":"saved", "outcome":"completed",
+                 "details":ToolDetails::SessionFile { file: file.clone() }}
+            ]
+        })
+    }
+    fn record(value: Value) -> ConversationRecord {
+        serde_json::from_value(value).unwrap()
+    }
 
     #[test]
     fn only_a_completed_matching_session_edit_confers_authority() {
@@ -113,21 +149,11 @@ mod tests {
             revision: "a".repeat(64),
             file_id: new_id(),
         };
-        let fixture = json!({
-            "version": 12, "id": new_id(), "model": "fake", "workspace": "/tmp", "maxSteps": 8,
-            "configuration": ConversationConfiguration::legacy(),
-            "operation": {"id":new_id(), "state":"completed"}, "executingToolID":null,
-            "resources":[{"id":file.file_id, "kind":"file", "callID":"edit"}],
-            "messages":[
-                {"role":"user", "id":new_id(), "text":"edit"},
-                {"role":"assistant", "id":new_id(), "text":"", "status":"completed", "calls":[{
-                    "name":"edit_file", "id":"edit", "arguments":{"scope":"session", "path":"README"}
-                }]},
-                {"role":"tool", "id":new_id(), "callID":"edit", "text":"saved", "outcome":"completed",
-                 "details":ToolDetails::SessionFile { file: file.clone() }}
-            ]
-        });
-        let record = |v| serde_json::from_value::<ConversationRecord>(v).unwrap();
+        let fixture = write_fixture(
+            "edit_file",
+            json!({"scope":"session", "path":"README"}),
+            &file,
+        );
         let valid = record(fixture.clone());
         valid.validate().unwrap();
         assert_eq!(
@@ -163,6 +189,163 @@ mod tests {
                 .current("README")
                 .is_none()
         );
+    }
+
+    fn illustration_fixture(html: &str) -> (Value, SessionFileRef) {
+        let file = SessionFileRef {
+            name: "plot.html".into(),
+            revision: crate::tools::revision(html.as_bytes()),
+            file_id: new_id(),
+        };
+        let args = json!({"path": file.name, "expected_revision":"new", "html":html});
+        (write_fixture("create_illustration", args, &file), file)
+    }
+
+    #[test]
+    fn illustration_authority_requires_a_completed_matching_call_path_revision_and_reservation() {
+        let (fixture, file) = illustration_fixture("<p>First</p>");
+        let restored = record(fixture.clone()).recover().unwrap();
+        assert_eq!(
+            SessionFiles::from_record(&restored)
+                .unwrap()
+                .current(&file.name),
+            Some(&file)
+        );
+        for (pointer, value) in [
+            ("/messages/1/calls/0/name", json!("read_file")),
+            ("/messages/1/calls/0/arguments/path", json!("other.html")),
+            (
+                "/messages/1/calls/0/arguments/expected_revision",
+                json!("b".repeat(64)),
+            ),
+            (
+                "/messages/1/calls/0/arguments/html",
+                json!("<p>Different</p>"),
+            ),
+            ("/messages/2/details/type", json!("html_draft")),
+            ("/messages/2/details", json!({"type":"visual", "version":1})),
+            ("/messages/2/outcome", json!("failed")),
+            ("/resources/0/kind", json!("image")),
+            ("/resources/0/callID", json!("")),
+            ("/resources/0/id", json!(new_id())),
+        ] {
+            let mut forged = fixture.clone();
+            *forged.pointer_mut(pointer).unwrap() = value;
+            assert!(
+                record(forged).recover().is_err(),
+                "accepted change at {pointer}"
+            );
+        }
+        for path in ["plot.svg", "plot.HTML", "../plot.html"] {
+            let mut forged = fixture.clone();
+            forged["messages"][1]["calls"][0]["arguments"]["path"] = json!(path);
+            forged["messages"][2]["details"]["name"] = json!(path);
+            assert!(record(forged).recover().is_err());
+        }
+        let mut interrupted = fixture;
+        interrupted["messages"][2]["outcome"] = json!("interrupted");
+        interrupted["messages"][2]["details"] = Value::Null;
+        let recovered = record(interrupted).recover().unwrap();
+        assert!(
+            SessionFiles::from_record(&recovered)
+                .unwrap()
+                .current(&file.name)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn illustration_replacement_and_publication_use_the_exact_restored_revision() {
+        use crate::{
+            files::FileStore,
+            images::ImageStore,
+            tools::{create_illustration_tool, create_show_file_tool},
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let store = FileStore::open(temp.path().join("files")).await.unwrap();
+        let before = "<p>First</p>";
+        let (fixture, first) = illustration_fixture(before);
+        let mut restored = record(fixture).recover().unwrap();
+        store
+            .put(
+                restored.id.clone(),
+                first.file_id.clone(),
+                first.name.clone(),
+                before.as_bytes().into(),
+            )
+            .await
+            .unwrap();
+        let mut ctx = ToolContext::idle(
+            restored.id.clone(),
+            "fake".into(),
+            None,
+            String::new(),
+            None,
+        );
+        ctx.session_files = SessionFiles::from_record(&restored).unwrap();
+        ctx.call_id = "replace".into();
+        let tool = create_illustration_tool(store.clone());
+        let after = "<!doctype html><title>Updated</title><p>Second</p>\n";
+        let arguments = |expected: &str| {
+            json!({"path":first.name, "expected_revision":expected, "html":after})
+                .as_object()
+                .unwrap()
+                .clone()
+        };
+        for stale in ["new", &"0".repeat(64)] {
+            assert!(tool.prepare(arguments(stale), ctx.clone()).await.is_err());
+        }
+        let call = ToolCall {
+            id: ctx.call_id.clone(),
+            name: "create_illustration".into(),
+            arguments: arguments(&first.revision),
+        };
+        let action = tool
+            .prepare(call.arguments.clone(), ctx.clone())
+            .await
+            .unwrap();
+        assert!(action.approval().unwrap().contains(&first.revision));
+        restored.resources.extend(action.resources());
+        let output = action.execute_output().await.unwrap();
+        let Some(ToolDetails::SessionFile { file: second }) = &output.details else {
+            panic!("expected a private replacement")
+        };
+        let latest = crate::tools::revision(after.as_bytes());
+        assert_ne!(second.file_id, first.file_id);
+        assert_eq!(second.revision, latest);
+        restored.messages.extend([
+            Message::Assistant {
+                id: new_id(),
+                text: String::new(),
+                status: MessageStatus::Completed,
+                calls: vec![call],
+            },
+            Message::Tool {
+                id: new_id(),
+                call_id: ctx.call_id.clone(),
+                outcome: ToolOutcome::Completed,
+                text: output.text,
+                details: output.details,
+            },
+        ]);
+        ctx.session_files = SessionFiles::from_record(&restored.recover().unwrap()).unwrap();
+        let images = ImageStore::open(temp.path().join("images")).await.unwrap();
+        let publisher = create_show_file_tool(store.clone(), images);
+        let show = |revision: &str| {
+            publisher.prepare(
+                json!({"path":first.name,"revision":revision,"title":"Plot","summary":"Updated"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ctx.clone(),
+            )
+        };
+        assert!(show(&first.revision).await.is_err());
+        let published = show(&latest).await.unwrap().execute_output().await.unwrap();
+        assert!(
+            matches!(published.details, Some(ToolDetails::Html { source, revision, .. }) if source == after && revision == latest)
+        );
+        assert_eq!(store.load_session_file(first).await.unwrap(), before);
     }
 
     #[test]

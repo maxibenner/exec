@@ -18,6 +18,7 @@ final class ToolDisplayMetadataTests: XCTestCase {
             ("web_search", "Search the web", "globe", "Web search"),
             ("fetch_content", "Fetch web page", "doc.text", "Fetch page"),
             ("generate_image", "Generate image", "photo", "Generate image"),
+            ("create_illustration", "Create Illustration", "paintbrush", "Create Illustration"),
             ("show_file", "Show File", "rectangle.on.rectangle", "Show File"),
             ("take_screenshot", "Take screenshot", "camera", "Screenshot"),
             ("delegate", "Delegate to sub-agents", "person.2", "Sub-agent"),
@@ -52,6 +53,19 @@ final class ToolDisplayMetadataTests: XCTestCase {
         XCTAssertEqual(shell.title, "Shell")
         XCTAssertEqual(shell.summary, "Run checks")
         XCTAssertEqual(shell.inputs, [.init(title: "Command", text: "swift test")])
+    }
+
+    func testIllustrationNeverFallsBackToDraftArgumentsOrResultText() {
+        for arguments in [#"{"path":"chart.html","expected_revision":"new","html":"<output>draft</output>"}"#, #"{"html":"<output>"#] {
+            for outcome in [nil, "running", "completed", "failed"] as [String?] {
+                let result = outcome.map { ToolDisplayResult(text: "Tool error: <output>draft</output>", outcome: $0) }
+                let draft = ToolPresentation(name: "create_illustration", arguments: arguments, result: result)
+                XCTAssertNil(draft.summary)
+                XCTAssertTrue(draft.inputs.isEmpty)
+                XCTAssertFalse(draft.showsOutput)
+                XCTAssertEqual(draft.output, "")
+            }
+        }
     }
 
     func testHTMLDraftAndPublicationShowMetadataInsteadOfRawArguments() {

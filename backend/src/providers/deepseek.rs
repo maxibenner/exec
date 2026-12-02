@@ -181,7 +181,7 @@ struct Fragment {
 #[derive(Default)]
 struct Decoder {
     calls: BTreeMap<usize, Fragment>,
-    streaming_arguments: bool,
+    streaming_arguments: Option<ToolArgumentActivity>,
     finish: Option<String>,
     text_bytes: usize,
     has_text: bool,
@@ -284,7 +284,7 @@ impl Decoder {
         }
         let visible_text = !content.trim().is_empty();
         self.has_text |= visible_text;
-        let mut has_arguments = false;
+        let mut activity = None;
         if let Some(calls) = delta.get("tool_calls").filter(|v| !v.is_null()) {
             for fragment in calls.as_array().ok_or(invalid.clone())? {
                 let fragment = object(fragment)?;
@@ -305,7 +305,15 @@ impl Decoder {
                     let function = object(function)?;
                     call.name.push_str(optional_text(function.get("name"))?);
                     let arguments = optional_text(function.get("arguments"))?;
-                    has_arguments |= !arguments.is_empty();
+                    if !arguments.is_empty() {
+                        let kind = ToolArgumentActivity::for_name(Some(&call.name));
+                        // A chunk can interleave multiple calls. Don't attribute mixed work to one tool.
+                        activity = Some(if activity.is_none_or(|previous| previous == kind) {
+                            kind
+                        } else {
+                            ToolArgumentActivity::Generic
+                        });
+                    }
                     call.arguments.push_str(arguments);
                     if call.arguments.len() > 32768 {
                         return Err(invalid);
@@ -326,12 +334,12 @@ impl Decoder {
         if !content.is_empty() {
             events.push(ProviderEvent::Text(content.into()));
             if visible_text {
-                self.streaming_arguments = false;
+                self.streaming_arguments = None;
             }
         }
-        if has_arguments && !self.streaming_arguments {
-            self.streaming_arguments = true;
-            events.push(ProviderEvent::ToolArgumentActivity);
+        if let Some(kind) = activity.filter(|kind| Some(*kind) != self.streaming_arguments) {
+            self.streaming_arguments = Some(kind);
+            events.push(ProviderEvent::ToolArgumentActivity(kind));
         }
         Ok(events)
     }

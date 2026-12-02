@@ -656,6 +656,113 @@ async fn file_service(
     (service, client)
 }
 #[tokio::test]
+async fn inherited_and_session_writer_opt_outs_filter_bundled_schemas_and_execution() {
+    use ToolOutcome::{Completed, NotExecuted};
+    let profile = directory();
+    let workspace = directory();
+    let calls = |phase: &str| {
+        let draft =
+            json!({"path":"sales.html", "expected_revision":"new", "html":"<p>Sales doubled.</p>"});
+        response(vec![
+            file_call("draft", "create_illustration", None, draft.clone()),
+            // Renaming the specialized call must not make its whole-document
+            // payload executable under an independently enabled edit_file.
+            file_call("draft-as-edit", "edit_file", SESSION, draft),
+            edit(
+                "edit",
+                Some("workspace"),
+                &format!("{phase}.txt"),
+                "new",
+                "",
+                "notes",
+            ),
+            ProviderEvent::Done,
+        ])
+    };
+    let provider = FakeProvider::new(vec![calls("fork"), answer(), calls("parent"), answer()]);
+    let (service, client) = file_service(profile.path(), provider.clone(), true).await;
+    let defaults = client
+        .call(
+            "PATCH",
+            "/v1/library",
+            Some(json!({"defaultDisabledTools":["create_illustration"]})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        defaults["defaultDisabledTools"],
+        json!(["create_illustration"])
+    );
+    let parent = client
+        .create("fake", workspace.path().to_str().unwrap())
+        .await
+        .unwrap();
+    let fork = client.fork(&parent.id).await.unwrap();
+    assert_eq!(parent.metadata.disabled_tools, ["create_illustration"]);
+    assert_eq!(fork.metadata.disabled_tools, parent.metadata.disabled_tools);
+    // Change the parent after the fork: authoring is now allowed even though
+    // neither general edits nor inspection/publication are authorized there.
+    client
+        .call(
+            "PATCH",
+            &format!("/v1/conversations/{}", parent.id),
+            Some(json!({"disabledTools":["edit_file", "show_file"]})),
+        )
+        .await
+        .unwrap();
+    for (id, author) in [(&fork.id, false), (&parent.id, true)] {
+        client
+            .submit(id, "Draft a chart and edit the notes")
+            .await
+            .unwrap();
+        let s = terminal(&client, id).await;
+        let draft = tool_result(&s, "draft", if author { Completed } else { NotExecuted });
+        let edit = tool_result(&s, "edit", if author { NotExecuted } else { Completed });
+        let (_, details) = tool_result(
+            &s,
+            "draft-as-edit",
+            if author {
+                NotExecuted
+            } else {
+                ToolOutcome::Failed
+            },
+        );
+        assert!(details.is_null());
+        if author {
+            assert_eq!(
+                draft.1["type"], "session_file",
+                "authoring must not publish"
+            );
+            assert_eq!(s.resources.len(), 1);
+            assert_eq!(s.resources[0].call_id, "draft");
+            assert!(edit.0.contains("disabled for this session"));
+        } else {
+            assert!(draft.0.contains("disabled for this session"));
+            assert!(
+                s.resources.is_empty(),
+                "a denied draft must not reserve a file"
+            );
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("fork.txt")).unwrap(),
+        "notes"
+    );
+    assert!(!workspace.path().join("parent.txt").exists());
+    assert!(!workspace.path().join("sales.html").exists());
+    service.close().await.unwrap();
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    for (request, author) in requests.iter().zip([false, false, true, true]) {
+        let offered = |name| request.tools.iter().any(|tool| tool.name == name);
+        assert_eq!(offered("create_illustration"), author);
+        for name in ["edit_file", "show_file", "inspect_file"] {
+            assert_eq!(offered(name), !author, "{name}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn session_files_require_edit_approval_and_publish_without_workspace_tools() {
     use ToolOutcome::{Completed, Denied, Failed, NotExecuted};
     // Raw byte cap, not encoded JSON length. Read the longest single-line draft intact.
@@ -709,12 +816,18 @@ async fn session_files_require_edit_approval_and_publish_without_workspace_tools
         .call(
             "POST",
             "/v1/tools/availability",
-            Some(json!({"conversationID":c.id,"model":"fake","names":["edit_file","read_file","show_file","inspect_file","write_html","read_html","inspect_html","show_html","show_visual"]})),
+            Some(json!({"conversationID":c.id,"model":"fake","names":["create_illustration","edit_file","read_file","show_file","inspect_file","write_html","read_html","inspect_html","show_html","show_visual"]})),
         )
         .await
         .unwrap();
     // Even without the packaged WebKit helper, inspect_file handles managed images.
-    for name in ["edit_file", "read_file", "show_file", "inspect_file"] {
+    for name in [
+        "create_illustration",
+        "edit_file",
+        "read_file",
+        "show_file",
+        "inspect_file",
+    ] {
         assert_eq!(availability[name]["available"], true, "{name}");
     }
     for legacy in [
@@ -806,7 +919,13 @@ async fn session_files_require_edit_approval_and_publish_without_workspace_tools
     assert_eq!(fs::read_dir(workspace.path()).unwrap().count(), 1);
     service.close().await.unwrap();
     let requests = provider.requests.lock().unwrap();
-    for name in ["edit_file", "read_file", "show_file", "inspect_file"] {
+    for name in [
+        "create_illustration",
+        "edit_file",
+        "read_file",
+        "show_file",
+        "inspect_file",
+    ] {
         assert!(requests[0].tools.iter().any(|t| t.name == name), "{name}");
     }
     let show_schema = &requests[0]

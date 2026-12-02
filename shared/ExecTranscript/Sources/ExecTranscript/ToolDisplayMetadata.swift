@@ -42,6 +42,7 @@ public struct ToolDisplayMetadata: Equatable, Identifiable, Sendable {
         .init(name: "web_search", label: "Search the web", icon: "globe", transcriptTitle: "Web search"),
         .init(name: "fetch_content", label: "Fetch web page", icon: "doc.text", transcriptTitle: "Fetch page"),
         .init(name: "generate_image", label: "Generate image", icon: "photo"),
+        .init(name: "create_illustration", label: "Create Illustration", icon: "paintbrush"),
         .init(name: "show_file", label: "Show File", icon: "rectangle.on.rectangle"),
         .init(name: "take_screenshot", label: "Take screenshot", icon: "camera", transcriptTitle: "Screenshot"),
         .init(name: "delegate", label: "Delegate to sub-agents", icon: "person.2", transcriptTitle: "Sub-agent"),

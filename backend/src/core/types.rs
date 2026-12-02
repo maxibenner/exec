@@ -255,13 +255,29 @@ pub struct ProviderRequest {
     pub tools: Vec<ToolDefinition>,
     pub cancel: CancellationToken,
 }
+pub(crate) const ILLUSTRATION_TOOL_NAME: &str = "create_illustration";
+
+/// The only information an adapter may disclose about streaming arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolArgumentActivity {
+    Generic,
+    Illustration,
+}
+impl ToolArgumentActivity {
+    pub(crate) fn for_name(name: Option<&str>) -> Self {
+        match name {
+            Some(ILLUSTRATION_TOOL_NAME) => Self::Illustration,
+            _ => Self::Generic,
+        }
+    }
+}
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProviderEvent {
     Text(String),
     TextSnapshot(String),
     /// A nonempty argument fragment was observed. Carries no call identity or data;
     /// it is neither a staged call nor authorization to execute one.
-    ToolArgumentActivity,
+    ToolArgumentActivity(ToolArgumentActivity),
     ToolCall(ToolCall),
     Metadata {
         state: Option<Value>,
@@ -798,7 +814,7 @@ impl ConversationSummary {
         self,
         messages: Vec<Message>,
         approval: Option<Approval>,
-        generating_tool_arguments: bool,
+        argument_activity: Option<ToolArgumentActivity>,
     ) -> ConversationSnapshot {
         ConversationSnapshot {
             id: self.id,
@@ -818,7 +834,8 @@ impl ConversationSummary {
             storage_error: self.storage_error,
             messages,
             approval,
-            generating_tool_arguments,
+            generating_tool_arguments: argument_activity.is_some(),
+            generating_illustration: argument_activity == Some(ToolArgumentActivity::Illustration),
         }
     }
 }
@@ -845,6 +862,9 @@ pub struct ConversationSnapshot {
     /// A live response is streaming tool arguments, not executing a tool.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub generating_tool_arguments: bool,
+    /// A subset of argument generation: the response is authoring an offered illustration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub generating_illustration: bool,
     #[serde(rename = "activeToolCallID")]
     pub active_tool_call_id: Option<String>,
     /// Derived from the executing call before catalog snapshots strip messages.

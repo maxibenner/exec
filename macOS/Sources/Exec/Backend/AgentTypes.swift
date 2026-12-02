@@ -233,6 +233,7 @@ struct AgentSnapshot: Decodable, Sendable, Equatable {
     let activeToolCallID: String?
     let activeToolName: String?
     let generatingToolArguments: Bool?
+    let generatingIllustration: Bool?
     let storageError: String?
     let contextUsage: ContextUsage?
 }
@@ -249,7 +250,11 @@ extension AgentSnapshot {
     }
 
     var toolActivityLabel: String? {
-        guard operation?.state == "running", approval == nil, let id = activeToolCallID else { return nil }
+        guard operation?.state == "running", approval == nil else { return nil }
+        guard let id = activeToolCallID else {
+            return ToolActivity.argumentGenerationLabel(generatingToolArguments: generatingToolArguments == true,
+                                                        generatingIllustration: generatingIllustration == true)
+        }
         for message in messages.reversed() where message.role == "assistant" {
             if let call = message.calls?.first(where: { $0.id == id }) {
                 return ToolActivity.label(name: call.name, description: call.arguments["description"].string)

@@ -16,7 +16,10 @@ use async_trait::async_trait;
 pub use files::create_file_tools;
 pub(crate) use files::create_persistent_file_tools;
 use futures_util::future::BoxFuture;
-pub use html::{HtmlSnapshot, authorized_html_snapshot, create_html_tools, create_show_file_tool};
+pub use html::{
+    HtmlSnapshot, authorized_html_snapshot, create_html_tools, create_illustration_tool,
+    create_show_file_tool,
+};
 pub use provider_search::create_provider_tools;
 pub use shell::{create_logged_shell_tool, create_shell_tool};
 use std::sync::Arc;
