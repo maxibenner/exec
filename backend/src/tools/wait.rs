@@ -108,7 +108,7 @@ mod tests {
         ToolContext {
             available_images: vec![],
             available_files: vec![],
-            html_drafts: Default::default(),
+            session_files: Default::default(),
             conversation_id: "session".into(),
             capture_preview: None,
             operation_id: "operation".into(),

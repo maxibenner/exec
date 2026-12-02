@@ -2,6 +2,7 @@ use super::edit_diff::edit_diff;
 use super::{workspace::*, *};
 use crate::{
     check_cancel,
+    files::{FileStore, PreparedFile},
     storage::{same_file, unchanged},
 };
 use serde_json::json;
@@ -15,55 +16,97 @@ use std::{
 };
 static WRITES: Mutex<()> = Mutex::new(());
 #[derive(Clone, Copy)]
-enum FileTool {
+enum Kind {
     List,
     Read,
     Search,
     Edit,
 }
+struct FileTool {
+    kind: Kind,
+    workspace_enabled: bool,
+    session: Option<Arc<FileStore>>,
+}
 pub fn create_file_tools() -> Vec<Arc<dyn Tool>> {
-    [
-        FileTool::List,
-        FileTool::Read,
-        FileTool::Search,
-        FileTool::Edit,
-    ]
-    .into_iter()
-    .map(|t| Arc::new(t) as Arc<dyn Tool>)
-    .collect()
+    file_tools(true, None)
+}
+pub(crate) fn create_persistent_file_tools(
+    workspace_enabled: bool,
+    files: Arc<FileStore>,
+) -> Vec<Arc<dyn Tool>> {
+    file_tools(workspace_enabled, Some(files))
+}
+fn file_tools(workspace_enabled: bool, session: Option<Arc<FileStore>>) -> Vec<Arc<dyn Tool>> {
+    [Kind::List, Kind::Read, Kind::Search, Kind::Edit]
+        .into_iter()
+        .filter(|kind| workspace_enabled || matches!(kind, Kind::Read | Kind::Edit))
+        .map(|kind| {
+            Arc::new(FileTool {
+                kind,
+                workspace_enabled,
+                session: session.clone(),
+            }) as Arc<dyn Tool>
+        })
+        .collect()
 }
 #[async_trait]
 impl Tool for FileTool {
+    fn supports_workspace(&self) -> bool {
+        self.workspace_enabled
+    }
     fn definition(&self) -> ToolDefinition {
-        let (name, description, properties, required) = match self {
-            Self::List => (
+        let (name, description, mut properties, required) = match self.kind {
+            Kind::List => (
                 "list_files",
                 "List one workspace directory. Use a workspace-relative path with forward slashes, never an absolute path, '..', or backslashes. Use '.' for the workspace root. Symlinks are not followed. Output is bounded.",
                 json!({"path":{"type":"string"}}),
                 vec!["path"],
             ),
-            Self::Read => (
+            Kind::Read => (
                 "read_file",
-                "Read 1–400 lines of a UTF-8 file up to 1 MiB, with its full-file revision. Output is bounded to 32 KiB.",
+                "Read 1–400 lines of a UTF-8 file with its full-file revision. Output is bounded to 32 KiB.",
                 json!({"path":{"type":"string"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}}),
                 vec!["path", "start_line", "end_line"],
             ),
-            Self::Search => (
+            Kind::Search => (
                 "search_text",
                 "Bounded case-sensitive literal search within a directory. The path must name a directory, not a file. Use a workspace-relative path with forward slashes, never an absolute path, '..', or backslashes. Use '.' for the workspace root. Skips hidden entries, node_modules, dist, symlinks, binary and oversized files; reports incomplete searches.",
                 json!({"path":{"type":"string"},"query":{"type":"string","minLength":1}}),
                 vec!["path", "query"],
             ),
-            Self::Edit => (
+            Kind::Edit => (
                 "edit_file",
-                "Propose one exact replacement, requiring approval. Read first and supply its revision. For creation, use expected_revision 'new' and empty old_text; parent must exist.",
+                "Propose one unique exact replacement, requiring approval in Manual mode. Read first and supply its revision. For creation, use expected_revision 'new' and empty old_text.",
                 json!({"path":{"type":"string"},"expected_revision":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}}),
                 vec!["path", "expected_revision", "old_text", "new_text"],
             ),
         };
+        let mut description = description.to_owned();
+        if matches!(self.kind, Kind::Read | Kind::Edit) {
+            // Optional in the base schema; strict providers require it and allow null.
+            let scopes = match (self.workspace_enabled, self.session.is_some()) {
+                (true, true) => vec!["workspace", "session"],
+                (true, false) => vec!["workspace"],
+                _ => vec!["session"],
+            };
+            properties["scope"] = json!({"type":"string", "enum": scopes, "description":"Omission or null means workspace."});
+            if self.workspace_enabled {
+                description.push_str(" Workspace paths are relative to the selected workspace (max 1 MiB, existing parent).");
+            } else {
+                description.push_str(" Workspace access is off; set scope to 'session'.");
+            }
+            if self.session.is_some() {
+                description.push_str(" For scope 'session', path is a private conversation file (max 24 KiB): one ASCII basename starting with a letter or digit, using only letters, digits, dot, underscore and hyphen.");
+                if matches!(self.kind, Kind::Edit) {
+                    description
+                        .push_str(" For inline display, edit a self-contained, nonblank .html or .svg session file. ");
+                    description.push_str(html::HTML_GUIDANCE);
+                }
+            }
+        }
         ToolDefinition {
             name: name.into(),
-            description: description.into(),
+            description,
             parameters: schema(properties, &required),
         }
     }
@@ -72,36 +115,43 @@ impl Tool for FileTool {
         args: Arguments,
         context: ToolContext,
     ) -> Result<Box<dyn PreparedTool>> {
-        let kind = *self;
+        let kind = self.kind;
+        let allowed: &[&str] = match kind {
+            Kind::List => &["path"],
+            Kind::Read => &["path", "start_line", "end_line", "scope"],
+            Kind::Search => &["path", "query"],
+            Kind::Edit => &["path", "expected_revision", "old_text", "new_text", "scope"],
+        };
+        fields(&args, allowed)?;
+        match args.get("scope") {
+            None | Some(serde_json::Value::Null) => (),
+            Some(v) if v == "workspace" => (),
+            Some(v) if v == "session" => {
+                let files = self
+                    .session
+                    .as_ref()
+                    .ok_or_else(|| failure("Session file access is unavailable."))?;
+                return prepare_session(kind, &args, context, files).await;
+            }
+            _ => return Err(failure("scope must be 'workspace', 'session', or null.")),
+        }
+        if !self.workspace_enabled {
+            return Err(failure(
+                "Workspace file access is disabled. Use scope 'session' for private conversation files.",
+            ));
+        }
         blocking(move || {
-            let allowed = match kind {
-                Self::List => vec!["path"],
-                Self::Read => vec!["path", "start_line", "end_line"],
-                Self::Search => vec!["path", "query"],
-                Self::Edit => vec!["path", "expected_revision", "old_text", "new_text"],
-            };
-            fields(&args, &allowed)?;
             let path = relative_path(&string(&args, "path", 4096)?)?;
             let workspace = Workspace::new(&context.workspace, context.cancel)?;
-            if matches!(kind, Self::Edit) {
+            if matches!(kind, Kind::Edit) {
                 return prepare_edit(args, path, workspace);
             }
-            let (start, end) = if matches!(kind, Self::Read) {
-                let start = integer(&args, "start_line", 1, 9_007_199_254_740_991, None)?;
-                (
-                    start,
-                    integer(
-                        &args,
-                        "end_line",
-                        start,
-                        (start + 399).min(9_007_199_254_740_991),
-                        None,
-                    )?,
-                )
+            let (start, end) = if matches!(kind, Kind::Read) {
+                line_range(&args)?
             } else {
                 (0, 0)
             };
-            let query = if matches!(kind, Self::Search) {
+            let query = if matches!(kind, Kind::Search) {
                 let q = string(&args, "query", 4096)?;
                 if q.is_empty() || q.contains(['\r', '\n']) {
                     return Err(failure("Search requires a nonempty single-line literal."));
@@ -116,10 +166,18 @@ impl Tool for FileTool {
                 approval: None,
                 execute: Box::new(move || {
                     Box::pin(blocking(move || match kind {
-                        Self::List => list(&workspace, &path),
-                        Self::Read => read(&workspace, &path, start as usize, end as usize),
-                        Self::Search => search(&workspace, &path, &query),
-                        Self::Edit => unreachable!(),
+                        Kind::List => list(&workspace, &path),
+                        Kind::Read => {
+                            let file = workspace.read(&path)?;
+                            Ok(read_lines(
+                                text(&file.data)?,
+                                &revision(&file.data),
+                                start,
+                                end,
+                            ))
+                        }
+                        Kind::Search => search(&workspace, &path, &query),
+                        Kind::Edit => unreachable!(),
                     }))
                 }),
             }) as Box<dyn PreparedTool>)
@@ -130,42 +188,33 @@ impl Tool for FileTool {
 fn quoted(s: &str) -> String {
     serde_json::to_string(s).unwrap()
 }
-fn prepare_edit(
-    args: Arguments,
-    path: String,
-    workspace: Workspace,
-) -> Result<Box<dyn PreparedTool>> {
-    if path == "." {
-        return Err(failure("Choose a file, not the workspace root."));
-    }
-    let expected = string(&args, "expected_revision", 64)?;
-    let old = string(&args, "old_text", 32768)?;
-    let new = string(&args, "new_text", 32768)?;
-    let (_, initial) = workspace.path(&path, true)?;
-    let before = if initial.is_some() {
-        Some(workspace.read(&path)?)
-    } else {
-        None
-    };
-    if let Some(before) = &before {
-        if expected != revision(&before.data) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Workspace,
+    Session,
+}
+struct Proposal {
+    data: Vec<u8>,
+    details: ToolDetails,
+    approval: String,
+}
+/// Both scopes use the same revision precondition, unique replacement and approval preview.
+fn propose(args: &Arguments, path: &str, before: Option<&str>, scope: Scope) -> Result<Proposal> {
+    let expected = string(args, "expected_revision", 64)?;
+    let old = string(args, "old_text", 32768)?;
+    let new = string(args, "new_text", 32768)?;
+    if let Some(before) = before {
+        if expected != revision(before.as_bytes()) {
             return Err(failure(
                 "Revision mismatch. Read the file again before proposing an edit. Nothing was written.",
             ));
         }
-        if before.info.mode() & 0o6000 != 0 || before.info.nlink() != 1 {
-            return Err(failure("Cannot edit set-ID or multiply linked files."));
-        }
     } else if expected != "new" || !old.is_empty() {
         return Err(failure(
-            "Creation requires expected_revision 'new', empty old_text, and an existing parent directory.",
+            "Creation requires expected_revision 'new' and empty old_text.",
         ));
     }
-    let original = if let Some(before) = &before {
-        text(&before.data)?
-    } else {
-        ""
-    };
+    let original = before.unwrap_or_default();
     let after = if old.is_empty() {
         if !original.is_empty() {
             return Err(failure(
@@ -195,23 +244,39 @@ fn prepare_edit(
             &original[index + old.len()..]
         )
     };
-    let (diff, truncated) = edit_diff(&path, original, &after);
-    let details = Some(ToolDetails::Edit {
-        path: path.clone(),
-        diff,
-        truncated,
-    });
-    let data = after.into_bytes();
-    if data.len() > FILE_LIMIT || before.as_ref().is_some_and(|b| b.data == data) {
-        return Err(failure("Edit is unchanged or exceeds 1 MiB."));
+    if before == Some(after.as_str()) {
+        return Err(failure("Edit is unchanged."));
     }
+    let label = match scope {
+        Scope::Workspace => {
+            if after.len() > FILE_LIMIT {
+                return Err(failure("Edit exceeds 1 MiB."));
+            }
+            path.to_owned()
+        }
+        Scope::Session => {
+            if after.len() > MAX_SESSION_FILE_BYTES {
+                return Err(failure("Session file exceeds 24 KiB."));
+            }
+            if valid_html_name(path) && after.trim().is_empty() {
+                return Err(failure("An HTML session file must not be blank."));
+            }
+            format!("session:{path}")
+        }
+    };
+    let (diff, truncated) = edit_diff(&label, original, &after);
     let approval = format!(
-        "{} {}\nRevision: {expected}\nReplace exact text:\n{}\nWith:\n{}{}",
+        "{}{} {}\nRevision: {expected}\nReplace exact text:\n{}\nWith:\n{}{}",
         if before.is_some() { "Edit" } else { "Create" },
-        quoted(&path),
+        if scope == Scope::Session {
+            " session file"
+        } else {
+            ""
+        },
+        quoted(path),
         quoted(&old),
         quoted(&new),
-        if before.is_some() {
+        if before.is_some() && scope == Scope::Workspace {
             "\nMetadata: preserves POSIX owner/group/mode only; ACLs and extended attributes are not retained."
         } else {
             ""
@@ -220,9 +285,47 @@ fn prepare_edit(
     if approval.len() > 65536 {
         return Err(failure("Approval exceeds 64 KiB. Propose a smaller edit."));
     }
+    Ok(Proposal {
+        data: after.into_bytes(),
+        details: ToolDetails::Edit {
+            path: label,
+            diff,
+            truncated,
+        },
+        approval,
+    })
+}
+fn prepare_edit(
+    args: Arguments,
+    path: String,
+    workspace: Workspace,
+) -> Result<Box<dyn PreparedTool>> {
+    if path == "." {
+        return Err(failure("Choose a file, not the workspace root."));
+    }
+    let (_, initial) = workspace.path(&path, true)?;
+    let before = if initial.is_some() {
+        let before = workspace.read(&path)?;
+        if before.info.mode() & 0o6000 != 0 || before.info.nlink() != 1 {
+            return Err(failure("Cannot edit set-ID or multiply linked files."));
+        }
+        Some(before)
+    } else {
+        None
+    };
+    let Proposal {
+        data,
+        details,
+        approval,
+    } = propose(
+        &args,
+        &path,
+        before.as_ref().map(|b| text(&b.data)).transpose()?,
+        Scope::Workspace,
+    )?;
     Ok(Box::new(Action {
         resources: vec![],
-        details,
+        details: Some(details),
         approval: Some(approval),
         execute: Box::new(move || {
             Box::pin(blocking(move || {
@@ -297,6 +400,124 @@ fn prepare_edit(
         }),
     }))
 }
+// Resolve only completed, owned file results. Never join a session path onto a host directory.
+pub(super) async fn load_session_source(
+    files: &FileStore,
+    file: &SessionFileRef,
+) -> Result<String> {
+    files
+        .load_session_file(file.clone())
+        .await
+        .map_err(|_| failure("Session file is unreadable or failed integrity checks."))
+}
+async fn prepare_session(
+    kind: Kind,
+    args: &Arguments,
+    context: ToolContext,
+    files: &Arc<FileStore>,
+) -> Result<Box<dyn PreparedTool>> {
+    check_cancel(&context.cancel)?;
+    let name = string(args, "path", 255)?;
+    if !valid_session_file_name(&name) {
+        return Err(failure(
+            "Use a single safe ASCII basename for a session file.",
+        ));
+    }
+    let current = context.session_files.current(&name);
+    match kind {
+        Kind::Read => {
+            let (start, end) = line_range(args)?;
+            let file = current
+                .ok_or_else(|| failure("No session file with that name in this conversation."))?
+                .clone();
+            let files = files.clone();
+            Ok(Box::new(Action {
+                resources: vec![],
+                details: None,
+                approval: None,
+                execute: Box::new(move || {
+                    Box::pin(async move {
+                        check_cancel(&context.cancel)?;
+                        let source = load_session_source(&files, &file).await?;
+                        check_cancel(&context.cancel)?;
+                        Ok(read_lines(&source, &file.revision, start, end))
+                    })
+                }),
+            }))
+        }
+        Kind::Edit => {
+            let before = match current {
+                None => None,
+                Some(file) => Some(load_session_source(files, file).await?),
+            };
+            let Proposal {
+                data,
+                details,
+                approval,
+            } = propose(args, &name, before.as_deref(), Scope::Session)?;
+            let resource = ResourceRef {
+                id: new_id(),
+                kind: ResourceKind::File,
+                call_id: context.call_id,
+            };
+            // Prepare in memory only. The runner must accept approval and checkpoint
+            // this resource before execute_output can publish the immutable version.
+            let prepared = files
+                .prepare(context.conversation_id, resource.id.clone(), name, data)
+                .await?;
+            Ok(Box::new(SessionEdit {
+                files: files.clone(),
+                prepared,
+                details,
+                approval,
+                resource,
+                cancel: context.cancel,
+            }))
+        }
+        Kind::List | Kind::Search => unreachable!(),
+    }
+}
+struct SessionEdit {
+    files: Arc<FileStore>,
+    prepared: PreparedFile,
+    details: ToolDetails,
+    approval: String,
+    resource: ResourceRef,
+    cancel: tokio_util::sync::CancellationToken,
+}
+#[async_trait]
+impl PreparedTool for SessionEdit {
+    fn details(&self) -> Option<ToolDetails> {
+        Some(self.details.clone())
+    }
+    fn approval(&self) -> Option<&str> {
+        Some(&self.approval)
+    }
+    fn resources(&self) -> Vec<ResourceRef> {
+        vec![self.resource.clone()]
+    }
+    async fn execute(self: Box<Self>) -> Result<String> {
+        Ok(self.execute_output().await?.text)
+    }
+    async fn execute_output(self: Box<Self>) -> Result<ToolOutput> {
+        check_cancel(&self.cancel)?;
+        let file = self.files.put_prepared(self.prepared).await?;
+        Ok(ToolOutput {
+            text: format!(
+                "Edited session file {}. Revision: {}",
+                quoted(&file.name),
+                file.sha256
+            ),
+            details: Some(ToolDetails::SessionFile {
+                file: SessionFileRef {
+                    name: file.name,
+                    revision: file.sha256,
+                    file_id: file.id,
+                },
+            }),
+        })
+    }
+}
 fn list(workspace: &Workspace, path: &str) -> Result<String> {
     let (names, mut truncated) = workspace.entries(path)?;
     let (directory, _) = workspace.path(path, false)?;
@@ -329,16 +550,21 @@ fn list(workspace: &Workspace, path: &str) -> Result<String> {
     }
     Ok(output)
 }
-fn read(workspace: &Workspace, path: &str, start: usize, end: usize) -> Result<String> {
-    let file = workspace.read(path)?;
-    let lines: Vec<_> = text(&file.data)?.split('\n').collect();
-    let mut output = format!("Revision: {}\n", revision(&file.data));
+fn line_range(args: &Arguments) -> Result<(usize, usize)> {
+    const MAX_LINE: u64 = 9_007_199_254_740_991;
+    let start = integer(args, "start_line", 1, MAX_LINE, None)?;
+    let end = integer(args, "end_line", start, (start + 399).min(MAX_LINE), None)?;
+    Ok((start as usize, end as usize))
+}
+fn read_lines(source: &str, revision: &str, start: usize, end: usize) -> String {
+    let lines: Vec<_> = source.split('\n').collect();
+    let mut output = format!("Revision: {revision}\n");
     if start > lines.len() {
         output.push_str(&format!(
             "Requested range is past end of file ({} lines).",
             lines.len()
         ));
-        return Ok(output);
+        return output;
     }
     for (index, line) in lines.iter().enumerate().take(end).skip(start - 1) {
         let line = format!("{}: {line}\n", index + 1);
@@ -348,7 +574,7 @@ fn read(workspace: &Workspace, path: &str, start: usize, end: usize) -> Result<S
         }
         output.push_str(&line);
     }
-    Ok(output)
+    output
 }
 fn search(workspace: &Workspace, path: &str, query: &str) -> Result<String> {
     if !workspace.path(path, false)?.1.unwrap().is_dir() {
@@ -433,4 +659,83 @@ fn search(workspace: &Workspace, path: &str, query: &str) -> Result<String> {
         output.push_str("[Search incomplete: limits reached or unreadable, oversized, binary, or linked files skipped.]");
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn standalone_scopes_never_fall_back_on_invalid_input() {
+        let root = tempfile::tempdir().unwrap();
+        let context = ToolContext::idle(
+            new_id(),
+            "fake".into(),
+            None,
+            root.path().to_str().unwrap().into(),
+            None,
+        );
+        for tool in create_file_tools() {
+            let mut args = match tool.definition().name.as_str() {
+                "read_file" => json!({"path":"file","start_line":1,"end_line":1}),
+                "edit_file" => {
+                    json!({"path":"file","expected_revision":"new","old_text":"","new_text":"x"})
+                }
+                _ => continue,
+            };
+            let prepare = |args: &serde_json::Value| {
+                tool.prepare(args.as_object().unwrap().clone(), context.clone())
+            };
+            assert!(prepare(&args).await.is_ok());
+            for scope in [json!(null), json!("workspace")] {
+                args["scope"] = scope;
+                assert!(prepare(&args).await.is_ok());
+            }
+            for scope in [
+                json!("session"),
+                json!(""),
+                json!("other"),
+                json!(false),
+                json!(0),
+                json!([]),
+            ] {
+                args["scope"] = scope;
+                assert!(
+                    prepare(&args).await.is_err(),
+                    "unexpected scope accepted: {args}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn session_proposal_labels_exact_text_and_allows_only_non_html_to_be_empty() {
+        let before = "line 1\n\"line 2\"\n";
+        let args = json!({"expected_revision": revision(before.as_bytes()), "old_text":before, "new_text":""});
+        let args = args.as_object().unwrap();
+        let edit = propose(args, "notes.txt", Some(before), Scope::Session).unwrap();
+        assert!(edit.data.is_empty());
+        assert!(
+            edit.approval
+                .starts_with("Edit session file \"notes.txt\"\n")
+        );
+        assert!(edit.approval.ends_with(&format!(
+            "Replace exact text:\n{}\nWith:\n\"\"",
+            quoted(before)
+        )));
+        assert!(
+            matches!(edit.details, ToolDetails::Edit { path, .. } if path == "session:notes.txt")
+        );
+        assert!(propose(args, "widget.html", Some(before), Scope::Session).is_err());
+        let create = json!({"expected_revision":"new", "old_text":"", "new_text":""});
+        assert!(
+            propose(
+                create.as_object().unwrap(),
+                "notes.txt",
+                None,
+                Scope::Session
+            )
+            .is_ok()
+        );
+    }
 }

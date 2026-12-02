@@ -11,8 +11,8 @@ public enum RemoteSessionCreation {
     /// groups. Display metadata does not grant capabilities or bypass approvals.
     public static let tools: [Tool] = [
         "list_files", "read_file", "search_text", "web_search", "fetch_content",
-        "read_html", "inspect_html", "show_html", "take_screenshot",
-        "edit_file", "generate_image", "write_html", "shell"
+        "show_file", "take_screenshot",
+        "edit_file", "generate_image", "shell"
     ].map { ToolDisplayMetadata(name: $0) }
 
     /// The prospective configuration actually sent by `body`, with no provider
@@ -52,11 +52,13 @@ public enum RemoteSessionCreation {
 
     /// Older libraries and session snapshots can still carry the retired opt-out.
     public static func migratedDisabledTools(_ names: [String]) -> [String] {
-        guard names.contains("show_visual") else { return names }
         var disabled = Set(names)
-        disabled.remove("show_visual")
-        disabled.formUnion(["write_html", "read_html", "inspect_html", "show_html"])
-        return disabled.sorted()
+        if disabled.remove("show_visual") != nil { disabled.formUnion(["edit_file", "read_file", "show_file"]) }
+        for (old, current) in [("write_html", "edit_file"), ("read_html", "read_file"),
+                               ("inspect_html", "show_file"), ("show_html", "show_file"), ("inspect_file", "show_file")] {
+            if disabled.remove(old) != nil { disabled.insert(current) }
+        }
+        return disabled == Set(names) ? names : disabled.sorted()
     }
 
     public struct ToolSelection: Sendable {
@@ -66,7 +68,7 @@ public enum RemoteSessionCreation {
         public private(set) var disabledTools: Set<String>
 
         public init(library: RemoteJSON, supportedTools: [String] = RemoteSessionCreation.tools.map(\.id)) {
-            supported = Set(supportedTools).subtracting(RemoteSessionCreation.alwaysEnabledTools)
+            supported = Set(supportedTools).subtracting(RemoteSessionCreation.alwaysEnabledTools).subtracting(["inspect_file"])
             // Missing legacy defaults disable shell; an explicit [] enables all.
             let defaults: [String]
             if case .array(let names) = library["defaultDisabledTools"] {
@@ -85,8 +87,9 @@ public enum RemoteSessionCreation {
         }
 
         public func isEnabled(_ name: String) -> Bool {
-            RemoteSessionCreation.alwaysEnabledTools.contains(name)
-                || (supported.contains(name) && !disabledTools.contains(name))
+            let permission = name == "inspect_file" ? "show_file" : name
+            return RemoteSessionCreation.alwaysEnabledTools.contains(permission)
+                || (supported.contains(permission) && !disabledTools.contains(permission))
         }
 
         public mutating func setEnabled(_ name: String, _ enabled: Bool) {

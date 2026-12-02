@@ -126,8 +126,11 @@ impl FileStore {
         }
         Ok(reference)
     }
-    /// Internal only. The caller must first select the current draft by authorized name.
-    pub(crate) async fn load_html(&self, draft: HtmlDraftRef) -> Result<String> {
+    /// Internal only. The caller must select this version from the conversation's SessionFiles.
+    pub(crate) async fn load_session_file(&self, owned: SessionFileRef) -> Result<String> {
+        if !valid_session_file_name(&owned.name) || !valid_id(&owned.file_id) {
+            return Err(invalid());
+        }
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
             let root = OpenOptions::new()
@@ -138,15 +141,14 @@ impl FileStore {
             if root_info.mode() & 0o077 != 0
                 || root_info.uid() != unsafe { libc::getuid() }
                 || !crate::storage::same_file(&root_info, &store.identity)
-                || !valid_id(&draft.file_id)
             {
                 return Err(invalid());
             }
-            let index = open_private_at(&root, &format!("{}.json", draft.file_id), false)?;
-            let reference = store.read_manifest(index, &draft.file_id)?;
-            if reference.name != draft.name
-                || reference.sha256 != draft.revision
-                || reference.byte_count > MAX_HTML_BYTES
+            let index = open_private_at(&root, &format!("{}.json", owned.file_id), false)?;
+            let reference = store.read_manifest(index, &owned.file_id)?;
+            if reference.name != owned.name
+                || reference.sha256 != owned.revision
+                || reference.byte_count > MAX_SESSION_FILE_BYTES
             {
                 return Err(invalid());
             }
@@ -160,8 +162,8 @@ impl FileStore {
                 .filter(|s| valid_id(s))
                 .ok_or_else(invalid)?;
             let session = open_private_at(&root, session_id, true)?;
-            let asset = open_private_at(&session, &draft.file_id, true)?;
-            let file = open_private_at(&asset, &draft.name, false)?;
+            let asset = open_private_at(&session, &owned.file_id, true)?;
+            let file = open_private_at(&asset, &owned.name, false)?;
             let before = file.metadata()?;
             if before.len() != reference.byte_count as u64 {
                 return Err(invalid());
@@ -170,12 +172,16 @@ impl FileStore {
             (&file).take(before.len() + 1).read_to_end(&mut bytes)?;
             if bytes.len() != reference.byte_count
                 || !crate::storage::unchanged(&before, &file.metadata()?)
-                || format!("{:x}", Sha256::digest(&bytes)) != draft.revision
+                || format!("{:x}", Sha256::digest(&bytes)) != owned.revision
                 || bytes.contains(&0)
             {
                 return Err(invalid());
             }
-            String::from_utf8(bytes).map_err(|_| invalid())
+            let text = String::from_utf8(bytes).map_err(|_| invalid())?;
+            if valid_html_name(&owned.name) && text.trim().is_empty() {
+                return Err(invalid());
+            }
+            Ok(text)
         })
         .await
         .map_err(|_| Error::Internal)?
@@ -377,12 +383,48 @@ fn open_private_at(parent: &File, name: &str, directory: bool) -> Result<File> {
 }
 
 #[cfg(test)]
-mod html_tests {
+mod session_file_tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[tokio::test]
-    async fn draft_read_rejects_replaced_links_manifests_and_same_length_corruption() {
+    async fn session_reader_enforces_text_bounds_without_restricting_uploads() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = FileStore::open(temp.path().join("files")).await.unwrap();
+        for (name, bytes, valid) in [
+            ("README", vec![], true),
+            (
+                "notes.txt",
+                "é".repeat(MAX_SESSION_FILE_BYTES / 2).into_bytes(),
+                true,
+            ),
+            ("notes.txt", vec![b'x'; MAX_SESSION_FILE_BYTES + 1], false),
+            ("figure.html", b" \n".to_vec(), false),
+            ("notes.txt", vec![0], false),
+            ("notes.txt", vec![0xff], false),
+            ("uploaded name.txt", vec![], false),
+        ] {
+            let version = store
+                .put(new_id(), new_id(), name.into(), bytes.clone())
+                .await
+                .unwrap();
+            let loaded = store
+                .load_session_file(SessionFileRef {
+                    name: version.name,
+                    revision: version.sha256,
+                    file_id: version.id,
+                })
+                .await;
+            if valid {
+                assert_eq!(loaded.unwrap().as_bytes(), bytes);
+            } else {
+                assert!(loaded.is_err(), "{name}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn read_rejects_replaced_links_manifests_and_same_length_corruption() {
         let temp = tempfile::tempdir().unwrap();
         let store = FileStore::open(temp.path().join("files")).await.unwrap();
         let file = store
@@ -394,7 +436,7 @@ mod html_tests {
             )
             .await
             .unwrap();
-        let draft = HtmlDraftRef {
+        let owned = SessionFileRef {
             name: file.name.clone(),
             file_id: file.id.clone(),
             revision: file.sha256.clone(),
@@ -411,18 +453,21 @@ mod html_tests {
         ] {
             fs::rename(entry, &moved).unwrap();
             symlink(&moved, entry).unwrap();
-            assert!(store.load_html(draft.clone()).await.is_err());
+            assert!(store.load_session_file(owned.clone()).await.is_err());
             fs::remove_file(entry).unwrap();
             fs::rename(&moved, entry).unwrap();
         }
-        assert_eq!(store.load_html(draft.clone()).await.unwrap(), "<p>OK</p>");
+        assert_eq!(
+            store.load_session_file(owned.clone()).await.unwrap(),
+            "<p>OK</p>"
+        );
         let mut bad = file.clone();
         bad.byte_count += 1;
         fs::write(&index, serde_json::to_vec(&bad).unwrap()).unwrap();
-        assert!(store.load_html(draft.clone()).await.is_err());
+        assert!(store.load_session_file(owned.clone()).await.is_err());
         fs::write(&index, serde_json::to_vec(&file).unwrap()).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(path, b"<p>NO</p>").unwrap();
-        assert!(store.load_html(draft).await.is_err());
+        assert!(store.load_session_file(owned).await.is_err());
     }
 }

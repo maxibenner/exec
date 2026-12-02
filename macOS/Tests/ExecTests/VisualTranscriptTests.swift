@@ -58,6 +58,28 @@ import WebKit
         try expect(released == nil) // The long-lived transcript state isn't a surface cache.
     }
 
+    func publicationIsMountedEvenWithCollapsedToolState() async throws {
+        let state = TranscriptState(), id = UUID()
+        state.expanded[id] = false // A previously collapsed pending row keeps its stable ID.
+        let call = ToolCall(id: "show", name: "show_file", arguments: "{}")
+        var result = ToolResult(call: call, text: "A chart")
+        result.visual = .svg(name: "chart.svg", source: #"<svg xmlns="http://www.w3.org/2000/svg"/>"#,
+                             title: "Chart", summary: "A chart", preferredHeight: 320)
+        result.outcome = "completed"
+        let row = Message(id: id, role: .tool, text: result.text, toolResult: result)
+        try expect(!row.isToolCard)
+        let host = NSHostingView(rootView: ToolMessageView(call: call, result: result, isAwaitingApproval: false,
+                                                            state: state, messageID: id))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 400), styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        func mounted(_ view: NSView) -> Bool {
+            view is VisualWidgetSurface || view.subviews.contains(where: { mounted($0) })
+        }
+        for _ in 0..<100 where !mounted(host) { host.layoutSubtreeIfNeeded(); try await Task.sleep(for: .milliseconds(10)) }
+        try expect(mounted(host))
+    }
+
     private struct Host: View {
         let messages: [Message]
         let state: TranscriptState

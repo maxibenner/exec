@@ -116,6 +116,22 @@ impl ConversationRecord {
             || self.operation.is_some()
     }
 
+    /// Unsubmitted uploads may be read/attached by their owner. A reservation for a
+    /// tool, however, only becomes public through its completed image result. This
+    /// excludes private inspections, including ones interrupted before saving a result.
+    pub(super) fn has_public_image(&self, id: &str) -> bool {
+        let Some(resource) = self
+            .resources
+            .iter()
+            .find(|r| r.kind == ResourceKind::Image && r.id == id)
+        else {
+            return false;
+        };
+        resource.call_id.is_empty() || self.messages.iter().any(|message| matches!(message,
+            Message::Tool { call_id, outcome: ToolOutcome::Completed, details: Some(ToolDetails::Image { image, .. }), .. }
+                if call_id == &resource.call_id && image.id == id))
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.metadata.validate()?;
         if self.usage.as_ref().is_some_and(|usage| !usage.valid()) {
@@ -156,7 +172,10 @@ impl ConversationRecord {
             return Err(bad);
         }
         let active = self.operation.as_ref().is_some_and(|o| o.state.active());
-        HtmlDrafts::from_record(self)?;
+        // SessionFiles validates the write references and their reservations. Replay their
+        // revisions in transcript order: a later edit must not authorize an earlier result.
+        SessionFiles::from_record(self)?;
+        let mut sources = FileResultSources::default();
         let mut ids = HashSet::new();
         let mut calls = HashMap::new();
         let mut pending = VecDeque::new();
@@ -181,10 +200,12 @@ impl ConversationRecord {
                         || images.iter().any(|i| i.validate().is_err())
                         || images.iter().map(|i| i.byte_count).sum::<usize>() > 16 * 1024 * 1024
                         || images.iter().any(|i| {
-                            !self
-                                .resources
-                                .iter()
-                                .any(|r| r.id == i.id && r.kind == ResourceKind::Image)
+                            !sources.images.contains_key(i.id.as_str())
+                                && !self.resources.iter().any(|r| {
+                                    r.id == i.id
+                                        && r.kind == ResourceKind::Image
+                                        && r.call_id.is_empty()
+                                })
                         })
                     {
                         return Err(bad);
@@ -232,34 +253,13 @@ impl ConversationRecord {
                     details,
                     ..
                 } => {
-                    // Validate the persisted publication itself. It must remain restorable
-                    // without reopening a draft (which may since have been replaced).
-                    if let Some(ToolDetails::Html {
-                        version,
-                        name,
-                        revision,
-                        source,
-                    }) = details
+                    let Some(&call) = calls.get(call_id.as_str()) else {
+                        return Err(bad);
+                    };
+                    if let Some(details) = details
+                        && !sources.matches(call, details, message.text(), &self.resources)
                     {
-                        if *version != 1
-                            || !valid_html_name(name)
-                            || !valid_html_revision(revision)
-                            || source.len() > MAX_HTML_BYTES
-                            || source.trim().is_empty()
-                            || source.contains('\0')
-                            || *revision != format!("{:x}", Sha256::digest(source.as_bytes()))
-                            || !calls.get(call_id.as_str()).is_some_and(|call| {
-                                call.name == "show_html"
-                                    && call.arguments.get("name").and_then(|v| v.as_str())
-                                        == Some(name)
-                                    && call.arguments.get("revision").and_then(|v| v.as_str())
-                                        == Some(revision)
-                                    && call.arguments.get("summary").and_then(|v| v.as_str())
-                                        == Some(message.text())
-                            })
-                        {
-                            return Err(bad);
-                        }
+                        return Err(bad);
                     }
                     if let Some(ToolDetails::Windows { windows }) = details {
                         let mut ids = HashSet::new();
@@ -343,6 +343,7 @@ impl ConversationRecord {
                     }
                 }
             }
+            sources.observe(message);
             while availability
                 .peek()
                 .is_some_and(|update| update.after_message_id == message.id())
@@ -371,7 +372,7 @@ impl ConversationRecord {
                 if validate_message_input(text, images, files).is_ok()
                     && (self.version >= 8 || files.is_empty())
                     && files.iter().all(|f| self.resources.iter().any(|r| r.id == f.id && r.kind == ResourceKind::File && r.call_id.is_empty()))
-                    && images.iter().all(|image| self.resources.iter().any(|r| r.id == image.id && r.kind == ResourceKind::Image)))
+                    && images.iter().all(|image| self.has_public_image(&image.id)))
                 || !valid_id(message.id())
                 || !ids.insert(message.id())
             {
@@ -451,6 +452,162 @@ impl ConversationRecord {
         Ok(self)
     }
 }
+/// Authority available immediately before a result. In particular, reservations,
+/// pending input, private previews and publications do not add selectable images.
+#[derive(Default)]
+struct FileResultSources<'a> {
+    files: HashMap<&'a str, &'a str>,
+    images: HashMap<&'a str, &'a ImageRef>,
+}
+impl<'a> FileResultSources<'a> {
+    fn observe(&mut self, message: &'a Message) {
+        if let Message::Tool {
+            outcome: ToolOutcome::Completed,
+            details:
+                Some(ToolDetails::SessionFile { file } | ToolDetails::HtmlDraft { draft: file }),
+            ..
+        } = message
+        {
+            self.files.insert(&file.name, &file.revision);
+        }
+        for image in message.images() {
+            self.images.entry(&image.id).or_insert(image);
+        }
+    }
+
+    fn matches(
+        &self,
+        call: &ToolCall,
+        details: &ToolDetails,
+        text: &str,
+        resources: &[ResourceRef],
+    ) -> bool {
+        let arg = |key| call.arguments.get(key).and_then(serde_json::Value::as_str);
+        let mut reserved = resources.iter().filter(|r| r.call_id == call.id);
+        let legacy = call.name == "show_html";
+        let path = arg(if legacy { "name" } else { "path" });
+        let revision = arg("revision");
+        let current_file = || {
+            path.and_then(|p| self.files.get(p).copied())
+                .is_some_and(|r| Some(r) == revision)
+        };
+        let existing_image = |image: &ImageRef| {
+            path.and_then(|p| p.strip_prefix("asset:")) == Some(image.id.as_str())
+                && revision == Some(image.sha256.as_str())
+                && valid_session_file_revision(&image.sha256)
+                && self.images.get(image.id.as_str()).copied() == Some(image)
+        };
+        match details {
+            ToolDetails::Html {
+                version,
+                name,
+                revision: digest,
+                source,
+            }
+            | ToolDetails::Svg {
+                version,
+                name,
+                revision: digest,
+                source,
+            } => {
+                let html = matches!(details, ToolDetails::Html { .. });
+                ((html && legacy) || call.name == "show_file")
+                    && valid_show_args(call, text, legacy)
+                    && *version == 1
+                    && valid_session_file_name(name)
+                    && name.ends_with(if html { ".html" } else { ".svg" })
+                    && path == Some(name)
+                    && revision == Some(digest)
+                    && current_file()
+                    && source.len() <= MAX_SESSION_FILE_BYTES
+                    && !source.trim().is_empty()
+                    && !source.contains('\0')
+                    && *digest == format!("{:x}", Sha256::digest(source.as_bytes()))
+                    && reserved.next().is_none()
+            }
+            ToolDetails::ShownImage { image } => {
+                call.name == "show_file"
+                    && valid_show_args(call, text, false)
+                    && existing_image(image)
+                    && reserved.next().is_none()
+            }
+            ToolDetails::FileInspection { image } => {
+                let Some(width) = integer_or_default(call, "width", 240..=1440, Some(640)) else {
+                    return false;
+                };
+                if call.name != "inspect_file" || !only_args(call, &["path", "revision", "width"]) {
+                    return false;
+                }
+                if path.is_some_and(|p| p.starts_with("asset:")) {
+                    existing_image(image) && reserved.next().is_none()
+                } else {
+                    current_file()
+                        && path.is_some_and(|p| p.ends_with(".html") || p.ends_with(".svg"))
+                        && image.validate().is_ok()
+                        && image.media_type == "image/png"
+                        && u64::from(image.width) == width
+                        && image.height == 360
+                        && image.byte_count <= 3 * 1024 * 1024
+                        && reserved
+                            .next()
+                            .is_some_and(|r| r.kind == ResourceKind::Image && r.id == image.id)
+                        && reserved.next().is_none()
+                }
+            }
+            // In particular a preview may not be relabelled as a generated image.
+            _ => !matches!(
+                call.name.as_str(),
+                "show_file" | "show_html" | "inspect_file"
+            ),
+        }
+    }
+}
+
+fn only_args(call: &ToolCall, keys: &[&str]) -> bool {
+    call.arguments
+        .keys()
+        .all(|key| keys.contains(&key.as_str()))
+}
+
+fn integer_or_default(
+    call: &ToolCall,
+    key: &str,
+    range: std::ops::RangeInclusive<u64>,
+    default: Option<u64>,
+) -> Option<u64> {
+    match call.arguments.get(key) {
+        None | Some(serde_json::Value::Null) => default,
+        Some(v) => v.as_u64().filter(|n| range.contains(n)),
+    }
+}
+
+fn valid_show_args(call: &ToolCall, text: &str, legacy: bool) -> bool {
+    let path_key = if legacy { "name" } else { "path" };
+    let arg = |key| call.arguments.get(key).and_then(serde_json::Value::as_str);
+    let Some(title) = arg("title") else {
+        return false;
+    };
+    only_args(
+        call,
+        &[path_key, "revision", "title", "summary", "preferred_height"],
+    ) && arg("summary") == Some(text)
+        && !text.trim().is_empty()
+        && text.len() <= 2048
+        && !text.contains('\0')
+        && !title.trim().is_empty()
+        && title.len() <= 160
+        && !title
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        && integer_or_default(
+            call,
+            "preferred_height",
+            180..=520,
+            (!legacy).then_some(320),
+        )
+        .is_some()
+}
+
 pub fn valid_json_depth(value: &serde_json::Value, depth: usize) -> bool {
     depth <= 64
         && match value {
@@ -500,5 +657,199 @@ pub fn finish_missing_results(messages: &mut Vec<Message>, intent: Option<&str>)
             "Execution was interrupted before a durable result was recorded; it may have had effects."
         } else { "Not executed: operation interrupted before this action started." }.into(),
             outcome:if uncertain {ToolOutcome::Interrupted} else {ToolOutcome::NotExecuted}});
+    }
+}
+
+#[cfg(test)]
+mod file_result_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn result_record(tool: &str, args: Value, details: Value) -> Value {
+        json!({
+            "version":12,"id":new_id(),"model":"test","workspace":"/test","maxSteps":4,
+            "configuration":ConversationConfiguration::legacy(),
+            "operation":{"id":new_id(),"state":"completed"},"executingToolID":null,
+            "resources":[],"messages":[
+                {"role":"user","id":new_id(),"text":"test"},
+                {"role":"assistant","id":new_id(),"text":"","status":"completed",
+                 "calls":[{"id":"result","name":tool,"arguments":args}]},
+                {"role":"tool","id":new_id(),"callID":"result","text":"Result","outcome":"completed","details":details}
+            ]
+        })
+    }
+    fn parse(value: &Value) -> ConversationRecord {
+        serde_json::from_value(value.clone()).unwrap()
+    }
+    fn image() -> Value {
+        json!({"id":new_id(),"name":"test","width":640,"height":360,"mediaType":"image/png",
+            "byteCount":1024,"sha256":"b".repeat(64)})
+    }
+    fn rejects(record: &Value, pointer: &str, change: Value) {
+        let mut forged = record.clone();
+        *forged.pointer_mut(pointer).unwrap() = change;
+        assert!(
+            parse(&forged).validate().is_err(),
+            "accepted change at {pointer}"
+        );
+    }
+
+    #[test]
+    fn asset_results_require_the_exact_previously_consumed_reference_without_a_reservation() {
+        let image = image();
+        let path = format!("asset:{}", image["id"].as_str().unwrap());
+        for (tool, kind) in [
+            ("show_file", "shown_image"),
+            ("inspect_file", "file_inspection"),
+        ] {
+            let mut args = json!({"path":path,"revision":image["sha256"]});
+            if tool == "show_file" {
+                args["title"] = json!("Chart");
+                args["summary"] = json!("Result");
+            }
+            let details = json!({"type":kind,"image":image});
+            let mut record = result_record(tool, args, details.clone());
+            record["resources"] = json!([{"id":image["id"],"kind":"image","callID":""}]);
+            record["messages"][0]["images"] = json!([image]);
+            let valid = parse(&record).recover().unwrap();
+            assert_eq!(
+                serde_json::to_value(&valid.messages[2]).unwrap()["details"],
+                details
+            );
+            assert!(valid.messages[2].images().is_empty());
+            rejects(&record, "/messages/1/calls/0/name", json!("read_file"));
+            rejects(
+                &record,
+                "/messages/1/calls/0/arguments/path",
+                json!("plot.png"),
+            );
+            rejects(
+                &record,
+                "/messages/1/calls/0/arguments/revision",
+                json!("a".repeat(64)),
+            );
+            rejects(
+                &record,
+                "/messages/2/details/image/name",
+                json!("metadata substitution"),
+            );
+            rejects(&record, "/messages/2/outcome", json!("failed"));
+            rejects(&record, "/resources", json!([])); // not owned
+            rejects(&record, "/messages/0/images", json!([])); // owned but not consumed
+            let mut reserved = record["resources"].clone();
+            reserved
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"id":new_id(),"kind":"image","callID":"result"}));
+            rejects(&record, "/resources", reserved);
+        }
+    }
+
+    fn insert_session_edit(record: &mut Value, path: &str, revision: &str) {
+        let file_id = new_id();
+        record["resources"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"id":file_id,"kind":"file","callID":"edit"}));
+        record["messages"].as_array_mut().unwrap().splice(1..1, [
+            json!({"role":"assistant","id":new_id(),"text":"","status":"completed","calls":[{
+                "id":"edit","name":"edit_file","arguments":{"scope":"session","path":path}}]}),
+            json!({"role":"tool","id":new_id(),"callID":"edit","text":"Saved","outcome":"completed",
+                "details":{"type":"session_file","name":path,"fileId":file_id,"revision":revision}})
+        ]);
+    }
+
+    #[test]
+    fn publication_is_bound_to_the_source_owned_at_publication_time() {
+        let path = "chart.svg";
+        let source = "<svg/>";
+        let revision = format!("{:x}", Sha256::digest(source));
+        let mut record = result_record(
+            "show_file",
+            json!({"path":path,"revision":revision,"title":"Chart","summary":"Result","preferred_height":null}),
+            json!({"type":"svg","version":1,"name":path,"revision":revision,"source":source}),
+        );
+        insert_session_edit(&mut record, path, &revision);
+        parse(&record).recover().unwrap();
+        rejects(&record, "/messages/4/details/type", json!("html"));
+        rejects(
+            &record,
+            "/messages/4/details/source",
+            json!("<svg>substituted</svg>"),
+        );
+        rejects(&record, "/messages/4/text", json!("not the summary"));
+        rejects(
+            &record,
+            "/messages/3/calls/0/arguments/preferred_height",
+            json!(10000),
+        );
+        // Same ledger and valid final version, but the edit happened *after* show.
+        record["messages"].as_array_mut().unwrap()[1..].rotate_left(2);
+        assert!(parse(&record).validate().is_err());
+    }
+
+    #[test]
+    fn rendered_preview_requires_current_source_and_its_own_private_reservation() {
+        let image = image();
+        let path = "chart.svg";
+        let revision = "a".repeat(64);
+        let mut record = result_record(
+            "inspect_file",
+            json!({"path":path,"revision":revision}),
+            json!({"type":"file_inspection","image":image}),
+        );
+        record["resources"] = json!([{ "id":image["id"],"kind":"image","callID":"result" }]);
+        insert_session_edit(&mut record, path, &revision);
+        let valid = parse(&record).recover().unwrap();
+        assert!(!valid.has_public_image(image["id"].as_str().unwrap()));
+        assert!(valid.messages.iter().all(|m| m.images().is_empty()));
+        // A crash between reserving/storing pixels and saving the result leaves
+        // cleanup ownership, not a readable upload or an inspected image to replay.
+        let mut crash = record.clone();
+        crash["messages"].as_array_mut().unwrap().pop();
+        crash["operation"]["state"] = json!("running");
+        crash["executingToolID"] = json!("result");
+        let recovered = parse(&crash).recover().unwrap();
+        recovered.validate().unwrap();
+        assert_eq!(recovered.resources, valid.resources);
+        assert!(!recovered.has_public_image(image["id"].as_str().unwrap()));
+        assert!(matches!(
+            recovered.messages.last(),
+            Some(Message::Tool {
+                outcome: ToolOutcome::Interrupted,
+                details: None,
+                ..
+            })
+        ));
+
+        rejects(
+            &record,
+            "/messages/3/calls/0/arguments/path",
+            json!("other.svg"),
+        );
+        rejects(
+            &record,
+            "/messages/3/calls/0/arguments/revision",
+            json!("b".repeat(64)),
+        );
+        rejects(&record, "/resources/1/callID", json!("edit"));
+        rejects(&record, "/messages/4/details/image/id", json!(new_id()));
+        rejects(&record, "/messages/4/details/image/width", json!(641));
+        rejects(
+            &record,
+            "/messages/4/details/image/byteCount",
+            json!(3 * 1024 * 1024 + 1),
+        );
+        rejects(
+            &record,
+            "/messages/4/details",
+            json!({"type":"image","image":image,"origin":"generated"}),
+        );
+        let attachment = json!({"role":"user","id":new_id(),"text":"","images":[image]});
+        record["pendingInput"] = json!([attachment]);
+        assert!(parse(&record).validate().is_err());
+        record["pendingInput"] = json!([]);
+        record["messages"].as_array_mut().unwrap().push(attachment);
+        assert!(parse(&record).validate().is_err());
     }
 }

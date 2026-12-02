@@ -31,7 +31,7 @@ import Foundation
         try expect(AgentLibraryConfiguration().defaultDisabledTools == ["shell"])
         try expect(library.defaultDisabledTools == ["shell"] && library.current.disabledTools == ["shell"])
         let legacy = try configuration()
-        let successors = ["inspect_html", "read_html", "show_html", "write_html"]
+        let successors = ["edit_file", "read_file", "show_file"]
         let optOut = try configuration(["show_visual", "read_html"])
         try expect(try optOut.decoded(AgentLibraryConfiguration.self).defaultDisabledTools == successors)
         let metadata: AgentJSON = .object(["disabledTools": .array([.string("show_visual")]),
@@ -43,6 +43,7 @@ import Foundation
         try await transport.reply("/v1/conversations", .array([]))
         try await library.restore()
         try expect(library.defaultDisabledTools == ["shell"] && library.current.disabledTools == ["shell"])
+        library.setDefaultToolEnabled("inspect_file", false) // No independent setting.
         library.setDefaultToolEnabled("not-a-tool", false)
         library.setDefaultToolEnabled("shell", false)
         library.setDefaultToolEnabled("read_file", true)
@@ -93,11 +94,11 @@ import Foundation
         reopened.newConversation()
         try expect(reopened.pendingNewConversation?.disabledTools.isEmpty == true)
 
-        try await transport.reply("/v1/library", configuration(["show_html"]))
-        reopened.setDefaultToolEnabled("show_html", false)
+        try await transport.reply("/v1/library", configuration(["show_file"]))
+        reopened.setDefaultToolEnabled("show_file", false)
         try await waitForDefaults(reopened)
         reopened.newConversation()
-        try expect(reopened.pendingNewConversation?.disabledTools == ["show_html"])
+        try expect(reopened.pendingNewConversation?.disabledTools == ["show_file"])
         try expect(reopened.current.disabledTools.isEmpty) // Existing session selection is independent.
     }
 

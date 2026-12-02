@@ -22,7 +22,7 @@ The test script builds this checkout's Rust helper, then compiles and runs the S
 
 The app bundles `Contents/MacOS/exec-agent`, built with the committed Cargo lockfile. It does not fall back to an installed helper. SwiftPM discovers nested source folders automatically; the test and transcript benchmark scripts likewise enumerate sources recursively.
 
-The build signs `Contents/Helpers/HTMLInspect.app` before compiling its digest into `exec-agent`. Rebuild rather than independently re-signing that helper. A bare Cargo build supports HTML drafts and publication but not private WebKit inspection. See [the helper’s sandbox and offline checks](../macOS/Tools/HTMLInspect/README.md).
+The build signs `Contents/Helpers/HTMLInspect.app` before compiling its digest into `exec-agent`. Rebuild rather than independently re-signing that helper. A bare Cargo build supports session files, publication, and inspection of owned PNG/JPEG images, but cannot render HTML/SVG for private inspection. See [the helper’s sandbox and offline checks](../macOS/Tools/HTMLInspect/README.md).
 
 `shared/ExecTranscript` is a static library with pinned Tree-sitter dependencies. Keep the generated application and shared-package `Package.resolved` files after resolving dependencies. Direct `swiftc` harnesses source `scripts/shared-transcript.sh` to build that product in `macOS/.build/` and use its module/link flags instead of compiling its sources directly. They copy `ExecTranscript_ExecTranscript.bundle` beside the executable; `build-app.sh` places it in `Contents/Resources` before signing. The bundle contains syntax queries and third-party license notices for the grammars, runtime and Swift wrapper.
 

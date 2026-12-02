@@ -262,7 +262,7 @@ async fn files_are_shell_readable_owned_and_retained_until_last_fork_is_deleted(
                 ToolContext {
                     available_images: vec![],
                     available_files: vec![],
-                    html_drafts: Default::default(),
+                    session_files: Default::default(),
                     conversation_id: c.id.clone(),
                     capture_preview: None,
                     operation_id: new_id(),
@@ -408,6 +408,123 @@ async fn queued_file_only_input_survives_cancellation_and_restart_without_replay
     client.delete(&c.id).await.unwrap();
     assert!(!Path::new(&file.path).exists());
     service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn persisted_legacy_html_draft_can_be_edited_and_published_as_a_session_file() {
+    use exec_agent::tools::revision;
+    use std::{
+        fs,
+        os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    };
+
+    let profile = support::directory();
+    let workspace = support::directory();
+    let id = new_id();
+    let name = "figure.html";
+    let (before, after) = ("<p>First</p>", "<p>Second</p>");
+    let store = FileStore::open(profile.path().join("session-files"))
+        .await
+        .unwrap();
+    let original = store
+        .put(id.clone(), new_id(), name.into(), before.as_bytes().into())
+        .await
+        .unwrap();
+    // Write the old wire shape directly: this must not require a live write_html tool
+    // (or a new serializer silently translating the writer/result on the way to disk).
+    let record = json!({
+        "version":11, "id":id, "model":"fake", "workspace":workspace.path(), "maxSteps":8,
+        "metadata":{"title":"Saved figure", "manuallyNamed":true, "activityAt":1},
+        "configuration":{"settings":{"systemPrompt":"", "autoApprove":true},
+                         "instructionsFrozen":true, "workspaceInstructions":null},
+        "operation":{"id":new_id(), "state":"completed"}, "executingToolID":null,
+        "resources":[{"id":original.id, "callID":"legacy", "kind":"file"}],
+        "messages":[
+            {"role":"user", "id":new_id(), "text":"Save a figure"},
+            {"role":"assistant", "id":new_id(), "status":"completed", "text":"", "calls":[{
+                "id":"legacy", "name":"write_html", "arguments":{"name":name, "expected_revision":"new", "html":before}
+            }]},
+            {"role":"tool", "id":new_id(), "callID":"legacy", "outcome":"completed", "text":"Saved private draft",
+             "details":{"type":"html_draft", "name":name, "revision":original.sha256, "fileId":original.id}},
+            {"role":"assistant", "id":new_id(), "status":"completed", "text":"", "calls":[{
+                "id":"legacy-show", "name":"show_html", "arguments":{"name":name, "revision":original.sha256,
+                    "title":"Original", "summary":"First figure", "preferred_height":240}
+            }]},
+            {"role":"tool", "id":new_id(), "callID":"legacy-show", "outcome":"completed", "text":"First figure",
+             "details":{"type":"html", "version":1, "name":name, "revision":original.sha256, "source":before}}
+        ]
+    });
+    let dir = profile.path().join("conversations");
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let path = dir.join(format!("{id}.json"));
+    serde_json::to_writer(
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap(),
+        &record,
+    )
+    .unwrap();
+
+    let call = |id: &str, name: &str, args: serde_json::Value| {
+        ProviderEvent::ToolCall(ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: args.as_object().unwrap().clone(),
+        })
+    };
+    let updated_revision = revision(after.as_bytes());
+    let provider = FakeProvider::new(vec![
+        support::response(vec![
+            call(
+                "update",
+                "edit_file",
+                json!({"scope":"session", "path":name, "expected_revision":original.sha256,
+                                           "old_text":"First", "new_text":"Second"}),
+            ),
+            call(
+                "publish",
+                "show_file",
+                json!({"path":name, "revision":updated_revision, "title":"Updated",
+                                            "summary":"Second figure", "preferred_height":240}),
+            ),
+            ProviderEvent::Done,
+        ]),
+        support::answer(),
+    ]);
+    let service = start_persistent_service(
+        profile.path(),
+        provider,
+        false,
+        "127.0.0.1:0".parse().unwrap(),
+        support::http_access(),
+    )
+    .await
+    .unwrap();
+    let client = AgentClient::new(service.address).unwrap();
+    client
+        .submit(&id, "Edit and publish the saved figure")
+        .await
+        .unwrap();
+    let snapshot = terminal(&client, &id).await;
+    assert!(snapshot.messages.iter().any(|m| matches!(m, Message::Tool {
+        call_id, outcome: ToolOutcome::Completed, details: Some(ToolDetails::SessionFile { file }), ..
+    } if call_id == "update" && file.revision == updated_revision && file.file_id != original.id)), "{:?}", snapshot.messages);
+    assert!(snapshot.messages.iter().any(|m| matches!(m, Message::Tool {
+        call_id, outcome: ToolOutcome::Completed, details: Some(ToolDetails::Html { source, .. }), ..
+    } if call_id == "publish" && source == after)));
+    service.close().await.unwrap();
+    let saved: ConversationRecord = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    saved.validate().unwrap();
+    // A new publication must not rewrite either historical call's arguments or result.
+    let history = record["messages"].as_array().unwrap();
+    assert_eq!(
+        serde_json::to_value(&saved.messages[..history.len()]).unwrap(),
+        record["messages"]
+    );
+    assert_eq!(fs::read_to_string(&original.path).unwrap(), before);
 }
 
 #[tokio::test]

@@ -42,6 +42,7 @@ public struct ToolPresentation: Sendable {
         }
         struct Arguments: Decodable {
             var path: String?
+            var scope: String?
             var source: String?
             var query: String?
             var command: String?
@@ -88,7 +89,7 @@ public struct ToolPresentation: Sendable {
             summary = arguments?.path
             outputTitle = nil
         case "read_file":
-            summary = arguments?.path
+            summary = arguments?.path.map { arguments?.scope == "session" ? "Session · \($0)" : $0 }
             detail = result.flatMap { ReadFileSummary(name: name, arguments: rawArguments, output: $0.text)?.lineLabel }
             outputTitle = nil
         case "search_text":
@@ -98,7 +99,12 @@ public struct ToolPresentation: Sendable {
             }
             outputTitle = "Matches"
         case "edit_file":
-            summary = result?.editPath ?? arguments?.path
+            // Exact replacement text can be large or contain a draft. The approval, not
+            // a pending transcript card, shows its contents. Decode only target fields.
+            struct Target: Decodable { let scope: String?; let path: String? }
+            let target = rawArguments.utf8.count <= 200 * 1024 ? try? JSONDecoder().decode(Target.self, from: Data(rawArguments.utf8)) : nil
+            summary = (result?.editPath ?? target?.path).map { target?.scope == "session" ? "Session · \($0)" : $0 }
+            allowsRawArguments = target != nil && target?.scope != "session"
             outputTitle = nil
         case "fetch_content":
             summary = arguments?.url
@@ -118,6 +124,14 @@ public struct ToolPresentation: Sendable {
             outputTitle = nil
             // References and background options remain in the request, not the card.
             if let prompt = arguments?.prompt { inputs.append(Field(title: "Prompt", text: prompt)) }
+        case "inspect_file", "show_file":
+            allowsRawArguments = false
+            summary = arguments?.path
+            outputTitle = nil
+            // Diagnostics may quote page text. Only model context receives the sample and pixels.
+            if name == "inspect_file", let result, result.outcome == "completed" {
+                output = "File inspected privately."
+            }
         case "write_html", "read_html", "inspect_html", "show_html":
             // Drafts can carry an entire document. Decode only display fields;
             // malformed, oversized and pending calls never fall back to raw JSON.

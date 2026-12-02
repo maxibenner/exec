@@ -180,6 +180,8 @@ struct TranscriptLayout {
 extension Message {
     var isToolCard: Bool {
         guard compaction == nil, let call = pendingTool?.call ?? toolResult?.call else { return false }
+        if status == .complete, call.name == "show_file", let result = toolResult, result.outcome == "completed",
+           result.visual != nil || result.shownImage != nil { return false } // Standalone publication, not a joined disclosure card.
         return call.name != "compact" || !call.id.hasPrefix("compaction:")
     }
 }

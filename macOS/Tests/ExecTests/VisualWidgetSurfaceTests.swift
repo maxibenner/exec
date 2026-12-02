@@ -3,6 +3,79 @@ import Network
 import WebKit
 
 @MainActor struct VisualWidgetSurfaceTests {
+    func svgStaysAnInertImageInAppAndOnExport() async throws {
+        // Both readers see the same offline bytes. The export has no scheme
+        // handler, navigation delegate, content rules or Lockdown to rely on.
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let listener = try NWListener(using: parameters)
+        var accepted = false
+        listener.newConnectionHandler = { connection in
+            MainActor.assumeIsolated { accepted = true }
+            connection.cancel()
+        }
+        listener.start(queue: .main)
+        defer { listener.cancel() }
+        for _ in 0..<200 where listener.port == nil { try await Task.sleep(for: .milliseconds(10)) }
+        guard let port = listener.port else { throw CheckFailure(description: "Loopback fixture did not bind") }
+        let address = "http://127.0.0.1:\(port.rawValue)/fixture"
+        let source = """
+            <svg xmlns="http://www.w3.org/2000/svg" width="72" height="48">
+              <script>document.documentElement.dataset.executed = 'yes'</script>
+              <a href="\(address)"><rect width="72" height="48" fill="blue"/></a>
+              <image href="\(address)" width="1" height="1"/>
+              <foreignObject width="1" height="1"><p xmlns="http://www.w3.org/1999/xhtml">private markup</p></foreignObject>
+            </svg>
+            """
+        let widget = VisualWidget.svg(name: "plot.svg", source: source, title: "Plot", summary: "\"><script>not markup</script>", preferredHeight: 320)
+        let inert = """
+            (() => {
+              const img = document.images[0];
+              return !!img && img.complete && img.naturalWidth === 72 && img.naturalHeight === 48 &&
+                document.body.childElementCount === 1 && document.body.firstElementChild === img &&
+                img.src.startsWith('data:image/svg+xml;base64,') &&
+                document.querySelectorAll('svg,script,a,object,embed,iframe,foreignObject').length === 0 &&
+                document.querySelector('meta[http-equiv="Content-Security-Policy"]').content.includes("script-src 'none'");
+            })()
+            """
+        let fixture = try await WidgetFixture(widget)
+        try await fixture.waitFor(inert)
+        try await fixture.waitForSize { $0 == CGSize(width: 72, height: 48) }
+        let opaque = try await fixture.bool("self.origin === 'null'")
+        try expect(opaque)
+
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("plot.html")
+        try Data(source.utf8).write(to: directory.appendingPathComponent("sibling.svg"))
+        let file = ChatMediaDownloadFile(widget: widget)
+        try expect(file.type == .html && file.filename == "plot.html")
+        try file.write(to: url)
+        let html = try String(contentsOf: url, encoding: .utf8)
+        try expect(!html.contains(address) && !html.contains("private markup") && !html.contains(widget.summary))
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let exported = WKWebView(frame: .zero, configuration: config)
+        exported.loadFileURL(url, allowingReadAccessTo: directory)
+        for _ in 0..<250 where exported.isLoading || exported.url == nil { try await Task.sleep(for: .milliseconds(20)) }
+        let exportIsInert = try await exported.evaluateJavaScript(inert)
+        try expect(exportIsInert as? Bool == true)
+        // The browser is allowed to read this test-owned sibling. Its refusal
+        // must come from the document policy, not from an absent/unreadable file.
+        let deniedFile = try await exported.callAsyncJavaScript("""
+            document.images[0].click();
+            return await new Promise(resolve => {
+              addEventListener('securitypolicyviolation', e => resolve(e.effectiveDirective === 'img-src'), {once:true});
+              const local = new Image(); local.src = 'sibling.svg';
+              setTimeout(() => resolve(false), 500);
+            });
+            """, arguments: [:], in: nil, contentWorld: .defaultClient)
+        try expect(deniedFile as? Bool == true)
+        try await Task.sleep(for: .milliseconds(150))
+        try expect(!accepted && exported.url == url && fixture.webView.url == VisualWidgetDocument.shell)
+    }
+
     func authoredDocumentRunsWithPolicyAndParserLifecycle() async throws {
         let source = """
             <!doctype html><html lang="fr"><head id="authored"><title>Étude</title>

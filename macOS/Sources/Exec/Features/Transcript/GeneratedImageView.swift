@@ -1,4 +1,6 @@
 import SwiftUI
+import ImageIO
+import UniformTypeIdentifiers
 
 struct GeneratedImageView: View {
     let attachment: ImageAttachment
@@ -12,13 +14,26 @@ struct GeneratedImageView: View {
 
 struct ToolImageView: View {
     let preview: ChatImagePreview
+    var maxHeight: CGFloat = 480
 
     var body: some View {
         ChatImagePreviewButton(preview: preview) {
             Image(nsImage: preview.image).resizable().scaledToFit()
                 .clipShape(RoundedRectangle(cornerRadius: ChatImageAppearance.cornerRadius))
-                .frame(maxHeight: 480)
+                .frame(maxHeight: maxHeight)
                 .accessibilityLabel(Text(verbatim: preview.label))
         }
+    }
+}
+
+// Never hand arbitrary file formats to NSImage for a PNG/JPEG publication.
+extension ChatImagePreview {
+    init?(published attachment: ImageAttachment, label: String) {
+        guard let source = CGImageSourceCreateWithData(attachment.data as CFData, nil),
+              let type = CGImageSourceGetType(source) as String?,
+              (attachment.mediaType == "image/png" && type == UTType.png.identifier) ||
+                  (attachment.mediaType == "image/jpeg" && type == UTType.jpeg.identifier),
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        self.init(attachment: attachment, image: NSImage(cgImage: cgImage, size: .zero), label: label)
     }
 }

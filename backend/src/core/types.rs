@@ -134,7 +134,8 @@ impl Message {
             Self::User { id, .. } | Self::Assistant { id, .. } | Self::Tool { id, .. } => id,
         }
     }
-    /// Only consumed attachments and completed image results are eligible inputs.
+    /// Selectable tool inputs: user attachments and completed public image results.
+    /// A publication reuses an existing reference; an inspection grants no new input.
     pub fn images(&self) -> &[super::ImageRef] {
         match self {
             Self::User { images, .. } => images,
@@ -221,10 +222,18 @@ pub fn context(messages: &[Message]) -> Vec<ContextMessage> {
                 call_id,
                 text,
                 outcome,
+                details,
                 ..
             } => Some(ContextMessage::Tool {
                 call_id: call_id.clone(),
-                text: text.clone(),
+                // Older image tools reported an ID but not the digest needed for
+                // show_file/inspect_file. Supply both without exposing private previews.
+                text: match details {
+                    Some(ToolDetails::Image { image, .. }) if *outcome == ToolOutcome::Completed => {
+                        format!("{text}\n\nManaged file path: asset:{}\nRevision: {}", image.id, image.sha256)
+                    }
+                    _ => text.clone(),
+                },
                 outcome: *outcome,
             }),
             _ => None,
@@ -485,7 +494,8 @@ pub struct ToolContext {
     pub available_images: Vec<super::ImageRef>,
     /// Consumed, conversation-owned attachments. This is never a model-supplied path list.
     pub available_files: Vec<super::FileRef>,
-    pub html_drafts: super::HtmlDrafts,
+    /// Completed private file versions; separate from user attachments and workspace paths.
+    pub session_files: super::SessionFiles,
     pub conversation_id: String,
     /// Metadata preview only; runtime contexts must leave this unset.
     pub capture_preview: Option<CapturePreview>,
@@ -508,7 +518,7 @@ impl ToolContext {
         Self {
             available_images: vec![],
             available_files: vec![],
-            html_drafts: Default::default(),
+            session_files: Default::default(),
             conversation_id,
             capture_preview,
             operation_id: String::new(),
@@ -615,6 +625,11 @@ pub enum ToolDetails {
     Page {
         content: super::FetchedContent,
     },
+    SessionFile {
+        #[serde(flatten)]
+        file: super::SessionFileRef,
+    },
+    /// Legacy write_html result. Preserve its wire format when restoring or forking.
     HtmlDraft {
         #[serde(flatten)]
         draft: super::HtmlDraftRef,
@@ -624,6 +639,20 @@ pub enum ToolDetails {
         name: String,
         revision: String,
         source: String,
+    },
+    Svg {
+        version: u8,
+        name: String,
+        revision: String,
+        source: String,
+    },
+    /// A publication of an already consumed asset. This adds no resource or model input.
+    ShownImage {
+        image: super::ImageRef,
+    },
+    /// Pixels for the inspecting model, not a publication or selectable tool input.
+    FileInspection {
+        image: super::ImageRef,
     },
     /// Historical successful display request; the visual source lives in the associated call arguments.
     Visual {
@@ -665,6 +694,14 @@ pub enum ToolExecutionPolicy {
 }
 #[async_trait]
 pub trait Tool: Send + Sync {
+    /// Installed capability for the legacy service health flag; not execution authority.
+    /// Scoped executors override the default for standalone workspace tool names.
+    fn supports_workspace(&self) -> bool {
+        matches!(
+            self.definition().name.as_str(),
+            "list_files" | "read_file" | "search_text" | "edit_file" | "shell"
+        )
+    }
     fn execution_policy(&self) -> ToolExecutionPolicy {
         ToolExecutionPolicy::Standard
     }

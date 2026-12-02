@@ -6,8 +6,8 @@ final class RemoteSessionCreationTests: XCTestCase {
     func testCreationToolsFollowVisibleMacOrderWithSharedLabelsAndIcons() {
         XCTAssertEqual(RemoteSessionCreation.tools.map(\.id), [
             "list_files", "read_file", "search_text", "web_search", "fetch_content",
-            "read_html", "inspect_html", "show_html", "take_screenshot",
-            "edit_file", "generate_image", "write_html", "shell"
+            "show_file", "take_screenshot",
+            "edit_file", "generate_image", "shell"
         ])
         XCTAssertFalse(RemoteSessionCreation.tools.contains { ["delegate", "wait"].contains($0.id) })
         for tool in RemoteSessionCreation.tools {
@@ -48,12 +48,25 @@ final class RemoteSessionCreationTests: XCTestCase {
     func testLegacyVisualOptOutDisablesAllSuccessorsUntilIndividuallyEdited() {
         let defaults = library(["show_visual", "show_html", "future_tool"])
         var tools = RemoteSessionCreation.ToolSelection(library: defaults)
-        XCTAssertEqual(tools.disabledTools, ["inspect_html", "read_html", "show_html", "write_html"])
+        XCTAssertEqual(tools.disabledTools, ["edit_file", "read_file", "show_file"])
         XCTAssertFalse(tools.isEnabled("show_visual"))
-        XCTAssertEqual(tools.creationDisabledTools, ["future_tool", "inspect_html", "read_html", "show_html", "write_html"])
-        tools.setEnabled("read_html", true)
-        XCTAssertEqual(tools.creationDisabledTools, ["inspect_html", "show_html", "write_html"])
+        XCTAssertEqual(tools.creationDisabledTools, ["edit_file", "future_tool", "read_file", "show_file"])
+        tools.setEnabled("read_file", true)
+        XCTAssertEqual(tools.creationDisabledTools, ["edit_file", "show_file"])
         XCTAssertEqual(defaults, library(["show_visual", "show_html", "future_tool"]))
+    }
+
+    func testInspectorHasNoIndependentPermission() {
+        XCTAssertFalse(RemoteSessionCreation.tools.contains { $0.id == "inspect_file" })
+        for deny in ["inspect_file", "show_file", "inspect_html", "show_html"] {
+            var selection = RemoteSessionCreation.ToolSelection(library: library([deny]), supportedTools: ["show_file", "inspect_file"])
+            XCTAssertEqual(selection.disabledTools, ["show_file"])
+            selection.setEnabled("inspect_file", true)
+            XCTAssertFalse(selection.isEnabled("inspect_file"))
+            selection.setEnabled("show_file", true)
+            XCTAssertTrue(selection.isEnabled("inspect_file"))
+            XCTAssertTrue(selection.disabledTools.isEmpty)
+        }
     }
 
     func testMissingOrNullLegacyDefaultsDisableOnlyShellAndKeepBackendInheritance() {

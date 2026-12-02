@@ -13,5 +13,12 @@ extension ToolPresentation {
                 legacyInterrupted: [WebSearchTool.interrupted, FetchContentTool.interrupted,
                     ScreenshotTool.interrupted, ImageGenerationTool.interrupted].contains($0.text))
         }, descriptiveShellTitles: descriptiveShellTitles)
+        if call.name == "inspect_file" || call.name == "show_file" {
+            // In particular a pending/malformed call must not fall through to
+            // a generic Arguments section with source, base64 or arbitrary JSON.
+            struct Target: Decodable { let path: String }
+            inputs = []
+            summary = (try? CodingTools.decode(Target.self, call)).flatMap { FilePublication.validPath($0.path) ? $0.path : nil }
+        }
     }
 }

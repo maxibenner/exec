@@ -21,6 +21,7 @@ import WebKit
     private static let commonPolicy = "default-src 'none'; base-uri 'none'; object-src 'none'; form-action 'none'; connect-src 'none'; worker-src 'none'; style-src 'unsafe-inline'"
     private static let shellPolicy = commonPolicy + "; script-src 'none'; frame-src " + frame.absoluteString
     private static let framePolicy = commonPolicy + "; script-src 'unsafe-inline'; frame-src 'none'; webrtc 'block'"
+    private static let svgPolicy = commonPolicy + "; script-src 'none'; frame-src 'none'; img-src data:"
     private static let deniedFeatures = [
         "camera", "microphone", "display-capture", "geolocation", "payment", "fullscreen",
         "clipboard-read", "clipboard-write", "web-share", "autoplay", "picture-in-picture",
@@ -48,14 +49,23 @@ import WebKit
         """
     }
 
-    private static let shellHTML = shellHTML(policy: shellPolicy, frameSource: "src=\"\(frame.absoluteString)\"")
+    private static let shellData = Data(shellHTML(policy: shellPolicy, frameSource: "src=\"\(frame.absoluteString)\"").utf8)
     private let frameHTML: Data
+    private let frameResponsePolicy: String
 
     init(widget: VisualWidget, fallback: String) {
+        let isSVG = widget.authoredDocument?.format == .svg
+        // WebKit's isolated-world layout observer needs timers, even for an
+        // image. Keep the opaque sandbox; CSP forbids *all page scripts* for SVG.
+        frameResponsePolicy = (isSVG ? Self.svgPolicy : Self.framePolicy) + "; sandbox allow-scripts"
         frameHTML = Data(Self.guestHTML(widget: widget, fallback: fallback, portable: false).utf8)
     }
 
     static func portableHTML(widget: VisualWidget) -> Data {
+        if let file = widget.authoredDocument, file.format == .svg {
+            // Export an inert HTML image wrapper, never an executable .svg file.
+            return Data(svgHTML(source: file.source, fallback: widget.summary).utf8)
+        }
         let title = widget.title.isEmpty ? "Interactive visual" : widget.title
         let guest = guestHTML(widget: widget, fallback: widget.summary.isEmpty ? title : widget.summary, portable: true)
         // srcdoc inherits the parent's CSP: permit inline code, but only the opaque
@@ -69,7 +79,18 @@ import WebKit
             .replacingOccurrences(of: "\"", with: "&quot;")
     }
 
+    // SVG is always decoded by WebKit's restricted image renderer. Neither XML,
+    // foreignObject markup nor URLs from the original become part of this DOM.
+    private static func svgHTML(source: String, fallback: String) -> String {
+        """
+        \(head(policy: svgPolicy))
+        <style>html,body{margin:0}img{display:block;max-width:100%;height:auto;pointer-events:none}</style>
+        </head><body><img alt="\(escapeHTML(fallback))" draggable="false" src="data:image/svg+xml;base64,\(Data(source.utf8).base64EncodedString())"></body></html>
+        """
+    }
+
     private static func guestHTML(widget: VisualWidget, fallback: String, portable: Bool) -> String {
+        if let file = widget.authoredDocument, file.format == .svg { return svgHTML(source: file.source, fallback: fallback) }
         // Native rendering requires Lockdown's restricted environment before parsing
         // guest markup. A browser file has no Lockdown/content rules; suppress known
         // peer constructors in this realm in addition to CSP (support varies).
@@ -135,7 +156,7 @@ import WebKit
         let shell = url == Self.shell
         let headers = [
             "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
-            "Content-Security-Policy": shell ? Self.shellPolicy : Self.framePolicy + "; sandbox allow-scripts",
+            "Content-Security-Policy": shell ? Self.shellPolicy : frameResponsePolicy,
             "Permissions-Policy": Self.deniedFeatures.map { "\($0)=()" }.joined(separator: ", "),
             "Referrer-Policy": "no-referrer", "X-DNS-Prefetch-Control": "off", "X-Content-Type-Options": "nosniff"
         ]
@@ -143,7 +164,7 @@ import WebKit
             task.didFailWithError(URLError(.cannotParseResponse)); return
         }
         task.didReceive(response)
-        task.didReceive(shell ? Data(Self.shellHTML.utf8) : frameHTML)
+        task.didReceive(shell ? Self.shellData : frameHTML)
         task.didFinish()
     }
 

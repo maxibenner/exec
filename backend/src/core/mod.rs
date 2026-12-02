@@ -23,7 +23,11 @@ pub use settings::*;
 pub use types::*;
 
 mod html;
-pub use html::*;
+pub use html::{
+    HtmlDraftRef, MAX_HTML_BYTES, MAX_SESSION_FILE_BYTES, SessionFileRef, SessionFiles,
+    valid_session_file_name,
+};
+pub(crate) use html::{valid_html_name, valid_session_file_revision};
 mod files;
 pub use files::*;
 mod images;

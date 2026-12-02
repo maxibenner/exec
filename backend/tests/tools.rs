@@ -28,7 +28,7 @@ async fn prepare(
             ToolContext {
                 available_images: vec![],
                 available_files: vec![],
-                html_drafts: Default::default(),
+                session_files: Default::default(),
                 conversation_id: new_id(),
                 capture_preview: None,
                 operation_id: new_id(),

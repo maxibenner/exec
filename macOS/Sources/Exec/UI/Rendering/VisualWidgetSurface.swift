@@ -8,6 +8,20 @@ import WebKit
     private var phase = Phase.installingRules
     private let fallback: NSTextField
     private var webView: WKWebView?
+    // A snapshot is valid only for this surface's live, sealed renderer. A load failure
+    // or WebContent termination can switch to fallback even while WebKit is snapshotting.
+    func inspectionSnapshot(of view: WKWebView) async throws -> NSImage? {
+        func ready() -> Bool {
+            phase == .sealed && webView === view && view.superview === self && !view.isHidden
+                && fallback.isHidden && !view.isLoading && view.url == VisualWidgetDocument.shell
+        }
+        guard ready() else { return nil }
+        let configuration = WKSnapshotConfiguration()
+        configuration.rect = view.bounds
+        let image = try await view.takeSnapshot(configuration: configuration)
+        return ready() ? image : nil
+    }
+
     var onContentSizeChange: ((CGSize) -> Void)?
     private(set) var measuredContentSize: CGSize?
 

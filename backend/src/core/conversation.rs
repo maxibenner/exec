@@ -495,6 +495,9 @@ impl Conversation {
         self.changed(&self.state(), index);
         saved
     }
+    pub(crate) fn has_public_image(&self, id: &str) -> bool {
+        self.state().record.has_public_image(id)
+    }
     pub fn resources(&self) -> Vec<ResourceRef> {
         self.state().record.resources.clone()
     }
@@ -670,7 +673,7 @@ impl Conversation {
             let context = ToolContext {
                 available_images: vec![],
                 available_files: vec![],
-                html_drafts: Default::default(),
+                session_files: Default::default(),
                 conversation_id: self.id.clone(),
                 capture_preview: None,
                 operation_id: record.operation.as_ref().unwrap().id.clone(),
@@ -1083,12 +1086,10 @@ impl Conversation {
         }) {
             return Err(Error::Invalid("File is not owned by this conversation."));
         }
-        if images.iter().any(|image| {
-            !s.record
-                .resources
-                .iter()
-                .any(|r| r.id == image.id && r.kind == ResourceKind::Image)
-        }) {
+        if images
+            .iter()
+            .any(|image| !s.record.has_public_image(&image.id))
+        {
             return Err(Error::Invalid("Image is not owned by this conversation."));
         }
         let config = s.record.configuration.as_mut().unwrap();
@@ -1405,12 +1406,10 @@ impl Conversation {
         }) {
             return Err(Error::Invalid("File is not owned by this conversation."));
         }
-        if images.iter().any(|image| {
-            !s.record
-                .resources
-                .iter()
-                .any(|r| r.id == image.id && r.kind == ResourceKind::Image)
-        }) {
+        if images
+            .iter()
+            .any(|image| !s.record.has_public_image(&image.id))
+        {
             return Err(Error::Invalid("Image is not owned by this conversation."));
         }
         if s.record.pending_input.len() >= 32 {
@@ -2018,6 +2017,9 @@ impl Conversation {
         compaction: bool,
     ) -> Result<()> {
         let reader = self.images.lock().unwrap().clone();
+        // Tool history is immutable, but revoking Show File must not retransmit private
+        // inspection pixels on a later inference or compaction request.
+        let inspection_enabled = self.state().record.metadata.tool_enabled("inspect_file");
         let mut total_bytes = 0usize;
         let indices = if compaction {
             self.provider.compaction_image_context_indices(request)?
@@ -2036,6 +2038,13 @@ impl Conversation {
                         details: Some(ToolDetails::Image { origin, .. }),
                         ..
                     } if origin == IMPORTED_IMAGE_ORIGIN => &[],
+                    // Private inspection supplies pixels at this result only. Do not put
+                    // previews in Message::images(), the selectable tool-input allowlist.
+                    Message::Tool {
+                        outcome: ToolOutcome::Completed,
+                        details: Some(ToolDetails::FileInspection { image }),
+                        ..
+                    } if inspection_enabled => std::slice::from_ref(image),
                     _ => message.images(),
                 })
                 .unwrap_or_default();
@@ -2199,7 +2208,7 @@ impl Conversation {
                             ToolContext {
                                 available_images,
                                 available_files,
-                                html_drafts: HtmlDrafts::from_record(record)?,
+                                session_files: SessionFiles::from_record(record)?,
                                 conversation_id: self.id.clone(),
                                 capture_preview: None,
                                 operation_id: record.operation.as_ref().unwrap().id.clone(),

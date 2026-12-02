@@ -1394,7 +1394,12 @@ impl AgentManager {
         let asset = asset.to_owned();
         tokio::spawn(async move{
             let remove=asset.clone();let result=async{conversation.mutate_record(move|record|{
-                if record.messages.iter().chain(&record.pending_input).any(|m|match m{Message::User{images,..}=>images.iter().any(|i|i.id==remove),Message::Tool{details:Some(ToolDetails::Image{image,..}),..}=>image.id==remove,_=>false}){return Err(Error::Invalid("Images in conversation history cannot be removed independently. Delete the conversation instead."));}
+                if record.messages.iter().chain(&record.pending_input).any(|message| {
+                    message.images().iter().any(|i| i.id == remove) || matches!(message,
+                        Message::Tool { details: Some(ToolDetails::ShownImage { image } | ToolDetails::FileInspection { image }), .. } if image.id == remove)
+                }) {
+                    return Err(Error::Invalid("Images in conversation history cannot be removed independently. Delete the conversation instead."));
+                }
                 let before=record.resources.len();record.resources.retain(|r|!(r.id==remove&&r.kind==ResourceKind::Image&&r.call_id.is_empty()));if before==record.resources.len(){return Err(Error::Invalid("Unused uploaded image not found."));}Ok(())
             }).await?;
             let images={let c=manager.catalog.lock().unwrap();if !c.unreadable.is_empty()||c.conversations.values().any(|conv|conv.owned_resources().iter().any(|r|r.id==asset)){None}else{c.images.clone()}};
@@ -1406,11 +1411,10 @@ impl AgentManager {
         let images = {
             let c = self.catalog.lock().unwrap();
             if c.closed
-                || !c.conversations.values().any(|conv| {
-                    conv.resources()
-                        .iter()
-                        .any(|r| r.id == id && r.kind == ResourceKind::Image)
-                })
+                || !c
+                    .conversations
+                    .values()
+                    .any(|conv| conv.has_public_image(id))
             {
                 return Err(Error::Invalid(
                     "Image is not referenced by an available conversation.",

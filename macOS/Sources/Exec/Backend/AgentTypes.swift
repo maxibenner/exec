@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 #if canImport(ExecRemote)
@@ -87,6 +88,89 @@ struct AgentMessage: Decodable, Sendable, Equatable {
     let details: AgentJSON?
     let images: [AgentImage]?
     let files: [AgentFile]?
+}
+/// Only a settled, matching publication may create renderable content. Never
+/// look up the latest session draft: check the exact bytes in this result.
+struct FilePublication {
+    let path, revision, title, summary: String
+    let height: Int
+
+    init?(call: AgentCall, result: AgentMessage) {
+        let legacy = call.name == "show_html", key = legacy ? "name" : "path"
+        guard legacy || call.name == "show_file", result.outcome == "completed",
+              case .object(let args) = call.arguments,
+              args.keys.allSatisfy({ [key, "revision", "title", "summary", "preferred_height"].contains($0) }),
+              let path = args[key]?.string, Self.validPath(path), !legacy || path.hasSuffix(".html"),
+              let revision = args["revision"]?.string, revision.wholeMatch(of: #/[0-9a-f]{64}/#) != nil,
+              let title = args["title"]?.string, title.utf8.count <= 160,
+              !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !title.unicodeScalars.contains(where: { $0.properties.generalCategory == .control || $0 == "\u{2028}" || $0 == "\u{2029}" }),
+              let summary = args["summary"]?.string, summary.utf8.count <= 2048, !summary.utf8.contains(0),
+              !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              summary.utf8.elementsEqual(result.text.utf8) else { return nil }
+        switch args["preferred_height"] {
+        case .number(let n) where (180...520).contains(n) && n.rounded() == n: height = Int(n)
+        case nil, .null:
+            guard !legacy else { return nil }
+            height = 320
+        default: return nil
+        }
+        self.path = path; self.revision = revision; self.title = title; self.summary = summary
+    }
+
+    static func validPath(_ path: String) -> Bool {
+        guard path.utf8.count <= 255 else { return false }
+        if path.hasPrefix("asset:") {
+            let id = String(path.dropFirst(6))
+            return id.utf8.count == 36 && UUID(uuidString: id) != nil
+        }
+        return path.wholeMatch(of: #/[A-Za-z0-9][A-Za-z0-9._-]*\.(html|svg)/#) != nil
+    }
+
+    func widget(details: AgentJSON) -> VisualWidget? {
+        guard let type = details["type"].string, type == "html" || type == "svg", path.hasSuffix("." + type),
+              details["version"].number == 1, details["name"].string?.utf8.elementsEqual(path.utf8) == true,
+              details["revision"].string == revision,
+              let source = details["source"].string, source.utf8.count <= 24 * 1024, !source.utf8.contains(0),
+              !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              Self.digest(Data(source.utf8)) == revision else { return nil }
+        return type == "svg" ? .svg(name: path, source: source, title: title, summary: summary, preferredHeight: height)
+            : .document(name: path, source: source, title: title, summary: summary, preferredHeight: height)
+    }
+
+    func imageReference(details: AgentJSON) -> AgentImage? {
+        guard details["type"].string == "shown_image", path.hasPrefix("asset:"),
+              details["image"]["id"].string == String(path.dropFirst(6)),
+              let image = try? details["image"].decoded(AgentImage.self), image.sha256 == revision,
+              !image.name.isEmpty, image.name.utf8.count <= 256,
+              !image.name.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }),
+              ["image/png", "image/jpeg"].contains(image.mediaType),
+              (1...ImageAttachment.maximumTotalBytes).contains(image.byteCount),
+              (1...8192).contains(image.width), (1...8192).contains(image.height), image.width * image.height <= 32_000_000
+        else { return nil }
+        return image
+    }
+
+    static func digest(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+private extension AgentMessage {
+    // Inspector text may contain sampled document content. Keep raw facts on
+    // the backend DTO; project only bounded, non-content metadata into the UI.
+    var privateInspectionText: String {
+        switch outcome {
+        case "completed":
+            if let details, details["type"].string == "file_inspection", let image = try? details["image"].decoded(AgentImage.self),
+               (1...8192).contains(image.width), (1...8192).contains(image.height) {
+                return "Inspected privately (\(image.width) × \(image.height))."
+            }
+            return "Inspected privately."
+        case "failed": return "File inspection failed."
+        default: return ""
+        }
+    }
 }
 struct AgentOperation: Decodable, Sendable, Equatable {
     let id: UUID
@@ -179,10 +263,9 @@ extension AgentSnapshot {
 
     /// Reconcile tool cards by stable message ID; pending cards never run tools locally.
     func transcript(images: [UUID: ImageAttachment], pendingIDs: inout [String: UUID]) throws -> [Message] {
-        var calls: [String: ToolCall] = [:]
+        var calls: [String: AgentCall] = [:]
         var resultIndices: [String: Int] = [:]
         for (index, message) in messages.enumerated() {
-            for call in message.calls ?? [] { calls[call.id] = try call.presentation() }
             if message.role == "tool", let callID = message.callID { resultIndices[callID] = index }
         }
         var result: [Message] = []
@@ -198,7 +281,10 @@ extension AgentSnapshot {
                 case "interrupted": .interrupted
                 default: .complete
                 }
-                let plan = try (message.calls ?? []).map { try $0.presentation() }
+                let plan = try (message.calls ?? []).map { call in
+                    calls[call.id] = call
+                    return try call.presentation()
+                }
                 result.append(Message(id: message.id, role: .assistant, text: message.text, status: status, toolCalls: plan))
                 // Insert an entered/approval card after its preceding results, not before them.
                 // A running delegate result already owns its row; future calls still have no card.
@@ -216,16 +302,29 @@ extension AgentSnapshot {
                         pendingTool: .init(call: call, isAwaitingApproval: approval?.call.id == call.id)))
                 }
             case "tool":
-                guard let callID = message.callID, let call = calls[callID] else { throw ExecError("The backend returned an unmatched tool result.") }
-                var tool = ToolResult(call: call, text: message.text)
+                guard let callID = message.callID, let original = calls[callID] else { throw ExecError("The backend returned an unmatched tool result.") }
+                let call = try original.presentation()
+                let isInspection = call.name == "inspect_file" || message.details?["type"].string == "file_inspection"
+                let text = isInspection ? message.privateInspectionText : message.text
+                var tool = ToolResult(call: call, text: text)
                 tool.outcome = message.outcome
-                if let details = message.details {
+                if !isInspection, let details = message.details {
                     switch (call.name, details["type"].string) {
-                    case ("show_html", "html"):
-                        tool.visual = VisualWidget.published(call: call, outcome: message.outcome, version: details["version"].number,
-                                                             name: details["name"].string, revision: details["revision"].string,
-                                                             source: details["source"].string)
-                    case ("show_html", _), ("read_html", _), ("write_html", _), ("inspect_html", _):
+                    case ("show_file", _), ("show_html", _):
+                        if let publication = FilePublication(call: original, result: message) {
+                            tool.visual = publication.widget(details: details)
+                            if let ref = publication.imageReference(details: details) {
+                                // The cache can also contain earlier uploads. Match the bytes
+                                // to this immutable publication, not just its UUID.
+                                let attachment = images[ref.id].flatMap { image in
+                                    image.mediaType == ref.mediaType && image.data.count == ref.byteCount &&
+                                        FilePublication.digest(image.data) == ref.sha256 ? image : nil
+                                }
+                                tool.shownImage = .init(title: publication.title, summary: publication.summary,
+                                                        preferredHeight: publication.height, attachment: attachment)
+                            }
+                        }
+                    case ("read_html", _), ("write_html", _), ("inspect_html", _):
                         break // No other result shape can render a draft, including older snapshots.
                     case (_, "edit"):
                         tool.edit = .init(path: details["path"].string ?? "", diff: details["diff"].string ?? "")
@@ -245,7 +344,7 @@ extension AgentSnapshot {
                     }
                 }
                 let running = activeToolCallID == callID || message.outcome == "running"
-                result.append(Message(id: pendingIDs[callID] ?? message.id, role: .tool, text: message.text,
+                result.append(Message(id: pendingIDs[callID] ?? message.id, role: .tool, text: text,
                                       status: running ? .streaming : .complete, toolResult: tool))
             default: throw ExecError("The backend returned an unknown message role.")
             }
@@ -254,10 +353,21 @@ extension AgentSnapshot {
         return result
     }
     var imageReferences: [AgentImage] {
-        var refs = (messages + pendingInput).flatMap { $0.images ?? [] }
+        var refs = (messages + pendingInput).filter { $0.role == "user" }.flatMap { $0.images ?? [] }
+        var calls: [String: AgentCall] = [:]
         for message in messages {
-            if let details = message.details, details["type"].string == "image",
-               let ref = try? details["image"].decoded(AgentImage.self) { refs.append(ref) }
+            if message.role == "assistant" {
+                for call in message.calls ?? [] { calls[call.id] = call }
+            }
+            guard message.role == "tool", let id = message.callID, let call = calls[id], let details = message.details else { continue }
+            switch call.name {
+            case "inspect_file": break // Never hydrate inspector-only pixels, even for malformed markers.
+            case "show_file":
+                if details["type"].string == "shown_image", let publication = FilePublication(call: call, result: message),
+                   let ref = publication.imageReference(details: details) { refs.append(ref) }
+            default:
+                if details["type"].string == "image", let ref = try? details["image"].decoded(AgentImage.self) { refs.append(ref) }
+            }
         }
         return refs
     }

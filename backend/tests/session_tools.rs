@@ -484,36 +484,117 @@ async fn selections_survive_restart_forks_and_temporarily_missing_tools() {
     );
 }
 
-fn html_catalog() -> Vec<Arc<dyn Tool>> {
-    ["write_html", "read_html", "inspect_html", "show_html"]
-        .into_iter()
+fn probes(names: &[&'static str]) -> Vec<Arc<dyn Tool>> {
+    names
+        .iter()
         .map(|name| Probe::named(name) as Arc<dyn Tool>)
         .collect()
+}
+
+const HTML_CATALOG: &[&str] = &["write_html", "read_html", "inspect_html", "show_html"];
+const FILE_CATALOG: &[&str] = &["edit_file", "inspect_file", "read_file", "show_file"];
+
+fn named_call(name: &str, id: &str) -> ProviderEvent {
+    let ProviderEvent::ToolCall(mut tool_call) = call(id) else {
+        unreachable!()
+    };
+    tool_call.name = name.into();
+    ProviderEvent::ToolCall(tool_call)
+}
+
+fn preview_calls(phase: &str) -> Script {
+    response(vec![
+        named_call("inspect_file", &format!("inspect-{phase}")),
+        named_call("show_file", &format!("show-{phase}")),
+        ProviderEvent::Done,
+    ])
+}
+
+#[tokio::test]
+async fn every_preview_deny_blocks_both_schemas_and_calls_until_reenabled() {
+    for deny in ["show_file", "inspect_file", "inspect_html", "show_html"] {
+        let provider = FakeProvider::new(vec![
+            preview_calls("off"),
+            answer(),
+            preview_calls("on"),
+            answer(),
+        ]);
+        let inspect = Probe::named("inspect_file");
+        let show = Probe::named("show_file");
+        let mut opts = options(
+            provider.clone(),
+            vec![
+                inspect.clone(),
+                show.clone(),
+                Probe::named("edit_file"),
+                Probe::named("read_file"),
+            ],
+        );
+        opts.settings.auto_approve = true;
+        let c = Conversation::new(opts, None).unwrap();
+        let snapshot = c.update_disabled_tools(vec![deny.into()]).await.unwrap();
+        assert_eq!(snapshot.metadata.disabled_tools, ["show_file"]);
+        complete(c.submit("disabled".into()).unwrap()).await;
+        assert_eq!(outcomes(&c), [ToolOutcome::NotExecuted; 2], "{deny}");
+        for probe in [&inspect, &show] {
+            assert_eq!(probe.preparations.load(Ordering::SeqCst), 0);
+        }
+        c.update_disabled_tools(vec![]).await.unwrap();
+        complete(c.submit("enabled".into()).unwrap()).await;
+        assert_eq!(&outcomes(&c)[2..], &[ToolOutcome::Completed; 2]);
+        for probe in [&inspect, &show] {
+            assert_eq!(probe.preparations.load(Ordering::SeqCst), 1);
+        }
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        for (i, request) in requests.iter().enumerate() {
+            let expected = if i < 2 {
+                &["edit_file", "read_file"][..]
+            } else {
+                FILE_CATALOG
+            };
+            assert_eq!(
+                request
+                    .tools
+                    .iter()
+                    .map(|d| d.name.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            let enabled = request
+                .messages
+                .iter()
+                .rev()
+                .find_map(|m| match m {
+                    ContextMessage::ToolAvailability { enabled } => Some(enabled),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(enabled, expected);
+        }
+    }
 }
 
 #[tokio::test]
 async fn restore_and_fork_migrate_visual_policy_without_rewriting_history() {
     use exec_agent::storage::ConversationStore;
     let profile = directory();
-    let ProviderEvent::ToolCall(mut legacy_call) = call("old-call") else {
-        unreachable!()
-    };
-    legacy_call.name = "show_visual".into();
+    let old_tools = &["read_html", "show_visual", "write_html"];
+    let mut events = old_tools.map(|name| named_call(name, name)).to_vec();
+    events.push(ProviderEvent::Done);
     let provider = FakeProvider::new(vec![
-        response(vec![
-            ProviderEvent::ToolCall(legacy_call),
-            ProviderEvent::Done,
-        ]),
+        response(events),
         answer(),
+        preview_calls("fork"),
+        answer(),
+        preview_calls("restore"),
         answer(),
     ]);
     let store = JsonConversationStore::open(profile.path()).await.unwrap();
-    let manager = AgentManager::open(store, |_| {
-        (provider.clone(), vec![Probe::named("show_visual")])
-    })
-    .await
-    .unwrap();
-    let mut opts = options(provider.clone(), vec![Probe::named("show_visual")]);
+    let manager = AgentManager::open(store, |_| (provider.clone(), probes(old_tools)))
+        .await
+        .unwrap();
+    let mut opts = options(provider.clone(), probes(old_tools));
     opts.settings.auto_approve = true;
     let source = manager.create(opts).await.unwrap();
     complete(source.submit("render".into()).unwrap()).await;
@@ -522,22 +603,25 @@ async fn restore_and_fork_migrate_visual_policy_without_rewriting_history() {
         .await
         .unwrap();
     let mut expected = source.record();
-    assert_eq!(outcomes(&source), [ToolOutcome::Completed]);
-    assert_eq!(expected.tool_availability[0].enabled, ["show_visual"]);
-    expected.metadata.disabled_tools = ["inspect_html", "read_html", "show_html", "write_html"]
+    assert_eq!(
+        outcomes(&source),
+        vec![ToolOutcome::Completed; old_tools.len()]
+    );
+    assert_eq!(expected.tool_availability[0].enabled, old_tools.as_slice());
+    expected.metadata.disabled_tools = ["edit_file", "read_file", "show_file"]
         .map(String::from)
         .to_vec();
     manager.close().await.unwrap();
 
     let store = JsonConversationStore::open(profile.path()).await.unwrap();
-    let manager = AgentManager::open(store.clone(), |_| (provider.clone(), html_catalog()))
+    let manager = AgentManager::open(store.clone(), |_| (provider.clone(), probes(FILE_CATALOG)))
         .await
         .unwrap();
     assert_eq!(store.load().await.unwrap(), [expected.clone()]);
     let restored = manager.get(&source.id).unwrap();
     assert_eq!(restored.record(), expected);
     let fork = manager
-        .fork(&source.id, provider.clone(), html_catalog())
+        .fork(&source.id, provider.clone(), probes(FILE_CATALOG))
         .await
         .unwrap();
     assert_eq!(fork.record().tool_availability, expected.tool_availability);
@@ -546,20 +630,17 @@ async fn restore_and_fork_migrate_visual_policy_without_rewriting_history() {
         fork.record().metadata.disabled_tools,
         expected.metadata.disabled_tools
     );
-    complete(fork.submit("continue".into()).unwrap()).await;
-    assert_eq!(
-        provider
-            .requests
-            .lock()
-            .unwrap()
-            .last()
-            .unwrap()
-            .tools
-            .iter()
-            .map(|tool| tool.name.as_str())
-            .collect::<Vec<_>>(),
-        ["delegate"]
-    );
+    for c in [fork, restored] {
+        complete(c.submit("continue".into()).unwrap()).await;
+        assert_eq!(
+            &outcomes(&c)[old_tools.len()..],
+            &[ToolOutcome::NotExecuted; 2]
+        );
+        assert_eq!(
+            c.record().tool_availability.last().unwrap().enabled,
+            ["delegate"]
+        );
+    }
     manager.close().await.unwrap();
 }
 
@@ -583,7 +664,7 @@ async fn legacy_visual_only_service_does_not_report_workspace_tools() {
 #[tokio::test]
 async fn custom_catalogs_keep_visual_name_and_migration_preserves_full_legacy_policies() {
     let provider = FakeProvider::new(vec![]);
-    let mut tools = html_catalog();
+    let mut tools = probes(HTML_CATALOG);
     tools.push(Probe::named("show_visual"));
     let c = conversation(provider.clone(), tools);
     let legacy = vec!["show_visual".to_owned()];
@@ -609,14 +690,164 @@ async fn custom_catalogs_keep_visual_name_and_migration_preserves_full_legacy_po
         Error::Invalid("Unknown disabled tool.")
     );
 
-    let mut opts = options(provider, html_catalog());
+    let mut opts = options(provider.clone(), probes(HTML_CATALOG));
     opts.metadata.disabled_tools = (0..255)
         .map(|i| format!("missing_{i}"))
         .chain(legacy)
         .collect();
-    let migrated = Conversation::new(opts, None).unwrap().record();
-    assert_eq!(migrated.metadata.disabled_tools.len(), 259);
-    migrated.validate().unwrap();
+    let mut migrated = Conversation::new(opts, None).unwrap().record();
+    // Restoring the previous migration through partial and then complete
+    // catalogs must retain all 255 unrelated denies and still validate on disk.
+    for (catalog, count) in [(&["edit_file"][..], 259), (FILE_CATALOG, 258)] {
+        let opts = options(provider.clone(), probes(catalog));
+        migrated = Conversation::new(opts, Some(migrated)).unwrap().record();
+        assert_eq!(migrated.metadata.disabled_tools.len(), count);
+        assert!(!migrated.metadata.tool_enabled("edit_file"));
+        migrated.validate().unwrap();
+    }
+}
+
+#[test]
+fn full_custom_visual_policy_survives_switching_back_to_separate_html_tools() {
+    let provider = FakeProvider::new(vec![]);
+    let mut tools = probes(FILE_CATALOG);
+    tools.push(Probe::named("show_visual"));
+    let mut opts = options(provider.clone(), tools);
+    // Valid under the original validator: a full expanded family and a
+    // separately registered show_visual, plus unrelated retained names.
+    opts.metadata.disabled_tools = (0..254)
+        .map(|i| format!("missing_{i}"))
+        .chain(HTML_CATALOG.iter().map(|name| (*name).into()))
+        .chain(["show_visual".into()])
+        .collect();
+    let combined = Conversation::new(opts, None).unwrap().record();
+    combined.validate().unwrap();
+    let opts = options(provider, probes(HTML_CATALOG));
+    let mut separate = Conversation::new(opts, Some(combined)).unwrap().record();
+    separate.validate().unwrap();
+    assert_eq!(separate.metadata.disabled_tools.len(), 261);
+    for &name in HTML_CATALOG.iter().chain(FILE_CATALOG) {
+        assert!(!separate.metadata.tool_enabled(name));
+    }
+    separate.metadata.disabled_tools.push("unrelated".into());
+    assert!(separate.validate().is_err());
+}
+
+#[tokio::test]
+async fn either_spelling_denies_only_its_combined_file_tool() {
+    let combined = conversation(FakeProvider::new(vec![]), probes(FILE_CATALOG));
+    for (old, new) in [("write_html", "edit_file"), ("read_html", "read_file")] {
+        for name in [old, new] {
+            let snapshot = combined
+                .update_disabled_tools(vec![name.into()])
+                .await
+                .unwrap();
+            assert_eq!(snapshot.metadata.disabled_tools, [new]);
+        }
+        // Collapsing old/new overlap must not conceal malformed requests.
+        assert_eq!(
+            combined
+                .update_disabled_tools(vec![old.into(), old.into()])
+                .await
+                .unwrap_err(),
+            Error::Invalid("Invalid disabled tools.")
+        );
+    }
+}
+
+#[tokio::test]
+async fn restore_migrates_only_retired_preview_names_in_partial_catalogs() {
+    for (retired, standalone, installed) in [
+        ("inspect_html", "show_html", "inspect_file"),
+        ("show_html", "inspect_html", "show_file"),
+    ] {
+        let provider = FakeProvider::new(vec![]);
+        let old = conversation(provider.clone(), probes(HTML_CATALOG));
+        old.update_disabled_tools(vec![retired.into()])
+            .await
+            .unwrap();
+        let restored = Conversation::new(
+            options(provider, probes(&[installed, standalone])),
+            Some(old.record()),
+        )
+        .unwrap();
+        let policy = restored.snapshot().metadata;
+        assert_eq!(policy.disabled_tools, ["show_file"]);
+        assert!(!policy.tool_enabled(installed));
+        assert!(policy.tool_enabled(standalone));
+        // Both preview spellings select the same permission even if only one
+        // executor is installed, without subsuming the custom HTML executor.
+        for name in ["show_file", "inspect_file"] {
+            let policy = restored
+                .update_disabled_tools(vec![name.into()])
+                .await
+                .unwrap()
+                .metadata;
+            assert_eq!(policy.disabled_tools, ["show_file"]);
+        }
+        let policy = restored
+            .update_disabled_tools(vec![standalone.into()])
+            .await
+            .unwrap()
+            .metadata;
+        assert_eq!(policy.disabled_tools, [standalone]);
+        assert!(policy.tool_enabled(installed));
+    }
+}
+
+#[tokio::test]
+async fn html_file_aliases_are_resolved_independently_for_partial_catalogs() {
+    let provider = FakeProvider::new(vec![]);
+    // The presence of a legacy executor keeps it distinct from the workspace
+    // tool of the same generation. Only the absent write_html is retired here.
+    let custom = conversation(
+        provider.clone(),
+        probes(&["show_visual", "edit_file", "read_file", "read_html"]),
+    );
+    let policy = custom
+        .update_disabled_tools(
+            ["show_visual", "read_html", "write_html", "edit_file"]
+                .map(String::from)
+                .to_vec(),
+        )
+        .await
+        .unwrap()
+        .metadata
+        .disabled_tools;
+    assert_eq!(policy, ["edit_file", "read_html", "show_visual"]);
+
+    let partial = conversation(provider.clone(), probes(&["edit_file"]));
+    assert_eq!(
+        partial
+            .update_disabled_tools(vec!["show_visual".into()])
+            .await
+            .unwrap()
+            .metadata
+            .disabled_tools,
+        ["edit_file", "inspect_html", "read_html", "show_html"]
+    );
+    assert_eq!(
+        partial
+            .update_disabled_tools(vec!["read_html".into()])
+            .await
+            .unwrap_err(),
+        Error::Invalid("Unknown disabled tool.")
+    );
+
+    // Inherited policies, unlike explicit requests, retain unavailable names
+    // verbatim until the corresponding replacement is registered.
+    let mut opts = options(provider, probes(&["read_file"]));
+    opts.metadata.disabled_tools = ["write_html", "read_html", "edit_file"]
+        .map(String::from)
+        .to_vec();
+    assert_eq!(
+        Conversation::new(opts, None)
+            .unwrap()
+            .record()
+            .metadata
+            .disabled_tools,
+        ["edit_file", "read_file", "write_html"]
+    );
 }
 
 #[test]
@@ -682,7 +913,8 @@ async fn delegated_children_inherit_enforcement_and_cannot_change_selection() {
                     assert!(matches!(request.messages.last(), Some(ContextMessage::ToolAvailability { enabled }) if enabled.is_empty()));
                     entered.cancel();
                     release.cancelled().await;
-                    yield call("forbidden");
+                    yield named_call("inspect_file", "forbidden-inspect");
+                    yield named_call("show_file", "forbidden-show");
                     yield ProviderEvent::Done;
                 })
             }
@@ -694,15 +926,17 @@ async fn delegated_children_inherit_enforcement_and_cannot_change_selection() {
     let mut library = manager.library_configuration().unwrap();
     library.automatic_titles = false;
     manager.update_library(library).await.unwrap();
-    let probe = Probe::new();
+    let inspect = Probe::named("inspect_file");
+    let show = Probe::named("show_file");
+    let tools: Vec<Arc<dyn Tool>> = vec![inspect.clone(), show.clone()];
     let parent = manager
         .create_session(
             provider.clone(),
-            vec![probe.clone()],
+            tools.clone(),
             Some("fake".into()),
             workspace.path().to_string_lossy().into_owned(),
             None,
-            Some(vec!["change".into()]),
+            Some(vec!["inspect_html".into()]),
         )
         .await
         .unwrap();
@@ -716,7 +950,7 @@ async fn delegated_children_inherit_enforcement_and_cannot_change_selection() {
         .into_iter()
         .find(|s| s.metadata.parent.is_some())
         .unwrap();
-    assert_eq!(child.metadata.disabled_tools, ["change"]);
+    assert_eq!(child.metadata.disabled_tools, ["show_file"]);
     let child = manager.get(&child.id).unwrap();
     release.cancel();
     tokio::time::timeout(std::time::Duration::from_secs(5), child_waiting.cancelled())
@@ -725,23 +959,24 @@ async fn delegated_children_inherit_enforcement_and_cannot_change_selection() {
     // Fork while the child still exists: cancelled delegates are now removed
     // after their bounded results have been checkpointed in the parent.
     let fork = manager
-        .fork(&child.id, provider.clone(), vec![probe.clone()])
+        .fork(&child.id, provider.clone(), tools.clone())
         .await
         .unwrap();
     assert!(fork.snapshot().metadata.parent.is_none());
-    assert_eq!(fork.snapshot().metadata.disabled_tools, ["change"]);
+    assert_eq!(fork.snapshot().metadata.disabled_tools, ["show_file"]);
     fork.update_disabled_tools(vec![]).await.unwrap();
     parent.cancel(&run.operation_id);
     complete(run).await;
     assert!(manager.get(&child.id).is_err());
-    assert_eq!(outcomes(&child), [ToolOutcome::NotExecuted]);
-    assert_eq!(probe.preparations.load(Ordering::SeqCst), 0);
+    assert_eq!(outcomes(&child), [ToolOutcome::NotExecuted; 2]);
+    assert_eq!(inspect.preparations.load(Ordering::SeqCst), 0);
+    assert_eq!(show.preparations.load(Ordering::SeqCst), 0);
     // Restoring an idle child must still reject selection changes on policy,
     // rather than merely because the live child is busy or already disposed.
     let record = child.record();
     let mut options =
         ConversationOptions::new(provider, record.model.clone(), record.workspace.clone());
-    options.tools = vec![probe];
+    options.tools = tools;
     let restored = Conversation::new(options, Some(record)).unwrap();
     assert!(matches!(
         restored.update_disabled_tools(vec![]).await,

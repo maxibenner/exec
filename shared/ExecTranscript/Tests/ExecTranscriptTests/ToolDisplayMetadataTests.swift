@@ -12,10 +12,7 @@ final class ToolDisplayMetadataTests: XCTestCase {
             ("web_search", "Search the web", "globe", "Web search"),
             ("fetch_content", "Fetch web page", "doc.text", "Fetch page"),
             ("generate_image", "Generate image", "photo", "Generate image"),
-            ("write_html", "Write HTML draft", "square.and.pencil", "Write HTML draft"),
-            ("read_html", "Read HTML draft", "doc.text", "Read HTML draft"),
-            ("inspect_html", "Inspect HTML preview", "magnifyingglass", "Inspect HTML preview"),
-            ("show_html", "Show HTML", "rectangle.on.rectangle", "Show HTML"),
+            ("show_file", "Show File", "rectangle.on.rectangle", "Show File"),
             ("take_screenshot", "Take screenshot", "camera", "Screenshot"),
             ("delegate", "Delegate to sub-agents", "person.2", "Sub-agent"),
             ("wait", "Wait", "stopwatch", "Wait")

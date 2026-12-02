@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 struct ToolCall: Codable, Sendable, Equatable {
@@ -12,12 +11,18 @@ struct ToolResult: Codable, Sendable, Equatable {
         let path: String
         let diff: String
     }
+    struct ShownImage: Codable, Sendable, Equatable {
+        let title, summary: String
+        let preferredHeight: Int
+        let attachment: ImageAttachment?
+    }
     let call: ToolCall
     let text: String
     var edit: AppliedEdit?
     var webSearch: WebSearchResult?
     var screenshot: ImageAttachment?
     var generatedImage: ImageAttachment?
+    var shownImage: ShownImage?
     var visual: VisualWidget?
     var outcome: String?
     var pageText: String?
@@ -30,22 +35,6 @@ extension VisualWidget {
               (180...520).contains(visual.preferredHeight)
         else { return nil }
         return visual
-    }
-
-    static func published(call: ToolCall, outcome: String?, version: Double?, name: String?,
-                          revision: String?, source: String?) -> Self? {
-        struct Publication: Decodable {
-            let name, revision, title, summary: String
-            let preferred_height: Int
-        }
-        guard call.name == "show_html", outcome == "completed", version == 1,
-              let name, name.utf8.count <= 255, name.wholeMatch(of: #/[A-Za-z0-9][A-Za-z0-9._-]*\.html/#) != nil,
-              let revision, revision.utf8.count == 64, let source, !source.isEmpty, source.utf8.count <= 24 * 1024,
-              let args = try? CodingTools.decode(Publication.self, call), args.name.utf8.elementsEqual(name.utf8),
-              args.revision == revision, (180...520).contains(args.preferred_height),
-              SHA256.hash(data: Data(source.utf8)).map({ String(format: "%02x", $0) }).joined() == revision
-        else { return nil }
-        return .document(name: name, source: source, title: args.title, summary: args.summary, preferredHeight: args.preferred_height)
     }
 }
 

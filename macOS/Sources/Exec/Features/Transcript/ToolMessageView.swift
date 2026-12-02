@@ -44,6 +44,20 @@ struct ToolMessageView: View {
     var body: some View {
         if call.name == "compact", call.id.hasPrefix("compaction:") {
             CompactionMessageView(status: isRunning ? .streaming : .complete)
+        } else if call.name == "show_file", !isRunning, result?.outcome == "completed", let visual {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(verbatim: visual.widget.title).font(.headline)
+                visualPreview(visual)
+            }
+        } else if call.name == "show_file", !isRunning, result?.outcome == "completed", let shown = result?.shownImage {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(verbatim: shown.title).font(.headline)
+                if let attachment = shown.attachment, let preview = ChatImagePreview(published: attachment, label: shown.title) {
+                    ToolImageView(preview: preview, maxHeight: CGFloat(shown.preferredHeight)).accessibilityHint(Text(verbatim: shown.summary))
+                } else {
+                    Text(verbatim: shown.summary)
+                }
+            }
         } else {
             card
         }
@@ -87,6 +101,23 @@ struct ToolMessageView: View {
         }
     }
 
+    private func visualPreview(_ visual: TranscriptVisual) -> some View {
+        VStack(alignment: .trailing, spacing: 6) {
+            TranscriptVisualMount(visual: visual)
+                .frame(maxWidth: .infinity)
+                .frame(height: visual.inlineHeight)
+                .clipShape(.rect(cornerRadius: ChatImageAppearance.cornerRadius))
+            Button {
+                if let size = visual.preferredExpandedSize { state.showVisual(visual, size: size) }
+            } label: {
+                Label("Expand", systemImage: "arrow.up.left.and.arrow.down.right")
+            }
+            .buttonStyle(.borderless).controlSize(.small)
+            .disabled(visual.contentSize == nil)
+            .accessibilityLabel(Text("Expand \(visual.widget.title)"))
+        }
+    }
+
     private var card: some View {
         let presentation = ToolPresentation(call: call, result: result, descriptiveShellTitles: descriptiveShellTitles)
         let isFileRead = call.name == "read_file" && presentation.output.hasPrefix("Revision: ")
@@ -98,20 +129,7 @@ struct ToolMessageView: View {
         }), isRunning: isRunning, roundsTop: roundsTop, roundsBottom: roundsBottom, headerLink: headerLink(presentation: presentation)) {
             VStack(alignment: .leading, spacing: 12) {
                 if let visual {
-                    VStack(alignment: .trailing, spacing: 6) {
-                        TranscriptVisualMount(visual: visual)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: visual.inlineHeight)
-                            .clipShape(.rect(cornerRadius: ChatImageAppearance.cornerRadius))
-                        Button {
-                            if let size = visual.preferredExpandedSize { state.showVisual(visual, size: size) }
-                        } label: {
-                            Label("Expand", systemImage: "arrow.up.left.and.arrow.down.right")
-                        }
-                        .buttonStyle(.borderless).controlSize(.small)
-                        .disabled(visual.contentSize == nil)
-                        .accessibilityLabel(Text("Expand \(visual.widget.title)"))
-                    }
+                    visualPreview(visual)
                 } else if let generated = result?.generatedImage {
                     ForEach(presentation.inputs.indices, id: \.self) { index in
                         let field = presentation.inputs[index]

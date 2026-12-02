@@ -622,7 +622,7 @@ not delegated to summary text. These changes facilitate prefix caching but do no
 provider cache hits, particularly across catalog/model/configuration changes.
 
 The bundled app's tool names are `list_files`, `read_file`, `search_text`, `edit_file`,
-`shell`, `web_search`, `fetch_content`, `generate_image`, `write_html`, `read_html`, `inspect_html`, `show_html`, `take_screenshot`,
+`shell`, `web_search`, `fetch_content`, `generate_image`, `inspect_file`, `show_file`, `take_screenshot`,
 `delegate`, and `wait`.
 Names are exact and case-sensitive; a custom backend accepts only its registered tools.
 Enabling a tool does not install it, connect a provider, bypass approval, or grant screen
@@ -641,22 +641,24 @@ commands and direct edits, create with
 tools. Read `metadata.disabledTools` from the returned snapshot to display the saved choice.
 Auto/manual approval remains a separate setting.
 
-## Session HTML drafts and inline visuals
+## Session files: edit, inspect, and show
 
-Writing and publishing are separate. These tools do not require a workspace or shell access:
+`edit_file` and `read_file` accept `scope: "workspace" | "session"`. Omitting scope or sending `null` retains workspace behavior. Session scope addresses a private, conversation-owned UTF-8 file (up to 24 KiB) by a single ASCII basename, not an arbitrary path into the profile. It works even when workspace tools are off. Scope never falls back to the other location. Editing uses the same approval policy and unique exact replacement as a workspace edit. For example:
 
-| Tool | Purpose |
-| --- | --- |
-| `write_html(name, expected_revision, html)` | Save an entire self-contained UTF-8 document (up to 24 KiB) as a session-owned `.html` file. Use `"new"` to create, then the returned SHA-256 revision to replace. Nothing is displayed. |
-| `read_html(name)` | Read the current source and revision, for example before editing a draft from an earlier turn. |
-| `inspect_html(name, revision)` | Optionally render the current revision privately in the packaged macOS app’s offline WebKit helper. Returns sampled text, layout dimensions, and observed error/policy-event counts, not a screenshot. Does not publish. |
-| `show_html(name, revision, title, summary, preferred_height)` | Publish an immutable snapshot of the exact current revision. `summary` is the plain-text fallback; `preferred_height` (180–520 points) is an opening estimate, not the final height. |
+```json
+{"scope":"session","path":"bindings.html","expected_revision":"new","old_text":"","new_text":"<!doctype html><h1>Bookbinding</h1>"}
+```
 
-For example, write `bindings.html`, optionally inspect the returned revision, revise it if needed, then publish the revision you want the reader to see. Stale revisions are rejected. Later edits do not change earlier publications. Drafts are stored with the session, not in the workspace or a temporary directory. Forks inherit the drafts in their copied history and can edit independently; clearing or deleting a session releases its ownership. Other clients can display the publication summary.
+Subsequent edits supply the returned SHA-256 revision and a unique `old_text`. `read_file` with `scope:"session"` and the usual line range returns the current text and revision. Forks inherit the versions in their copied history and can edit independently; clearing or deleting a session releases its ownership. An edit does not publish the file.
 
-In the macOS session tools menu and **Settings → Tools**, **Show HTML** is under **Inspect**; **Write HTML draft** is under **Modify**. Old `show_visual` messages remain readable. A saved opt-out for that tool disables its successors as well.
+**Show File** is under **Inspect** in both the session menu and **Settings → Tools**. It is the single permission for `show_file` and `inspect_file`: disabling it blocks both tools before execution. Inspection has no separate toggle. Global defaults apply to new sessions; existing sessions retain their own selection. Old `inspect_html` or `show_html` opt-outs migrate to `show_file`. `write_html` and `read_html` opt-outs migrate to `edit_file` and `read_file`, respectively; `show_visual` conservatively disables all three. Old publications remain readable.
 
-The transcript and enlarged popup render published HTML in a nonpersistent WebKit view without file, network, or native tool access. Leave the page and outer wrapper transparent with zero outer margin and padding: the native tool card supplies the inset. Use spacing inside components and let the document grow with its content. System typography and `--exec-*` colors follow the current appearance. Both views measure height at their actual width, including after interaction. Very tall documents scroll (inline limit: 1,536 points; popup limit: available window space). Closing the popup returns the same live document to the transcript. **Download** saves a standalone HTML file of the published revision, not the current control state.
+Both tools take `path` and an exact `revision`. For documents use a session `.html` or `.svg` basename; for an already consumed, owned PNG or JPEG use `asset:<UUID>` and the `sha256` from its image metadata. Neither tool accepts a URL, workspace path, unsubmitted attachment, or another session’s asset.
+
+- **`inspect_file(path, revision, width?)`** inspects without publishing. For PNG/JPEG the model gets image metadata and, if it supports vision, the original pixels. For HTML/SVG the packaged macOS helper samples its own offline WebKit view and returns text, layout dimensions, observed error/policy-event counts and a viewport image for vision models. Width is 240–1,440 CSS pixels (default 640), height 360. There is no desktop or window capture. Turning off Show File stops private inspection pixels from being attached to later requests; it cannot retract content previously sent to a provider.
+- **`show_file(path, revision, title, summary, preferred_height?)`** publishes that immutable revision directly in the macOS transcript, not as executable Markdown. `summary` is a plain-text fallback. `preferred_height` (180–520 points, default 320) is only the opening estimate. Later edits cannot alter a publication. Managed raster images reuse the original asset; SVG is rendered as an image, not active markup.
+
+HTML runs in a nonpersistent WebKit view without file, network, or native tool access. Leave the page and outer wrapper transparent with zero outer margin and padding: the native tool card supplies the inset. The inline and enlarged views size to their content at their actual widths; tall documents scroll. Existing Markdown images work as before.
 
 ## Wait tool
 

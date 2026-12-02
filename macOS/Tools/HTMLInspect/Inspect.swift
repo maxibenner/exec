@@ -14,19 +14,25 @@ private struct Unavailable: Error {}
 }
 
 @main private enum Inspect {
-    // name NUL source, UTF-8. No paths, JSON expansion, argv or environment payloads.
-    private static let maxInput = 255 + 1 + 24 * 1024
-    private static func input() throws -> (String, String) {
+    // Big-endian UInt16 width, UTF-8 basename NUL source. Never accept a path or URL.
+    private static let maxInput = 2 + 255 + 1 + 24 * 1024
+    private static let height = 360
+    private static func input() throws -> (Int, String, String) {
         var data = Data()
         while let chunk = try FileHandle.standardInput.read(upToCount: min(8192, maxInput + 1 - data.count)), !chunk.isEmpty {
             data.append(chunk)
             guard data.count <= maxInput else { throw Unavailable() }
         }
-        guard let nul = data.firstIndex(of: 0), (1...255).contains(nul),
-              data.count - nul - 1 <= 24 * 1024,
-              let name = String(data: data[..<nul], encoding: .utf8),
-              let source = String(data: data[(nul + 1)...], encoding: .utf8) else { throw Unavailable() }
-        return (name, source)
+        guard data.count >= 2 else { throw Unavailable() }
+        let width = Int(data[0]) << 8 | Int(data[1])
+        guard (240...1440).contains(width), let nul = data.dropFirst(2).firstIndex(of: 0),
+              (1...255).contains(nul - 2), data.count - nul - 1 <= 24 * 1024,
+              let name = String(data: data[2..<nul], encoding: .ascii),
+              name.wholeMatch(of: /[a-zA-Z0-9][a-zA-Z0-9._-]*\.(?:html|svg)/) != nil,
+              !data[(nul + 1)...].contains(0),
+              let source = String(data: data[(nul + 1)...], encoding: .utf8),
+              !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw Unavailable() }
+        return (width, name, source)
     }
 
     // No bridge in the page world, no arbitrary JS, URLs, exception strings or resource contents.
@@ -36,7 +42,9 @@ private struct Unavailable: Error {}
           addEventListener('error', e => { if (e.isTrusted && e instanceof ErrorEvent) ++errors }, true);
           addEventListener('unhandledrejection', e => { if (e.isTrusted) ++errors }, true);
           addEventListener('securitypolicyviolation', e => { if (e.isTrusted) ++csp }, true);
-          globalThis.inspectFacts = () => {
+          globalThis.inspectFacts = isSVG => {
+            // SVG must be the successfully decoded inert image, not its broken-image alt text.
+            if (isSVG && !(document.images.length === 1 && document.images[0].complete && document.images[0].naturalWidth > 0)) return null;
             const text = document.body?.innerText ?? '';
             const root = document.scrollingElement ?? document.documentElement;
             return {status:'sampled', text:text.slice(0, 1024).replace(/[\\uD800-\\uDBFF]$/, ''), textTruncated:text.length > 1024,
@@ -48,13 +56,34 @@ private struct Unavailable: Error {}
         }
         """
 
-    @MainActor private static func render(name: String, source: String) async throws -> Data {
+    // Normalize Retina snapshots to exactly one opaque sRGB pixel per CSS pixel. Only
+    // draw the image returned by WKWebView: no screen, window or view-hierarchy capture.
+    @MainActor private static func png(_ image: NSImage, width: Int) throws -> Data {
+        guard let source = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: width * 4, space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        else { throw Unavailable() }
+        let rect = CGRect(x: 0, y: 0, width: width, height: height)
+        context.setFillColor(CGColor.white)
+        context.fill(rect)
+        context.draw(source, in: rect)
+        guard let rgb = context.makeImage(),
+              let png = NSBitmapImageRep(cgImage: rgb).representation(using: .png, properties: [:]),
+              png.count <= 3 * 1024 * 1024 else { throw Unavailable() }
+        return png
+    }
+
+    @MainActor private static func render(width: Int, name: String, source: String) async throws -> Data {
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
-        let bounds = NSRect(x: 0, y: 0, width: 640, height: 360)
-        // Never order front, activate, capture, or load a file URL.
+        let bounds = NSRect(x: 0, y: 0, width: width, height: height)
+        // Never order front, activate or load a file URL.
         let window = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
-        let widget = VisualWidget.document(name: name, source: source, title: name,
-                                           summary: "HTML preview fallback", preferredHeight: 360)
+        let isSVG = name.hasSuffix(".svg")
+        let fallback = UUID().uuidString // Identify the bootstrap fallback; never return it as a preview.
+        let widget = isSVG
+            ? VisualWidget.svg(name: name, source: source, title: name, summary: fallback, preferredHeight: height)
+            : VisualWidget.document(name: name, source: source, title: name, summary: fallback, preferredHeight: height)
         window.appearance = NSAppearance(named: .aqua)
         let surface = VisualWidgetSurface(widget: widget)
         surface.frame = bounds
@@ -69,16 +98,19 @@ private struct Unavailable: Error {}
                                               forMainFrameOnly: false, in: world))
         defer { controller.removeScriptMessageHandler(forName: "ready", contentWorld: world) }
         for _ in 0..<400 {
-            if view.superview == nil {
-                guard probe.frame != nil else { throw Unavailable() }
-                return Data(#"{"status":"nativeFallback"}"#.utf8)
-            }
+            guard view.superview === surface else { throw Unavailable() }
             if let frame = probe.frame, !view.isLoading, !view.isHidden {
                 // Sample after load, not a claim that animations/async JS have finished.
                 try await Task.sleep(for: .milliseconds(150))
-                let facts = try await view.evaluateJavaScript("globalThis.inspectFacts()", in: frame, contentWorld: world)
-                guard let facts = facts as? [String: Any] else { throw Unavailable() }
-                return try JSONSerialization.data(withJSONObject: facts)
+                let facts = try await view.evaluateJavaScript("globalThis.inspectFacts(\(isSVG))", in: frame, contentWorld: world)
+                guard let facts = facts as? [String: Any], facts["text"] as? String != fallback,
+                      facts["viewportWidth"] as? Int == width, facts["viewportHeight"] as? Int == height,
+                      let image = try await surface.inspectionSnapshot(of: view) else { throw Unavailable() }
+                var packet = try JSONSerialization.data(withJSONObject: facts)
+                guard packet.count <= 8192 else { throw Unavailable() }
+                packet.append(0)
+                packet.append(try png(image, width: width))
+                return packet
             }
             try await Task.sleep(for: .milliseconds(20))
         }
@@ -112,9 +144,8 @@ private struct Unavailable: Error {}
                   SecTaskCopyValueForEntitlement(task, "com.apple.security.app-sandbox" as CFString, nil) as? Bool == true,
                   ipDenied("127.0.0.1"), ipDenied("::1")
             else { throw Unavailable() }
-            let (name, source) = try input()
-            let output = try await render(name: name, source: source)
-            guard output.count <= 8192 else { throw Unavailable() }
+            let (width, name, source) = try input()
+            let output = try await render(width: width, name: name, source: source)
             try FileHandle.standardOutput.write(contentsOf: output)
         } catch { exit(1) } // No guest data or framework diagnostics in tool errors.
     }

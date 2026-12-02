@@ -2,11 +2,13 @@
 /// from one immutable, digest-checked result (never a live draft lookup).
 struct VisualWidget: Codable, Equatable, Sendable {
     struct AuthoredDocument: Codable, Equatable, Sendable {
+        enum Format: String, Codable { case svg }
         let name, source: String
+        var format: Format? = nil // Historical authored documents are HTML.
 
         static func == (lhs: Self, rhs: Self) -> Bool {
             // String equality normalizes Unicode; publication identity is byte-exact.
-            lhs.name == rhs.name && lhs.source.utf8.elementsEqual(rhs.source.utf8)
+            lhs.format == rhs.format && lhs.name == rhs.name && lhs.source.utf8.elementsEqual(rhs.source.utf8)
         }
     }
 
@@ -20,6 +22,11 @@ struct VisualWidget: Codable, Equatable, Sendable {
     }
 
     /// For callers that have already validated the publication/inspection input.
+    static func svg(name: String, source: String, title: String, summary: String, preferredHeight: Int) -> Self {
+        Self(title: title, summary: summary, html: "", css: "", javascript: "", preferredHeight: preferredHeight,
+             authoredDocument: .init(name: name, source: source, format: .svg))
+    }
+
     static func document(name: String, source: String, title: String, summary: String, preferredHeight: Int) -> Self {
         Self(title: title, summary: summary, html: "", css: "", javascript: "", preferredHeight: preferredHeight,
              authoredDocument: .init(name: name, source: source))

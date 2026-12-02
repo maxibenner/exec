@@ -117,17 +117,20 @@ pub async fn start_persistent_service_with_native(
     let images = crate::images::ImageStore::open(profile.join("images")).await?;
     let files = crate::files::FileStore::open(profile.join("session-files")).await?;
     let logs = crate::shell_logs::ShellLogStore::open(profile.join("shell-logs")).await?;
-    let mut tools = if workspace_tools {
-        let mut tools = crate::tools::create_file_tools();
+    let mut tools = crate::tools::create_persistent_file_tools(workspace_tools, files.clone());
+    if workspace_tools {
         tools.push(crate::tools::create_logged_shell_tool(logs.clone()));
-        tools
-    } else {
-        vec![]
-    };
+    }
     tools.extend(crate::tools::create_provider_tools(provider.clone()));
     tools.push(crate::tools::create_fetch_tool());
-    tools.extend(crate::tools::create_html_tools(files.clone()));
-    tools.push(crate::tools::create_inspect_html_tool(files.clone()));
+    tools.push(crate::tools::create_show_file_tool(
+        files.clone(),
+        images.clone(),
+    ));
+    tools.push(crate::tools::create_inspect_file_tool(
+        files.clone(),
+        images.clone(),
+    ));
     tools.push(crate::tools::create_wait_tool());
     tools.extend(crate::tools::create_image_tools(
         provider.clone(),
@@ -862,25 +865,9 @@ async fn handle(
         return Ok(json_response(200, json!({"accepted":true})));
     }
     if method == "GET" && route == "/v1/health" {
-        // The legacy flag indicates workspace tools, not the whole catalog.
-        let tools_enabled = options.tools.iter().any(|tool| {
-            !matches!(
-                tool.definition().name.as_str(),
-                "web_search"
-                    | "fetch_content"
-                    | "generate_image"
-                    | "take_screenshot"
-                    | "show_visual"
-                    | "write_html"
-                    | "read_html"
-                    | "inspect_html"
-                    | "show_html"
-                    | "wait"
-            )
-        });
         return Ok(json_response(
             200,
-            json!({"version":1,"toolsEnabled":tools_enabled}),
+            json!({"version":1,"toolsEnabled": options.tools.iter().any(|tool| tool.supports_workspace())}),
         ));
     }
     if method == "GET" && route == "/v1/metadata" {
