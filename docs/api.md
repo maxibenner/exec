@@ -1410,6 +1410,8 @@ never writes directly into a workspace, and is never retried automatically, incl
 failure or interruption. Every successful edit creates a **new immutable managed image**;
 original sources remain unchanged. Completed image results have
 `details:{type:"image",image:ImageRef,origin:"generated"|"screenshot"}`.
+The transcript displays a successful `generate_image` result directly. The assistant should
+not repeat it in Markdown unless the user asks for an embed or to see the image again.
 A managed source is read-only: copy it explicitly, never regenerate just to save it.
 OpenAI hosted search uses a separate Responses request and does not mutate chat state.
 
