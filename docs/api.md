@@ -641,7 +641,9 @@ commands and direct edits, create with
 tools. Read `metadata.disabledTools` from the returned snapshot to display the saved choice.
 Auto/manual approval remains a separate setting.
 
-In the chat UI, routine tool calls and their logs do not appear as transcript messages. If the provider streams tool arguments after visible prose, **Reasoning** can reappear after the usual 500 ms delay. A recognized **Create Illustration** call uses **Creating illustration** on that same indicator while the draft is being written; no draft source or result row is shown. Silence alone does not trigger it. During actual tool execution, the indicator shows the current action. Shell activity uses the call’s description, or “Running shell command” if none was supplied; the raw command remains available in the approval prompt. This is display-only: stored calls, results, approvals, and provider context are unchanged. Explicit publications remain visible as content.
+During tool execution, the chat indicator shows the current action instead of inserting a log entry for each call. Shell activity uses the call’s description, or “Running shell command” if none was supplied. If the provider streams tool arguments after visible prose, **Reasoning** can reappear after the usual 500 ms delay. A recognized **Create Illustration** call uses **Creating illustration** while the draft is being written. Silence alone does not trigger it.
+
+When assistant text resumes, a collapsed **Ran N tools** pill precedes it. A tool-only turn that ends without text keeps its pill too. Open it to inspect each call and its result, and close it to return to the compact view. Explicit publications remain inline and are not repeated inside the trace. This is display-only: stored calls, results, approvals, and provider context are unchanged.
 
 ## Session files: create an illustration, edit, inspect, and show
 
