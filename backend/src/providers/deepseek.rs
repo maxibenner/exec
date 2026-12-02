@@ -72,7 +72,12 @@ impl HttpTransport for ReqwestTransport {
         } else {
             self.client.get(url).header("Accept", "application/json")
         };
-        let response = tokio::select! {biased;_=cancel.cancelled()=>return Err(Error::Cancelled),r=builder.bearer_auth(key).header("Cache-Control","no-store").send()=>r.map_err(|e| transport_error(e, Phase::Send))?};
+        let response = super::http_send::send(
+            builder.bearer_auth(key).header("Cache-Control", "no-store"),
+            path == "chat/completions",
+            &cancel,
+        )
+        .await?;
         Ok(HttpResponse {
             status: response.status().as_u16(),
             content_type: response

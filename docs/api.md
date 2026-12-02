@@ -1034,9 +1034,12 @@ provider state or measurements. Versions 1–11 remain readable; new records sta
 version 9 and upgrade for delegation progress (10) or runtime tool availability (11).
 Thinking and non-thinking responses still require supported completion and `[DONE]`. The
 chat runner retries an invalid or incomplete response once using the same request, without
-committing partial output or rerunning prior tools. Transport, authentication, rate-limit
-and rotating-token exchange failures are not retried by this policy. Mock transport tests do not verify
-live model effort availability or service compatibility.
+committing partial output or rerunning prior tools. Separately, the OpenAI Responses and
+DeepSeek chat transports silently retry connection establishment up to twice before any
+request is sent. Cancellation and the original deadline still apply. HTTP errors, lost
+responses and broken response bodies are not grounds for reconnecting; the provider may
+already have processed the request. Token exchanges are never retried. Mock transport
+tests do not verify live model effort availability or service compatibility.
 
 ## Provider routing
 

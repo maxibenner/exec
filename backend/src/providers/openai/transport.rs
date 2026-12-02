@@ -1,4 +1,4 @@
-//! Fixed-origin, credential-redacting OpenAI transport. No redirects, proxies or retries.
+//! Fixed-origin, credential-redacting OpenAI transport. No redirects or proxies.
 use super::super::deepseek::HttpResponse;
 use crate::provider_diagnostics::{http_error, transport_error};
 use crate::{Error, ProviderFailure as Failure, ProviderTransportPhase as Phase, Result};
@@ -118,7 +118,12 @@ impl Transport for Http {
         if matches!(request.endpoint, Endpoint::Images | Endpoint::ImageEdits) {
             builder = builder.header("x-codex-image-turn-id", crate::core::new_id());
         }
-        let response = tokio::select! {biased;_=cancel.cancelled()=>return Err(Error::Cancelled), response=builder.send()=>response.map_err(|e| transport_error(e, Phase::Send))?};
+        let response = super::super::http_send::send(
+            builder,
+            matches!(request.endpoint, Endpoint::Responses),
+            &cancel,
+        )
+        .await?;
         Ok(HttpResponse {
             status: response.status().as_u16(),
             content_type: response

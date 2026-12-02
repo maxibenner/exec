@@ -2,6 +2,7 @@ pub mod credential_store;
 pub mod credentials;
 pub mod deepseek;
 mod deepseek_services;
+mod http_send;
 pub mod response_stream;
 pub use deepseek::{
     CredentialSource, DeepSeekProvider, HttpResponse, HttpTransport, ReqwestTransport,
