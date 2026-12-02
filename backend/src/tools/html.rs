@@ -101,12 +101,13 @@ pub async fn authorized_html_snapshot(
     session_snapshot(files, context, name, revision).await
 }
 
-pub(super) const HTML_GUIDANCE: &str = concat!(
-    "Use self-contained HTML with inline CSS and optional JS, no remote assets or network. ",
-    "Keep html, body, and the outer wrapper transparent with no outer margin or padding: the tool card supplies the inset. ",
-    "Use spacing inside components. Let height follow content; avoid a fixed page height or 100vh. ",
-    "Inherit system typography and use --exec-label, --exec-secondary-label, --exec-separator and --exec-accent for theme colors. ",
-    "Optionally check the saved revision with inspect_file when available; use show_file to publish."
+pub(super) const SESSION_HTML_GUIDANCE: &str = concat!(
+    "For session .html authored for show_file, the viewer automatically applies its stylesheet. ",
+    "Do not link or copy it or add a CSS reset. Prefer semantic HTML: headings, tables with captions, and native form controls. ",
+    "Use .exec-card for optional grouping. Keep html, body, and the outer wrapper transparent with zero outer margin and padding; let content set the height. ",
+    "Add inline CSS only if needed for layout; inline JS is optional. Theme colors: --exec-label, --exec-secondary-label, --exec-separator, --exec-accent; ",
+    "chart palette: --exec-series-1, --exec-series-2, --exec-series-3, --exec-series-4. SVG embedded in this HTML can inherit currentColor and use the palette. ",
+    "Optionally check the saved revision with inspect_file before publishing."
 );
 
 struct ShowFile {
@@ -136,7 +137,11 @@ impl Tool for ShowFile {
         let revision = json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":"Exact current session file revision, or the image metadata's sha256."});
         ToolDefinition {
             name: "show_file".into(),
-            description: "Display an immutable inline snapshot of a nonblank .html or .svg session file created with edit_file, or show an existing managed PNG or JPEG without creating a copy. Supply a short title, a plain-text fallback conveying the takeaway, and optionally an initial height in points (default 320).".into(),
+            description: concat!(
+                "Display an immutable inline snapshot of a nonblank .html or .svg session file created with edit_file, or show an existing managed PNG or JPEG without creating a copy. ",
+                "For session .html, the viewer automatically applies its stylesheet. ",
+                "Supply a short title, a plain-text fallback conveying the takeaway, and optionally an initial height in points (default 320)."
+            ).into(),
             parameters: schema(
                 json!({"path":path,"revision":revision,"title":{"type":"string","minLength":1,"maxLength":160},"summary":{"type":"string","minLength":1,"maxLength":2048},"preferred_height":{"type":"integer","minimum":180,"maximum":520,"default":320}}),
                 &["path", "revision", "title", "summary"],
@@ -215,6 +220,43 @@ impl Tool for ShowFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn html_authoring_guidance_is_scoped_to_session_edits_for_show_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let files = FileStore::open(temp.path().join("files")).await.unwrap();
+        let edit_description = |tools: Vec<Arc<dyn Tool>>| {
+            tools
+                .into_iter()
+                .map(|t| t.definition())
+                .find(|d| d.name == "edit_file")
+                .unwrap()
+                .description
+        };
+        let workspace = edit_description(create_file_tools());
+        let images = ImageStore::open(temp.path().join("images")).await.unwrap();
+        let publisher = create_show_file_tool(files.clone(), images)
+            .definition()
+            .description;
+        assert!(!workspace.contains("stylesheet") && !workspace.contains("show_file"));
+        assert!(
+            publisher
+                .contains("For session .html, the viewer automatically applies its stylesheet")
+        );
+
+        for workspace_enabled in [false, true] {
+            let edit = edit_description(create_persistent_file_tools(
+                workspace_enabled,
+                files.clone(),
+            ));
+            let (general, html) = edit
+                .split_once("For session .html authored for show_file")
+                .unwrap();
+            assert!(general.contains("standalone .svg renders as an isolated image"));
+            assert!(html.contains("automatically applies its stylesheet"));
+            assert!(html.contains(".exec-card") && html.contains("--exec-accent"));
+        }
+    }
 
     #[tokio::test]
     async fn show_checks_the_consumed_reference_against_the_stored_pixels() {

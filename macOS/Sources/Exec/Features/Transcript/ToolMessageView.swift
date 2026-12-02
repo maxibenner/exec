@@ -102,20 +102,10 @@ struct ToolMessageView: View {
     }
 
     private func visualPreview(_ visual: TranscriptVisual) -> some View {
-        VStack(alignment: .trailing, spacing: 6) {
-            TranscriptVisualMount(visual: visual)
-                .frame(maxWidth: .infinity)
-                .frame(height: visual.inlineHeight)
-                .clipShape(.rect(cornerRadius: ChatImageAppearance.cornerRadius))
-            Button {
-                if let size = visual.preferredExpandedSize { state.showVisual(visual, size: size) }
-            } label: {
-                Label("Expand", systemImage: "arrow.up.left.and.arrow.down.right")
-            }
-            .buttonStyle(.borderless).controlSize(.small)
-            .disabled(visual.contentSize == nil)
-            .accessibilityLabel(Text("Expand \(visual.widget.title)"))
-        }
+        TranscriptVisualMount(visual: visual)
+            .frame(maxWidth: .infinity)
+            .frame(height: visual.inlineHeight)
+            .clipShape(.rect(cornerRadius: ChatImageAppearance.cornerRadius))
     }
 
     private var card: some View {

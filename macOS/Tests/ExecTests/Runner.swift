@@ -21,8 +21,7 @@ import Foundation
         }
         Task { @MainActor in
             let allChecks: [(String, @MainActor () async throws -> Void)] = [
-                ("Show file routes native wheel and click events", { try await VisualWheelTests().routesInlineAndPreviewEvents() }),
-                ("Visual preview reveals only the current HTML", { try await VisualPreviewFadeTests().reparentRevealsOnlyTheCurrentHTML() }),
+                ("Show file routes native wheel and click events", { try await VisualWheelTests().routesInlineEvents() }),
                 ("Fork native event routing control", {
                     try await ForkComposerRoutingTests().postedKeysFollowTheKeyWindow()
                 }),
@@ -180,23 +179,22 @@ import Foundation
             ("Incremental delegation keeps one active result card", { try DelegationProgressTests().projectsIncrementalResultsInOneActiveCard() }),
             ("Delegation preserves results through cleanup and disclosure changes", { try DelegationProgressTests().preservesResultsThroughCleanupFailureAndDisclosureChanges() }),
             ("Delegation sync replaces results without replaying work", { try await DelegationProgressTests().syncReplacesPartialAndFinalResultsWithoutReplayingWork() }),
-            ("Visual widget export runs offline in an opaque frame", { try await VisualWidgetExportTests().portableFileRunsOriginalWidgetInOpaqueFrame() }),
             ("File publication verifies typed source, revision and metadata", { try VisualResultTests().typedPublicationsVerifySourceAndMetadata() }),
             ("File publication hydrates only shown images, never inspection pixels", { try VisualResultTests().onlyShownImageAuthorizesHydration() }),
-            ("File publication is visible outside the disclosure card", { try await VisualTranscriptTests().publicationIsMountedEvenWithCollapsedToolState() }),
-            ("File publication keeps SVG inert in the app and standalone download", { try await VisualWidgetSurfaceTests().svgStaysAnInertImageInAppAndOnExport() }),
+            ("File publication mounts HTML and SVG inline without native actions", { try await VisualTranscriptTests().publicationsMountAtContentHeightWithoutNativeActions() }),
+            ("File publication keeps inline SVG inert", { try await VisualWidgetSurfaceTests().svgStaysAnInertInlineImage() }),
             ("Visual widget only renders verified HTML publications", { try VisualResultTests().onlyVerifiedHTMLPublicationsRender() }),
             ("Visual widget runs authored documents with sandboxed parser lifecycle", { try await VisualWidgetSurfaceTests().authoredDocumentRunsWithPolicyAndParserLifecycle() }),
-            ("Visual widget exports an authored document into an opaque frame", { try await VisualWidgetExportTests().portableFileRunsPublishedDocumentInOpaqueFrame() }),
+            ("Visual widget applies overridable native HTML defaults", { try await VisualWidgetSurfaceTests().semanticDefaultsYieldToAuthorStyles() }),
             ("Visual widget measures a published grid at its available width", { try await VisualWidgetSurfaceTests().publishedGridMeasuresAtAvailableWidth() }),
             ("Visual widget only renders successful v1 tool results", { try VisualResultTests().onlyCompletedVisualsRender() }),
             ("Visual widget preserves interaction and appearance", { try await VisualWidgetSurfaceTests().interactiveStateSurvivesAppearanceAndReparenting() }),
             ("Visual widget denies connections and subresources", { try await VisualWidgetSurfaceTests().opaqueFrameDeniesConnectionsAndSubresources() }),
             ("Visual widget retains its fallback summary", { try await VisualWidgetSurfaceTests().failedWidgetsRetainPlainTextSummary() }),
-            ("Visual widget slots retain a single live owner", { try VisualTranscriptTests().recycledSlotsAndStaleDismissalsKeepOneOwner() }),
+            ("Visual widget slots retain a single live owner", { try VisualTranscriptTests().recycledInlineSlotsKeepOneOwner() }),
             ("Visual widget measures fixed and text content in place", { try await VisualWidgetSurfaceTests().measuresFixedAndTextContentInPlace() }),
             ("Visual widget responsive measurement settles", { try await VisualWidgetSurfaceTests().responsiveMeasurementSettlesAndTracksChanges() }),
-            ("Visual widget expands and restores focus", { try await VisualTranscriptTests().mountedRowMovesThroughTheOverlayAndRestoresFocus() }),
+            ("Visual widget remeasures and recycles its inline transcript row", { try await VisualTranscriptTests().inlineRowRemeasuresAndRecycles() }),
             ("Wait cards preserve inputs and outcomes", { try WaitTests().presentationPreservesInputsAndOutcomes() }),
             ("Wait activity sync preserves pending rows and clears waiting", { try await WaitTests().activityOnlySyncPreservesPendingRowAndClearsWaiting() }),
             ("Resident and catalog waits use existing active-session confirmation", { try await WaitTests().residentAndCatalogWaitsRequireExistingConfirmation() }),

@@ -9,10 +9,7 @@ import Observation
     var trailingInset: CGFloat = 0
     var workspaceRoot: URL?
     private(set) var preview: ChatMediaPreview?
-    var imagePreview: ChatImagePreview? {
-        guard case .image(let image) = preview?.content else { return nil }
-        return image
-    }
+    var imagePreview: ChatImagePreview? { preview?.content }
     @ObservationIgnored private let visualRows = NSMapTable<NSUUID, TranscriptVisual>.strongToWeakObjects()
     @ObservationIgnored private weak var pendingFocusReturn: ChatMediaPreview?
     @ObservationIgnored weak var scrollView: TranscriptScrollView?
@@ -27,8 +24,7 @@ import Observation
     @ObservationIgnored let composerEditingState = ComposerEditingState()
     func jumpToLatest() { followsLatest = true; jumpRequest += 1 }
 
-    // Called by mounted rows only. A remount during expansion finds the same
-    // owner, but scrolling through the transcript doesn't build a web-view cache.
+    // A weak index lets mounted rows share an owner without caching offscreen web views.
     func visual(for messageID: UUID, widget: VisualWidget) -> TranscriptVisual {
         let key = messageID as NSUUID
         if let existing = visualRows.object(forKey: key), existing.widget == widget { return existing }
@@ -41,26 +37,15 @@ import Observation
         return visual
     }
 
-    func showImage(_ image: ChatImagePreview) { show(.image(image)) }
-    func showVisual(_ visual: TranscriptVisual, size: CGSize) {
-        guard preview == nil else { return }
-        visual.beginPreview()
-        var transaction = Transaction(animation: nil)
-        transaction.disablesAnimations = true
-        withTransaction(transaction) { show(.visual(visual, size)) }
-    }
-
-    private func show(_ content: ChatMediaPreview.Content) {
+    func showImage(_ image: ChatImagePreview) {
         guard preview == nil else { return }
         pendingFocusReturn = nil
-        preview = ChatMediaPreview(content, owner: self)
+        preview = ChatMediaPreview(image, owner: self)
     }
 
     func closePreview(restoringFocus: Bool) {
         pendingFocusReturn = restoringFocus ? preview : nil
-        guard let preview else { return }
-        self.preview = nil
-        if case .visual(let visual, _) = preview.content { visual.returnInline() }
+        preview = nil
     }
 
     func previewDidDisappear(_ preview: ChatMediaPreview) {
@@ -228,7 +213,7 @@ private struct VirtualTranscript: NSViewRepresentable {
 
     fileprivate func invalidateVisualHeight(for id: UUID) {
         // Same batched fittingSize/anchor pass as disclosure and width reflow.
-        // A popup can outlive its row; never mount a host just to measure it.
+        // Only mounted rows need a measurement pass.
         rows[id]?.invalidateMeasurement()
     }
 

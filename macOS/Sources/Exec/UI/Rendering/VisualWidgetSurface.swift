@@ -25,12 +25,10 @@ import WebKit
     var onContentSizeChange: ((CGSize) -> Void)?
     private(set) var measuredContentSize: CGSize?
 
-    // Only the inline layout seeds the next popup; never feed expanded geometry
-    // back into the next opening when a user quickly closes and reopens it.
-    private(set) var inlineContentSize: CGSize?
-    private(set) var isInPreview = false
-    // Keep the feedback history for each containing block across reparenting.
-    // In particular a return from a wider preview is not a new inline resize.
+    // Width is intrinsic metadata. Height becomes a native transcript row, so
+    // fit long documents without allowing arbitrary WebKit / AppKit geometry.
+    private static let maxMeasuredWidth: CGFloat = 4096
+    private static let maxMeasuredHeight: CGFloat = 32_768
     private struct HeightSample {
         let viewport: CGSize
         let raw, offered: CGFloat
@@ -56,111 +54,24 @@ import WebKit
             (min(a, b) - 1...max(a, b) + 1).contains(value)
         }
     }
-    private var inlineSample: HeightSample?
-    private var previewSample: HeightSample?
-    private static let layoutWorld = WKContentWorld.world(name: "VisualWidgetLayout")
-    private var measuredFrame: WKFrameInfo?
-    private var needsSizeDelivery = true
-    private var pendingReveal: UUID?
-    private static let fadeKey = "widgetPreviewFade"
-
-    func move(to slot: NSView?, expanding: Bool) {
-        guard superview !== slot else { return }
-        let sameSize = slot?.bounds.size == bounds.size
-        isInPreview = expanding
-        needsSizeDelivery = true
-        let reveal = expanding && webView != nil ? UUID() : nil
-        pendingReveal = reveal
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        webView?.layer?.removeAnimation(forKey: Self.fadeKey)
-        webView?.alphaValue = reveal == nil ? 1 : 0
-        if let slot {
-            if !slot.bounds.isEmpty { frame = slot.bounds }
-            slot.addSubview(self)
-            layoutSubtreeIfNeeded()
-        } else {
-            removeFromSuperview()
-        }
-        CATransaction.commit()
-
-        // Equal-size outlets don't produce a resize event. The content might
-        // have changed while clamped in the other outlet, so sample it afresh.
-        if sameSize, let measuredFrame {
-            webView?.evaluateJavaScript("globalThis.scheduleWidgetMeasurement()", in: measuredFrame,
-                                        in: Self.layoutWorld, completionHandler: nil)
-        }
-        guard let reveal else { return }
-        // A suspended renderer needn't service JS or animation frames.
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(500)) { [weak self] in
-            self?.revealHTML(reveal)
-        }
-        requestRenderedFrame(reveal)
-    }
-
-    private func requestRenderedFrame(_ reveal: UUID) {
-        guard let webView, !webView.isHidden else { return } // didFinish handles a still-loading surface.
-        // Public WebKit has no compositor-presented callback. The fixed shell (not
-        // the guest) lays out its iframe at the new size, then gets a paint opportunity.
-        webView.callAsyncJavaScript("""
-            const frame = document.querySelector('iframe');
-            const tick = () => new Promise(resolve => requestAnimationFrame(resolve));
-            let matched = false;
-            for (let i = 0; i < 8; ++i) {
-                await tick();
-                const box = frame.getBoundingClientRect();
-                const fits = Math.abs(box.width - w) <= 1 && Math.abs(box.height - h) <= 1;
-                if (matched && fits) return true;
-                matched = fits;
-            }
-            return false;
-            """, arguments: ["w": bounds.width, "h": bounds.height], in: nil, in: .defaultClient) { [weak self] result in
-            if case .success(let ready) = result, ready as? Bool == true { self?.revealHTML(reveal) }
-        }
-    }
-
-    private func revealHTML(_ reveal: UUID) {
-        guard reveal == pendingReveal, let webView else { return }
-        pendingReveal = nil
-        webView.alphaValue = 1
-        guard !webView.isHidden, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-        // Model opacity is already fully visible. A move can cancel just this
-        // presentation animation without leaving a stale animator completion.
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 0
-        fade.toValue = 1
-        fade.duration = 0.16
-        webView.layer?.add(fade, forKey: Self.fadeKey)
-    }
-
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        if pendingReveal != nil, webView?.isHidden == false { return nil }
-        return super.hitTest(point)
-    }
+    private var lastSample: HeightSample?
 
     private func receiveMeasurement(_ message: WKScriptMessage) {
         guard phase == .sealed, superview != nil, message.webView === webView, !message.frameInfo.isMainFrame,
               message.frameInfo.request.url == VisualWidgetDocument.frame,
-              let metrics = message.body as? [NSNumber], metrics.count == 6,
-              metrics.prefix(3).allSatisfy({ CFGetTypeID($0) != CFBooleanGetTypeID() && (1...4096).contains($0.doubleValue) }),
-              metrics.suffix(3).allSatisfy({ CFGetTypeID($0) != CFBooleanGetTypeID() && $0.doubleValue.isFinite })
-        else { return }
-        let viewport = CGSize(width: metrics[3].doubleValue, height: metrics[4].doubleValue)
-        // WebKit can deliver the previous outlet's message after a move or resize.
+              let metrics = message.body as? [NSNumber], metrics.count == 5,
+              metrics.allSatisfy({ CFGetTypeID($0) != CFBooleanGetTypeID() && $0.doubleValue.isFinite }),
+              (1...Self.maxMeasuredWidth).contains(metrics[0].doubleValue),
+              (1...Self.maxMeasuredHeight).contains(metrics[1].doubleValue) else { return }
+        let viewport = CGSize(width: metrics[2].doubleValue, height: metrics[3].doubleValue)
+        // WebKit can deliver a stale measurement after a resize.
         guard viewport.width > 0, viewport.height > 0, abs(viewport.width - bounds.width) <= 1,
               abs(viewport.height - bounds.height) <= 1 else { return }
-        measuredFrame = message.frameInfo
         let sample = HeightSample(viewport: viewport, raw: ceil(metrics[1].doubleValue),
-                                  revision: metrics[5].intValue, previous: isInPreview ? previewSample : inlineSample)
+                                  revision: metrics[4].intValue, previous: lastSample)
+        lastSample = sample
         let size = CGSize(width: ceil(metrics[0].doubleValue), height: sample.offered)
-        if isInPreview {
-            previewSample = sample
-        } else {
-            inlineSample = sample
-            inlineContentSize = CGSize(width: max(size.width, ceil(metrics[2].doubleValue)), height: size.height)
-        }
-        guard needsSizeDelivery || measuredContentSize != size else { return }
-        needsSizeDelivery = false
+        guard measuredContentSize != size else { return }
         measuredContentSize = size
         onContentSizeChange?(size)
     }
@@ -203,12 +114,11 @@ import WebKit
                                           forURLScheme: VisualWidgetDocument.scheme)
         let observer = SizeObserver()
         observer.surface = self
-        let world = Self.layoutWorld
+        let world = WKContentWorld.world(name: "VisualWidgetLayout")
         configuration.userContentController.add(observer, contentWorld: world, name: "contentSize")
         configuration.userContentController.addUserScript(WKUserScript(source: Self.measurementScript,
             injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: world))
         let view = LocalWidgetWebView(frame: bounds, configuration: configuration)
-        view.wantsLayer = true
         view.autoresizingMask = [.width, .height]
         view.navigationDelegate = self
         view.uiDelegate = self
@@ -242,8 +152,7 @@ import WebKit
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("Use init(widget:)") }
 
-    // Probe intrinsic width only for the Expand estimate. Height always comes
-    // from the live layout before this probe, including overflow and wrapping.
+    // Report intrinsic width separately from the height at the actual row width.
     // Restore the live containing block before yielding: no cloned DOM or second render.
     private static let measurementScript = """
     (() => {
@@ -256,7 +165,7 @@ import WebKit
       const quirks = new CSSStyleSheet();
       quirks.replaceSync('@layer { :where(html,body) { height:fit-content } }');
       let pending = false, resizing = false, revision = 0;
-      const points = n => Math.min(4096, Math.max(1, Math.ceil(n)));
+      const points = (n, limit) => Math.min(limit, Math.max(1, Math.ceil(n)));
       function measure() {
         pending = false;
         const body = document.body;
@@ -267,19 +176,18 @@ import WebKit
           const width = Math.max(box.width, body.scrollWidth);
           const insets = px('paddingLeft') + px('paddingRight') + px('borderLeftWidth') + px('borderRightWidth');
           return {hasWidth: width > insets,
-                  width: points(width + box.left + scrollX + px('marginRight'))};
+                  width: points(width + box.left + scrollX + px('marginRight'), \(maxMeasuredWidth))};
         }
-        // Measure the visible content before shrink-wrapping it. Responsive charts
-        // can draw much wider inline than their CSS min-content or fit-content size.
-        const range = document.createRange(); range.selectNodeContents(body);
-        const box = range.getBoundingClientRect();
-        const inlineW = points(box.width + px('paddingLeft') + px('paddingRight'));
         function liveHeight() {
           const box = body.getBoundingClientRect();
-          const overflow = document.scrollingElement === body ? range.getBoundingClientRect().bottom + scrollY
-            : box.top + scrollY + body.scrollHeight;
+          let bottom = box.top + scrollY + body.scrollHeight;
+          if (document.scrollingElement === body) {
+            // In quirks mode scrollHeight includes the viewport, even for short content.
+            const range = document.createRange(); range.selectNodeContents(body);
+            bottom = range.getBoundingClientRect().bottom + scrollY;
+          }
           return points(Math.max(document.documentElement.getBoundingClientRect().bottom + scrollY,
-            Math.max(box.bottom + scrollY, overflow) + px('marginBottom')));
+            Math.max(box.bottom + scrollY, bottom) + px('marginBottom')), \(maxMeasuredHeight));
         }
         const backCompat = document.compatMode === 'BackCompat';
         if (backCompat) document.adoptedStyleSheets.push(quirks);
@@ -292,12 +200,11 @@ import WebKit
         // available width and corresponding height rather than collapsing it.
         if (!size.hasWidth) size = bounds();
 
-        webkit.messageHandlers.contentSize.postMessage([size.width, height, inlineW, innerWidth, innerHeight, revision]);
+        webkit.messageHandlers.contentSize.postMessage([size.width, height, innerWidth, innerHeight, revision]);
       }
       function schedule() {
         if (!pending) { pending = true; setTimeout(measure, 100); }
       }
-      globalThis.scheduleWidgetMeasurement = schedule; // Private to the isolated layout world.
       // A published document may replace the bootstrap parser's entire tree
       // at DOMContentLoaded. Observe the final body and install window listeners
       // after document.open() has finished clearing the bootstrap listeners.
@@ -321,12 +228,10 @@ import WebKit
 
     private func showFallback() {
         phase = .failed
-        pendingReveal = nil
-        // Keep the summary expandable even when WebKit cannot render the widget.
         let width = max(1, bounds.width - 16)
-        let fit = fallback.cell?.cellSize(forBounds: CGRect(x: 0, y: 0, width: width, height: 4096)) ?? fallback.fittingSize
-        let size = CGSize(width: ceil(min(width, fit.width)) + 16, height: ceil(fit.height) + 16)
-        inlineContentSize = size
+        let fit = fallback.cell?.cellSize(forBounds: CGRect(x: 0, y: 0, width: width, height: Self.maxMeasuredHeight)) ?? fallback.fittingSize
+        let size = CGSize(width: min(Self.maxMeasuredWidth, ceil(min(width, fit.width)) + 16),
+                          height: min(Self.maxMeasuredHeight, ceil(fit.height) + 16))
         measuredContentSize = size
         onContentSizeChange?(size)
         webView?.navigationDelegate = nil
@@ -366,7 +271,6 @@ extension VisualWidgetSurface: WKNavigationDelegate, WKUIDelegate {
         guard phase == .sealed else { showFallback(); return }
         webView.isHidden = false
         fallback.isHidden = true
-        if let pendingReveal { requestRenderedFrame(pendingReveal) }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) { showFallback() }
@@ -397,9 +301,7 @@ extension VisualWidgetSurface: WKNavigationDelegate, WKUIDelegate {
 @MainActor private final class LocalWidgetWebView: WKWebView {
     override func scrollWheel(with event: NSEvent) {
         // Forward the original event, including trackpad phase and momentum.
-        // The enlarged viewer has its own viewport and keeps WebKit scrolling.
-        if let surface = superview as? VisualWidgetSurface, !surface.isInPreview,
-           let scrollView = surface.enclosingScrollView {
+        if let scrollView = superview?.enclosingScrollView {
             scrollView.scrollWheel(with: event)
         } else {
             super.scrollWheel(with: event)

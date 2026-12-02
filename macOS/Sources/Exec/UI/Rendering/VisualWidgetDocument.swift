@@ -38,18 +38,13 @@ import WebKit
         """
     }
 
-    // The in-app shell never incorporates guest data. In the portable shell the
-    // only guest document is a quoted, HTML-escaped srcdoc (never a file URL).
-    private static func shellHTML(policy: String, frameSource: String) -> String {
-        """
-        \(head(policy: policy))
+    // The shell never incorporates guest data.
+    private static let shellData = Data("""
+        \(head(policy: shellPolicy))
         <style>html,body,iframe{border:0;margin:0;padding:0;background:transparent;width:100%;height:100%;display:block}body{overflow:hidden}</style>
         <title>Interactive visual</title></head><body><iframe title="Interactive visual" sandbox="allow-scripts" referrerpolicy="no-referrer"
-        allow="\(deniedFeatures.map { "\($0) 'none'" }.joined(separator: "; "))" \(frameSource)></iframe></body></html>
-        """
-    }
-
-    private static let shellData = Data(shellHTML(policy: shellPolicy, frameSource: "src=\"\(frame.absoluteString)\"").utf8)
+        allow="\(deniedFeatures.map { "\($0) 'none'" }.joined(separator: "; "))" src="\(frame.absoluteString)"></iframe></body></html>
+        """.utf8)
     private let frameHTML: Data
     private let frameResponsePolicy: String
 
@@ -58,19 +53,7 @@ import WebKit
         // WebKit's isolated-world layout observer needs timers, even for an
         // image. Keep the opaque sandbox; CSP forbids *all page scripts* for SVG.
         frameResponsePolicy = (isSVG ? Self.svgPolicy : Self.framePolicy) + "; sandbox allow-scripts"
-        frameHTML = Data(Self.guestHTML(widget: widget, fallback: fallback, portable: false).utf8)
-    }
-
-    static func portableHTML(widget: VisualWidget) -> Data {
-        if let file = widget.authoredDocument, file.format == .svg {
-            // Export an inert HTML image wrapper, never an executable .svg file.
-            return Data(svgHTML(source: file.source, fallback: widget.summary).utf8)
-        }
-        let title = widget.title.isEmpty ? "Interactive visual" : widget.title
-        let guest = guestHTML(widget: widget, fallback: widget.summary.isEmpty ? title : widget.summary, portable: true)
-        // srcdoc inherits the parent's CSP: permit inline code, but only the opaque
-        // child contains any script. No host listeners, navigation URLs or bridge.
-        return Data(shellHTML(policy: framePolicy, frameSource: "srcdoc=\"\(escapeHTML(guest))\"").utf8)
+        frameHTML = Data(Self.guestHTML(widget: widget, fallback: fallback).utf8)
     }
 
     private static func escapeHTML(_ string: String) -> String {
@@ -89,18 +72,8 @@ import WebKit
         """
     }
 
-    private static func guestHTML(widget: VisualWidget, fallback: String, portable: Bool) -> String {
+    private static func guestHTML(widget: VisualWidget, fallback: String) -> String {
         if let file = widget.authoredDocument, file.format == .svg { return svgHTML(source: file.source, fallback: fallback) }
-        // Native rendering requires Lockdown's restricted environment before parsing
-        // guest markup. A browser file has no Lockdown/content rules; suppress known
-        // peer constructors in this realm in addition to CSP (support varies).
-        let transportGuard = portable ? """
-            for (const key of ['RTCPeerConnection','webkitRTCPeerConnection','mozRTCPeerConnection','WebTransport']) {
-              if (key in self) Object.defineProperty(self, key, {value:undefined, writable:false, configurable:false});
-            }
-            """ : """
-            if ('RTCPeerConnection' in self || 'webkitRTCPeerConnection' in self || 'WebTransport' in self) return;
-            """
         func encoded(_ string: String) -> String { Data(string.utf8).base64EncodedString() }
         let render: String
         if let file = widget.authoredDocument {
@@ -111,10 +84,13 @@ import WebKit
             render = """
             document.addEventListener('DOMContentLoaded', () => {
               const source = decode('\(encoded(file.source))');
-              const theme = document.querySelector('style');
+              // Only the trusted bootstrap exists here. Adopt its CSS without
+              // writing any tokens ahead of the guest's doctype or head scripts.
+              const themeSheet = new CSSStyleSheet();
+              themeSheet.replaceSync(document.querySelector('style').textContent);
               document.open();
+              document.adoptedStyleSheets = [themeSheet];
               document.write(source);
-              document.head?.prepend(theme);
               document.close();
             }, {once:true});
             """
@@ -140,7 +116,7 @@ import WebKit
         <style>\(theme)</style></head><body><p>\(escapeHTML(fallback))</p><script>
         (() => {
           if (self === top || self.origin !== 'null') return;
-          \(transportGuard)
+          if ('RTCPeerConnection' in self || 'webkitRTCPeerConnection' in self || 'WebTransport' in self) return;
           const decode = s => new TextDecoder().decode(Uint8Array.from(atob(s), c => c.charCodeAt(0)));
           \(render)
         })();
@@ -174,26 +150,48 @@ import WebKit
     // than a one-time RGB snapshot. WebKit re-resolves these and the accessibility
     // media queries in place when the system settings or enclosing window change.
     private static let theme = """
-    :root {
-      color-scheme:light dark;
-      --exec-accent:#006adb; --exec-label:CanvasText; --exec-secondary-label:GrayText; --exec-separator:#888;
-      --exec-series-1:#2879d0; --exec-series-2:#d87716; --exec-series-3:#a65ad2; --exec-series-4:#278657;
-      font:13px -apple-system,system-ui,sans-serif; color:var(--exec-label); accent-color:var(--exec-accent);
-    }
-    @supports (color:-apple-system-label) and (color:-apple-system-control-accent) { :root {
-      --exec-accent:-apple-system-control-accent; --exec-label:-apple-system-label;
-      --exec-secondary-label:-apple-system-secondary-label; --exec-separator:-apple-system-separator;
-      --exec-series-1:-apple-system-blue; --exec-series-2:-apple-system-orange;
-      --exec-series-3:-apple-system-purple; --exec-series-4:-apple-system-green;
-    } }
-    *,*::before,*::after { box-sizing:border-box }
-    :where(html,body) { margin:0; padding:0; background:transparent }
-    button,input,select,textarea { font:inherit }
-    :focus-visible { outline:2px solid var(--exec-accent); outline-offset:2px }
-    @media (prefers-contrast:more) { :root { --exec-secondary-label:var(--exec-label); --exec-separator:var(--exec-label) } }
-    @media (prefers-reduced-motion:reduce) {
-      *,*::before,*::after { animation-duration:0s !important; animation-iteration-count:1 !important;
-        transition-duration:0s !important; scroll-behavior:auto !important }
+    @layer exec-defaults {
+      :where(:root) {
+        color-scheme:light dark;
+        --exec-accent:#006adb; --exec-label:CanvasText; --exec-secondary-label:GrayText; --exec-separator:#888;
+        --exec-series-1:#2879d0; --exec-series-2:#d87716; --exec-series-3:#a65ad2; --exec-series-4:#278657;
+        font:13px/1.4 -apple-system,system-ui,sans-serif; color:var(--exec-label); accent-color:var(--exec-accent);
+        /* Inherited by inline SVG; explicit SVG paint (including fill="none") still wins. */
+        fill:currentColor;
+      }
+      @supports (color:-apple-system-label) and (color:-apple-system-control-accent) { :where(:root) {
+        --exec-accent:-apple-system-control-accent; --exec-label:-apple-system-label;
+        --exec-secondary-label:-apple-system-secondary-label; --exec-separator:-apple-system-separator;
+        --exec-series-1:-apple-system-blue; --exec-series-2:-apple-system-orange;
+        --exec-series-3:-apple-system-purple; --exec-series-4:-apple-system-green;
+      } }
+      *,*::before,*::after { box-sizing:border-box }
+      :where(html,body) { margin:0; padding:0; background:transparent }
+      :where(h1,h2,h3,h4,h5,h6) { margin:0 0 .4em; font-weight:600; line-height:1.2 }
+      :where(h1) { font-size:1.6em }
+      :where(h2) { font-size:1.35em }
+      :where(h3) { font-size:1.15em }
+      :where(h4,h5,h6) { font-size:1em }
+      :where(table) { border-collapse:collapse; font:inherit; color:inherit; font-variant-numeric:tabular-nums }
+      :where(th,td) { text-align:start; padding:.35em .65em; border-bottom:1px solid var(--exec-separator) }
+      :where(th) { font-weight:600 }
+      :where(caption,figcaption) { text-align:start; font-size:.92em; color:var(--exec-secondary-label) }
+      :where(caption) { padding-block-end:.4em }
+      /* Keep the native bezel, checked/disabled states and keyboard handling. */
+      :where(button,input,select,textarea) { font:inherit }
+      :where(button,input[type=button],input[type=submit],input[type=reset]) {
+        min-block-size:1.8em; padding-inline:.75em; font-weight:500;
+      }
+      :where(.exec-card) {
+        padding:1em; border:1px solid var(--exec-separator); border-radius:8px;
+        background:color-mix(in srgb,var(--exec-label) 4%,transparent);
+      }
+      :where(:focus-visible) { outline:2px solid var(--exec-accent); outline-offset:2px }
+      @media (prefers-contrast:more) { :where(:root) { --exec-secondary-label:var(--exec-label); --exec-separator:var(--exec-label) } }
+      @media (prefers-reduced-motion:reduce) {
+        *,*::before,*::after { animation-duration:0s !important; animation-iteration-count:1 !important;
+          transition-duration:0s !important; scroll-behavior:auto !important }
+      }
     }
     """
 }

@@ -3,9 +3,7 @@ import Network
 import WebKit
 
 @MainActor struct VisualWidgetSurfaceTests {
-    func svgStaysAnInertImageInAppAndOnExport() async throws {
-        // Both readers see the same offline bytes. The export has no scheme
-        // handler, navigation delegate, content rules or Lockdown to rely on.
+    func svgStaysAnInertInlineImage() async throws {
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         let listener = try NWListener(using: parameters)
@@ -33,7 +31,8 @@ import WebKit
               const img = document.images[0];
               return !!img && img.complete && img.naturalWidth === 72 && img.naturalHeight === 48 &&
                 document.body.childElementCount === 1 && document.body.firstElementChild === img &&
-                img.src.startsWith('data:image/svg+xml;base64,') &&
+                img.src === 'data:image/svg+xml;base64,\(Data(source.utf8).base64EncodedString())' &&
+                !getComputedStyle(img).getPropertyValue('--exec-label') &&
                 document.querySelectorAll('svg,script,a,object,embed,iframe,foreignObject').length === 0 &&
                 document.querySelector('meta[http-equiv="Content-Security-Policy"]').content.includes("script-src 'none'");
             })()
@@ -44,51 +43,23 @@ import WebKit
         let opaque = try await fixture.bool("self.origin === 'null'")
         try expect(opaque)
 
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let url = directory.appendingPathComponent("plot.html")
-        try Data(source.utf8).write(to: directory.appendingPathComponent("sibling.svg"))
-        let file = ChatMediaDownloadFile(widget: widget)
-        try expect(file.type == .html && file.filename == "plot.html")
-        try file.write(to: url)
-        let html = try String(contentsOf: url, encoding: .utf8)
-        try expect(!html.contains(address) && !html.contains("private markup") && !html.contains(widget.summary))
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
-        let exported = WKWebView(frame: .zero, configuration: config)
-        exported.loadFileURL(url, allowingReadAccessTo: directory)
-        for _ in 0..<250 where exported.isLoading || exported.url == nil { try await Task.sleep(for: .milliseconds(20)) }
-        let exportIsInert = try await exported.evaluateJavaScript(inert)
-        try expect(exportIsInert as? Bool == true)
-        // The browser is allowed to read this test-owned sibling. Its refusal
-        // must come from the document policy, not from an absent/unreadable file.
-        let deniedFile = try await exported.callAsyncJavaScript("""
-            document.images[0].click();
-            return await new Promise(resolve => {
-              addEventListener('securitypolicyviolation', e => resolve(e.effectiveDirective === 'img-src'), {once:true});
-              const local = new Image(); local.src = 'sibling.svg';
-              setTimeout(() => resolve(false), 500);
-            });
-            """, arguments: [:], in: nil, contentWorld: .defaultClient)
-        try expect(deniedFile as? Bool == true)
         try await Task.sleep(for: .milliseconds(150))
-        try expect(!accepted && exported.url == url && fixture.webView.url == VisualWidgetDocument.shell)
+        try expect(!accepted && fixture.webView.url == VisualWidgetDocument.shell)
     }
 
     func authoredDocumentRunsWithPolicyAndParserLifecycle() async throws {
         let source = """
-            <!doctype html><html lang="fr"><head id="authored"><title>Étude</title>
-            <style>body{width:128px;height:60px;margin:0}</style>
-            <script>
+            <!doctype html><html lang="fr"><head id="authored"><script>
               const root = document.documentElement;
+              root.dataset.themed = CSS.supports('color', getComputedStyle(root).getPropertyValue('--exec-label'));
               root.dataset.first = [document.readyState, document.body === null, self.origin,
                 typeof RTCPeerConnection, typeof window.webkit?.messageHandlers?.contentSize].join('/');
               document.addEventListener('securitypolicyviolation', e => root.dataset.denied = e.effectiveDirective);
               fetch('data:text/plain,blocked').catch(() => {});
               document.addEventListener('DOMContentLoaded', () => document.querySelector('button').textContent += ' ready');
               addEventListener('load', () => document.querySelector('button').textContent += ' loaded');
-            </script></head><body><button onclick="document.body.style.height='90px'">Go</button>
+            </script><title>Étude</title><style>body{width:128px;height:60px}</style>
+            </head><body><button onclick="document.body.style.height='90px'">Go</button>
             <script>document.querySelector('button').textContent += ' parsed';</script></body></html>
             """
         let widget = VisualWidget.document(name: "study.html", source: source, title: "Study", summary: "Summary", preferredHeight: 220)
@@ -96,6 +67,7 @@ import WebKit
         try await fixture.waitFor("document.querySelector('button')?.textContent === 'Go parsed ready loaded'")
         let identity = try await fixture.string("[document.compatMode, document.documentElement.lang, document.head.id, document.title, document.documentElement.dataset.first].join('/')")
         try expect(identity == "CSS1Compat/fr/authored/Étude/loading/true/null/undefined/undefined")
+        try await fixture.waitFor("document.documentElement.dataset.themed === 'true'")
         try await fixture.waitFor("document.documentElement.dataset.denied === 'connect-src'")
         try await fixture.waitForSize { $0 == CGSize(width: 128, height: 60) }
         _ = try await fixture.bool("document.querySelector('button').click(); true")
@@ -105,9 +77,9 @@ import WebKit
         let stayed = try await fixture.string("document.title")
         try expect(stayed == "Étude" && fixture.webView.url == VisualWidgetDocument.shell)
 
-        let plain = try await WidgetFixture(.document(name: "plain.html", source: "<!doctype html><p>Plain</p>",
+        let plain = try await WidgetFixture(.document(name: "plain.html", source: "<p>Plain</p>",
                                                        title: "Plain", summary: "Plain", preferredHeight: 180))
-        try await plain.waitFor("!!getComputedStyle(document.documentElement).getPropertyValue('--exec-label')")
+        try await plain.waitFor("document.doctype === null && document.compatMode === 'BackCompat'")
 
         let hostStyle = """
             [document.documentElement, document.body].every(el => {
@@ -121,6 +93,45 @@ import WebKit
         let unsafe = try await WidgetFixture(widget, simulateMissingLockdown: true)
         let fallbackOnly = try await unsafe.bool("document.body.innerText.trim() === 'Summary' && !document.querySelector('#authored,button')")
         try expect(fallbackOnly)
+    }
+
+    func semanticDefaultsYieldToAuthorStyles() async throws {
+        let markup = """
+            <section class="exec-card"><h2>Activity</h2>
+              <table><caption>This week</caption><tr><th>Runs</th><td>12</td></tr></table>
+              <button>Refresh</button><input type="text">
+              <svg width="12" height="12"><circle r="4" stroke="var(--exec-series-1)"/>
+                <path fill="none" stroke="currentColor"/></svg>
+            </section><section class="exec-card custom">Custom</section>
+            """
+        // Even zero-specificity author rules beat the defaults in the adopted sheet.
+        let css = ":where(html){--exec-series-1:#123456} :where(.custom){padding:2px;border:0}"
+        let document = VisualWidget.document(name: "activity.html", source: "<!doctype html><style>\(css)</style>\(markup)",
+                                             title: "Activity", summary: "This week", preferredHeight: 180)
+        let legacy = VisualWidget(title: "Activity", summary: "This week", html: markup, css: css, javascript: "", preferredHeight: 180)
+        for widget in [document, legacy] {
+            let fixture = try await WidgetFixture(widget)
+            let defaults = """
+                (() => {
+                  const s = q => getComputedStyle(document.querySelector(q));
+                  return s('h2').fontWeight === '600' && s('table').borderCollapse === 'collapse' &&
+                    s('td').borderBottomStyle === 'solid' && parseFloat(s('caption').fontSize) < parseFloat(s('body').fontSize) &&
+                    s('button').fontWeight === '500' && s('input').fontFamily === s('body').fontFamily &&
+                    parseFloat(s('.exec-card').borderRadius) > 0 && s('.exec-card').borderTopStyle === 'solid' &&
+                    s('.custom').padding === '2px' && s('.custom').borderTopStyle === 'none' &&
+                    s('circle').stroke === 'rgb(18, 52, 86)' && s('circle').fill === s('body').color &&
+                    s('path').stroke === s('body').color && s('path').fill === 'none';
+                })()
+                """
+            try await fixture.waitFor(defaults)
+            let captionColor = "getComputedStyle(document.querySelector('caption')).color"
+            let light = try await fixture.string(captionColor)
+            fixture.window.appearance = NSAppearance(named: .darkAqua)
+            try await fixture.waitFor("matchMedia('(prefers-color-scheme:dark)').matches")
+            let dark = try await fixture.string(captionColor)
+            try expect(light != dark)
+            try await fixture.waitFor(defaults)
+        }
     }
 
     func interactiveStateSurvivesAppearanceAndReparenting() async throws {
@@ -213,9 +224,6 @@ import WebKit
         _ = try await fixture.bool("document.body.innerHTML = '<div><p>Hello</p><p>World</p></div>'; true")
         try await fixture.waitForSize { (40...100).contains($0.width) && $0.height == 60 }
         try expect(updates.count == 3)
-        // The text shrink-wraps, but its block wrapper is laid out at the full
-        // inline width: Expand must not accidentally pick the tiny text width.
-        try expect(fixture.surface.inlineContentSize?.width == 360)
     }
 
     func publishedGridMeasuresAtAvailableWidth() async throws {

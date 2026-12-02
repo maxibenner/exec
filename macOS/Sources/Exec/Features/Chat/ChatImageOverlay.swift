@@ -16,19 +16,14 @@ struct ChatImagePreview {
 }
 
 @MainActor final class ChatMediaPreview: Identifiable {
-    enum Content {
-        case image(ChatImagePreview)
-        case visual(TranscriptVisual, CGSize)
-    }
-
-    let content: Content
+    let content: ChatImagePreview
     fileprivate weak var owner: TranscriptState?
     private weak var transcript: TranscriptScrollView?
     private weak var window: NSWindow?
     private weak var previousFocus: NSView?
     private let focusedRow: UUID?
 
-    init(_ content: Content, owner: TranscriptState) {
+    init(_ content: ChatImagePreview, owner: TranscriptState) {
         self.content = content
         self.owner = owner
         let transcript = owner.scrollView
@@ -40,10 +35,6 @@ struct ChatImagePreview {
     }
 
     var isPresented: Bool { owner?.preview === self }
-    var isImage: Bool {
-        if case .image = content { return true }
-        return false
-    }
 
     func dismiss() {
         if isPresented { owner?.closePreview(restoringFocus: true) }
@@ -54,16 +45,6 @@ struct ChatImagePreview {
               let previousFocus, previousFocus.window === window, !previousFocus.isHiddenOrHasHiddenAncestor,
               transcript.rowID(containing: previousFocus) == focusedRow else { return }
         window.makeFirstResponder(previousFocus)
-    }
-
-    // A native responder inside the live widget can consume Escape before it
-    // reaches SwiftUI's cancel action. Only intercept that case, in this window.
-    func handleWidgetEscape(_ event: NSEvent) -> Bool {
-        guard event.keyCode == 53, event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
-              isPresented, let window, event.window === window, window.attachedSheet == nil,
-              case .visual(let visual, _) = content, visual.hasPreviewFocus(in: window) else { return false }
-        dismiss()
-        return true
     }
 }
 
@@ -91,7 +72,6 @@ struct ChatMediaOverlay: View {
     let preview: ChatMediaPreview
     @FocusState private var cancelFocused: Bool
     @State private var download = ChatMediaDownload()
-    @State private var widgetEscapeMonitor: Any?
 
     var body: some View {
         GeometryReader { geometry in
@@ -101,7 +81,9 @@ struct ChatMediaOverlay: View {
             let actionsHeight = PreviewActionStyle.height
             let width = max(1, geometry.size.width - 2 * (inset + margin))
             let height = max(1, geometry.size.height - 2 * (inset + margin) - spacing - actionsHeight)
-            let size = previewSize(width: width, height: height)
+            let image = preview.content
+            let area = CGRect(x: 0, y: 0, width: min(width, image.image.size.width), height: height)
+            let size = NSImage.imageRect(fitting: image.image.size, in: area).size
 
             ZStack {
                 Color.black.opacity(0.3)
@@ -109,14 +91,14 @@ struct ChatMediaOverlay: View {
                     .onTapGesture(perform: preview.dismiss)
                     .accessibilityHidden(true)
                 VStack(spacing: spacing) {
-                    asset(size: size)
+                    Image(nsImage: image.image).resizable().scaledToFit()
+                        .accessibilityLabel(Text(verbatim: image.label))
                         .frame(width: size.width, height: size.height)
                         .clipShape(.rect(cornerRadius: ChatImageAppearance.cornerRadius))
                     actions
                         .frame(height: actionsHeight)
                 }
-                .frame(width: preview.isImage ? max(size.width, min(width, 200)) : nil)
-                .fixedSize(horizontal: !preview.isImage, vertical: false)
+                .frame(width: max(size.width, min(width, 200)))
                 .padding(inset)
                 .background {
                     MediaPopupAppearance.background
@@ -126,17 +108,8 @@ struct ChatMediaOverlay: View {
             }
         }
         .background(WindowReference { download.setWindow($0) })
-        .onAppear {
-            cancelFocused = true
-            if !preview.isImage, widgetEscapeMonitor == nil {
-                widgetEscapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak item = preview] event in
-                    item?.handleWidgetEscape(event) == true ? nil : event
-                }
-            }
-        }
+        .onAppear { cancelFocused = true }
         .onDisappear {
-            if let widgetEscapeMonitor { NSEvent.removeMonitor(widgetEscapeMonitor) }
-            widgetEscapeMonitor = nil
             download.cancel()
             preview.owner?.previewDidDisappear(preview)
         }
@@ -144,35 +117,13 @@ struct ChatMediaOverlay: View {
         .onChange(of: download.isPresenting) { _, isPresenting in
             if !isPresenting { cancelFocused = true }
         }
-        .alert(preview.isImage ? "Couldn't Download Image" : "Couldn't Download Visual", isPresented: Binding(
+        .alert("Couldn't Download Image", isPresented: Binding(
             get: { download.error != nil },
             set: { if !$0 { download.error = nil } }
         ), presenting: download.error) { _ in
             Button("OK", role: .cancel) { cancelFocused = true }
         } message: { error in
             Text(verbatim: error)
-        }
-    }
-
-    private func previewSize(width: CGFloat, height: CGFloat) -> CGSize {
-        switch preview.content {
-        case .image(let image):
-            let area = CGRect(x: 0, y: 0, width: min(width, image.image.size.width), height: height)
-            return NSImage.imageRect(fitting: image.image.size, in: area).size
-        case .visual(let visual, let preferred):
-            // Keep the click's width; refine height only after the live surface
-            // measures at popup width. Reserve room for the actions on resize.
-            return CGSize(width: min(width, preferred.width), height: min(height, visual.previewHeight ?? preferred.height))
-        }
-    }
-
-    @ViewBuilder private func asset(size: CGSize) -> some View {
-        switch preview.content {
-        case .image(let image):
-            Image(nsImage: image.image).resizable().scaledToFit()
-                .accessibilityLabel(Text(verbatim: image.label))
-        case .visual(let visual, _):
-            TranscriptVisualMount(visual: visual, preview: preview, previewSize: size)
         }
     }
 
@@ -219,18 +170,11 @@ private final class ChatMediaDownload {
         self.window = window
     }
 
-    func begin(_ content: ChatMediaPreview.Content) {
+    func begin(_ image: ChatImagePreview) {
         guard panel == nil else { return }
-        let file: ChatMediaDownloadFile
-        switch content {
-        case .image(let image):
-            guard let imageFile = ChatMediaDownloadFile(data: image.data, filename: image.filename) else {
-                error = "The original image is not a PNG or JPEG."
-                return
-            }
-            file = imageFile
-        case .visual(let visual, _):
-            file = ChatMediaDownloadFile(widget: visual.widget)
+        guard let file = ChatMediaDownloadFile(data: image.data, filename: image.filename) else {
+            error = "The original image is not a PNG or JPEG."
+            return
         }
         guard let window, window.attachedSheet == nil else {
             error = "The save dialog couldn't open in this window."
@@ -276,15 +220,6 @@ struct ChatMediaDownloadFile {
               let identifier = CGImageSourceGetType(source) as String?,
               let type = UTType(identifier), type == .png || type == .jpeg,
               let ext = type.preferredFilenameExtension else { return nil }
-        self.init(data: data, filename: filename, type: type, ext: ext, fallback: "Image")
-    }
-
-    @MainActor init(widget: VisualWidget) {
-        self.init(data: VisualWidgetDocument.portableHTML(widget: widget), filename: widget.authoredDocument?.name ?? widget.title,
-                  type: .html, ext: "html", fallback: "Visual")
-    }
-
-    private init(data: Data, filename: String, type: UTType, ext: String, fallback: String) {
         let leaf = filename.components(separatedBy: CharacterSet(charactersIn: "/\\")).last ?? ""
         let trim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "."))
         let invalid = CharacterSet.controlCharacters.union(.newlines).union(.init(charactersIn: ":*?\"<>|"))
@@ -297,7 +232,7 @@ struct ChatMediaDownloadFile {
         let boundedStem = String(decoding: stem.utf8.prefix(240), as: UTF8.self)
         self.data = data
         self.type = type
-        self.filename = "\(boundedStem.isEmpty ? fallback : boundedStem).\(suffix)"
+        self.filename = "\(boundedStem.isEmpty ? "Image" : boundedStem).\(suffix)"
     }
 
     func write(to url: URL) throws {

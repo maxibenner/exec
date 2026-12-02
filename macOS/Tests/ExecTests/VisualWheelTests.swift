@@ -3,11 +3,14 @@ import SwiftUI
 import WebKit
 
 @MainActor struct VisualWheelTests {
-    func routesInlineAndPreviewEvents() async throws {
+    func routesInlineEvents() async throws {
         let source = """
-            <!doctype html><style>button { display:block; width:100%; height:6000px }</style>
+            <!doctype html><style>button { display:block; width:100%; height:40000px }</style>
             <button onclick="if (event.isTrusted) parent.postMessage('clicked', '*')">Inspect</button>
-            <script>addEventListener('scroll', () => parent.postMessage(scrollY, '*'))</script>
+            <script>
+              addEventListener('scroll', () => parent.postMessage(scrollY, '*'));
+              addEventListener('message', e => { if (e.source === parent && e.data === 'probe-scroll') scrollTo(0, 64) });
+            </script>
             """
         let widget = VisualWidget.document(name: "wheel.html", source: source, title: "Wheel", summary: "Tall HTML", preferredHeight: 300)
         var result = ToolResult(call: ToolCall(id: "wheel", name: "show_file", arguments: "{}"), text: widget.summary)
@@ -15,7 +18,7 @@ import WebKit
         result.outcome = "completed"
         let message = Message(role: .tool, text: result.text, toolResult: result)
         let state = TranscriptState()
-        let host = NSHostingView(rootView: VisualTranscriptTests.Host(messages: [message], state: state))
+        let host = NSHostingView(rootView: TranscriptView(messages: [message], state: state))
         // A borderless fixture accepts the click without a separate desktop activation click.
         let window = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 640, height: 480), styleMask: .borderless, backing: .buffered, defer: false)
         window.contentView = host
@@ -34,20 +37,23 @@ import WebKit
             (view as? VisualWidgetSurface) ?? view.subviews.lazy.compactMap { surface(in: $0) }.first
         }
         try await wait("Capped show_file row did not load") {
-            (surface(in: host)?.measuredContentSize?.height ?? 0) == 4096
+            guard let inline = surface(in: host) else { return false }
+            return inline.measuredContentSize?.height == 32_768 && inline.bounds.height == 32_768
         }
         guard let transcript = state.scrollView, let inline = surface(in: transcript),
               let web = inline.subviews.compactMap({ $0 as? WKWebView }).first else { throw CheckFailure(description: "Missing inline WebKit") }
-        // Both scrollers have room in the direction of our wheel; do not rely on edge chaining.
-        transcript.withReaderScroll { transcript.contentView.scroll(to: .zero) }
-        transcript.refresh()
+        // Start pinned at the bottom, with both scrollers able to move upwards.
+        try await wait("Capped row did not pin the transcript") {
+            state.followsLatest && transcript.contentView.bounds.minY > 0 &&
+                abs(transcript.contentView.bounds.maxY - transcript.documentView!.bounds.maxY) <= 1
+        }
         _ = try await web.evaluateJavaScript("""
             window.clicked = false; window.guestY = 0;
             addEventListener('message', e => {
               if (e.source !== frames[0]) return;
               if (e.data === 'clicked') clicked = true;
               if (typeof e.data === 'number') guestY = e.data;
-            }); true
+            }); frames[0].postMessage('probe-scroll', '*'); true
             """, in: nil, contentWorld: .page)
         func guestY() async throws -> Int {
             guard let y = try await web.evaluateJavaScript("guestY", in: nil, contentWorld: .page) as? Int else {
@@ -72,42 +78,41 @@ import WebKit
             // so AppKit dispatches to the test point, regardless of the desktop pointer.
             let cg = mouse(.mouseMoved, at: point).cgEvent!
             cg.type = .scrollWheel
-            let delta = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -64, wheel2: 0, wheel3: 0)!
+            let delta = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: 64, wheel2: 0, wheel3: 0)!
             for field in [CGEventField.scrollWheelEventIsContinuous, .scrollWheelEventDeltaAxis1, .scrollWheelEventFixedPtDeltaAxis1, .scrollWheelEventPointDeltaAxis1] {
                 cg.setIntegerValueField(field, value: delta.getIntegerValueField(field))
             }
             let event = NSEvent(cgEvent: cg)!
-            try expect(event.window === window && event.locationInWindow == point && event.scrollingDeltaY == -64)
+            try expect(event.window === window && event.locationInWindow == point && event.scrollingDeltaY == 64)
             NSApp.postEvent(event, atStart: false)
         }
 
-        // The preview is a positive control for the same wheel event and JS scroll probe.
-        let owner = state.visual(for: message.id, widget: widget)
-        state.showVisual(owner, size: owner.preferredExpandedSize!)
-        try await wait("Live WebKit did not move to preview") {
-            inline.isInPreview && !inline.isDescendant(of: transcript) && web.alphaValue == 1 && (try? target()) != nil
-        }
-        let background = transcript.contentView.bounds.minY
-        try wheel(at: target())
-        try await wait("Preview wheel did not scroll the WebKit document") { try await guestY() > 0 }
-        try expect(transcript.contentView.bounds.minY == background)
-        state.closePreview(restoringFocus: false)
-        try await wait("Live WebKit did not return inline") { inline.isDescendant(of: transcript) && (try? target()) != nil }
+        // Prove the scroll probe works and the guest is not at an edge before posting the native wheel.
+        try await wait("Capped inline guest did not report its own scroll") { try await guestY() == 64 }
 
         let point = try target()
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] { NSApp.postEvent(mouse(type, at: point), atStart: false) }
         try await wait("Inline native click did not reach the guest button") {
             try await web.evaluateJavaScript("clicked", in: nil, contentWorld: .page) as? Bool == true
         }
-        let start = transcript.contentView.bounds.minY, guestStart = try await guestY()
+        // Calibrate against the transcript gutter. Some AppKit versions deliver a
+        // locally posted wheel to NSScrollView without synthesizing pixel travel.
+        // Upward reader intent must still reach the transcript on every host.
+        let bottom = transcript.contentView.bounds.minY
+        let gutter = transcript.convert(NSPoint(x: 2, y: transcript.bounds.midY), to: nil)
+        try wheel(at: gutter)
+        try await wait("Gutter wheel did not release bottom-follow") { !state.followsLatest }
+        let gutterMoved = transcript.contentView.bounds.minY < bottom
+        state.jumpToLatest()
+        try await wait("Transcript did not return to its starting position") {
+            state.followsLatest && abs(transcript.contentView.bounds.minY - bottom) <= 1
+        }
+        let guestStart = try await guestY()
         try wheel(at: target())
-        try await wait("Inline wheel scrolled neither transcript nor guest") {
-            let inner = try await guestY()
-            return transcript.contentView.bounds.minY > start || inner > guestStart
+        try await wait("Inline wheel did not reach the transcript") {
+            !state.followsLatest && (!gutterMoved || transcript.contentView.bounds.minY < bottom)
         }
         let inner = try await guestY()
-        guard transcript.contentView.bounds.minY > start && inner == guestStart else {
-            throw CheckFailure(description: "Inline wheel: transcript \(start) -> \(transcript.contentView.bounds.minY), WebKit \(guestStart) -> \(inner); expected only transcript to move")
-        }
+        try expect(inner == guestStart)
     }
 }
