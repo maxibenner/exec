@@ -6,9 +6,9 @@ import SwiftUI
     let widget: VisualWidget
     private(set) var contentSize: CGSize?
     private(set) var previewHeight: CGFloat?
-    // Leave tall visuals scrollable inside WebKit instead of consuming many
-    // screens of the virtual document. Empty/viewport-only guests stay usable.
-    var inlineHeight: CGFloat { min(1536, max(48, contentSize?.height ?? CGFloat(widget.preferredHeight))) }
+    // The renderer already bounds reported dimensions. Give inline content its
+    // measured height instead of clipping it to a second, smaller scroll area.
+    var inlineHeight: CGFloat { max(48, contentSize?.height ?? CGFloat(widget.preferredHeight)) }
     @ObservationIgnored var inlineHeightDidChange: (() -> Void)?
     @ObservationIgnored private lazy var surface: VisualWidgetSurface = {
         let surface = VisualWidgetSurface(widget: widget)

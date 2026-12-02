@@ -80,7 +80,7 @@ import WebKit
         try expect(mounted(host))
     }
 
-    private struct Host: View {
+    struct Host: View {
         let messages: [Message]
         let state: TranscriptState
         var body: some View {
@@ -212,8 +212,8 @@ import WebKit
         try await wait("Returned surface did not remeasure inline") {
             surface.bounds.height == 104 && state.layout.heights.last == shortRow + 32
         }
-        try await setHeight(2000)
-        try await wait("Tall inline document did not reach cap") { surface.bounds.height == 1536 }
+        try await setHeight(2400)
+        try await wait("Tall inline document did not fit its measured height") { surface.bounds.height == 2400 }
         state.showVisual(owner, size: owner.preferredExpandedSize!)
         func popupFitsWindow() -> Bool {
             !surface.isDescendant(of: transcript) && surface.bounds.width == min(expected.width, root.bounds.width - 80) &&

@@ -21,6 +21,7 @@ import Foundation
         }
         Task { @MainActor in
             let allChecks: [(String, @MainActor () async throws -> Void)] = [
+                ("Show file routes native wheel and click events", { try await VisualWheelTests().routesInlineAndPreviewEvents() }),
                 ("Visual preview reveals only the current HTML", { try await VisualPreviewFadeTests().reparentRevealsOnlyTheCurrentHTML() }),
                 ("Fork native event routing control", {
                     try await ForkComposerRoutingTests().postedKeysFollowTheKeyWindow()
