@@ -7,33 +7,19 @@ import SwiftUI
     }
 
     func descriptiveShellTitlesPreserveCommandAndResults() throws {
-        let suite = "exec-shell-titles-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let preference = AppStorage(wrappedValue: false, ToolDisplayPreferences.descriptiveShellTitlesKey, store: defaults)
-        try expect(!preference.wrappedValue)
         let call = ToolCall(id: "shell", name: "shell", arguments: #"{"command":"swift test","description":"Run the Swift tests"}"#)
         let result = ToolResult(call: call, text: "Exit code: 1\nTest failed")
-        for enabled in [true, false] {
-            preference.wrappedValue = enabled
-            let restored = AppStorage(wrappedValue: false, ToolDisplayPreferences.descriptiveShellTitlesKey,
-                                      store: UserDefaults(suiteName: suite)!)
-            try expect(restored.wrappedValue == enabled)
-            for output in [ToolResult?.none, result] {
-                let presentation = ToolPresentation(call: call, result: output, descriptiveShellTitles: restored.wrappedValue)
-                try expect(presentation.summary == (enabled ? "Run the Swift tests" : "swift test"))
-                try expect(presentation.inputs == [.init(title: "Command", text: "swift test")])
-                try expect(presentation.output == (output?.text ?? ""))
-            }
-        }
+        let display = ToolPresentation(call: call, result: result)
+        try expect(display.summary == "Run the Swift tests" && display.output == result.text)
+        try expect(display.inputs == [.init(title: "Command", text: "swift test")])
         for metadata in ["", #", "description": "  ""#, #", "description": null"#, #", "description": 42"#] {
             let legacy = ToolCall(id: "legacy", name: "shell", arguments: "{\"command\":\"swift test\"\(metadata)}")
-            try expect(ToolPresentation(call: legacy, descriptiveShellTitles: true).summary == "swift test")
+            try expect(ToolPresentation(call: legacy).summary == "swift test")
         }
         let read = ToolCall(id: "read", name: "read_file", arguments: #"{"path":"README.md","description":"Ignored"}"#)
-        try expect(ToolPresentation(call: read, descriptiveShellTitles: true).summary == "README.md")
+        try expect(ToolPresentation(call: read).summary == "README.md")
         let failed = ToolResult(call: call, text: "Tool error: Cannot run command")
-        let failure = ToolPresentation(call: call, result: failed, descriptiveShellTitles: true)
+        let failure = ToolPresentation(call: call, result: failed)
         try expect(failure.detail == nil && failure.outputTitle == "Result" && failure.output == failed.text)
     }
 
@@ -120,111 +106,5 @@ import SwiftUI
         try expect(unknown.title == "unknown_tool" && unknown.output == "Exact result\n")
         let invalidStatus = ToolPresentation(result("shell", #"{"command":"echo"}"#, "Exit code: unknown\noutput"))
         try expect(invalidStatus.detail == nil && invalidStatus.output == "Exit code: unknown\noutput")
-    }
-
-    func keepsHeadersOnOneLineAndBodiesSelectable() throws {
-        _ = NSApplication.shared
-        NSApp.finishLaunching()
-        // Enable SwiftUI's accessibility tree for this in-process test. The
-        // legacy attribute API is needed here; no system-wide setting changes.
-        let enhancedUI = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
-        let previous = NSApp.accessibilityAttributeValue(enhancedUI)
-        NSApp.accessibilitySetValue(true, forAttribute: enhancedUI)
-        defer { NSApp.accessibilitySetValue(previous, forAttribute: enhancedUI) }
-        let long = String(repeating: "long input ", count: 100)
-        let arguments = ["command": long + "\nsecond line", "path": long, "query": long, "url": "https://example.com/" + long]
-        let json = String(decoding: try JSONEncoder().encode(arguments), as: UTF8.self)
-        func textElements(in element: any NSAccessibilityProtocol) -> [any NSAccessibilityProtocol] {
-            var texts: [any NSAccessibilityProtocol] = []
-            if [.staticText, .textArea].contains(element.accessibilityRole()), element.accessibilityValue() is String {
-                texts.append(element)
-            }
-            for child in element.accessibilityChildren() ?? [] {
-                if let child = child as? any NSAccessibilityProtocol {
-                    texts += textElements(in: child)
-                }
-            }
-            return texts
-        }
-        func withHost<T>(_ result: ToolResult, width: CGFloat, check: (NSView, [any NSAccessibilityProtocol]) throws -> T) rethrows -> T {
-            let state = TranscriptState()
-            let id = UUID()
-            state.expanded[id] = true
-            let host = NSHostingView(rootView: ToolMessageView(call: result.call, result: result,
-                isAwaitingApproval: false, state: state, messageID: id).frame(width: width))
-            host.frame.size = host.fittingSize
-            let window = NSWindow(contentRect: host.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
-            window.contentView = host
-            defer { window.orderOut(nil); window.contentView = nil }
-            window.orderFront(nil)
-            host.layoutSubtreeIfNeeded()
-            window.displayIfNeeded()
-            return try check(host, textElements(in: host))
-        }
-        func expectSelection(in elements: [any NSAccessibilityProtocol], text: String) throws {
-            guard let element = elements.first(where: { ($0.accessibilityValue() as? String) == text }) else {
-                throw CheckFailure(description: "Missing expanded tool text: \(text.prefix(60))")
-            }
-            let range = NSRange(location: 0, length: (text as NSString).length)
-            element.setAccessibilitySelectedTextRange(range)
-            try expect(element.accessibilitySelectedTextRange() == range)
-            try expect(element.accessibilitySelectedText() == text)
-        }
-        for name in ["shell", "read_file", "list_files", "search_text", "edit_file", "web_search", "fetch_content"] {
-            let result = result(name, json, "Exit code: 0\noutput text")
-            let presentation = ToolPresentation(result)
-            for width in [CGFloat(300), 760] {
-                let header = NSHostingView(rootView: ToolCallHeader(presentation: presentation).frame(width: width))
-                try expect(header.fittingSize.height < 24)
-            }
-            try withHost(result, width: 700) { _, elements in
-                for input in presentation.inputs where !input.text.isEmpty {
-                    try expectSelection(in: elements, text: input.text)
-                }
-                try expectSelection(in: elements, text: presentation.output)
-            }
-        }
-        // Successful edits expand to the diff alone, not the file/result text.
-        var edit = result("edit_file", #"{"path":"file.swift"}"#, "Edited file.swift. Revision: revision")
-        edit.edit = .init(path: "file.swift", diff: "--- file.swift\n+++ file.swift\n@@ -1 +1 @@\n-old content\n+new content\n")
-        try withHost(edit, width: 700) { _, elements in
-            let texts = elements.compactMap { $0.accessibilityValue() as? String }
-            try expect(!texts.contains(edit.text) && !texts.contains("file.swift"))
-            try expect(texts.contains { $0.contains("old content") } && texts.contains { $0.contains("new content") })
-        }
-
-        // The Read gutter has matching left and right padding; Edit retains its change markers.
-        let read = result("read_file", #"{"path":"file.swift"}"#, "Revision: revision\n1: old content\n")
-        func codeSurface(in view: NSView) -> DiffCodeSurface? {
-            if let surface = view as? DiffCodeSurface { return surface }
-            return view.subviews.lazy.compactMap { codeSurface(in: $0) }.first
-        }
-        for width in [CGFloat(600), 820] {
-            func codeGeometry(_ result: ToolResult, isRead: Bool = false) throws
-                -> (origin: CGPoint, gutterWidth: CGFloat, leading: CGFloat, gap: CGFloat) {
-                try withHost(result, width: width) { host, elements in
-                    if isRead {
-                        try expectSelection(in: elements, text: "old content")
-                    }
-                    guard let element = elements.first(where: { ($0.accessibilityValue() as? String)?.contains("old content") == true }),
-                          let window = host.window, let surface = codeSurface(in: host),
-                          let gutter = surface.subviews.first(where: { $0 !== surface.scrollView }) else {
-                        throw CheckFailure(description: "Expected expanded tool content to use the native code surface")
-                    }
-                    let frame = host.convert(window.convertFromScreen(element.accessibilityFrame()), from: nil)
-                    let origin = CGPoint(x: frame.minX, y: host.isFlipped ? frame.minY : host.bounds.height - frame.maxY)
-                    let leading = gutter.convert(gutter.bounds, to: host).minX - host.bounds.minX
-                    let gap = surface.scrollView.frame.minX - gutter.frame.maxX
-                    try expect(abs(origin.x - host.bounds.minX - leading - gutter.frame.width - gap) < 1)
-                    return (origin, gutter.frame.width, leading, gap)
-                }
-            }
-            let readCode = try codeGeometry(read, isRead: true)
-            let editCode = try codeGeometry(edit)
-            try expect(readCode.gutterWidth > 0 && editCode.gutterWidth > readCode.gutterWidth)
-            try expect(readCode.leading > 0 && abs(readCode.leading - readCode.gap) < 1)
-            try expect(abs(readCode.gap - editCode.gap) < 1)
-            try expect(abs(readCode.origin.y - editCode.origin.y) < 1)
-        }
     }
 }

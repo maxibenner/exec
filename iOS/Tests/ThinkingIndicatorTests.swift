@@ -51,11 +51,13 @@ private actor ThinkingClock {
 
     func testTerminalToolApprovalAndLocalCancellationHideImmediately() async {
         let clock = ThinkingClock(), lifecycle = ThinkingIndicatorLifecycle(sleep: { await clock.sleep($0) })
+        lifecycle.update(snapshot(fields: ["activeToolCallID": .string("tool")]))
+        XCTAssertTrue(lifecycle.visible.contains("one"))
+        lifecycle.update(snapshot())
+        XCTAssertTrue(lifecycle.visible.contains("one"), "No blink when a tool settles into thinking")
+        lifecycle.remove("one")
         let blocked = [snapshot(state: "failed"), snapshot(state: "interrupted"), snapshot(state: "cancelling"),
-                       snapshot(state: "awaiting_approval"), snapshot(fields: ["approval": .object([:])]),
-                       snapshot(fields: ["activeToolCallID": .string("tool")]),
-                       snapshot(fields: ["activeToolName": .string("delegate")]),
-                       snapshot(messages: [.object(["role": .string("tool"), "outcome": .string("running")])])]
+                       snapshot(state: "awaiting_approval"), snapshot(fields: ["approval": .object([:])])]
         for (index, value) in blocked.enumerated() {
             lifecycle.update(snapshot())
             await settle { await clock.delays.count == index + 1 }

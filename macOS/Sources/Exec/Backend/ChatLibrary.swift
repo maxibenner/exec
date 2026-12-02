@@ -62,7 +62,6 @@ import Observation
     var accountUsage: AccountUsage? { displayedAccountUsage == nil ? nil : cachedUsage?.current() }
     var displayedAccountUsage: AccountUsage? { matchesUsageAccount("openai") ? cachedUsage?.usage : nil }
     var accountUsageFetchedAt: Date? { displayedAccountUsage == nil ? nil : cachedUsage?.fetchedAt }
-    var descriptiveShellTitles: Bool { preferences.bool(forKey: ToolDisplayPreferences.descriptiveShellTitlesKey) }
     var systemPrompt = "" { didSet { guard !restoringDefaults else { return }; saveDefaults(); for item in openConversations { item.systemPrompt = systemPrompt; item.scheduleSave() } } }
     var defaultModel = "" { didSet { if defaultModel != oldValue { defaultEffort = nil }; saveDefaults() } }
     var defaultEffort: String? { didSet { saveDefaults() } }

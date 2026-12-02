@@ -19,45 +19,25 @@ import SwiftUI
         }
     }
 
-    func preservesPromptWhenOutputArrivesWithoutReferenceViews() async throws {
+    func onlyCompletedImagesBecomeTranscriptRows() async throws {
         _ = NSApplication.shared
         NSApp.finishLaunching()
         let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2, pixelsHigh: 2,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
             colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
         let image = ImageAttachment(name: "generated.png", mediaType: "image/png", data: bitmap.representation(using: .png, properties: [:])!)
-        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
-        for completed in [false, true] {
-            var heights: [Bool: CGFloat] = [:]
-            for reference in ["", ",\"input_image_ids\":[\"\(UUID())\"]"] {
-                let call = ToolCall(id: "image", name: "generate_image", arguments:
-                    "{\"prompt\":\"Draw a tree\",\"transparent_background\":true\(reference)}")
-                var result: ToolResult?
-                if completed {
-                    var output = ToolResult(call: call, text: "Generated image asset metadata")
-                    output.outcome = "completed"
-                    output.generatedImage = image
-                    result = output
-                }
-                for expanded in [false, true] {
-                    let state = TranscriptState(), id = UUID()
-                    state.expanded[id] = expanded
-                    let host = NSHostingView(rootView: ToolMessageView(call: call, result: result,
-                        isAwaitingApproval: false, state: state, messageID: id).frame(width: 600))
-                    host.frame.size = host.fittingSize
-                    let window = NSWindow(contentRect: host.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
-                    window.contentView = host
-                    defer { window.orderOut(nil); window.contentView = nil }
-                    window.orderFront(nil)
-                    try await Task.sleep(for: .milliseconds(50))
+        for name in ["generate_image", "take_screenshot"] {
+            let call = ToolCall(id: "image", name: name, arguments: #"{"prompt":"Draw a tree"}"#)
+            var result = ToolResult(call: call, text: "Metadata")
+            if name == "generate_image" { result.generatedImage = image } else { result.screenshot = image }
+            for outcome in [nil, "running", "failed", "completed"] as [String?] {
+                result.outcome = outcome
+                let message = Message(role: .tool, text: result.text, toolResult: result)
+                try expect(message.isVisibleInTranscript == (outcome == "completed"))
+                if let output = message.transcriptToolOutput {
+                    let host = NSHostingView(rootView: ToolMessageView(output: output, state: TranscriptState(), message: message))
                     host.layoutSubtreeIfNeeded()
-                    let views = descendants(host)
-                    let text = views.compactMap { ($0 as? NSTextView)?.string }
-                    try expect(text == (expanded ? ["Draw a tree"] : []))
-                    try expect(!views.contains { $0 is HorizontalContentScrollView })
-                    let height = host.fittingSize.height
-                    if let previous = heights[expanded] { try expect(abs(height - previous) < 1) }
-                    heights[expanded] = height
+                    try expect(host.fittingSize.height > 0)
                 }
             }
         }

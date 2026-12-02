@@ -43,41 +43,6 @@ import SwiftUI
                     try expect(size(CompactionMessageView(status: status), width: width) == resting)
                 }
             }
-            // Every tool uses the same card, including specialized output views.
-            // Keep disclosure closed so output changes do not affect this check.
-            for name in ["shell", "list_files", "read_file", "search_text", "edit_file",
-                         "fetch_content", "generate_image", "take_screenshot", "web_search", "unknown_tool"] {
-                let call = ToolCall(id: name, name: name, arguments: "{}")
-                let state = TranscriptState()
-                let id = UUID()
-                state.expanded[id] = false
-                func card(_ result: ToolResult?, awaiting: Bool = false) -> some View {
-                    ToolMessageView(call: call, result: result, isAwaitingApproval: awaiting,
-                                    state: state, messageID: id)
-                }
-                func containsSpinner(_ view: NSView) -> Bool {
-                    view is NSProgressIndicator || view.subviews.contains(where: containsSpinner)
-                }
-                for awaiting in [false, true] {
-                    let host = NSHostingView(rootView: card(nil, awaiting: awaiting).frame(width: width))
-                    host.layoutSubtreeIfNeeded()
-                    try expect(containsSpinner(host) == !awaiting)
-                }
-                for text in ["Done", "Tool error: Failed", "Interrupted.", "User denied this tool call."] {
-                    let host = NSHostingView(rootView: card(ToolResult(call: call, text: text)).frame(width: width))
-                    host.layoutSubtreeIfNeeded()
-                    try expect(!containsSpinner(host))
-                }
-                let resting = size(card(ToolResult(call: call, text: "Done")), width: width)
-                let variants = [size(card(nil), width: width), size(card(nil, awaiting: true), width: width),
-                                size(card(ToolResult(call: call, text: "Tool error: Failed")), width: width),
-                                size(card(ToolResult(call: call, text: "Interrupted.")), width: width)]
-                for measured in variants {
-                    guard measured == resting else {
-                        throw CheckFailure(description: "\(name) at \(width): activity changed card size from \(resting) to \(measured)")
-                    }
-                }
-            }
         }
         // Compaction retains its existing activity indicator and reserved space.
         for running in [true, false] {
@@ -160,49 +125,21 @@ import SwiftUI
         try expect(layout.visibleRange(y: 0, height: 600, overscan: 300).isEmpty && layout.anchor(at: 0) == nil)
     }
 
-    func toolClustersPreserveGeometryAndAnchors() throws {
-        func tool(_ id: String) -> Message {
-            let call = ToolCall(id: id, name: "shell", arguments: "{}")
-            return Message(role: .tool, text: "Done", toolResult: ToolResult(call: call, text: "Done"))
+    func routineToolsDoNotEnterTranscriptLayout() throws {
+        let state = TranscriptState(), view = TranscriptScrollView(state: state)
+        view.frame = NSRect(x: 0, y: 0, width: 700, height: 400)
+        defer { view.detach() }
+        let call = ToolCall(id: "routine", name: "shell", arguments: "{}")
+        let user = Message(role: .user, text: "Run tools")
+        let reply = Message(role: .assistant, text: "Visible explanation", toolCalls: [call])
+        let shell = Message(role: .assistant, text: "  ", status: .failed, toolCalls: [call])
+        let pending = Message(role: .tool, text: "", pendingTool: .init(call: call, isAwaitingApproval: true))
+        for outcome in [nil, "running", "completed", "failed", "denied", "interrupted"] as [String?] {
+            let result = ToolResult(call: call, text: "Raw output", outcome: outcome)
+            view.update(messages: [user, shell, pending, Message(role: .tool, text: result.text, toolResult: result), reply], jumpRequest: 0)
+            view.refresh()
+            try expect(state.layout.ids == [user.id, reply.id])
         }
-        var messages = [Message(role: .user, text: "Run tools"), tool("first"), tool("second"),
-                        tool("third"), Message(role: .assistant, text: "Finished")]
-        var layout = TranscriptLayout()
-        layout.update(messages: messages, width: 700)
-        layout.measure(messages.map { (id: $0.id, height: CGFloat(40)) })
-        try expect(layout.offsets == [20, 84, 124, 164, 228])
-        try expect(layout.totalHeight == 300)
-        try expect(layout.visibleRange(y: 124, height: 0, overscan: 0) == 2..<3)
-        let anchor = layout.anchor(at: 172)!
-        try expect(anchor.id == messages[3].id && anchor.offset == 8)
-        let oversizedAnchor = TranscriptLayout.Anchor(id: messages[1].id, offset: 1_000)
-        try expect(layout.position(of: oversizedAnchor) == 123)
-
-        // Expanding a clustered row shifts later rows without inserting gaps.
-        layout.measure(messages[2].id, height: 80)
-        try expect(layout.position(of: anchor) == 212 && layout.totalHeight == 340)
-        layout.resize(to: 400)
-        try expect(layout.anchor(at: layout.position(of: anchor)!) == anchor)
-
-        // A compaction boundary splits a cluster even when every ID is unchanged.
-        let ids = layout.ids
-        messages[2].compaction = .automatic
-        layout.update(messages: messages, width: 400)
-        try expect(layout.ids == ids && layout.heights[2] == 80)
-        try expect(layout.offsets == [20, 84, 148, 252, 316])
-        try expect(layout.position(of: anchor) == 260 && layout.totalHeight == 388)
-        messages[2].compaction = nil
-        layout.update(messages: messages, width: 400)
-        try expect(layout.position(of: anchor) == 212 && layout.totalHeight == 340)
-
-        // Gap-only changes also retain offscreen estimates from the previous width.
-        messages.append(Message(role: .assistant, text: String(repeating: "Unmeasured **history** ", count: 80)))
-        layout.update(messages: messages, width: 700)
-        let retainedHeights = layout.heights
-        messages[2].compaction = .automatic
-        layout.update(messages: messages, width: 400)
-        try expect(layout.heights == retainedHeights)
-        try expect(layout.position(of: anchor) == 260)
     }
 
     func batchedMeasurementsPreserveGeometryAcrossResizeAndEdits() throws {
@@ -373,42 +310,6 @@ import SwiftUI
         try expect(anchor.id == messages[10].id && abs(anchor.offset - 8) < 1)
         for row in view.documentView!.subviews {
             try expect(abs(row.frame.height - ceil(row.fittingSize.height)) < 1)
-        }
-    }
-
-    func localDisclosureChangesInvalidateMeasuredHeight() async throws {
-        _ = NSApplication.shared
-        NSApp.finishLaunching()
-        let output = (0..<12).map { "Output line \($0)" }.joined(separator: "\n")
-        let result = ToolResult(call: ToolCall(id: "shell", name: "shell", arguments: "{}"), text: output)
-        let tool = Message(role: .tool, text: output, toolResult: result)
-        let state = TranscriptState()
-        let view = TranscriptScrollView(state: state)
-        view.frame = NSRect(x: 0, y: 0, width: 800, height: 700)
-        let window = NSWindow(contentRect: view.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
-        window.contentView = view
-        defer { view.detach(); window.orderOut(nil); window.contentView = nil }
-        window.orderFront(nil)
-        view.update(messages: [tool, Message(role: .user, text: "Neighbor")], jumpRequest: 0)
-        try await settle(view)
-        let collapsed = state.layout.heights[0]
-        let toolHost = view.documentView!.subviews.min { $0.frame.minY < $1.frame.minY }!.subviews[0]
-        for expand in [true, false, true] {
-            let location = toolHost.convert(NSPoint(x: 100, y: 20), to: nil)
-            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-                let event = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
-                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                    context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
-                window.sendEvent(event)
-            }
-            // No Message update or explicit refresh: the host must detect local
-            // SwiftUI state changes, including shrinkage, on its own.
-            try await settle(view)
-            try expect(state.expanded[tool.id] == expand && !state.followsLatest)
-            try expect(expand ? state.layout.heights[0] > collapsed + 200 : state.layout.heights[0] == collapsed)
-            let rows = view.documentView!.subviews.sorted { $0.frame.minY < $1.frame.minY }
-            try expect(rows.count == 2 && rows[1].frame.minY >= rows[0].frame.maxY)
-            try expect(abs(rows[0].frame.height - rows[0].fittingSize.height) < 1)
         }
     }
 
@@ -655,7 +556,8 @@ import SwiftUI
             let result = ToolResult(call: call, text: "Done")
             messages.append(Message(role: .tool, text: result.text, toolResult: result))
             update()
-            try expect(state.layout.ids == ids + [messages.last!.id])
+            try expect(state.layout.ids == ids && state.layout.totalHeight == height)
+            try expect(view.contentView.bounds.origin == origin)
             try expect(abs(view.contentView.bounds.maxY - view.documentView!.bounds.height) < 1)
         }
         // Text and failures remain visible; stopping adds no label or empty row.
@@ -674,71 +576,6 @@ import SwiftUI
         messages[messages.count - 1].status = .failed
         update()
         try expect(state.layout.ids.last == messages.last!.id)
-    }
-
-    func expandedToolContentStaysInsideCommittedRowBounds() throws {
-        _ = NSApplication.shared
-        let output = (0..<12).map { "Output line \($0)" }.joined(separator: "\n")
-        let result = ToolResult(call: ToolCall(id: "shell", name: "shell", arguments: "{}"), text: output)
-        let shell = Message(role: .tool, text: output, toolResult: result)
-        let messages = [shell, Message(role: .assistant, text: "This reply must never be covered by shell output.")]
-        let state = TranscriptState()
-        state.followsLatest = false
-        state.expanded[shell.id] = true
-        let view = TranscriptScrollView(state: state)
-        defer { view.detach() }
-        view.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
-        view.update(messages: messages, jumpRequest: 0)
-        view.layoutSubtreeIfNeeded(); view.refresh()
-        let rows = view.documentView!.subviews.sorted { $0.frame.minY < $1.frame.minY }
-        try expect(rows.count == 2)
-        let row = rows[0]
-        let fullFrame = row.frame
-        let neighborFrame = rows[1].frame
-        try expect(fullFrame.height > 200 && neighborFrame.minY >= fullFrame.maxY)
-        try expect(row.clipsToBounds && row.layer?.masksToBounds == true)
-        try expect(row.subviews.count == 1)
-        let hosted = row.subviews[0]
-        func textViews(in view: NSView) -> [NSTextView] {
-            if let text = view as? NSTextView { return [text] }
-            return view.subviews.flatMap { textViews(in: $0) }
-        }
-        func bodyFrames() throws -> (arguments: NSRect, output: NSRect) {
-            let texts = textViews(in: hosted)
-            guard let arguments = texts.first(where: { $0.string == "{}" }),
-                  let outputField = texts.first(where: { $0.string == output }) else {
-                throw CheckFailure(description: "Expected selectable shell arguments and output")
-            }
-            return (arguments.convert(arguments.bounds, to: row), outputField.convert(outputField.bounds, to: row))
-        }
-        let fullBody = try bodyFrames()
-
-        // Reproduce the interval between SwiftUI expanding/measuring its content
-        // and the transcript committing a larger row frame. The native boundary
-        // must remain small even if the hosted view uses its full natural height.
-        // The hosting view can also receive the stale, collapsed height while
-        // SwiftUI has already inserted the expanded body. Its text must stay
-        // below the header rather than centering/overlapping within that height.
-        for height in [CGFloat(60), fullFrame.height] {
-            hosted.setFrameSize(NSSize(width: fullFrame.width, height: height))
-            hosted.layoutSubtreeIfNeeded()
-            let body = try bodyFrames()
-            try expect(abs(body.arguments.minY - fullBody.arguments.minY) < 1)
-            try expect(body.output.minY >= body.arguments.maxY)
-            try expect(abs(body.output.height - fullBody.output.height) < 1)
-        }
-        row.setFrameSize(NSSize(width: fullFrame.width, height: 60))
-        hosted.frame = NSRect(origin: .zero, size: fullFrame.size)
-        let measured = row.fittingSize
-        try expect(measured.height > 200 && row.frame.height == 60)
-        try expect(hosted.visibleRect.height <= 60)
-        try expect(rows[1].frame == neighborFrame)
-
-        view.refresh()
-        view.layoutSubtreeIfNeeded(); view.refresh()
-        try expect(abs(row.frame.height - measured.height) < 1)
-        try expect(rows[1].frame.minY >= row.frame.maxY)
-        try expect(!state.followsLatest && state.expanded[shell.id] == true)
     }
 
     func mountsBoundedRowsAndRestoresPosition() async throws {

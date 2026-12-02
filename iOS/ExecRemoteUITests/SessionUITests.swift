@@ -453,11 +453,6 @@ import UIKit
         app.buttons["Settings"].tap()
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
         try assertOfflineBanner(app, over: ["settings-form": .any, "settings-done": .button], fixedFrame: pill)
-        let local = app.switches["descriptive-shell-titles"]
-        XCTAssertTrue(local.isEnabled)
-        XCTAssertEqual(local.value as? String, "0")
-        local.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.5)).tap()
-        wait(NSPredicate(format: "value == %@", "1"), on: local)
         XCTAssertFalse(app.switches["Automatic session titles"].isEnabled)
         XCTAssertFalse(app.textViews["settings-system-prompt"].isEnabled)
         let done = app.buttons["settings-done"]
@@ -1048,9 +1043,7 @@ import UIKit
         XCTAssertTrue(app.navigationBars["Tool Group"].waitForExistence(timeout: 5))
         let table = app.tables.firstMatch
         XCTAssertTrue(table.waitForExistence(timeout: 5))
-        XCTAssertEqual(table.cells.count, 2, "The user row and the seamless tool group should be two cells.")
-        XCTAssertEqual(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Running")).count, 1)
-        capture("joined-running-tool-cards", app: app)
+        XCTAssertEqual(table.cells.count, 1)
     }
 
     func testUserMessagesKeepAConsistentBubbleWidth() {

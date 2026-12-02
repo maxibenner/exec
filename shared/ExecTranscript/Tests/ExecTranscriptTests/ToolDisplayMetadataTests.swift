@@ -2,6 +2,12 @@ import XCTest
 @testable import ExecTranscript
 
 final class ToolDisplayMetadataTests: XCTestCase {
+    func testActivityLabels() {
+        XCTAssertEqual(ToolActivity.label(name: "shell", description: nil), "Running shell command")
+        XCTAssertEqual(ToolActivity.label(name: "shell", description: "  Check\n\tstatus  "), "Check status")
+        XCTAssertEqual(ToolActivity.label(name: "generate_image", description: nil), "Generating image")
+    }
+
     func testToolsKeepSelectorLabelsAndConciseTranscriptTitles() {
         let expected = [
             ("list_files", "List files", "folder", "List"),
@@ -42,7 +48,7 @@ final class ToolDisplayMetadataTests: XCTestCase {
         XCTAssertEqual(batch.title, "Sub-agents")
         XCTAssertEqual(batch.summary, "Inspection · Run tests")
         XCTAssertEqual(batch.inputs, [.init(title: "Task 1", text: "Inspect files"), .init(title: "Task 2", text: "Run tests")])
-        let shell = ToolPresentation(name: "shell", arguments: #"{"command":"swift test","description":"Run checks"}"#, descriptiveShellTitles: true)
+        let shell = ToolPresentation(name: "shell", arguments: #"{"command":"swift test","description":"Run checks"}"#)
         XCTAssertEqual(shell.title, "Shell")
         XCTAssertEqual(shell.summary, "Run checks")
         XCTAssertEqual(shell.inputs, [.init(title: "Command", text: "swift test")])

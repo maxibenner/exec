@@ -10,7 +10,7 @@ import ExecRemote
     private struct Gap {
         let operationID: String
         let token: UUID
-        let task: Task<Void, Never>
+        let task: Task<Void, Never>?
     }
     private let sleep: @Sendable (Double) async throws -> Void
 
@@ -20,11 +20,10 @@ import ExecRemote
 
     static func operation(in snapshot: RemoteJSON) -> String? {
         guard snapshot["operation"]["state"].string == "running",
-              snapshot["approval"] == .null, snapshot["activeToolCallID"] == .null,
-              snapshot["activeToolName"] == .null,
-              !snapshot["messages"].array.contains(where: {
-                  ($0["role"].string == "assistant" && $0["status"].string == "streaming" && !($0["text"].string ?? "").isEmpty)
-                  || ($0["role"].string == "tool" && $0["outcome"].string == "running")
+              snapshot["approval"] == .null,
+              snapshot["activeToolCallID"].string != nil || !snapshot["messages"].array.contains(where: {
+                  $0["role"].string == "assistant" && $0["status"].string == "streaming" &&
+                      !($0["text"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
               }) else { return nil }
         return snapshot["operation"]["id"].string
     }
@@ -32,6 +31,14 @@ import ExecRemote
     func update(_ snapshot: RemoteJSON, suppressed: Bool = false) {
         guard let id = snapshot["id"].string else { return }
         let operation = suppressed ? nil : Self.operation(in: snapshot)
+        if let operation, snapshot["activeToolCallID"].string != nil {
+            if gaps[id]?.operationID != operation || !visible.contains(id) {
+                remove(id)
+                gaps[id] = Gap(operationID: operation, token: UUID(), task: nil)
+                visible.insert(id)
+            }
+            return
+        }
         guard gaps[id]?.operationID != operation else { return }
         remove(id)
         guard let operation else { return }
@@ -45,14 +52,14 @@ import ExecRemote
     }
 
     func remove(_ id: String) {
-        gaps.removeValue(forKey: id)?.task.cancel()
+        gaps.removeValue(forKey: id)?.task?.cancel()
         visible.remove(id)
     }
 
     func retain(_ isResident: (String) -> Bool) {
-        for id in Array(gaps.keys) where !isResident(id) { remove(id) }
+        for id in Set(gaps.keys).union(visible) where !isResident(id) { remove(id) }
     }
 
     func reset() { retain { _ in false } }
-    deinit { for gap in gaps.values { gap.task.cancel() } }
+    deinit { for gap in gaps.values { gap.task?.cancel() } }
 }

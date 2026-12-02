@@ -11,26 +11,21 @@ final class TranscriptScrollTests: XCTestCase {
                  "pendingInput": .array(pending)])
     }
     private func rows(_ messages: [RemoteJSON], pending: [RemoteJSON] = []) -> [RemoteTranscriptRow] {
-        TranscriptItem.project(snapshot(messages, pending: pending)).flatMap(\.rows)
+        RemoteTranscriptRow.project(snapshot(messages, pending: pending))
     }
 
-    func testAdjacentToolsShareOneItemWithoutLosingCallIdentityOrActivity() {
+    func testHiddenToolTransitionsKeepProseRowIdentity() {
         let calls: RemoteJSON = .object(["id": .string("calls"), "role": .string("assistant"), "calls": .array([
             .object(["id": .string("a"), "name": .string("shell")]),
             .object(["id": .string("b"), "name": .string("shell")])])])
         let result: RemoteJSON = .object(["id": .string("result"), "role": .string("tool"), "callID": .string("a"),
                                           "outcome": .string("completed"), "text": .string("Done")])
-        let before = TranscriptItem.project(snapshot([message("user"), calls, result], active: "b"))
-        XCTAssertEqual(before.count, 2)
-        XCTAssertEqual(before[1].rows.map(\.id), ["tool:calls:b", "tool:calls:a"])
-        XCTAssertTrue(before[1].rows[0].isRunning)
-        XCTAssertFalse(before[1].rows[1].isRunning)
+        let before = RemoteTranscriptRow.project(snapshot([message("user"), calls, result], active: "b"))
+        XCTAssertEqual(before.map(\.id), ["user"])
         let terminal: RemoteJSON = .object(["id": .string("result-b"), "role": .string("tool"), "callID": .string("b"),
                                             "outcome": .string("completed"), "text": .string("Finished")])
-        let after = TranscriptItem.project(snapshot([message("user"), calls, result, terminal, message("answer", "assistant")]))
-        XCTAssertEqual(after.count, 3)
-        XCTAssertEqual(Set(before[1].rows.map(\.id)), Set(after[1].rows.map(\.id)))
-        XCTAssertFalse(after[1].rows[1].isRunning)
+        let after = RemoteTranscriptRow.project(snapshot([message("user"), calls, result, terminal, message("answer", "assistant")]))
+        XCTAssertEqual(after.map(\.id), ["user", "answer"])
     }
 
     func testInitialAndPrependedHistoryAreNotNewSends() {
@@ -125,7 +120,6 @@ final class TranscriptScrollTests: XCTestCase {
             store.selected = id
             var value = try XCTUnwrap(store.transcriptViewState(for: id))
             value.anchor = .init(rowID: "message-\(id)", offset: 17)
-            value.expansion["tool-\(id)"] = true
             store.saveTranscriptViewState(value, for: id)
         }
         let stale = try XCTUnwrap(store.transcriptViewState(for: "b"))
@@ -135,7 +129,6 @@ final class TranscriptScrollTests: XCTestCase {
         store.saveTranscriptViewState(stale, for: "b")
         XCTAssertNil(store.transcriptViewState(for: "b"))
         XCTAssertEqual(store.transcriptViewState(for: "a")?.anchor, TranscriptViewportAnchor(rowID: "message-a", offset: 17))
-        XCTAssertEqual(store.transcriptViewState(for: "a")?.expansion["tool-a"], true)
     }
 
     @MainActor func testForgettingClearsViewStateAndRejectsThePreviousHostWriter() async throws {
@@ -152,16 +145,16 @@ final class TranscriptScrollTests: XCTestCase {
         XCTAssertNil(store.transcriptViewState(for: "same-id")?.anchor)
     }
 
-    func testDisclosureLeavesFollowingAndOnlyExplicitBottomReentryResumes() {
+    func testReadingSurvivesStreamUpdatesUntilExplicitBottomReentry() {
         var state = TranscriptScrollState()
         let history = rows([message("question"), message("answer", "assistant")])
         _ = state.update(rows: history)
-        state.disclosedTool()
+        state.readerScrolled(towardLatest: false, atBottom: false)
         XCTAssertEqual(state.intent, .reading)
         // Group expansion, collapse, streaming and geometry are not reader input.
         _ = state.update(rows: history)
         _ = state.update(rows: rows([message("question"), message("answer", "assistant", text: "Growing")]))
-        state.disclosedTool()
+        state.readerScrolled(towardLatest: false, atBottom: false)
         XCTAssertEqual(state.intent, .reading)
         state.readerScrolled(towardLatest: false, atBottom: true)
         XCTAssertEqual(state.intent, .reading)
@@ -170,7 +163,7 @@ final class TranscriptScrollTests: XCTestCase {
         state.readerScrolled(towardLatest: true, atBottom: true)
         XCTAssertEqual(state.intent, .latest)
         XCTAssertTrue(state.update(rows: history + rows([message("local-question")]), pinTo: "local-question"))
-        state.disclosedTool()
+        state.readerScrolled(towardLatest: false, atBottom: false)
         XCTAssertEqual(state.intent, .reading)
         XCTAssertEqual(state.reservedTurnID, "local-question", "Do not collapse reserved response space underneath a reader")
     }

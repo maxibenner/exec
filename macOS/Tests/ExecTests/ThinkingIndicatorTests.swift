@@ -26,16 +26,16 @@ import AppKit
         assistant("Answer", status: "completed")
         try expect(visible()) // Between completed output and the next round.
         fields["activeToolCallID"] = .string("call")
-        try expect(!visible())
+        try expect(visible())
         fields["activeToolCallID"] = .null
         fields["activeToolName"] = .string("wait")
-        try expect(!visible())
+        try expect(visible())
         fields["activeToolName"] = .null
         fields["messages"] = .array([.object([
             "id": .string(UUID().uuidString), "role": .string("tool"),
             "text": .string("Partial result"), "outcome": .string("running")
         ])])
-        try expect(!visible()) // Running delegation results also suppress it.
+        try expect(visible()) // Hidden interim results do not suppress the footer.
         assistant("", status: "streaming")
         try expect(visible()) // Tool settled, next inference has no text yet.
         for state in ["awaiting_approval", "cancelling", "completed", "failed", "interrupted"] {
@@ -44,6 +44,35 @@ import AppKit
         }
         fields["operation"] = .null
         try expect(!visible())
+    }
+
+    func activeShellContinuity() throws {
+        guard case .object(var fields) = try snapshotJSON() else {
+            throw CheckFailure(description: "Invalid activity fixture")
+        }
+        func call(_ id: String) -> AgentJSON {
+            .object(["id": .string(id), "name": .string("shell"),
+                     "arguments": .object(["description": .string("Check " + id)])])
+        }
+        fields["messages"] = .array([.object([
+            "id": .string(AgentIntegrationTests.assistantID.uuidString), "role": .string("assistant"),
+            "text": .string(""), "status": .string("completed"),
+            "calls": .array([call("first"), call("active"), call("next")])
+        ])])
+        let store = ChatStore(provider: AgentAccounts(api: AgentAPI(transport: FakeAgentTransport())))
+        defer { store.closePresentation() }
+        func apply(_ id: AgentJSON) throws {
+            fields["activeToolCallID"] = id
+            try store.apply(AgentJSON.object(fields).decoded(AgentSnapshot.self))
+        }
+        try apply(.null)
+        try expect(!store.showsThinkingIndicator && store.toolActivityLabel == nil)
+        try apply(.string("active"))
+        try expect(store.showsThinkingIndicator && store.toolActivityLabel == "Check active")
+        try apply(.null)
+        try expect(store.showsThinkingIndicator && store.toolActivityLabel == nil)
+        try store.apply(snapshot(text: "Answer"))
+        try expect(!store.showsThinkingIndicator)
     }
 
     func documentFooter() async throws {
@@ -100,14 +129,14 @@ import AppKit
         var blank = Message(role: .assistant, text: " ")
         var next = Message(role: .assistant, text: "\n\n    ", status: .streaming)
         update([edit, blank, next], thinking: true)
-        try expect(state.layout.ids == [edit.id])
+        try expect(state.layout.ids.isEmpty)
         try expect(view.thinkingIndicatorFrame == footer) // No gap or scroll needed after the edit.
 
         // Those first four spaces become code indentation once text arrives.
         // An internal hard break, paragraph break, and nested code indent must also survive.
         next.text += "let value = 1\n\nFirst line.  \nSecond line.\n\n```swift\n    let nested = 2\n```"
         update([edit, blank, next], thinking: false)
-        try expect(state.layout.ids == [edit.id, next.id] && view.thinkingIndicatorFrame == nil)
+        try expect(state.layout.ids == [next.id] && view.thinkingIndicatorFrame == nil)
         func text(in view: NSView) -> LinkedText.TextView? {
             (view as? LinkedText.TextView) ?? view.subviews.lazy.compactMap { text(in: $0) }.first
         }
@@ -121,7 +150,7 @@ import AppKit
 
         blank.status = .failed
         update([edit, blank], thinking: false)
-        try expect(state.layout.ids == [edit.id, blank.id] && state.layout.heights.last! > 1)
+        try expect(state.layout.ids == [blank.id] && state.layout.heights.last! > 1)
     }
 
     private func snapshotJSON(text: String = "", state: String = "running",

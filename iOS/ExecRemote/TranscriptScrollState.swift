@@ -1,31 +1,6 @@
 import Foundation
 import ExecRemote
 
-/// A table item is either one message or a contiguous run of tools. Calls keep
-/// their own identities even though UIKit measures the entire run in one host.
-struct TranscriptItem: Equatable {
-    let rows: [RemoteTranscriptRow]
-    var id: String { rows[0].id }
-    var isToolGroup: Bool { rows[0].call != nil }
-
-    static func project(_ snapshot: RemoteJSON) -> [Self] {
-        let rows = RemoteTranscriptRow.project(snapshot)
-        var items: [Self] = []
-        var tools: [RemoteTranscriptRow] = []
-        var seen: Set<String> = []
-        for row in rows where !row.id.isEmpty && seen.insert(row.id).inserted {
-            if row.call != nil {
-                tools.append(row)
-            } else {
-                if !tools.isEmpty { items.append(Self(rows: tools)); tools = [] }
-                items.append(Self(rows: [row]))
-            }
-        }
-        if !tools.isEmpty { items.append(Self(rows: tools)) }
-        return items
-    }
-}
-
 /// One matched local Send, not a property of the transcript rows. The store
 /// checks that the request is still current when UIKit applies its update.
 struct TranscriptSendPin {
@@ -64,7 +39,6 @@ struct TranscriptScrollState {
         }
     }
 
-    mutating func disclosedTool() { intent = .reading }
 
     mutating func readerScrolled(towardLatest: Bool, atBottom: Bool) {
         if towardLatest && atBottom {
@@ -89,7 +63,6 @@ struct TranscriptViewState {
     let generation: Int
     var scrollState = TranscriptScrollState()
     var anchor: TranscriptViewportAnchor?
-    var expansion: [String: Bool] = [:]
     var rowHeights: [String: CGFloat] = [:]
     var imageAspectRatios: [UUID: CGFloat] = [:]
     var layoutWidth: CGFloat = 0

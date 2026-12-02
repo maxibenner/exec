@@ -16,7 +16,7 @@ final class TranscriptTests: XCTestCase {
     }
     func testToolPresentationRetainsCommandsResultsAndFailureState() {
         let arguments = #"{"command":"printf hello","description":"Say hello"}"#
-        let shell = ToolPresentation(name: "shell", arguments: arguments, result: .init(text: "Tool error: interrupted", outcome: "failed"), descriptiveShellTitles: true)
+        let shell = ToolPresentation(name: "shell", arguments: arguments, result: .init(text: "Tool error: interrupted", outcome: "failed"))
         XCTAssertEqual(shell.summary, "Say hello")
         XCTAssertEqual(shell.inputs, [.init(title: "Command", text: "printf hello")])
         XCTAssertEqual(shell.output, "Tool error: interrupted")

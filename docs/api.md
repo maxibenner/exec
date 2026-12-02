@@ -641,6 +641,8 @@ commands and direct edits, create with
 tools. Read `metadata.disabledTools` from the returned snapshot to display the saved choice.
 Auto/manual approval remains a separate setting.
 
+In the chat UI, routine tool calls and their logs do not appear as transcript messages. During a call, the thinking indicator shows the current action. Shell activity uses the call’s description, or “Running shell command” if none was supplied; the raw command remains available in the approval prompt. This is display-only: stored calls, results, approvals, and provider context are unchanged. Explicit publications remain visible as content.
+
 ## Session files: edit, inspect, and show
 
 `edit_file` and `read_file` accept `scope: "workspace" | "session"`. Omitting scope or sending `null` retains workspace behavior. Session scope addresses a private, conversation-owned UTF-8 file (up to 24 KiB) by a single ASCII basename, not an arbitrary path into the profile. It works even when workspace tools are off. Scope never falls back to the other location. Editing uses the same approval policy and unique exact replacement as a workspace edit. For example:

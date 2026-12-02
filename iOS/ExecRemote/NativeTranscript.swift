@@ -9,13 +9,11 @@ enum AppColors {
     static let blue = Color(uiColor: nativeBlue)
 }
 
-/// UIKit owns virtualization and reuse. One host measures each adjacent tool
-/// group; message rows use selectable TextKit with the shared Markdown parser.
+/// UIKit owns virtualization and reuse of the selectable message rows.
 struct NativeTranscript: UIViewControllerRepresentable {
     let conversationID: String?
     let snapshot: RemoteJSON
     let showsThinkingIndicator: Bool
-    let descriptiveShellTitles: Bool
     let viewState: TranscriptViewState?
     let sendPin: TranscriptSendPin?
     let saveViewState: (String, TranscriptViewState) -> Void
@@ -52,7 +50,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
         table.configureEarlierHistory(conversationID: conversationID, hasEarlier: hasEarlier,
                                       isLoadingEarlier: isLoadingEarlier, loadEarlier: loadEarlier)
         context.coordinator.update(conversationID: conversationID, snapshot: snapshot, sendPin: sendPin,
-                                   showsThinkingIndicator: showsThinkingIndicator, descriptiveShellTitles: descriptiveShellTitles,
+                                   showsThinkingIndicator: showsThinkingIndicator,
                                    viewState: viewState, table: table)
     }
     static func dismantleUIViewController(_ controller: UITableViewController, coordinator: Coordinator) {
@@ -64,24 +62,23 @@ struct NativeTranscript: UIViewControllerRepresentable {
             let snapshot: RemoteJSON
             let sendPin: TranscriptSendPin?
             let showsThinkingIndicator: Bool
-            let descriptiveShellTitles: Bool
+            var activityLabel: String? {
+                guard showsThinkingIndicator, let call = RemoteTranscriptRow.activeCall(in: snapshot),
+                      let name = call["name"].string else { return nil }
+                return ToolActivity.label(name: name, description: call["arguments"]["description"].string)
+            }
             let viewState: TranscriptViewState?
         }
         private var source: UITableViewDiffableDataSource<Int, String>?
-        private var items: [String: TranscriptItem] = [:]
-        private var itemForRow: [String: String] = [:]
+        private var items: [String: RemoteTranscriptRow] = [:]
         private var imageAspectRatios: [UUID: CGFloat] = [:]
-        private var toolFrames: [String: (group: String, frame: CGRect)] = [:]
         private var measuredHeights: [String: CGFloat] = [:]
         private var measuredWidth: CGFloat = 0
         private var measuredCategory: UIContentSizeCategory?
         private var conversationID: String?
-        private var descriptiveShellTitles = false
-        private var expansion: [String: Bool] = [:]
         private var hasSnapshot = false
         private var currentUpdate: Update?
         private var pendingUpdate: Update?
-        private var dirtyGroups: Set<String> = []
         private var scheduled = false
         private var applying = false
         private var attached = false
@@ -90,7 +87,6 @@ struct NativeTranscript: UIViewControllerRepresentable {
 
         func attach(_ table: TranscriptTableView, saveViewState: @escaping (String, TranscriptViewState) -> Void) {
             table.register(MessageCell.self, forCellReuseIdentifier: "message")
-            table.register(UITableViewCell.self, forCellReuseIdentifier: "tool")
             attached = true
             self.saveViewState = saveViewState
             table.delegate = self
@@ -130,67 +126,24 @@ struct NativeTranscript: UIViewControllerRepresentable {
                 }
             }
             table.finishedFollowing = { [weak self, weak table] in
-                guard let self, let table, self.pendingUpdate != nil || !self.dirtyGroups.isEmpty else { return }
+                guard let self, let table, self.pendingUpdate != nil else { return }
                 self.scheduleUpdate(table)
             }
             source = UITableViewDiffableDataSource(tableView: table) { [weak self] table, path, id in
                 guard let self, let item = self.items[id] else { return UITableViewCell() }
-                if item.isToolGroup {
-                    let cell = table.dequeueReusableCell(withIdentifier: "tool", for: path)
-                    cell.accessibilityIdentifier = "transcript-tools-\(id)"
-                    let descriptiveShellTitles = self.descriptiveShellTitles
-                    let bindings = Dictionary(uniqueKeysWithValues: item.rows.map { ($0.id, self.binding($0.id, table: table)) })
-                    let measured: (String, CGRect) -> Void = { [weak self, weak table] rowID, frame in
-                        guard let self, self.itemForRow[rowID] == id else { return }
-                        self.toolFrames[rowID] = (id, frame)
-                        (table as? TranscriptTableView)?.scheduleAlignment()
-                    }
-                    cell.contentConfiguration = UIHostingConfiguration {
-                        // One uninterrupted background, not N translucent fills or
-                        // individually rounded/self-sized UIKit hosting surfaces.
-                        VStack(alignment: .leading, spacing: 0) {
-                            ForEach(item.rows, id: \.id) { row in
-                                MobileToolCard(call: row.call!, result: row.message, awaitingApproval: row.awaitingApproval,
-                                               isRunning: row.isRunning, descriptiveShellTitles: descriptiveShellTitles,
-                                               expanded: bindings[row.id]!)
-                                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("tool-group")) } action: { frame in
-                                        measured(row.id, frame)
-                                    }
-                            }
-                        }
-                        .coordinateSpace(name: "tool-group")
-                        .fixedSize(horizontal: false, vertical: true)
-                        .background(ToolCardAppearance.fill, in: RoundedRectangle(cornerRadius: 8))
-                        .transaction { $0.animation = nil; $0.disablesAnimations = true }
-                    }.margins(.horizontal, 16).margins(.vertical, 6)
-                    return cell
-                }
                 guard let cell = table.dequeueReusableCell(withIdentifier: "message", for: path) as? MessageCell else { return UITableViewCell() }
                 cell.accessibilityIdentifier = "transcript-message-\(id)"
-                cell.configure(item.rows[0].message, width: TranscriptMessageStyle.contentWidth(in: table.bounds.width),
+                cell.configure(item.message, width: TranscriptMessageStyle.contentWidth(in: table.bounds.width),
                                imageAspectRatios: self.imageAspectRatios)
                 return cell
             }
         }
-        private func binding(_ rowID: String, table: UITableView) -> Binding<Bool> {
-            Binding(get: { [weak self] in self?.expansion[rowID] ?? false }, set: { [weak self, weak table] value in
-                guard let table = table as? TranscriptTableView else { return }
-                self?.setExpanded(value, rowID: rowID, table: table)
-            })
-        }
-        func setExpanded(_ value: Bool, rowID: String, table: TranscriptTableView) {
-            guard let group = itemForRow[rowID], (expansion[rowID] ?? false) != value else { return }
-            table.beginDisclosure(rowID: rowID)
-            expansion[rowID] = value
-            dirtyGroups.insert(group)
-            scheduleUpdate(table)
-        }
         func update(conversationID: String?, snapshot: RemoteJSON, sendPin: TranscriptSendPin? = nil,
-                    showsThinkingIndicator: Bool, descriptiveShellTitles: Bool,
+                    showsThinkingIndicator: Bool,
                     viewState: TranscriptViewState?, table: TranscriptTableView) {
             pendingUpdate = Update(conversationID: conversationID, snapshot: snapshot, sendPin: sendPin,
                                    showsThinkingIndicator: showsThinkingIndicator,
-                                   descriptiveShellTitles: descriptiveShellTitles, viewState: viewState)
+                                   viewState: viewState)
             scheduleUpdate(table)
         }
         private func scheduleUpdate(_ table: TranscriptTableView) {
@@ -209,36 +162,33 @@ struct NativeTranscript: UIViewControllerRepresentable {
             pendingUpdate = nil
             let changedConversation = conversationID != update.conversationID || presentation?.generation != update.viewState?.generation
             let initial = changedConversation || currentUpdate == nil
-            let changedDisplay = descriptiveShellTitles != update.descriptiveShellTitles
-            let projected = TranscriptItem.project(update.snapshot)
+            let label = update.activityLabel
+            let projected = RemoteTranscriptRow.project(update.snapshot)
             let next = Dictionary(uniqueKeysWithValues: projected.map { ($0.id, $0) })
             let nextRatios = TranscriptMarkdownImages.aspectRatios(in: update.snapshot)
             let previousRatios = initial ? (update.viewState?.imageAspectRatios ?? [:]) : imageAspectRatios
             let changedImages = Set(previousRatios.keys).union(nextRatios.keys).filter { previousRatios[$0] != nextRatios[$0] }
-            let dirty = dirtyGroups
-            dirtyGroups.removeAll()
             let validSnapshot = update.snapshot["id"].string == update.conversationID && update.conversationID != nil
-            guard changedConversation || changedDisplay || currentUpdate?.showsThinkingIndicator != update.showsThinkingIndicator
-                    || next != items || !changedImages.isEmpty || !dirty.isEmpty
+            guard changedConversation || currentUpdate?.activityLabel != label || currentUpdate?.showsThinkingIndicator != update.showsThinkingIndicator
+                    || next != items || !changedImages.isEmpty
                     || (validSnapshot && (!hasSnapshot || update.sendPin != nil)) else { return }
             applying = true
             if changedConversation {
                 savePresentation(table)
                 table.resetScroll()
-                expansion.removeAll(); toolFrames.removeAll(); measuredHeights.removeAll(); hasSnapshot = false
+                measuredHeights.removeAll(); hasSnapshot = false
                 presentation = update.viewState
             }
             let opening = changedConversation || !table.hasPresentedContent
             currentUpdate = update
             table.beginContentUpdate()
-            table.setThinkingIndicator(update.showsThinkingIndicator)
-            let rows = projected.flatMap(\.rows)
+            table.setThinkingIndicator(update.showsThinkingIndicator, label: label)
+            let rows = projected
             // Opening restores the viewport, even if an unhandled receipt was
             // coalesced into the initial snapshot. Don't carry it forward.
             let pinRowID = validSnapshot ? update.sendPin?.take(in: rows) : nil
             if initial {
                 presentation = update.viewState
-                expansion = presentation?.expansion ?? [:]
                 measuredHeights = presentation?.rowHeights ?? [:]
                 measuredWidth = presentation?.layoutWidth ?? 0
                 measuredCategory = presentation.flatMap {
@@ -257,8 +207,8 @@ struct NativeTranscript: UIViewControllerRepresentable {
             if !changedImages.isEmpty {
                 // History can supply dimensions without changing a reply's Markdown.
                 // Invalidate only rows that refer to those assets, including restored estimates.
-                for item in projected where !item.isToolGroup && (previousIDs.contains(item.id) || measuredHeights[item.id] != nil) {
-                    let message = item.rows[0].message
+                for item in projected where (previousIDs.contains(item.id) || measuredHeights[item.id] != nil) {
+                    let message = item.message
                     guard message["role"].string == "assistant" else { continue }
                     let text = TranscriptMessageStyle.plainText(message)
                     guard text.range(of: "![", options: .literal) != nil,
@@ -268,17 +218,12 @@ struct NativeTranscript: UIViewControllerRepresentable {
                 }
             }
             let changed = projected.filter {
-                previousIDs.contains($0.id) && ($0 != items[$0.id] || changedImageRows.contains($0.id)
-                    || dirty.contains($0.id) || (changedDisplay && $0.isToolGroup))
+                previousIDs.contains($0.id) && ($0 != items[$0.id] || changedImageRows.contains($0.id))
             }.map(\.id)
             items = next
-            itemForRow = Dictionary(uniqueKeysWithValues: projected.flatMap { item in item.rows.map { ($0.id, item.id) } })
             imageAspectRatios = nextRatios
-            expansion = expansion.filter { itemForRow[$0.key] != nil }
-            toolFrames = toolFrames.filter { itemForRow[$0.key] == $0.value.group }
             measuredHeights = measuredHeights.filter { next[$0.key] != nil }
             conversationID = update.conversationID
-            descriptiveShellTitles = update.descriptiveShellTitles
             var snapshot = NSDiffableDataSourceSnapshot<Int, String>()
             snapshot.appendSections([0]); snapshot.appendItems(projected.map(\.id))
             snapshot.reconfigureItems(changed)
@@ -286,7 +231,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
                 guard let self, let table, self.attached else { return }
                 self.applying = false
                 table.finishContentUpdate(initial: opening, ready: self.hasSnapshot)
-                if self.pendingUpdate != nil || !self.dirtyGroups.isEmpty { self.scheduleUpdate(table) }
+                if self.pendingUpdate != nil { self.scheduleUpdate(table) }
             }
         }
         func savePresentation(_ table: TranscriptTableView) {
@@ -294,7 +239,6 @@ struct NativeTranscript: UIViewControllerRepresentable {
                   let id = conversationID, var value = presentation else { return }
             value.anchor = table.captureReadingPosition()
             value.scrollState = table.scrollState
-            value.expansion = expansion
             value.rowHeights = measuredHeights
             value.imageAspectRatios = imageAspectRatios
             value.layoutWidth = measuredWidth
@@ -312,7 +256,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
         private func primeInitialPosition(_ table: TranscriptTableView) {
             guard let source, table.bounds.width > 0, table.bounds.height > 0 else { return }
             let row = table.restorationRowID
-            guard let id = row.flatMap({ itemForRow[$0] }) ?? source.snapshot().itemIdentifiers.last,
+            guard let id = row.flatMap({ items[$0]?.id }) ?? source.snapshot().itemIdentifiers.last,
                   let path = source.indexPath(for: id) else { return }
             // Materialize the anchor's cell/tool group before resolving its internal
             // geometry. Cached heights keep the initial table estimate consistent.
@@ -323,21 +267,14 @@ struct NativeTranscript: UIViewControllerRepresentable {
             }
         }
         private func rowTop(_ rowID: String, table: UITableView) -> CGFloat? {
-            guard let itemID = itemForRow[rowID], let item = items[itemID], let path = source?.indexPath(for: itemID) else { return nil }
-            let top = table.rectForRow(at: path).minY
-            guard item.isToolGroup else { return top }
-            if let measured = toolFrames[rowID], measured.group == itemID { return top + 6 + measured.frame.minY }
-            return rowID == itemID ? top + 6 : nil
+            guard let path = source?.indexPath(for: rowID) else { return nil }
+            return table.rectForRow(at: path).minY
         }
         private func readingPosition(_ table: UITableView) -> TranscriptViewportAnchor? {
             let top = table.contentOffset.y + table.adjustedContentInset.top
             for path in (table.indexPathsForVisibleRows ?? []).sorted() {
                 guard let id = source?.itemIdentifier(for: path), let item = items[id], table.rectForRow(at: path).maxY > top else { continue }
-                for row in item.rows {
-                    guard let y = rowTop(row.id, table: table) else { continue }
-                    let height = toolFrames[row.id]?.frame.height ?? table.rectForRow(at: path).height
-                    if y + height > top { return TranscriptViewportAnchor(rowID: row.id, offset: y - top) }
-                }
+                return TranscriptViewportAnchor(rowID: item.id, offset: table.rectForRow(at: path).minY - top)
             }
             return nil
         }
@@ -378,51 +315,6 @@ struct NativeTranscript: UIViewControllerRepresentable {
         super.viewDidDisappear(animated)
         navigationOwner?.setContentScrollView(nil, for: .top)
         navigationOwner = nil
-    }
-}
-
-private struct MobileToolCard: View {
-    let call: RemoteJSON
-    let result: RemoteJSON
-    let awaitingApproval: Bool
-    let isRunning: Bool
-    let descriptiveShellTitles: Bool
-    @Binding var expanded: Bool
-    private var presentation: ToolPresentation {
-        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let arguments = String(decoding: (try? encoder.encode(call["arguments"])) ?? Data(), as: UTF8.self)
-        let details = result["details"]
-        let display = result == .null ? nil : ToolDisplayResult(text: result["text"].string ?? "",
-            outcome: result["outcome"].string,
-            editPath: details["type"].string == "edit" ? details["path"].string : nil,
-            searchQuery: details["type"].string == "search" ? details["result"]["query"].string : nil,
-            pageText: details["type"].string == "page" ? details["content"]["text"].string : nil)
-        return ToolPresentation(name: call["name"].string ?? "Tool", arguments: arguments, result: display,
-                                descriptiveShellTitles: descriptiveShellTitles)
-    }
-    var body: some View {
-        let presentation = presentation
-        ToolCard(presentation: presentation, isExpanded: $expanded, awaitingApproval: awaitingApproval,
-                 isRunning: isRunning, showsBackground: false) {
-            VStack(alignment: .leading, spacing: 12) {
-                ForEach(presentation.inputs.indices, id: \.self) { index in
-                    section(presentation.inputs[index].title, text: presentation.inputs[index].text)
-                }
-                if let diff = result["details"]["diff"].string, result["details"]["type"].string == "edit" {
-                    section("Diff", text: diff)
-                } else if result != .null {
-                    section(presentation.outputTitle, text: presentation.output)
-                }
-            }.padding(.horizontal, 12).padding(.bottom, 12)
-        }
-    }
-    private func section(_ title: String?, text: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if let title { Text(verbatim: title).font(.caption).foregroundStyle(.secondary) }
-            Text(verbatim: text.isEmpty ? "No output" : text)
-                .font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
     }
 }
 
@@ -600,29 +492,23 @@ private struct MobileToolCard: View {
         guard !earlierRefreshControl.isRefreshing else { return }
         if !restoringReadingAnchor, scrollState.intent == .reading, let anchor = readingPosition?() { readingAnchor = anchor }
     }
-    /// Capture the disclosed header before SwiftUI/self-sizing changes its group.
-    /// Collapse also stays in reading mode; clamping a shorter document is not
-    /// an explicit request to follow subsequent output.
-    func beginDisclosure(rowID: String) {
-        cancelScrollAnimation()
-        readerActive = false
-        scrollState.disclosedTool()
-        if let top = rowTop?(rowID) {
-            readingAnchor = TranscriptViewportAnchor(rowID: rowID,
-                offset: top - contentOffset.y - adjustedContentInset.top)
-        } else { readingAnchor = readingPosition?() }
-        restoringReadingAnchor = readingAnchor != nil
-        scheduleAlignment(immediate: true)
-    }
-    func setThinkingIndicator(_ visible: Bool) {
-        guard visible != (thinkingView != nil) else { return }
+    private var thinkingLabel: String?
+    func setThinkingIndicator(_ visible: Bool, label: String? = nil) {
+        guard visible != (thinkingView != nil) || label != thinkingLabel else { return }
+        thinkingLabel = label
+        thinkingView?.removeFromSuperview()
         if visible {
             // Explicit sRGB iMessage blue, never a semantic/system accent.
             let blue = AppColors.nativeBlue
             let view = UIHostingConfiguration {
-                MobileWorkingIndicator(tintColor: blue)
+                HStack(spacing: 6) {
+                    MobileWorkingIndicator(tintColor: blue).frame(width: 28, height: 16)
+                    if let label { Text(verbatim: label).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                    Spacer(minLength: 0)
+                }
             }.margins(.all, 0).makeContentView()
-            view.frame = CGRect(x: 16, y: 10, width: 28, height: 16)
+            view.frame = CGRect(x: 16, y: 10, width: max(28, bounds.width - 32), height: 18)
+            view.autoresizingMask = [.flexibleWidth]
             view.accessibilityIdentifier = "transcript-thinking"
             let footer = tableFooterView ?? UIView()
             footer.addSubview(view)

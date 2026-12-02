@@ -22,10 +22,6 @@ import XCTest
         attachment.name = name; attachment.lifetime = .keepAlways
         add(attachment)
     }
-    private func header(_ name: String, app: XCUIApplication) -> XCUIElement {
-        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "printf '\(name)'")).firstMatch
-    }
-
     func testMarkdownUsesOneMultilineCodeSurfaceAndFullSizeScrollableTable() {
         let app = launch(["--transcript-markdown"])
         print("Markdown accessibility hierarchy before horizontal scrolling:\n\(app.debugDescription)")
@@ -87,42 +83,12 @@ import XCTest
         capture("native-markdown-blocks-last-column", app: app)
     }
 
-    func testJoinedToolsUseOneCellWithIndependentDisclosuresAndSpinner() {
+    func testActiveAndCompletedCallsStayOutOfTranscript() {
         let app = launch(["--transcript-tools"])
         let table = app.tables["native-transcript"]
-        let first = header("first", app: app), second = header("second", app: app)
-        XCTAssertTrue(first.waitForExistence(timeout: 5))
-        XCTAssertEqual(table.cells.count, 2, "The user row and the entire adjacent tool group are two cells, not four self-sized hosts.")
-        XCTAssertEqual(first.value as? String, "Collapsed")
-        XCTAssertEqual(second.value as? String, "Collapsed")
-        XCTAssertTrue(header("active", app: app).label.contains("Running"))
-        XCTAssertEqual(first.frame.maxY, second.frame.minY, accuracy: 0.34)
-        first.tap()
-        wait(NSPredicate(format: "value == %@", "Expanded"), on: first)
-        XCTAssertEqual(second.value as? String, "Collapsed")
-        XCTAssertTrue(app.staticTexts["Isolated first output"].exists)
-        second.tap()
-        wait(NSPredicate(format: "value == %@", "Expanded"), on: second)
-        XCTAssertEqual(first.value as? String, "Expanded")
-        first.tap()
-        wait(NSPredicate(format: "value == %@", "Collapsed"), on: first)
-        XCTAssertEqual(second.value as? String, "Expanded")
-        XCTAssertTrue(header("active", app: app).label.contains("Running"))
-        XCTAssertLessThan(table.frame.minY, app.navigationBars.firstMatch.frame.minY,
-                          "Native material chrome must not remove transcript underlap.")
-        capture("one-host-joined-tools", app: app)
-        app.navigationBars.buttons.firstMatch.tap()
-        app.buttons["session-fixture-2"].tap()
-        XCTAssertTrue(header("first", app: app).waitForExistence(timeout: 5))
-        XCTAssertEqual(header("first", app: app).value as? String, "Collapsed")
-        XCTAssertEqual(header("second", app: app).value as? String, "Collapsed")
-        header("first", app: app).tap()
-        wait(NSPredicate(format: "value == %@", "Expanded"), on: header("first", app: app))
-        app.navigationBars.buttons.firstMatch.tap()
-        app.buttons["session-fixture-1"].tap()
-        XCTAssertTrue(header("second", app: app).waitForExistence(timeout: 5))
-        XCTAssertEqual(header("first", app: app).value as? String, "Collapsed")
-        XCTAssertEqual(header("second", app: app).value as? String, "Expanded")
+        XCTAssertTrue(table.cells["transcript-message-tool-question"].waitForExistence(timeout: 5))
+        XCTAssertEqual(table.cells.count, 1)
+        XCTAssertTrue(app.staticTexts["Print active"].waitForExistence(timeout: 5))
     }
 
     func testSendReservesResponseSpaceAndManualReadingSurvivesStreaming() {
@@ -188,26 +154,6 @@ import XCTest
         wait(NSPredicate { _, _ in restored.isHittable }, on: restored)
         XCTAssertEqual(restored.frame.minY, y, accuracy: 3)
         capture("cached-reading-after-navigation", app: app)
-    }
-
-    func testCachedToolTitlesReprojectWithoutChangingExpandedDetails() {
-        let app = launch(["--transcript-tools"])
-        XCTAssertTrue(header("first", app: app).waitForExistence(timeout: 5))
-        app.navigationBars.buttons.firstMatch.tap()
-        app.buttons["Session Options"].tap(); app.buttons["Settings"].tap()
-        let toggle = app.switches["descriptive-shell-titles"]
-        XCTAssertTrue(toggle.waitForExistence(timeout: 5))
-        toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
-        wait(NSPredicate(format: "value == %@", "1"), on: toggle)
-        app.buttons["Done"].tap()
-        XCTAssertTrue(app.buttons["session-fixture-1"].waitForExistence(timeout: 5))
-        app.buttons["session-fixture-1"].tap()
-        let described = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Print first")).firstMatch
-        XCTAssertTrue(described.waitForExistence(timeout: 5))
-        described.tap()
-        XCTAssertTrue(app.staticTexts["printf 'first'"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["Isolated first output"].exists)
-        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Print active")).firstMatch.label.contains("Running"))
     }
 
     func testReducedMotionSendStillReservesResponseSpace() {

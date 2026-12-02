@@ -15,10 +15,6 @@ import ExecTranscript
     }
 }
 
-enum ToolDisplayPreferences {
-    static let descriptiveShellTitlesKey = "descriptiveShellTitles"
-}
-
 @main struct ExecRemoteApp: App {
     private let preferences: UserDefaults = {
         #if DEBUG && targetEnvironment(simulator)
@@ -429,7 +425,6 @@ private struct SessionControls: View {
 struct ConversationScreen: View {
     @Bindable var store: RemoteStore
     let conversationID: String
-    @AppStorage(ToolDisplayPreferences.descriptiveShellTitlesKey) private var descriptiveShellTitles = false
     @State private var showsLoadingSpinner = false
     @State private var bottomOverlayHeight: CGFloat = 68
     @State private var presentation: ConversationPresentation
@@ -456,7 +451,6 @@ struct ConversationScreen: View {
         ZStack {
             NativeTranscript(conversationID: conversationID, snapshot: current.snapshot,
                              showsThinkingIndicator: store.thinking.visible.contains(conversationID),
-                             descriptiveShellTitles: descriptiveShellTitles,
                              viewState: store.transcriptViewState(for: conversationID),
                              sendPin: store.transcriptSendPin(for: conversationID),
                              saveViewState: { id, value in store.saveTranscriptViewState(value, for: id) },
@@ -732,14 +726,11 @@ struct NewChatScreen: View {
 
 struct SharedSettingsScreen: View {
     @Bindable var store: RemoteStore
-    @AppStorage(ToolDisplayPreferences.descriptiveShellTitlesKey) private var descriptiveShellTitles = false
     @FocusState private var editingPrompt: Bool
     var body: some View {
         NavigationStack {
             Form {
                 Section("General") {
-                    Toggle("Descriptive shell titles", isOn: $descriptiveShellTitles)
-                        .accessibilityIdentifier("descriptive-shell-titles")
                     Group {
                         Toggle("Automatic session titles", isOn: Binding(get: { store.library["automaticTitles"].bool }, set: { value in patch(["automaticTitles":.bool(value)]) }))
                         Toggle("Auto mode for new chats", isOn: Binding(get: { store.library["settings"]["autoApprove"].bool }, set: { value in patch(["settings":.object(["autoApprove":.bool(value)])]) }))

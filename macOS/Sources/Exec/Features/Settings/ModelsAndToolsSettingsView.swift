@@ -1,7 +1,6 @@
 import SwiftUI
 
 struct ModelsAndToolsSettingsView: View {
-    @AppStorage(ToolDisplayPreferences.descriptiveShellTitlesKey) private var descriptiveShellTitles = false
     let store: ChatLibrary
     private var connected: [ProviderConnection] { store.connectedProviders }
 
@@ -9,8 +8,6 @@ struct ModelsAndToolsSettingsView: View {
         @Bindable var settings = store
         Form {
             Section("Generated Titles") {
-                Toggle("Descriptive shell titles", isOn: $descriptiveShellTitles)
-                    .tint(AppColors.systemAccent).accentColor(AppColors.systemAccent)
                 Toggle("Automatic session titles", isOn: $settings.automaticTitles)
                     .disabled(store.authenticating || connected.isEmpty)
                     .tint(AppColors.systemAccent).accentColor(AppColors.systemAccent)

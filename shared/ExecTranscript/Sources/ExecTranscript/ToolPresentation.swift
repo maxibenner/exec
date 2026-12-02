@@ -20,7 +20,7 @@ public struct ToolPresentation: Sendable {
     /// A result body can be published before the executor has settled.
     public let isRunning: Bool
 
-    public init(name: String, arguments rawArguments: String, result: ToolDisplayResult? = nil, descriptiveShellTitles: Bool = false) {
+    public init(name: String, arguments rawArguments: String, result: ToolDisplayResult? = nil) {
         let hasErrorText = result?.text.hasPrefix("Tool error: ") == true || result?.text.hasPrefix("Error: ") == true
         isRunning = result?.outcome == "running"
         struct DelegatedTask: Decodable {
@@ -81,7 +81,7 @@ public struct ToolPresentation: Sendable {
             }
         case "shell":
             if let command = arguments?.command {
-                summary = descriptiveShellTitles ? (Self.shellDescription(rawArguments) ?? command) : command
+                summary = Self.shellDescription(rawArguments) ?? command
                 inputs = [Field(title: "Command", text: command)]
             }
             outputTitle = "Output"

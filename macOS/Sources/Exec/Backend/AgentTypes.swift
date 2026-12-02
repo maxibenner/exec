@@ -1,3 +1,4 @@
+import ExecTranscript
 import CryptoKit
 import Foundation
 
@@ -241,9 +242,18 @@ extension AgentSnapshot {
     /// Empty or whitespace-only streaming bodies cover reasoning and the gaps between tool rounds.
     /// Visible streaming text is active output; do not infer pauses with timers.
     var showsThinkingIndicator: Bool {
-        operation?.state == "running" && approval == nil && activeToolCallID == nil && activeToolName == nil &&
-            !messages.contains { ($0.role == "assistant" && $0.status == "streaming" && Message.hasNonWhitespaceText($0.text)) ||
-                ($0.role == "tool" && $0.outcome == "running") }
+        operation?.state == "running" && approval == nil &&
+            (activeToolCallID != nil || !messages.contains { $0.role == "assistant" && $0.status == "streaming" && Message.hasNonWhitespaceText($0.text) })
+    }
+
+    var toolActivityLabel: String? {
+        guard operation?.state == "running", approval == nil, let id = activeToolCallID else { return nil }
+        for message in messages.reversed() where message.role == "assistant" {
+            if let call = message.calls?.first(where: { $0.id == id }) {
+                return ToolActivity.label(name: call.name, description: call.arguments["description"].string)
+            }
+        }
+        return ToolActivity.label(name: activeToolName ?? "", description: nil)
     }
 
     func queuedMessages(images: [UUID: ImageAttachment]) -> [Message] {

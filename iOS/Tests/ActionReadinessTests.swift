@@ -198,7 +198,7 @@ actor ActionBufferClock {
             let transport = ActionReadinessTransport(), store = try makeStore(transport)
             let history = [message("old-question"), message("old-answer", role: "assistant")]
             await ready(store, transport, snapshot: snapshot(messages: history))
-            let before = TranscriptItem.project(store.displaySnapshot).flatMap(\.rows)
+            let before = RemoteTranscriptRow.project(store.displaySnapshot)
             var scroll = TranscriptScrollState()
             scroll.restoreRows(before)
             scroll.readerScrolled(towardLatest: false, atBottom: false)
@@ -217,7 +217,7 @@ actor ActionBufferClock {
             await transport.release("POST", turns)
             await sending.value
 
-            let rows = TranscriptItem.project(store.displaySnapshot).flatMap(\.rows)
+            let rows = RemoteTranscriptRow.project(store.displaySnapshot)
             XCTAssertEqual(rows.map(\.id), ["old-question", "old-answer", "promoted", localID, "another-input", "first-chunk"])
             XCTAssertTrue(store.queuedMessages(for: "session").isEmpty)
             XCTAssertNil(store.transcriptSendPin(for: "other"))
@@ -250,7 +250,7 @@ actor ActionBufferClock {
 
             let pin = store.transcriptSendPin(for: "session")
             if value.pins {
-                let rows = TranscriptItem.project(store.displaySnapshot).flatMap(\.rows)
+                let rows = RemoteTranscriptRow.project(store.displaySnapshot)
                 let rowID = try XCTUnwrap(pin?.take(in: rows))
                 XCTAssertEqual(rows[3].id, rowID, "Skip old and previously queued identical input")
                 XCTAssertTrue(rowID.hasPrefix("local-"), "Keep the reconciled identity")
@@ -324,7 +324,7 @@ actor ActionBufferClock {
                 await transport.release("POST", turns)
                 await sending.value
             }
-            let rows = TranscriptItem.project(store.displaySnapshot).flatMap(\.rows)
+            let rows = RemoteTranscriptRow.project(store.displaySnapshot)
             XCTAssertEqual(rows.count, 1)
             XCTAssertNil(stalePin?.take(in: rows))
             XCTAssertNil(store.transcriptSendPin(for: "session"))
@@ -474,11 +474,11 @@ actor ActionBufferClock {
             await send.value
             XCTAssertFalse(store.awaitingSendSnapshot)
             XCTAssertEqual(store.displaySnapshot["operation"], canonical["operation"])
-            XCTAssertTrue(TranscriptItem.project(store.displaySnapshot).isEmpty)
+            XCTAssertTrue(RemoteTranscriptRow.project(store.displaySnapshot).isEmpty)
             XCTAssertFalse(store.active)
             XCTAssertFalse(store.canStop)
             store.selected = "other"; store.selected = "session"
-            XCTAssertTrue(TranscriptItem.project(store.displaySnapshot).isEmpty, "A cache visit must not resurrect cleared input")
+            XCTAssertTrue(RemoteTranscriptRow.project(store.displaySnapshot).isEmpty, "A cache visit must not resurrect cleared input")
             let commands = await transport.commands
             XCTAssertEqual(commands.map(\.path), [turns])
         }
@@ -498,7 +498,7 @@ actor ActionBufferClock {
         XCTAssertFalse(store.awaitingSendSnapshot)
         XCTAssertFalse(store.active, "A late reply must not install a phantom accepted operation")
         XCTAssertFalse(store.canStop)
-        XCTAssertTrue(TranscriptItem.project(store.displaySnapshot).isEmpty)
+        XCTAssertTrue(RemoteTranscriptRow.project(store.displaySnapshot).isEmpty)
         XCTAssertNotNil(store.visibleError)
         let commands = await transport.commands
         XCTAssertEqual(commands.map(\.path), [turns])
@@ -552,7 +552,7 @@ actor ActionBufferClock {
                 await store.send()
                 let queued = try XCTUnwrap(store.pendingMessage)
                 presentation.update(store.displaySnapshot)
-                XCTAssertTrue(TranscriptItem.project(presentation.snapshot).isEmpty, "Buffered input must not enter the transcript")
+                XCTAssertTrue(RemoteTranscriptRow.project(presentation.snapshot).isEmpty, "Buffered input must not enter the transcript")
                 let bubbles = store.queuedMessages(for: "session")
                 XCTAssertEqual(bubbles.map(\.id), [queued.rowID])
                 let bubble = try XCTUnwrap(bubbles.first)
@@ -615,7 +615,7 @@ actor ActionBufferClock {
             await reconnect.value
             try await until { await transport.waiting("POST", path) }
             XCTAssertNil(store.pendingMessage)
-            XCTAssertTrue(TranscriptItem.project(store.displaySnapshot).isEmpty)
+            XCTAssertTrue(RemoteTranscriptRow.project(store.displaySnapshot).isEmpty)
             XCTAssertEqual(store.queuedMessages(for: "session").map(\.id), [queued.rowID])
             XCTAssertFalse(store.canStop, "No actual operation is known before the acknowledgement")
             await transport.hold("GET", sync)
@@ -623,7 +623,7 @@ actor ActionBufferClock {
             try await until { await transport.waiting("GET", self.sync) }
             XCTAssertTrue(store.canStop)
             XCTAssertTrue(store.awaitingSendSnapshot)
-            XCTAssertTrue(TranscriptItem.project(store.displaySnapshot).isEmpty)
+            XCTAssertTrue(RemoteTranscriptRow.project(store.displaySnapshot).isEmpty)
             XCTAssertEqual(store.queuedMessages(for: "session").map(\.id), [queued.rowID])
             // A stale cancellation for the earlier row must not touch a dependent queue.
             store.connected = false
@@ -644,7 +644,7 @@ actor ActionBufferClock {
             await transport.release("GET", sync)
             await store.poll()
             try await until { !store.awaitingSendSnapshot }
-            XCTAssertEqual(TranscriptItem.project(store.displaySnapshot).map(\.id), [queued.rowID])
+            XCTAssertEqual(RemoteTranscriptRow.project(store.displaySnapshot).map(\.id), [queued.rowID])
             XCTAssertNil(store.transcriptSendPin(for: "session"), "A buffered send never pins, even when it starts a turn")
             XCTAssertTrue(store.queuedMessages(for: "session").isEmpty)
             XCTAssertEqual(store.snapshot["messages"].array.first?["id"].string, "sent-message")
@@ -667,7 +667,7 @@ actor ActionBufferClock {
         presentation.update(store.displaySnapshot)
         XCTAssertEqual(store.drafts["session"], "Not verified")
         XCTAssertEqual(presentation.snapshot, .null)
-        XCTAssertTrue(TranscriptItem.project(presentation.snapshot).isEmpty)
+        XCTAssertTrue(RemoteTranscriptRow.project(presentation.snapshot).isEmpty)
         XCTAssertFalse(store.awaitingSendSnapshot)
         await store.poll()
         let commands = await transport.commands

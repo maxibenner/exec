@@ -39,9 +39,6 @@ import XCTest
         element.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.5)).tap()
         wait(NSPredicate(format: "value == %@", expected), on: element)
     }
-    private func toolHeader(_ text: String, in app: XCUIApplication) -> XCUIElement {
-        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
-    }
     private func editPrompt(_ app: XCUIApplication) -> String {
         let editor = app.textViews["settings-system-prompt"]
         XCTAssertTrue(editor.waitForExistence(timeout: 5))
@@ -50,48 +47,12 @@ import XCTest
         return editor.value as? String ?? ""
     }
 
-    func testLocalShellTitlesReprojectCachedToolsAndKeepDetails() {
-        // Any accidental prompt PATCH would fail and reopen Settings with an error.
-        let app = launch(["--settings-save-fails"])
-        app.buttons["session-fixture-1"].tap()
-        XCTAssertTrue(toolHeader("printf 'fixture output'", in: app).waitForExistence(timeout: 5))
-        app.navigationBars.buttons.firstMatch.tap()
-        openSettings(app)
-        let toggle = app.switches["descriptive-shell-titles"]
-        XCTAssertEqual(toggle.value as? String, "0")
-        toggleSwitch(toggle)
-        closeSettings(app)
-        openSettings(app)
-        XCTAssertEqual(toggle.value as? String, "1", "The local preference must survive reopening Settings.")
-        closeSettings(app)
-        app.buttons["session-fixture-1"].tap()
-        let described = toolHeader("Print fixture output", in: app)
-        XCTAssertTrue(described.waitForExistence(timeout: 5))
-        XCTAssertTrue(toolHeader("pwd", in: app).exists, "Blank descriptions must fall back to commands.")
-        described.tap()
-        XCTAssertTrue(app.staticTexts["printf 'fixture output'"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["Exit code: 0\nfixture output"].exists)
-        app.navigationBars.buttons.firstMatch.tap()
-        openSettings(app)
-        toggleSwitch(toggle)
-        closeSettings(app)
-        app.buttons["session-fixture-1"].tap()
-        XCTAssertTrue(toolHeader("printf 'fixture output'", in: app).waitForExistence(timeout: 5))
-        XCTAssertFalse(toolHeader("Print fixture output", in: app).exists)
-    }
-
-    func testOfflineSettingsKeepLocalToggleAndUnchangedDoneAvailable() {
+    func testOfflineSettingsKeepUnchangedDoneAvailable() {
         let app = launch(["--settings-offline"])
         openSettings(app)
-        let local = app.switches["descriptive-shell-titles"]
-        XCTAssertTrue(local.isEnabled)
         XCTAssertFalse(app.switches["Automatic session titles"].isEnabled)
         XCTAssertFalse(app.textViews["settings-system-prompt"].isEnabled)
-        toggleSwitch(local)
         XCTAssertTrue(app.buttons["settings-done"].isEnabled)
-        closeSettings(app)
-        openSettings(app)
-        XCTAssertEqual(local.value as? String, "1")
         closeSettings(app)
     }
 
@@ -101,8 +62,6 @@ import XCTest
         XCTAssertFalse(app.buttons["Save System Prompt"].exists)
         let done = app.buttons["settings-done"]
         XCTAssertEqual(done.label, "Done")
-        toggleSwitch(app.switches["descriptive-shell-titles"])
-        XCTAssertEqual(done.label, "Done", "Local auto-save controls must not require Apply.")
         toggleSwitch(app.switches["Automatic session titles"])
         wait(NSPredicate(format: "enabled == true"), on: app.switches["Automatic session titles"])
         XCTAssertEqual(done.label, "Done", "Shared auto-save controls must not require Apply.")

@@ -77,9 +77,10 @@ import WebKit
             var result = ToolResult(call: call, text: widget.summary)
             result.visual = widget
             result.outcome = "completed"
-            try expect(!Message(id: id, role: .tool, text: result.text, toolResult: result).isToolCard)
+            let message = Message(id: id, role: .tool, text: result.text, toolResult: result)
+            guard let output = message.transcriptToolOutput else { throw CheckFailure(description: "Missing publication") }
             let host = NSHostingView(rootView: VStack {
-                ToolMessageView(call: call, result: result, isAwaitingApproval: false, state: state, messageID: id)
+                ToolMessageView(output: output, state: state, message: message)
                 Button("Fixture control") {}.accessibilityIdentifier("fixture-control")
             })
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 400), styleMask: .borderless, backing: .buffered, defer: false)

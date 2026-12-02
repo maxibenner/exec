@@ -53,23 +53,13 @@ private extension Optional {
         return .object(snapshot)
     }
 
-    private func card(_ row: Message, state: TranscriptState) throws -> ToolMessageView {
-        guard let call = row.toolResult?.call ?? row.pendingTool?.call else {
-            throw CheckFailure(description: "Missing delegate card")
-        }
-        return ToolMessageView(call: call, result: row.toolResult,
-                               isAwaitingApproval: row.pendingTool?.isAwaitingApproval == true,
-                               isActive: row.status == .streaming, state: state, messageID: row.id)
-    }
-
     func projectsIncrementalResultsInOneActiveCard() throws {
         var pendingIDs: [String: UUID] = [:]
-        let state = TranscriptState()
         let entered = try fixture().decoded(AgentSnapshot.self).transcript(images: [:], pendingIDs: &pendingIDs)
         let rowID = try entered.last.unwrap("Missing entered delegate").id
         try expect(entered.count == 3 && entered.last?.pendingTool?.call.id == callID)
-        try expect(try card(entered.last!, state: state).isRunning)
-        try expect(try !card(entered.last!, state: state).isExpanded)
+
+        try expect(!entered.last!.isVisibleInTranscript)
 
         // Task 2 finishes first. Later snapshots add earlier/later task indices;
         // even all results present is nonterminal while executor cleanup remains.
@@ -89,9 +79,8 @@ private extension Optional {
             let presentation = ToolPresentation(call: row.toolResult!.call, result: row.toolResult)
             try expect(presentation.inputs.map(\.text) == ["Review Parser", "Review Tests", "Review Docs"])
             try expect(presentation.output == indices.map { child($0)["text"].string! }.joined(separator: "\n\n"))
+            try expect(!row.isVisibleInTranscript)
             try expect(presentation.detail == nil && presentation.isRunning)
-            // Partial answers must not open the card without a user choice.
-            try expect(try card(row, state: state).isRunning && !card(row, state: state).isExpanded)
         }
         let final = try fixture([0, 1, 2], outcome: "completed", active: false).decoded(AgentSnapshot.self)
         let rows = try final.transcript(images: [:], pendingIDs: &pendingIDs)
@@ -99,30 +88,16 @@ private extension Optional {
         // The parent model can still be running after the delegate has settled.
         try expect(final.operation?.active == true && rows.count == 3 && row.id == rowID)
         try expect(row.status == .complete && row.toolResult?.outcome == "completed")
-        try expect(try !card(row, state: state).isRunning && !card(row, state: state).isExpanded)
-
-        // A user's choice survives incremental results, completion and row remounts.
-        for expanded in [true, false] {
-            state.expanded[rowID] = expanded
-            for source in [try fixture([1]), try fixture([0, 1, 2], outcome: "completed", active: false)] {
-                let updated = try source.decoded(AgentSnapshot.self).transcript(images: [:], pendingIDs: &pendingIDs)
-                try expect(try card(updated.last!, state: state).isExpanded == expanded)
-            }
-        }
 
         // Reopening mid-delegation needs no locally synthesized pending ID.
         var reopenedIDs: [String: UUID] = [:]
         let reopened = try fixture([1]).decoded(AgentSnapshot.self).transcript(images: [:], pendingIDs: &reopenedIDs)
         let reopenedFinal = try final.transcript(images: [:], pendingIDs: &reopenedIDs)
         try expect(reopened.last?.id == AgentIntegrationTests.toolID && reopenedFinal.last?.id == reopened.last?.id)
-        let reopenedState = TranscriptState()
-        try expect(try !card(reopened.last!, state: reopenedState).isExpanded)
-        try expect(try !card(reopenedFinal.last!, state: reopenedState).isExpanded)
     }
 
     func preservesResultsThroughCleanupFailureAndDisclosureChanges() throws {
         var pendingIDs: [String: UUID] = [:]
-        let state = TranscriptState()
         for (operation, outcome, active, storageError) in [
             ("cancelling", "running", true, String?.none),
             ("running", "running", true, "Unable to save child result."),
@@ -134,20 +109,13 @@ private extension Optional {
             let row = try snapshot.transcript(images: [:], pendingIDs: &pendingIDs).last.unwrap("Missing saved result")
             try expect(row.toolResult?.text == child(1)["text"].string && row.text == row.toolResult?.text)
             try expect((row.status == .streaming) == active && snapshot.storageError == storageError)
-            try expect(try card(row, state: state).isRunning == active)
-            try expect(try !card(row, state: TranscriptState()).isExpanded)
-            for expanded in [false, true] {
-                state.expanded[row.id] = expanded
-                try expect(try card(row, state: state).isExpanded == expanded)
-            }
-            // Keep an explicit collapse across the next partial/terminal snapshot.
-            state.expanded[row.id] = false
+            try expect(!row.isVisibleInTranscript)
         }
         // Ownership, not result presence, also controls a published result while
         // its executor is still cleaning up.
         let cleanup = try fixture([1], outcome: "failed", active: true, state: "cancelling").decoded(AgentSnapshot.self)
         let row = try cleanup.transcript(images: [:], pendingIDs: &pendingIDs).last.unwrap("Missing cleanup result")
-        try expect(try card(row, state: state).isRunning && !card(row, state: state).isExpanded)
+        try expect(!row.isVisibleInTranscript)
     }
 
     func syncReplacesPartialAndFinalResultsWithoutReplayingWork() async throws {

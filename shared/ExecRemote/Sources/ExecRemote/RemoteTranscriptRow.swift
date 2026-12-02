@@ -1,51 +1,43 @@
-/// Stable, display-only rows. Partial and terminal results replace entered tools;
-/// speculative calls are never presented as executed.
+/// Display projection only. Never filter the stored/synchronized wire history.
 public struct RemoteTranscriptRow: Equatable, Sendable {
     public let id: String
     public let message: RemoteJSON
-    public var call: RemoteJSON?
-    public var awaitingApproval = false
-    public var isRunning = false
-    public var roundsTop = true
-    public var roundsBottom = true
-    public static func project(_ snapshot: RemoteJSON) -> [Self] {
-        func identifier(_ value: RemoteJSON) -> String { value["id"].string ?? "" }
-        let messages = snapshot["messages"].array
-        var calls: [String: (call: RemoteJSON, rowID: String)] = [:]
-        for message in messages where message["role"].string == "assistant" {
-            for call in message["calls"].array where !identifier(call).isEmpty { calls[identifier(call)] = (call, "tool:\(identifier(message)):\(identifier(call))") }
+
+    public static func activeCall(in snapshot: RemoteJSON) -> RemoteJSON? {
+        guard let id = snapshot["activeToolCallID"].string, !id.isEmpty else { return nil }
+        for message in snapshot["messages"].array.reversed() where message["role"].string == "assistant" {
+            if let call = message["calls"].array.first(where: { $0["id"].string == id }) { return call }
         }
-        // Row presence is not completion: a delegate may still own its executor.
-        let represented = Set(messages.filter { $0["role"].string == "tool" }.compactMap { $0["callID"].string })
-        let approval = snapshot["approval"]["call"]["id"].string
-        let active = snapshot["activeToolCallID"].string
-        let operationState = snapshot["operation"]["state"].string
-        let operationCanRunTools = operationState == nil || operationState == "running" || operationState == "cancelling"
-        var rows: [Self] = []
-        for message in messages {
-            if message["role"].string == "tool", let id = message["callID"].string, let source = calls[id] {
-                rows.append(Self(id: source.rowID, message: message, call: source.call,
-                                 isRunning: active == id || message["outcome"].string == "running"))
-            } else {
-                if message["role"].string != "assistant" || !(message["text"].string ?? "").isEmpty || !message["images"].array.isEmpty {
-                    rows.append(Self(id: identifier(message), message: message))
+        return nil
+    }
+
+    public static func project(_ snapshot: RemoteJSON) -> [Self] {
+        var calls: [String: RemoteJSON] = [:]
+        var seen: Set<String> = []
+        return snapshot["messages"].array.compactMap { message in
+            guard let id = message["id"].string, !id.isEmpty, seen.insert(id).inserted else { return nil }
+            switch message["role"].string {
+            case "user": return Self(id: id, message: message)
+            case "assistant":
+                for call in message["calls"].array { if let id = call["id"].string { calls[id] = call } }
+                guard !(message["text"].string ?? "").isEmpty || !message["images"].array.isEmpty else { return nil }
+                return Self(id: id, message: message)
+            case "tool":
+                guard message["outcome"].string == "completed", let callID = message["callID"].string,
+                      let call = calls[callID] else { return nil }
+                let details = message["details"], args = call["arguments"]
+                let text: String
+                switch (call["name"].string, details["type"].string) {
+                case ("generate_image", "image") where details["origin"].string == "generated":
+                    text = details["image"]["name"].string.map { "Generated image: \($0)" } ?? "Generated image"
+                case ("show_file", "html"), ("show_file", "svg"), ("show_file", "shown_image"), ("show_html", "html"), ("show_visual", "visual"):
+                    let parts = [args["title"].string, message["text"].string].compactMap { $0 }.filter { !$0.isEmpty }
+                    text = parts.isEmpty ? "Published result" : parts.joined(separator: "\n")
+                default: return nil
                 }
-                for call in message["calls"].array where !represented.contains(identifier(call)) && (identifier(call) == approval || identifier(call) == active) {
-                    if let source = calls[identifier(call)] {
-                        rows.append(Self(id: source.rowID, message: .null, call: call,
-                                         awaitingApproval: identifier(call) == approval,
-                                         isRunning: identifier(call) == active && identifier(call) != approval && operationCanRunTools))
-                    }
-                }
+                return Self(id: id, message: .object(["id": .string(id), "role": .string("assistant"), "text": .string(text)]))
+            default: return nil
             }
         }
-        // Pending input belongs to the queue, not to delivered transcript rows.
-        // Join only adjacent displayed tools. Keep each row's identity/disclosure,
-        // and include boundaries in equality so existing neighbors reconfigure.
-        for index in rows.indices where rows[index].call != nil {
-            rows[index].roundsTop = index == 0 || rows[index - 1].call == nil
-            rows[index].roundsBottom = index + 1 == rows.count || rows[index + 1].call == nil
-        }
-        return rows
     }
 }

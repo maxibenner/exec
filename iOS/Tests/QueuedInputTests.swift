@@ -123,7 +123,7 @@ private struct QueuedInputTransport: RemoteTransport {
         await store.connect()
         await store.open(id).value
         var scroll = TranscriptScrollState()
-        scroll.restoreRows(TranscriptItem.project(store.displaySnapshot).flatMap(\.rows))
+        scroll.restoreRows(RemoteTranscriptRow.project(store.displaySnapshot))
         scroll.readerScrolled(towardLatest: false, atBottom: false)
 
         await transport.base.hold("POST", steer)
@@ -139,7 +139,7 @@ private struct QueuedInputTransport: RemoteTransport {
 
         await transport.base.setSnapshot(snapshot(pending: [], committed: [existingID, transport.sentID], state: "running"))
         await store.poll()
-        let delivered = TranscriptItem.project(store.displaySnapshot).flatMap(\.rows)
+        let delivered = RemoteTranscriptRow.project(store.displaySnapshot)
         XCTAssertEqual(delivered.map(\.id), [existingID, rowID])
         XCTAssertTrue(store.queuedMessages(for: id).isEmpty)
         XCTAssertFalse(store.canCancelQueuedMessage(rowID: rowID, conversationID: id))

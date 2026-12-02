@@ -72,10 +72,11 @@ struct TranscriptView: View {
     var images: ConversationImages?
     var bottomInset: CGFloat = 0
     var showsThinkingIndicator = false
+    var activityLabel: String?
     var immediateSendID: UUID?
     var body: some View {
         VirtualTranscript(messages: messages, state: state, images: images, jumpRequest: state.jumpRequest,
-                          bottomInset: bottomInset, showsThinkingIndicator: showsThinkingIndicator, immediateSendID: immediateSendID)
+                          bottomInset: bottomInset, showsThinkingIndicator: showsThinkingIndicator, activityLabel: activityLabel, immediateSendID: immediateSendID)
             .ignoresSafeArea(.container, edges: .top)
             .focusedSceneValue(\.transcriptNavigation, messages.contains { $0.role == .user } ? state : nil)
     }
@@ -88,11 +89,12 @@ private struct VirtualTranscript: NSViewRepresentable {
     let jumpRequest: Int
     let bottomInset: CGFloat
     let showsThinkingIndicator: Bool
+    let activityLabel: String?
     let immediateSendID: UUID?
     func makeNSView(context: Context) -> TranscriptScrollView { TranscriptScrollView(state: state, images: images) }
     func updateNSView(_ view: TranscriptScrollView, context: Context) {
         view.update(messages: messages, jumpRequest: jumpRequest, bottomInset: bottomInset,
-                    showsThinkingIndicator: showsThinkingIndicator, immediateSendID: immediateSendID)
+                    showsThinkingIndicator: showsThinkingIndicator, activityLabel: activityLabel, immediateSendID: immediateSendID)
     }
     static func dismantleNSView(_ view: TranscriptScrollView, coordinator: ()) { view.detach() }
 }
@@ -133,7 +135,8 @@ private struct VirtualTranscript: NSViewRepresentable {
     private weak var cursorExclusionSource: NSView?
     private var cursorExclusionRefreshScheduled = false
     private var showsThinkingIndicator = false
-    private var thinkingFooter: NSHostingView<WorkingIndicator>?
+    private var activityLabel: String?
+    private var thinkingFooter: NSHostingView<ThinkingFooter>?
     var thinkingIndicatorFrame: CGRect? { thinkingFooter?.frame }
 
     private var trackingReaderScroll = false
@@ -146,7 +149,6 @@ private struct VirtualTranscript: NSViewRepresentable {
     // The clip can move independently of snapshot updates during elastic scrolling.
     // Keep the messages that own the committed layout so newly exposed rows can mount.
     private var renderedMessages: [Message] = []
-    private var arrivingToolIDs: Set<UUID> = []
     private var streamingGrowthPending = false
     private let growthMotion = TranscriptGrowthMotion()
     private var messagesChanged = true
@@ -159,7 +161,6 @@ private struct VirtualTranscript: NSViewRepresentable {
     private var detached = false
     private var lastSize = CGSize.zero
     private var jumpRequest = 0
-    private var hasReceivedMessages = false
     private var navigationAnchor: TranscriptLayout.Anchor?
     // Keep the original character across every frame of a width animation;
     // recapturing the start of each newly wrapped line would accumulate drift.
@@ -256,15 +257,15 @@ private struct VirtualTranscript: NSViewRepresentable {
     }
 
     func update(messages: [Message], jumpRequest: Int, bottomInset: CGFloat = 0,
-                showsThinkingIndicator: Bool = false, immediateSendID: UUID? = nil) {
+                showsThinkingIndicator: Bool = false, activityLabel: String? = nil, immediateSendID: UUID? = nil) {
         guard !detached else { return }
         self.showsThinkingIndicator = showsThinkingIndicator
-        self.bottomInset = max(0, bottomInset)
-        // Blank assistant steps must not add rows or move the bottom anchor.
-        // Keep terminal error labels visible even when no text arrived.
-        let filtered = messages.filter {
-            $0.compaction != nil || $0.role != .assistant || $0.status == .failed || Message.hasNonWhitespaceText($0.text)
+        if self.activityLabel != activityLabel {
+            self.activityLabel = activityLabel
+            thinkingFooter?.rootView = ThinkingFooter(label: activityLabel)
         }
+        self.bottomInset = max(0, bottomInset)
+        let filtered = messages.filter(\.isVisibleInTranscript)
         streamingGrowthPending = initialized && Self.isStreamingGrowth(from: self.messages, to: filtered)
         if self.messages != filtered, !streamingGrowthPending, growthMotion.isActive,
            !preservesCompletedRendering(from: self.messages, to: filtered) {
@@ -281,11 +282,6 @@ private struct VirtualTranscript: NSViewRepresentable {
             navigationAnchor = TranscriptLayout.Anchor(id: id, offset: -Self.navigationPadding)
             requestedScroll = true
         }
-        if hasReceivedMessages {
-            let previous = Set(self.messages.map(\.id))
-            arrivingToolIDs.formUnion(filtered.filter { $0.isToolCard && !previous.contains($0.id) }.map(\.id))
-        }
-        hasReceivedMessages = true
         if let id = state.sentMessageID, !filtered.contains(where: { $0.id == id }) {
             state.sentMessageID = nil
         }
@@ -312,7 +308,7 @@ private struct VirtualTranscript: NSViewRepresentable {
             return
         }
         if thinkingFooter == nil {
-            let footer = NSHostingView(rootView: WorkingIndicator())
+            let footer = NSHostingView(rootView: ThinkingFooter(label: activityLabel))
             let shouldFade = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             footer.alphaValue = shouldFade ? 0 : 1
             thinkingFooter = footer
@@ -327,7 +323,7 @@ private struct VirtualTranscript: NSViewRepresentable {
         // Use the same committed geometry as the message rows.
         thinkingFooter?.frame = CGRect(x: (contentSize.width - state.layout.width) / 2,
                                       y: state.layout.totalHeight - 8 + topInset,
-                                      width: 28, height: 16)
+                                      width: max(28, state.layout.width), height: 16)
     }
 
     override func tile() {
@@ -497,13 +493,13 @@ private struct VirtualTranscript: NSViewRepresentable {
             let next = new[index]
             if previous == next { continue }
             guard index == old.count - 1, previous.id == next.id,
-                  previous.role == .assistant, !previous.isToolCard,
+                  previous.role == .assistant,
                   previous.status == .streaming, next.text.hasPrefix(previous.text),
                   next.text != previous.text else { return false }
             grew = true
         }
         for next in new.dropFirst(old.count) {
-            guard next.isToolCard || (next.role == .assistant && next.status == .streaming) else { return false }
+            guard next.role == .assistant && next.status == .streaming else { return false }
             grew = true
         }
         return grew
@@ -753,12 +749,8 @@ private struct VirtualTranscript: NSViewRepresentable {
                     content.addSubview(row)
                     row.didInvalidateSize = { [weak self] in self?.scheduleRefresh() }
                 }
-                let roundsTop = !message.isToolCard || index == 0 || !messages[index - 1].isToolCard
-                let roundsBottom = !message.isToolCard || index + 1 == messages.count || !messages[index + 1].isToolCard
-                if row.rootView.message != message || row.rootView.width != width ||
-                    row.rootView.roundsTop != roundsTop || row.rootView.roundsBottom != roundsBottom {
-                    row.rootView = TranscriptRow(message: message, state: state, width: width, images: images,
-                                                 roundsTop: roundsTop, roundsBottom: roundsBottom)
+                if row.rootView.message != message || row.rootView.width != width {
+                    row.rootView = TranscriptRow(message: message, state: state, width: width, images: images)
                 }
                 if let height = row.measureHeightIfNeeded() {
                     rowMeasurementCount += 1
@@ -803,7 +795,6 @@ private struct VirtualTranscript: NSViewRepresentable {
             navigationAnchor = nil
             state.followsLatest = true
         }
-        arrivingToolIDs.removeAll()
         let growth = contentView.bounds.minY - oldY
         if canAnimateGrowth, growth > 0 {
             growthMotion.add(growth: growth)
@@ -852,18 +843,29 @@ private struct VirtualTranscript: NSViewRepresentable {
     }
 }
 
+private struct ThinkingFooter: View {
+    let label: String?
+    var body: some View {
+        HStack(spacing: 7) {
+            WorkingIndicator().frame(width: 28, height: 16)
+            if let label { Text(verbatim: label).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: label ?? "Thinking"))
+    }
+}
+
 private struct TranscriptRow: View {
     let message: Message?
     let state: TranscriptState
     let width: CGFloat
     var images: ConversationImages?
-    var roundsTop = true
-    var roundsBottom = true
     var heightDidChange: ((CGFloat) -> Void)?
     var body: some View {
         Group {
             if let message {
-                MessageView(message: message, state: state, roundsTop: roundsTop, roundsBottom: roundsBottom)
+                MessageView(message: message, state: state)
                     .equatable().id(message.id)
                     // A recycled host must draw its new message immediately, without an insertion fade.
                     .transition(.identity)
@@ -961,25 +963,19 @@ private struct MessageView: View, Equatable {
     let message: Message
     let state: TranscriptState
 
-    var roundsTop = true
-    var roundsBottom = true
 
     // Width belongs to the row's layout, not its content. Reflow existing views
     // without rebuilding attributed text, tool presentations or decoded images.
     // Descendant SwiftUI state/environment updates still invalidate normally.
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.message == rhs.message && lhs.state === rhs.state &&
-            lhs.roundsTop == rhs.roundsTop && lhs.roundsBottom == rhs.roundsBottom
+        lhs.message == rhs.message && lhs.state === rhs.state
     }
 
     var body: some View {
         if message.compaction != nil {
             CompactionMessageView(status: message.status)
-        } else if let call = message.pendingTool?.call ?? message.toolResult?.call {
-            ToolMessageView(call: call, result: message.toolResult,
-                            isAwaitingApproval: message.pendingTool?.isAwaitingApproval == true,
-                            isActive: message.status == .streaming,
-                            state: state, messageID: message.id, roundsTop: roundsTop, roundsBottom: roundsBottom)
+        } else if let output = message.transcriptToolOutput {
+            ToolMessageView(output: output, state: state, message: message)
         } else if message.role == .user {
             UserMessageBubble(message: message)
         } else {

@@ -16,17 +16,13 @@ struct TranscriptLayout {
     // for the current content/width. They also survive conversation switches.
     private var measured: [UUID: CGFloat] = [:]
     private var indices: [UUID: Int] = [:]
-    private var gaps: [CGFloat] = []
     static let spacing: CGFloat = 24
 
     /// Synchronize identities only when conversation data changes, not on every
     /// scroll/layout callback. Width-only updates leave the index untouched.
     mutating func update(messages: [Message], width: CGFloat) {
         let ids = messages.map(\.id)
-        let gaps = messages.indices.map { index -> CGFloat in
-            index + 1 < messages.count && messages[index].isToolCard && messages[index + 1].isToolCard ? 0 : Self.spacing
-        }
-        guard self.ids != ids || self.gaps != gaps else {
+        guard self.ids != ids else {
             resize(to: width)
             return
         }
@@ -37,7 +33,6 @@ struct TranscriptLayout {
         }
         self.width = width
         self.ids = ids
-        self.gaps = gaps
         indices = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($0.element, $0.offset) })
         measured = measured.filter { indices[$0.key] != nil }
         rebuildOffsets()
@@ -83,7 +78,7 @@ struct TranscriptLayout {
 
     func position(of anchor: Anchor) -> CGFloat? {
         guard let index = indices[anchor.id] else { return nil }
-        return offsets[index] + min(anchor.offset, heights[index] + gaps[index] - 1)
+        return offsets[index] + min(anchor.offset, heights[index] + Self.spacing - 1)
     }
 
     func visibleRange(y: CGFloat, height: CGFloat, overscan: CGFloat) -> Range<Int> {
@@ -107,7 +102,7 @@ struct TranscriptLayout {
     private mutating func rebuildOffsets() {
         var y: CGFloat = 20
         offsets = heights.indices.map { index in
-            defer { y += heights[index] + gaps[index] }
+            defer { y += heights[index] + Self.spacing }
             return y
         }
         totalHeight = ids.isEmpty ? 40 : y - Self.spacing + 32
@@ -178,10 +173,35 @@ struct TranscriptLayout {
 }
 
 extension Message {
-    var isToolCard: Bool {
-        guard compaction == nil, let call = pendingTool?.call ?? toolResult?.call else { return false }
-        if status == .complete, call.name == "show_file", let result = toolResult, result.outcome == "completed",
-           result.visual != nil || result.shownImage != nil { return false } // Standalone publication, not a joined disclosure card.
-        return call.name != "compact" || !call.id.hasPrefix("compaction:")
+    enum ToolOutput {
+        case compaction, visual(VisualWidget), shown(ToolResult.ShownImage)
+        case generated(ImageAttachment), screenshot(ImageAttachment)
+    }
+
+    // Use only typed result artifacts supplied by the snapshot reader. Never
+    // infer a publication from tool arguments, prose, or a filename.
+    var transcriptToolOutput: ToolOutput? {
+        guard role == .tool else { return nil }
+        if let call = pendingTool?.call ?? toolResult?.call,
+           call.name == "compact", call.id.hasPrefix("compaction:") { return .compaction }
+        guard status == .complete, pendingTool == nil, let result = toolResult,
+              result.outcome == "completed" else { return nil }
+        switch result.call.name {
+        case "show_file", "show_html", "show_visual":
+            if let visual = result.visual { return .visual(visual) }
+            return result.shownImage.map(ToolOutput.shown)
+        case "generate_image": return result.generatedImage.map(ToolOutput.generated)
+        case "take_screenshot": return result.screenshot.map(ToolOutput.screenshot)
+        default: return nil
+        }
+    }
+
+    var isVisibleInTranscript: Bool {
+        if compaction != nil { return true }
+        switch role {
+        case .tool: return transcriptToolOutput != nil
+        case .user: return true
+        case .assistant: return (status == .failed && toolCalls.isEmpty) || Self.hasNonWhitespaceText(text)
+        }
     }
 }

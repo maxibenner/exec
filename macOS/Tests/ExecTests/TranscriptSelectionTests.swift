@@ -66,8 +66,8 @@ import SwiftUI
         clearing.handle(click(NSPoint(x: 40, y: 245)))
         try expect(first.selectedRange().length == 0)
 
-        // Exercise the same native text component used by expanded tool inputs/output.
-        let host = NSHostingView(rootView: ToolTextSection(title: nil, text: "Selectable tool output")
+        // Exercise the same native text component used by transcript prose.
+        let host = NSHostingView(rootView: LinkedText(text: NSAttributedString(string: "Selectable reply"))
             .frame(width: 300, height: 80))
         host.frame = NSRect(x: 20, y: 300, width: 300, height: 80)
         transcript.addSubview(host)
@@ -80,7 +80,7 @@ import SwiftUI
             throw CheckFailure(description: "Expected selectable native tool text")
         }
         try expect(editor.isSelectable && !editor.isEditable)
-        try expect(editor.string == "Selectable tool output")
+        try expect(editor.string == "Selectable reply")
         editor.setSelectedRange(selected)
         first.setSelectedRange(selected)
         let textPoint = editor.convert(NSPoint(x: editor.bounds.midX, y: editor.bounds.midY), to: nil)

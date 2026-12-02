@@ -82,7 +82,7 @@ struct ConversationView: View {
         // composer without making the viewport bigger than the window.
         TranscriptView(messages: panel.current.messages, state: presentation, images: panel.current.conversationImages,
                        bottomInset: composerHeight + composerAccessoryHeight,
-                       showsThinkingIndicator: panel.current.showsThinkingIndicator,
+                       showsThinkingIndicator: panel.current.showsThinkingIndicator, activityLabel: panel.current.toolActivityLabel,
                        immediateSendID: panel.current.latestImmediateSendID)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onChange(of: panel.workspace?.root, initial: true) { _, root in

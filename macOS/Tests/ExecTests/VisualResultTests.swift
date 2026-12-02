@@ -125,7 +125,7 @@ import Foundation
         }
         let (refs, shown) = try project("show_file", "shown_image")
         try expect(refs == [ref] && shown.shownImage?.attachment == image && shown.shownImage?.title == "Pixel" && shown.shownImage?.preferredHeight == 320)
-        try expect(!Message(role: .tool, text: shown.text, toolResult: shown).isToolCard)
+        try expect(Message(role: .tool, text: shown.text, toolResult: shown).isVisibleInTranscript)
         try expect(ChatImagePreview(published: image, label: "Pixel")?.data == bytes)
         let snap = try snapshot("show_file", "completed", .object(["type": .string("shown_image"), "image": wire]), .object(args))
         var pending: [String: UUID] = [:]

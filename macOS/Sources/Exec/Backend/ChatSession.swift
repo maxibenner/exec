@@ -120,6 +120,7 @@ import CryptoKit
     }
     var isWorking: Bool { busy }
     private(set) var showsThinkingIndicator = false
+    var toolActivityLabel: String? { snapshot?.toolActivityLabel }
     private var thinkingOperationID: UUID?
     private var thinkingDelayTask: Task<Void, Never>?
 
@@ -128,6 +129,13 @@ import CryptoKit
     private func updateThinkingIndicator() {
         let operationID = !commandsClosed && !deletedRemotely && !isStopping && !isRestoringSession &&
             !isCompacting && snapshot?.showsThinkingIndicator == true ? snapshot?.operation?.id : nil
+        if let operationID, snapshot?.activeToolCallID != nil {
+            thinkingDelayTask?.cancel()
+            thinkingDelayTask = nil
+            thinkingOperationID = operationID
+            showsThinkingIndicator = true
+            return
+        }
         guard operationID != thinkingOperationID else { return }
         thinkingDelayTask?.cancel()
         thinkingDelayTask = nil
