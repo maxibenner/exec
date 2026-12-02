@@ -121,8 +121,11 @@ import WebKit
             guard let transcript = state.scrollView else { return nil }
             return views(TranscriptVisualMount.Slot.self, in: transcript).first { transcript.rowID(containing: $0) == row.id }
         }
+        func publicationHeight() -> CGFloat? {
+            state.layout.ids.firstIndex(of: row.id).map { state.layout.heights[$0] }
+        }
         try await wait(in: host, "Last inline publication did not fill its row at content height") {
-            lastSlot()?.subviews.first?.bounds.height == 72 && state.layout.heights.last == 72
+            lastSlot()?.subviews.first?.bounds.height == 72 && publicationHeight() == 72
         }
         let transcript = state.scrollView!, surface = lastSlot()!.subviews[0]
         try expect(surface.accessibilityLabel() == widget.title)
@@ -138,16 +141,16 @@ import WebKit
         }
         // Observe native document geometry, not just the representable's frame.
         transcript.refresh()
-        let shortRow = state.layout.heights.last!
+        let shortRow = publicationHeight()!
         // A document taller than 4096 must remain reachable by scrolling the transcript.
         try await setHeight(6000)
         try await wait(in: host, "Growing inline HTML did not remeasure and pin the transcript") {
-            surface.bounds.height == 6000 && state.layout.heights.last == shortRow + (6000 - 72) &&
+            surface.bounds.height == 6000 && publicationHeight() == shortRow + (6000 - 72) &&
                 abs(transcript.contentView.bounds.maxY - transcript.documentView!.bounds.maxY) <= 1
         }
         try await setHeight(0)
         try await wait(in: host, "Shrinking inline HTML left stale row geometry") {
-            surface.bounds.height == 72 && state.layout.heights.last == shortRow
+            surface.bounds.height == 72 && publicationHeight() == shortRow
         }
         transcript.withReaderScroll { transcript.contentView.scroll(to: .zero) }
         transcript.refresh()

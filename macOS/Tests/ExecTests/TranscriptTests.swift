@@ -125,23 +125,6 @@ import SwiftUI
         try expect(layout.visibleRange(y: 0, height: 600, overscan: 300).isEmpty && layout.anchor(at: 0) == nil)
     }
 
-    func routineToolsDoNotEnterTranscriptLayout() throws {
-        let state = TranscriptState(), view = TranscriptScrollView(state: state)
-        view.frame = NSRect(x: 0, y: 0, width: 700, height: 400)
-        defer { view.detach() }
-        let call = ToolCall(id: "routine", name: "shell", arguments: "{}")
-        let user = Message(role: .user, text: "Run tools")
-        let reply = Message(role: .assistant, text: "Visible explanation", toolCalls: [call])
-        let shell = Message(role: .assistant, text: "  ", status: .failed, toolCalls: [call])
-        let pending = Message(role: .tool, text: "", pendingTool: .init(call: call, isAwaitingApproval: true))
-        for outcome in [nil, "running", "completed", "failed", "denied", "interrupted"] as [String?] {
-            let result = ToolResult(call: call, text: "Raw output", outcome: outcome)
-            view.update(messages: [user, shell, pending, Message(role: .tool, text: result.text, toolResult: result), reply], jumpRequest: 0)
-            view.refresh()
-            try expect(state.layout.ids == [user.id, reply.id])
-        }
-    }
-
     func batchedMeasurementsPreserveGeometryAcrossResizeAndEdits() throws {
         var messages = (0..<100).map {
             Message(role: $0.isMultiple(of: 2) ? .user : .assistant,
@@ -534,7 +517,7 @@ import SwiftUI
         view.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
         var messages = (0..<30).map { Message(role: .user, text: "Message \($0)") }
         func update() {
-            view.update(messages: messages, jumpRequest: 0, bottomInset: 140)
+            view.update(messages: messages, jumpRequest: 0, bottomInset: 140, turnActive: true)
             view.layoutSubtreeIfNeeded(); view.refresh()
         }
         update()
@@ -566,7 +549,7 @@ import SwiftUI
         let count = state.layout.ids.count
         messages[messages.count - 1].text = "Reply"
         update()
-        try expect(state.layout.ids.count == count + 1)
+        try expect(state.layout.ids.count == count + 2)
         messages[messages.count - 1].status = .interrupted
         update()
         try expect(state.layout.ids.last == messages.last!.id)

@@ -19,6 +19,7 @@ import Observation
     // Reserve a viewport for a newly sent turn, including across view remounts.
     @ObservationIgnored var sentMessageID: UUID?
     @ObservationIgnored var layout = TranscriptLayout()
+    @ObservationIgnored var expandedRuns: Set<UUID> = []
     @ObservationIgnored var expanded: [UUID: Bool] = [:]
     @ObservationIgnored let markdown = MarkdownCache()
     @ObservationIgnored let composerEditingState = ComposerEditingState()
@@ -71,12 +72,14 @@ struct TranscriptView: View {
     let state: TranscriptState
     var images: ConversationImages?
     var bottomInset: CGFloat = 0
+    var turnActive = false
     var showsThinkingIndicator = false
     var activityLabel: String?
     var immediateSendID: UUID?
     var body: some View {
         VirtualTranscript(messages: messages, state: state, images: images, jumpRequest: state.jumpRequest,
-                          bottomInset: bottomInset, showsThinkingIndicator: showsThinkingIndicator, activityLabel: activityLabel, immediateSendID: immediateSendID)
+                          bottomInset: bottomInset, turnActive: turnActive, showsThinkingIndicator: showsThinkingIndicator,
+                          activityLabel: activityLabel, immediateSendID: immediateSendID)
             .ignoresSafeArea(.container, edges: .top)
             .focusedSceneValue(\.transcriptNavigation, messages.contains { $0.role == .user } ? state : nil)
     }
@@ -88,13 +91,14 @@ private struct VirtualTranscript: NSViewRepresentable {
     let images: ConversationImages?
     let jumpRequest: Int
     let bottomInset: CGFloat
+    let turnActive: Bool
     let showsThinkingIndicator: Bool
     let activityLabel: String?
     let immediateSendID: UUID?
     func makeNSView(context: Context) -> TranscriptScrollView { TranscriptScrollView(state: state, images: images) }
     func updateNSView(_ view: TranscriptScrollView, context: Context) {
         view.update(messages: messages, jumpRequest: jumpRequest, bottomInset: bottomInset,
-                    showsThinkingIndicator: showsThinkingIndicator, activityLabel: activityLabel, immediateSendID: immediateSendID)
+                    turnActive: turnActive, showsThinkingIndicator: showsThinkingIndicator, activityLabel: activityLabel, immediateSendID: immediateSendID)
     }
     static func dismantleNSView(_ view: TranscriptScrollView, coordinator: ()) { view.detach() }
 }
@@ -145,13 +149,15 @@ private struct VirtualTranscript: NSViewRepresentable {
     private static let bottomTolerance: CGFloat = 2
     let state: TranscriptState
     private let images: ConversationImages?
-    private var messages: [Message] = []
+    private var sourceMessages: [Message] = []
+    private var turnActive = false
+    private var items: [TranscriptItem] = []
     // The clip can move independently of snapshot updates during elastic scrolling.
     // Keep the messages that own the committed layout so newly exposed rows can mount.
-    private var renderedMessages: [Message] = []
+    private var renderedItems: [TranscriptItem] = []
     private var streamingGrowthPending = false
     private let growthMotion = TranscriptGrowthMotion()
-    private var messagesChanged = true
+    private var itemsChanged = true
     private var rows: [UUID: MessageHost] = [:]
     private var reuse: [MessageHost] = []
     private var scheduled = false
@@ -257,7 +263,7 @@ private struct VirtualTranscript: NSViewRepresentable {
     }
 
     func update(messages: [Message], jumpRequest: Int, bottomInset: CGFloat = 0,
-                showsThinkingIndicator: Bool = false, activityLabel: String? = nil, immediateSendID: UUID? = nil) {
+                turnActive: Bool = false, showsThinkingIndicator: Bool = false, activityLabel: String? = nil, immediateSendID: UUID? = nil) {
         guard !detached else { return }
         self.showsThinkingIndicator = showsThinkingIndicator
         if self.activityLabel != activityLabel {
@@ -265,16 +271,13 @@ private struct VirtualTranscript: NSViewRepresentable {
             thinkingFooter?.rootView = ThinkingFooter(label: activityLabel)
         }
         self.bottomInset = max(0, bottomInset)
-        let filtered = messages.filter(\.isVisibleInTranscript)
-        streamingGrowthPending = initialized && Self.isStreamingGrowth(from: self.messages, to: filtered)
-        if self.messages != filtered, !streamingGrowthPending, growthMotion.isActive,
-           !preservesCompletedRendering(from: self.messages, to: filtered) {
-            cancelGrowthMotion()
-        }
+        self.turnActive = turnActive
+        sourceMessages = messages
+        updateProjection()
         // A receipt or its snapshot may arrive first. Anchor only this exact
         // local send, even when other user rows arrive in the same update.
         if let id = immediateSendID, id != state.handledImmediateSendID,
-           filtered.contains(where: { $0.id == id && $0.role == .user }) {
+           items.contains(where: { $0.id == id && $0.visibleMessage?.role == .user }) {
             state.handledImmediateSendID = id
             beginSendAnimation()
             state.sentMessageID = id
@@ -282,13 +285,8 @@ private struct VirtualTranscript: NSViewRepresentable {
             navigationAnchor = TranscriptLayout.Anchor(id: id, offset: -Self.navigationPadding)
             requestedScroll = true
         }
-        if let id = state.sentMessageID, !filtered.contains(where: { $0.id == id }) {
+        if let id = state.sentMessageID, !items.contains(where: { $0.id == id }) {
             state.sentMessageID = nil
-        }
-        if self.messages != filtered {
-            readingAnchor = nil
-            messagesChanged = true
-            self.messages = filtered
         }
         if jumpRequest != self.jumpRequest {
             cancelScrollAnimation()
@@ -298,6 +296,29 @@ private struct VirtualTranscript: NSViewRepresentable {
             self.jumpRequest = jumpRequest
             requestedScroll = true
         }
+        refresh()
+    }
+
+    private func updateProjection() {
+        let next = TranscriptItem.project(sourceMessages, turnActive: turnActive, expandedRuns: state.expandedRuns)
+        streamingGrowthPending = initialized && Self.isStreamingGrowth(from: items, to: next)
+        guard items != next else { return }
+        if !streamingGrowthPending, growthMotion.isActive, !preservesCompletedRendering(from: items, to: next) {
+            cancelGrowthMotion()
+        }
+        readingAnchor = nil
+        itemsChanged = true
+        items = next
+    }
+
+    func toggleToolRun(_ id: UUID) {
+        guard !detached else { return }
+        rebaseGrowthForReaderInteraction()
+        cancelScrollAnimation()
+        navigationAnchor = nil
+        state.followsLatest = false
+        if !state.expandedRuns.insert(id).inserted { state.expandedRuns.remove(id) }
+        updateProjection()
         refresh()
     }
 
@@ -372,10 +393,10 @@ private struct VirtualTranscript: NSViewRepresentable {
         // Settle even during rubber-banding so message indices and geometry agree.
         requestedScroll = true
         refresh()
-        let sent = messages.indices.filter { messages[$0].role == .user }
+        let sent = items.indices.filter { items[$0].visibleMessage?.role == .user }
         guard let first = sent.first else { return }
         let target: Int?
-        if let anchor = navigationAnchor, let current = sent.firstIndex(where: { messages[$0].id == anchor.id }) {
+        if let anchor = navigationAnchor, let current = sent.firstIndex(where: { items[$0].id == anchor.id }) {
             switch direction {
             case .previous: target = sent[max(0, current - 1)]
             case .next: target = current + 1 < sent.count ? sent[current + 1] : nil
@@ -391,7 +412,7 @@ private struct VirtualTranscript: NSViewRepresentable {
                 target = state.followsLatest ? nil : sent.first(where: { state.layout.offsets[$0] > top + 1 })
             }
         }
-        navigationAnchor = target.map { TranscriptLayout.Anchor(id: messages[$0].id, offset: -Self.navigationPadding) }
+        navigationAnchor = target.map { TranscriptLayout.Anchor(id: items[$0].id, offset: -Self.navigationPadding) }
         state.followsLatest = target == nil
         if target == nil { state.sentMessageID = nil }
         requestedScroll = true
@@ -486,20 +507,21 @@ private struct VirtualTranscript: NSViewRepresentable {
 
     // Only an append to a live tail or newly delivered live rows qualifies.
     // History replacement/removal, restyling and tool status updates are immediate.
-    private static func isStreamingGrowth(from old: [Message], to new: [Message]) -> Bool {
+    private static func isStreamingGrowth(from old: [TranscriptItem], to new: [TranscriptItem]) -> Bool {
         guard new.count >= old.count else { return false }
         var grew = false
         for (index, previous) in old.enumerated() {
             let next = new[index]
             if previous == next { continue }
-            guard index == old.count - 1, previous.id == next.id,
+            guard index == old.count - 1, let previous = previous.visibleMessage, let next = next.visibleMessage,
+                  previous.id == next.id,
                   previous.role == .assistant,
                   previous.status == .streaming, next.text.hasPrefix(previous.text),
                   next.text != previous.text else { return false }
             grew = true
         }
         for next in new.dropFirst(old.count) {
-            guard next.role == .assistant && next.status == .streaming else { return false }
+            guard let next = next.visibleMessage, next.role == .assistant && next.status == .streaming else { return false }
             grew = true
         }
         return grew
@@ -508,11 +530,12 @@ private struct VirtualTranscript: NSViewRepresentable {
     // Completion can be data-only, but provisional Markdown may instead become
     // literal text or lose an empty fence. Preserve motion only for identical
     // rendering, not merely identical source or equal row height.
-    private func preservesCompletedRendering(from old: [Message], to new: [Message]) -> Bool {
+    private func preservesCompletedRendering(from old: [TranscriptItem], to new: [TranscriptItem]) -> Bool {
         guard old.count == new.count else { return false }
         return zip(old, new).allSatisfy { previous, next in
             if previous == next { return true }
-            guard previous.role == .assistant, previous.compaction == nil,
+            guard let previous = previous.visibleMessage, let next = next.visibleMessage,
+                  previous.role == .assistant, previous.compaction == nil,
                   previous.pendingTool == nil, previous.toolResult == nil,
                   previous.status == .streaming, next.status == .complete else { return false }
             var completed = previous
@@ -688,7 +711,7 @@ private struct VirtualTranscript: NSViewRepresentable {
         defer { updating = false }
         let width = max(1, min(TranscriptColumn.maxWidth, size.width - 2 * TranscriptColumn.horizontalInset))
         if requestedScroll && state.followsLatest { navigationAnchor = nil }
-        if let navigationAnchor, !isElastic, !messages.contains(where: { $0.id == navigationAnchor.id }) {
+        if let navigationAnchor, !isElastic, !items.contains(where: { $0.id == navigationAnchor.id }) {
             self.navigationAnchor = nil
         }
         var anchor = navigationAnchor ?? (initialized ? state.layout.anchor(at: contentView.bounds.minY) : state.anchor)
@@ -700,10 +723,10 @@ private struct VirtualTranscript: NSViewRepresentable {
                 bottomInset != renderedBottomInset || topInset != renderedTopInset
             renderedBottomInset = bottomInset
             renderedTopInset = topInset
-            if messagesChanged {
-                state.layout.update(messages: messages, width: width)
-                renderedMessages = messages
-                messagesChanged = false
+            if itemsChanged {
+                state.layout.update(items: items, width: width)
+                renderedItems = items
+                itemsChanged = false
             } else {
                 state.layout.resize(to: width)
             }
@@ -715,7 +738,7 @@ private struct VirtualTranscript: NSViewRepresentable {
             requestedScroll = false
             initialized = true
         }
-        let messages = renderedMessages
+        let items = renderedItems
         func viewportRows(overscan: CGFloat = 0) -> Range<Int> {
             state.layout.visibleRange(y: contentView.bounds.minY - topInset, height: size.height, overscan: overscan)
         }
@@ -728,33 +751,33 @@ private struct VirtualTranscript: NSViewRepresentable {
             refreshNeeded = false
             passes += 1
             let range = viewportRows(overscan: overscan)
-            let wanted = Set(range.map { messages[$0].id })
+            let wanted = Set(range.map { items[$0].id })
             for id in Array(rows.keys) where !wanted.contains(id) {
                 if let row = rows.removeValue(forKey: id) {
                     row.didInvalidateSize = nil
                     row.layer?.removeAnimation(forKey: "streamEntrance")
                     row.removeFromSuperview()
-                    row.rootView = TranscriptRow(message: nil, state: state, width: width)
+                    row.rootView = TranscriptRow(item: nil, state: state, width: width)
                     if reuse.count < 4 { reuse.append(row) }
                 }
             }
             var measurements: [(id: UUID, height: CGFloat)] = []
             for index in range {
-                let message = messages[index]
+                let item = items[index]
                 let row: MessageHost
-                if let existing = rows[message.id] { row = existing }
+                if let existing = rows[item.id] { row = existing }
                 else {
-                    row = reuse.popLast() ?? MessageHost(rootView: TranscriptRow(message: nil, state: state, width: width))
-                    rows[message.id] = row
+                    row = reuse.popLast() ?? MessageHost(rootView: TranscriptRow(item: nil, state: state, width: width))
+                    rows[item.id] = row
                     content.addSubview(row)
                     row.didInvalidateSize = { [weak self] in self?.scheduleRefresh() }
                 }
-                if row.rootView.message != message || row.rootView.width != width {
-                    row.rootView = TranscriptRow(message: message, state: state, width: width, images: images)
+                if row.rootView.item != item || row.rootView.width != width {
+                    row.rootView = TranscriptRow(item: item, state: state, width: width, images: images)
                 }
                 if let height = row.measureHeightIfNeeded() {
                     rowMeasurementCount += 1
-                    measurements.append((message.id, height))
+                    measurements.append((item.id, height))
                 }
             }
             changed = state.layout.measure(measurements)
@@ -766,8 +789,8 @@ private struct VirtualTranscript: NSViewRepresentable {
             for index in range {
                 let frame = CGRect(x: (size.width - width) / 2, y: state.layout.offsets[index] + topInset,
                                    width: width, height: state.layout.heights[index])
-                if rows[messages[index].id]?.frame != frame { rows[messages[index].id]?.frame = frame }
-                rows[messages[index].id]?.layoutSubtreeIfNeeded()
+                if rows[items[index].id]?.frame != frame { rows[items[index].id]?.frame = frame }
+                rows[items[index].id]?.layoutSubtreeIfNeeded()
             }
             if let reading, let row = rows[reading.id] {
                 row.layoutSubtreeIfNeeded()
@@ -858,20 +881,27 @@ private struct ThinkingFooter: View {
 }
 
 private struct TranscriptRow: View {
-    let message: Message?
+    let item: TranscriptItem?
     let state: TranscriptState
     let width: CGFloat
     var images: ConversationImages?
     var heightDidChange: ((CGFloat) -> Void)?
     var body: some View {
         Group {
-            if let message {
-                MessageView(message: message, state: state)
-                    .equatable().id(message.id)
-                    // A recycled host must draw its new message immediately, without an insertion fade.
-                    .transition(.identity)
+            switch item {
+            case .message(let message):
+                MessageView(message: message, state: state).equatable()
+            case .run(let id, let count, let expanded):
+                ToolRunPill(count: count, expanded: expanded) { state.scrollView?.toggleToolRun(id) }
+            case .card(let id, let call, let message, let first, let last):
+                ToolHistoryCard(call: call, message: message, state: state, cardID: id,
+                                roundsTop: first, roundsBottom: last)
+            case nil: EmptyView()
             }
         }
+        .id(item?.id)
+        // A recycled host must draw its new item immediately, without an insertion fade.
+        .transition(.identity)
         // Row hosts do not inherit the SwiftUI chat viewport's environment.
         .environment(\.conversationImages, images)
         .environment(\.showChatImage, state.showImage)
@@ -933,7 +963,7 @@ private final class MessageHost: NSView {
     // Tool cards can contain multiple independently scrolling text surfaces;
     // retain their pixel anchor instead of guessing which content is being read.
     var readingText: LinkedText.TextView? {
-        guard let message = rootView.message, message.toolResult == nil,
+        guard let message = rootView.item?.visibleMessage, message.toolResult == nil,
               message.pendingTool == nil, message.compaction == nil else { return nil }
         func find(in view: NSView) -> LinkedText.TextView? {
             (view as? LinkedText.TextView) ?? view.subviews.lazy.compactMap { find(in: $0) }.first

@@ -239,7 +239,7 @@ import AppKit
         result.edit = .init(path: "Example.swift", diff: "@@ -1 +1 @@\n-let value = 1\n+let value = 2")
         let edit = Message(role: .tool, text: result.text, toolResult: result)
         func update(_ messages: [Message], thinking: Bool) {
-            view.update(messages: messages, jumpRequest: 0, bottomInset: 140, showsThinkingIndicator: thinking)
+            view.update(messages: messages, jumpRequest: 0, bottomInset: 140, turnActive: true, showsThinkingIndicator: thinking)
             view.layoutSubtreeIfNeeded()
         }
         update([edit], thinking: true)
@@ -256,7 +256,8 @@ import AppKit
         // An internal hard break, paragraph break, and nested code indent must also survive.
         next.text += "let value = 1\n\nFirst line.  \nSecond line.\n\n```swift\n    let nested = 2\n```"
         update([edit, blank, next], thinking: false)
-        try expect(state.layout.ids == [next.id] && view.thinkingIndicatorFrame == nil)
+        try expect(state.layout.ids.count == 2 && state.layout.ids.last == next.id && view.thinkingIndicatorFrame == nil)
+        let traceID = state.layout.ids[0]
         func text(in view: NSView) -> LinkedText.TextView? {
             (view as? LinkedText.TextView) ?? view.subviews.lazy.compactMap { text(in: $0) }.first
         }
@@ -270,7 +271,7 @@ import AppKit
 
         blank.status = .failed
         update([edit, blank], thinking: false)
-        try expect(state.layout.ids == [blank.id] && state.layout.heights.last! > 1)
+        try expect(state.layout.ids == [traceID, blank.id] && state.layout.heights.last! > 1)
     }
 
     private func snapshotJSON(text: String = "", state: String = "running",

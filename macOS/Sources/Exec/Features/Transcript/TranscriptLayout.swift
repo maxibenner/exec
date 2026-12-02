@@ -16,23 +16,29 @@ struct TranscriptLayout {
     // for the current content/width. They also survive conversation switches.
     private var measured: [UUID: CGFloat] = [:]
     private var indices: [UUID: Int] = [:]
+    private var gaps: [CGFloat] = []
     static let spacing: CGFloat = 24
 
     /// Synchronize identities only when conversation data changes, not on every
     /// scroll/layout callback. Width-only updates leave the index untouched.
     mutating func update(messages: [Message], width: CGFloat) {
-        let ids = messages.map(\.id)
-        guard self.ids != ids else {
+        update(items: messages.map(TranscriptItem.message), width: width)
+    }
+
+    mutating func update(items: [TranscriptItem], width: CGFloat) {
+        let ids = items.map(\.id), gaps = items.map(\.spacingAfter)
+        guard self.ids != ids || self.gaps != gaps else {
             resize(to: width)
             return
         }
         // Reuse unmeasured estimates too, before replacing the previous ID index.
-        heights = messages.map { message in
-            measured[message.id] ?? indices[message.id].map { heights[$0] }
-                ?? Self.estimate(message, width: width)
+        heights = items.map { item in
+            measured[item.id] ?? indices[item.id].map { heights[$0] }
+                ?? item.visibleMessage.map { Self.estimate($0, width: width) } ?? 36
         }
         self.width = width
         self.ids = ids
+        self.gaps = gaps
         indices = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($0.element, $0.offset) })
         measured = measured.filter { indices[$0.key] != nil }
         rebuildOffsets()
@@ -78,7 +84,7 @@ struct TranscriptLayout {
 
     func position(of anchor: Anchor) -> CGFloat? {
         guard let index = indices[anchor.id] else { return nil }
-        return offsets[index] + min(anchor.offset, heights[index] + Self.spacing - 1)
+        return offsets[index] + min(anchor.offset, heights[index] + gaps[index] - 1)
     }
 
     func visibleRange(y: CGFloat, height: CGFloat, overscan: CGFloat) -> Range<Int> {
@@ -102,10 +108,10 @@ struct TranscriptLayout {
     private mutating func rebuildOffsets() {
         var y: CGFloat = 20
         offsets = heights.indices.map { index in
-            defer { y += heights[index] + Self.spacing }
+            defer { y += heights[index] + gaps[index] }
             return y
         }
-        totalHeight = ids.isEmpty ? 40 : y - Self.spacing + 32
+        totalHeight = ids.isEmpty ? 40 : y - (gaps.last ?? 0) + 32
     }
 
     private static func estimate(_ message: Message, width: CGFloat) -> CGFloat {
