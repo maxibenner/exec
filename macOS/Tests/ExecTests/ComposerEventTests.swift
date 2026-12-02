@@ -528,13 +528,13 @@ struct ComposerEventTests {
             let (view, _) = try await h.prepare()
             let session = ObjectIdentifier(h.model.panel.current)
             let state = h.presentation.composerEditingState
-            let draft = h.model.panel.draft
+            let draft = ComposerDraft(h.model.panel.draft)
             // Navigation can disable the current editor while SwiftUI briefly mounts
             // another representable for the same presentation, then keeps the first.
-            view.update(text: draft, session: session, request: nil, enabled: false,
+            view.update(draft: draft, session: session, request: nil, enabled: false,
                         focused: true, editingState: state)
             let temporary = ComposerTextInput.EditorScrollView()
-            temporary.update(text: draft, session: session, request: nil, enabled: false,
+            temporary.update(draft: draft, session: session, request: nil, enabled: false,
                              focused: false, editingState: state)
             if updateBeforeDetach {
                 h.model.focusRequest = 1

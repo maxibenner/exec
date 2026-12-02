@@ -553,14 +553,14 @@ import Observation
 
     func forkConversation(_ source: ChatStore, onOpened: @escaping @MainActor () -> Void = {}) {
         guard canForkConversation(source) else { return }
-        let commandDraft = source.draft
+        let commandDraft = source.composerDraft
         navigate(reportingTo: source, onSuccess: onOpened) {
             let next = try self.makeConversation()
             self.loading = next
             try await next.copyConversation(from: source)
             try await next.didCheckpoint?()
             try Task.checkCancellation()
-            if source.draft == commandDraft, let command = ComposerCommand(commandDraft),
+            if source.composerDraft == commandDraft, let command = commandDraft.command,
                command.page == .fork || (command.page == nil && ComposerCommand.Page.fork.matches(command.query)) {
                 source.draft = ""
             }

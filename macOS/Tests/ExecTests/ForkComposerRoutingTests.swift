@@ -10,7 +10,7 @@ import AppKit
                                                 styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             let view = ComposerTextInput.EditorScrollView()
-            view.update(text: "", session: ObjectIdentifier(view), request: nil, enabled: true, focused: false)
+            view.update(draft: ComposerDraft(), session: ObjectIdentifier(view), request: nil, enabled: true, focused: false)
             window.contentView = view
             window.center()
             return (window, view)

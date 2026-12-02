@@ -11,7 +11,7 @@ struct ChatComposer: View {
     var onInputHeightChange: (CGFloat) -> Void = { _ in }
     @State private var inputHeight: CGFloat = 0
     @State private var attachmentDropTargeted = false
-    @State private var dismissedDraft: String?
+    @State private var dismissedDraft: ComposerDraft?
     @State private var footerPage: ComposerCommand.Page?
     @State private var highlight: Highlight?
 
@@ -28,9 +28,9 @@ struct ChatComposer: View {
         var enabled = true
     }
 
-    private var command: ComposerCommand? { ComposerCommand(store.draft) }
+    private var command: ComposerCommand? { store.composerDraft.command }
     private var paletteVisible: Bool {
-        store.canNavigate && focused && (footerPage != nil || (command != nil && dismissedDraft != store.draft))
+        store.canNavigate && focused && (footerPage != nil || (command != nil && dismissedDraft != store.composerDraft))
     }
     private var page: ComposerCommand.Page? {
         footerPage ?? command?.page.flatMap { $0.hasOptions ? $0 : nil }
@@ -125,7 +125,7 @@ struct ChatComposer: View {
                     .accessibilityHidden(true)
             }
         }
-        .onChange(of: store.draft) { _, _ in
+        .onChange(of: store.composerDraft) { _, _ in
             footerPage = nil
             highlight = nil
             dismissedDraft = nil
@@ -216,7 +216,7 @@ struct ChatComposer: View {
                 .modifier(ComposerSurfaceCursor(style: .arrow))
                 .anchorPreference(key: ComposerControlBounds.self, value: .bounds) { [$0] }
             }
-            ComposerTextInput(text: $store.draft, focused: $focused,
+            ComposerTextInput(draft: $store.composerDraft, focused: $focused,
                               session: ObjectIdentifier(store.current), request: focusRequest,
                               editingState: editingState, enabled: isEnabled && store.canEditDraft,
                               placeholder: store.isWorking ? "Message or / for commands, esc to cancel" : "Message or / for commands",
@@ -375,7 +375,7 @@ struct ChatComposer: View {
 
     private func close() {
         footerPage = nil
-        dismissedDraft = store.draft
+        dismissedDraft = store.composerDraft
         highlight = nil
     }
 

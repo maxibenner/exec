@@ -4,7 +4,7 @@ import SwiftUI
 @MainActor
 struct ComposerTextInputTests {
     @Observable final class Model {
-        var text = ""
+        var draft = ComposerDraft()
         var focused = false
         var placeholder = "Message"
     }
@@ -12,7 +12,7 @@ struct ComposerTextInputTests {
     private struct Host: View {
         @Bindable var model: Model
         var body: some View {
-            ComposerTextInput(text: $model.text, focused: $model.focused,
+            ComposerTextInput(draft: $model.draft, focused: $model.focused,
                               session: ObjectIdentifier(model), enabled: true, placeholder: model.placeholder,
                               onSubmit: {}, onMove: { _ in false }, onEscape: {})
                 .frame(width: 400).fixedSize(horizontal: false, vertical: true)
@@ -47,11 +47,11 @@ struct ComposerTextInputTests {
         try await settle()
         try expect(window.firstResponder === view.editor)
         let oneLine = host.fittingSize.height
-        model.text = String(repeating: "line\n", count: 30)
+        model.draft = ComposerDraft(String(repeating: "line\n", count: 30))
         try await settle()
         host.layoutSubtreeIfNeeded()
         try expect(host.fittingSize.height > oneLine && host.fittingSize.height <= oneLine * 8)
-        model.text = ""
+        model.draft = ComposerDraft()
         try await settle()
         view.editor.setMarkedText("かな", selectedRange: NSRange(location: 2, length: 0),
                                   replacementRange: NSRange(location: 0, length: 0))
@@ -59,7 +59,7 @@ struct ComposerTextInputTests {
         try await settle()
         try expect(view.editor.hasMarkedText() && view.editor.string == "かな")
         // A genuine external replacement still wins over provisional input.
-        model.text = "replacement"
+        model.draft = ComposerDraft("replacement")
         try await settle()
         try expect(view.editor.string == "replacement")
         model.focused = false
@@ -84,12 +84,13 @@ struct ComposerTextInputTests {
         defer { window.orderOut(nil); window.contentView = nil }
         let session = ObjectIdentifier(root)
         let state = ComposerEditingState()
+        let draft = ComposerDraft()
         var originalReports: [Bool] = []
         original.onFocus = { originalReports.append($0) }
-        original.update(text: "", session: session, request: 1, enabled: true,
+        original.update(draft: draft, session: session, request: 1, enabled: true,
                         focused: true, editingState: state)
         // Claim the shared presentation before the original's queued focus runs.
-        replacement.update(text: "", session: session, request: nil, enabled: true,
+        replacement.update(draft: draft, session: session, request: nil, enabled: true,
                            focused: false, editingState: state)
         original.editor.onFocus?(true)
         try await settle()
@@ -99,7 +100,7 @@ struct ComposerTextInputTests {
         let responderBeforeDetaching = window.firstResponder
         replacement.onFocus = { replacementReports.append($0) }
         replacement.editor.onFocus?(true)
-        replacement.update(text: "", session: session, request: 2, enabled: true,
+        replacement.update(draft: draft, session: session, request: 2, enabled: true,
                            focused: true, editingState: state)
         // Even when callbacks retain the old representable, detaching invalidates
         // work already queued on the main thread.
@@ -124,11 +125,11 @@ struct ComposerTextInputTests {
         window.makeKeyAndOrderFront(nil)
         defer { window.orderOut(nil); window.contentView = nil }
         let session = NSObject()
-        let draft = (1...40).map { "Line \($0): a long composer draft" }.joined(separator: "\n")
-        view.update(text: draft, session: ObjectIdentifier(session), request: 1, enabled: true, focused: true)
+        let draft = ComposerDraft((1...40).map { "Line \($0): a long composer draft" }.joined(separator: "\n"))
+        view.update(draft: draft, session: ObjectIdentifier(session), request: 1, enabled: true, focused: true)
         try await settle()
         try expect(window.firstResponder === view.editor)
-        view.editor.setSelectedRange(NSRange(location: draft.utf16.count, length: 0))
+        view.editor.setSelectedRange(NSRange(location: draft.text.utf16.count, length: 0))
         view.editor.scrollRangeToVisible(view.editor.selectedRange())
         try await settle()
         let bottom = view.contentView.bounds.origin
@@ -143,18 +144,18 @@ struct ComposerTextInputTests {
             try await settle()
             try expect(view.contentView.bounds.origin == origin)
             // Unrelated SwiftUI updates must not replace the draft or viewport.
-            view.update(text: draft, session: ObjectIdentifier(session), request: 1, enabled: true, focused: false)
+            view.update(draft: draft, session: ObjectIdentifier(session), request: 1, enabled: true, focused: false)
             try expect(window.makeFirstResponder(view.editor))
             try await settle()
             try expect(view.contentView.bounds.origin == origin)
             try expect(view.editor.selectedRange() == selection)
-            view.update(text: draft, session: ObjectIdentifier(session), request: 2, enabled: true, focused: true)
+            view.update(draft: draft, session: ObjectIdentifier(session), request: 2, enabled: true, focused: true)
             try await settle()
             try expect(view.contentView.bounds.origin == origin && view.editor.selectedRange() == selection)
             // Mouse refocus is covered through NSApplication.run() in
             // ComposerEventTests; native mouse tracking needs a running app loop.
         }
-        view.update(text: "", session: ObjectIdentifier(session), request: 2, enabled: true, focused: true)
+        view.update(draft: ComposerDraft(), session: ObjectIdentifier(session), request: 2, enabled: true, focused: true)
         try await settle()
         try expect(view.editor.string.isEmpty && view.contentView.bounds.origin == .zero)
         try expect(view.editor.selectedRange() == NSRange(location: 0, length: 0))
@@ -170,7 +171,8 @@ struct ComposerTextInputTests {
         let view = ComposerTextInput.EditorScrollView()
         let session = NSObject()
         func setText(_ text: String) {
-            view.update(text: text, session: ObjectIdentifier(session), request: nil, enabled: true, focused: false)
+            view.update(draft: ComposerDraft(text), session: ObjectIdentifier(session), request: nil,
+                        enabled: true, focused: false)
         }
         setText("")
         let oneLine = view.height(for: 400)
@@ -189,7 +191,7 @@ struct ComposerTextInputTests {
         view.onSubmit = { submitted += 1 }
         view.onEscape = { escaped += 1 }
         view.onMove = { moves.append($0); return true }
-        view.onChange = { changed = $0 }
+        view.onChange = { changed = $0.text }
         try expect(view.textView(view.editor, doCommandBy: #selector(NSResponder.insertNewline(_:))))
         try expect(submitted == 1)
         try expect(!view.textView(view.editor, doCommandBy: #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:))))

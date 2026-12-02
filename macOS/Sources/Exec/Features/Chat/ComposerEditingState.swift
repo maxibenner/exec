@@ -6,7 +6,7 @@ import Observation
 @MainActor @Observable final class ComposerEditingState {
     struct Position {
         let session: ObjectIdentifier
-        let text: String
+        let draft: ComposerDraft
         let selections: [NSValue]
         let origin: NSPoint
         let width: CGFloat

@@ -9,7 +9,7 @@ struct ComposerLifecycleTests {
         let other = NSTextField(string: "Blur target")
         let session = NSObject()
         let state = ComposerEditingState()
-        let draft = (1...30).map { "Line \($0): composer selection and viewport" }.joined(separator: "\n")
+        let draft = ComposerDraft((1...30).map { "Line \($0): composer selection and viewport" }.joined(separator: "\n"))
 
         init() {
             _ = NSApplication.shared
@@ -29,8 +29,8 @@ struct ComposerLifecycleTests {
         }
 
         func update(_ view: ComposerTextInput.EditorScrollView, state: ComposerEditingState? = nil,
-                    text: String? = nil, request: Int? = nil, enabled: Bool = true, focused: Bool = false) {
-            view.update(text: text ?? draft, session: ObjectIdentifier(session), request: request,
+                    draft: ComposerDraft? = nil, request: Int? = nil, enabled: Bool = true, focused: Bool = false) {
+            view.update(draft: draft ?? self.draft, session: ObjectIdentifier(session), request: request,
                         enabled: enabled, focused: focused, editingState: state ?? self.state)
         }
 
@@ -70,9 +70,9 @@ struct ComposerLifecycleTests {
                 failures.append("\(replaceState ? "Changed editing state" : "Reacquired ownership") lost the latest native position: selection=\(survivor.editor.selectedRange()), origin=\(survivor.contentView.bounds.origin)")
             }
             var changed = ""
-            survivor.onChange = { changed = $0 }
+            survivor.onChange = { changed = $0.text }
             survivor.editor.insertText("replacement", replacementRange: survivor.editor.selectedRange())
-            if changed != (f.draft as NSString).replacingCharacters(in: latestSelection, with: "replacement") {
+            if changed != (f.draft.text as NSString).replacingCharacters(in: latestSelection, with: "replacement") {
                 failures.append("Replacement used the stale native selection (replaceState=\(replaceState))")
             }
         }
@@ -204,7 +204,7 @@ struct ComposerLifecycleTests {
     }
 
     private func position(_ f: Fixture, selection: NSRange) -> ComposerEditingState.Position {
-        .init(session: ObjectIdentifier(f.session), text: f.draft, selections: [NSValue(range: selection)],
+        .init(session: ObjectIdentifier(f.session), draft: f.draft, selections: [NSValue(range: selection)],
               origin: NSPoint(x: 0, y: 160), width: 500, topCharacter: nil, lineOffset: 0)
     }
 

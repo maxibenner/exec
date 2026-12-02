@@ -29,12 +29,16 @@ import CryptoKit
     // Presentation intent from a local /turns receipt, never from queue or history snapshots.
     private(set) var latestImmediateSendID: UUID?
     private(set) var deletedRemotely = false { didSet { updateThinkingIndicator() } }
-    var draft = ""
+    var composerDraft = ComposerDraft()
+    var draft: String {
+        get { composerDraft.text }
+        set { composerDraft = ComposerDraft(newValue) }
+    }
     var draftImages: [ImageAttachment] = []
     var draftFiles: [FileAttachment] = []
     private var uploadedFiles: [UUID: (session: UUID, file: AgentFile)] = [:]
     private(set) var isImportingAttachments = false
-    var hasUnsentDraft: Bool { !draft.isEmpty || !draftImages.isEmpty || !draftFiles.isEmpty || isImportingAttachments || (!deletedRemotely && snapshot?.pendingInput.isEmpty == false) }
+    var hasUnsentDraft: Bool { !composerDraft.parts.isEmpty || !draftImages.isEmpty || !draftFiles.isEmpty || isImportingAttachments || (!deletedRemotely && snapshot?.pendingInput.isEmpty == false) }
     var error: String?
     private(set) var currentSessionID: UUID?
     private(set) var workspace: Workspace?
@@ -629,13 +633,16 @@ import CryptoKit
     private var canPrepareSubmission: Bool { !isStopping && !commandsClosed && !providerRemovalPending && !hasUnsavedChanges && !Task.isCancelled }
 
     func send() {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let originalDraft = composerDraft
+        let expanded = originalDraft.text
+        let trimmed = expanded.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Never trim a paste at the edge of a message (e.g. indented code or a final newline).
+        let text = originalDraft.hasPastes ? expanded : trimmed
         let pendingCompaction = compactionTask
-        guard !text.isEmpty || !draftImages.isEmpty || !draftFiles.isEmpty, canEditDraft, !commandsClosed, !providerRemovalPending, !isStopping, !isImportingAttachments, !submitting, !isSaving, commandTask == nil || pendingCompaction != nil, clearTask == nil, hasUsableModel else { return }
+        guard !trimmed.isEmpty || !draftImages.isEmpty || !draftFiles.isEmpty, canEditDraft, !commandsClosed, !providerRemovalPending, !isStopping, !isImportingAttachments, !submitting, !isSaving, commandTask == nil || pendingCompaction != nil, clearTask == nil, hasUsableModel else { return }
         let steeringOperationID = operationActive ? snapshot?.operation?.id : nil
         let inputImages = draftImages
         let inputFiles = draftFiles
-        let originalDraft = draft
         submitting = true
         if pendingCompaction == nil { acceptedOperationID = nil }
         error = nil
@@ -717,7 +724,7 @@ import CryptoKit
                     acceptedOperationID = receipt["operationID"].string.flatMap(UUID.init(uuidString:))
                     latestImmediateSendID = receipt["messageID"].string.flatMap(UUID.init(uuidString:))
                 }
-                if draft == originalDraft { draft = "" }
+                if composerDraft == originalDraft { draft = "" }
                 if draftImages == inputImages { draftImages = [] }
                 if draftFiles == inputFiles { draftFiles = [] }
                 for file in inputFiles { uploadedFiles.removeValue(forKey: file.id) }
@@ -737,7 +744,7 @@ import CryptoKit
     }
     func clear() {
         guard canClear, let id = currentSessionID else { return }
-        let originalDraft = draft
+        let originalDraft = composerDraft
         // Let a single in-flight submission resolve before resetting, so a late
         // acknowledgement cannot create or restore work after the clear.
         let pendingSubmission = task
@@ -773,7 +780,7 @@ import CryptoKit
                 uploadedFiles.removeAll()
                 error = nil
                 if clearBeforeSaving { try await persistConfiguration() }
-                if draft == originalDraft, let command = ComposerCommand(originalDraft),
+                if composerDraft == originalDraft, let command = originalDraft.command,
                    command.page == .clear || (command.page == nil && ComposerCommand.Page.clear.matches(command.query)) {
                     draft = ""
                 }

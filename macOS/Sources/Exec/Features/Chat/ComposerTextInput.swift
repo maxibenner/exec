@@ -4,7 +4,7 @@ import SwiftUI
 /// Own the editor rather than borrowing NSTextField's shared field editor, which
 /// is detached on blur and loses the viewport when editing resumes.
 struct ComposerTextInput: NSViewRepresentable {
-    @Binding var text: String
+    @Binding var draft: ComposerDraft
     @Binding var focused: Bool
     var session: ObjectIdentifier
     var request: Int?
@@ -18,13 +18,13 @@ struct ComposerTextInput: NSViewRepresentable {
     func makeNSView(context: Context) -> EditorScrollView { EditorScrollView() }
 
     func updateNSView(_ view: EditorScrollView, context: Context) {
-        view.onChange = { text = $0 }
+        view.onChange = { draft = $0 }
         view.onFocus = { focused = $0 }
         view.onSubmit = onSubmit
         view.onMove = onMove
         view.onEscape = onEscape
         view.editor.placeholder = placeholder
-        view.update(text: text, session: session, request: request,
+        view.update(draft: draft, session: session, request: request,
                     enabled: enabled, focused: focused, editingState: editingState)
     }
 
@@ -46,7 +46,7 @@ struct ComposerTextInput: NSViewRepresentable {
     final class EditorScrollView: NSScrollView, NSTextViewDelegate {
         // The caret drawing hooks below use TextKit 1, as does our measurement.
         let editor = Editor(usingTextLayoutManager: false)
-        var onChange: ((String) -> Void)?
+        var onChange: ((ComposerDraft) -> Void)?
         var onFocus: ((Bool) -> Void)?
         var onSubmit: (() -> Void)?
         var onMove: ((Int) -> Bool)?
@@ -61,7 +61,9 @@ struct ComposerTextInput: NSViewRepresentable {
         private var request: Int?
         private var enabled = false
         private var focused = false
-        private var boundText = ""
+        private var boundDraft = ComposerDraft()
+        // Selection and viewport offsets use the compact TextKit string, not the expanded message.
+        private var boundEditorString = ""
         private var editingState = ComposerEditingState()
         private var pendingPosition: ComposerEditingState.Position?
         private var updating = false
@@ -105,7 +107,7 @@ struct ComposerTextInput: NSViewRepresentable {
 
         func height(for width: CGFloat) -> CGFloat {
             let font = editor.font ?? .preferredFont(forTextStyle: .body)
-            let text = NSAttributedString(string: editor.string, attributes: [.font: font])
+            let text = editor.attributedString()
             if !measurementStorage.isEqual(to: text) { measurementStorage.setAttributedString(text) }
             measurementContainer.containerSize = NSSize(width: max(1, width), height: CGFloat.greatestFiniteMagnitude)
             measurementLayout.ensureLayout(for: measurementContainer)
@@ -115,7 +117,7 @@ struct ComposerTextInput: NSViewRepresentable {
             return ceil(min(line * 8, max(line, used)))
         }
 
-        func update(text: String, session: ObjectIdentifier, request: Int?, enabled: Bool, focused: Bool,
+        func update(draft: ComposerDraft, session: ObjectIdentifier, request: Int?, enabled: Bool, focused: Bool,
                     editingState: ComposerEditingState? = nil) {
             guard !detached else { return }
             let changedSession = self.session != session
@@ -127,27 +129,32 @@ struct ComposerTextInput: NSViewRepresentable {
             guard self.editingState.owner == ownership else { return }
             updating = true
             defer { updating = false }
+            // Marked text may differ from the binding until IME composition commits.
+            let changedDraft = boundDraft != draft
+            let checkContent = changedDraft || (acquiringOwnership && !editor.hasMarkedText())
+            let replaceContent = changedSession || (checkContent && ComposerDraft(attributedString: editor.attributedString()) != draft)
             if acquiringOwnership {
                 let saved = self.editingState.position
-                pendingPosition = saved?.session == session && saved?.text == text ? saved : nil
+                pendingPosition = saved?.session == session && saved?.draft == draft ? saved : nil
                 editor.hasEditingPosition = pendingPosition != nil
                 if pendingPosition != nil { needsLayout = true }
-            } else if boundText != text && editor.string != text {
+            } else if replaceContent {
                 pendingPosition = nil
                 self.editingState.position = nil
             }
-            // Marked text may differ from the binding until IME composition
-            // commits. Only an actual external draft change should replace it.
-            if changedSession || (boundText != text && editor.string != text) {
-                editor.string = text
+            if replaceContent {
+                if editor.hasMarkedText() { editor.unmarkText() }
+                let font = editor.font ?? .preferredFont(forTextStyle: .body)
+                editor.textStorage?.setAttributedString(draft.attributedString(font: font))
                 editor.undoManager?.removeAllActions()
-                editor.setSelectedRange(NSRange(location: changedSession ? 0 : (text as NSString).length, length: 0))
-                if changedSession || text.isEmpty { contentView.scroll(to: .zero) }
+                editor.setSelectedRange(NSRange(location: changedSession ? 0 : editor.string.utf16.count, length: 0))
+                if changedSession || editor.string.isEmpty { contentView.scroll(to: .zero) }
                 else { editor.scrollRangeToVisible(editor.selectedRange()) }
                 editor.needsDisplay = true
                 invalidateIntrinsicContentSize()
             }
-            boundText = text
+            if replaceContent || changedDraft { boundEditorString = editor.string }
+            boundDraft = draft
             if !focused && self.focused {
                 pendingFocus = false
                 if window?.firstResponder === editor { window?.makeFirstResponder(nil) }
@@ -199,7 +206,7 @@ struct ComposerTextInput: NSViewRepresentable {
             guard !detached, editingState.owner == ownership,
                   !updating, !capturing, pendingPosition == nil, let session,
                   contentSize.width > 0, contentSize.height > 0,
-                  !editor.hasMarkedText(), editor.string == boundText,
+                  !editor.hasMarkedText(), editor.string == boundEditorString,
                   let layout = editor.layoutManager, let container = editor.textContainer else { return }
             capturing = true
             defer { capturing = false }
@@ -215,7 +222,7 @@ struct ComposerTextInput: NSViewRepresentable {
                     offset = origin.y - line.minY
                 }
             }
-            editingState.position = .init(session: session, text: boundText, selections: editor.selectedRanges,
+            editingState.position = .init(session: session, draft: boundDraft, selections: editor.selectedRanges,
                                           origin: origin, width: contentSize.width,
                                           topCharacter: character, lineOffset: offset)
         }
@@ -223,7 +230,7 @@ struct ComposerTextInput: NSViewRepresentable {
         private func restorePositionIfReady() {
             guard !updating, let position = pendingPosition else { return }
             guard !detached, editingState.owner == ownership, position.session == session,
-                  position.text == boundText, editor.string == position.text, !editor.hasMarkedText() else {
+                  position.draft == boundDraft, editor.string == boundEditorString, !editor.hasMarkedText() else {
                 pendingPosition = nil
                 return
             }
@@ -289,8 +296,9 @@ struct ComposerTextInput: NSViewRepresentable {
             pendingPosition = nil
             editor.needsDisplay = true
             invalidateIntrinsicContentSize()
-            boundText = editor.string
-            onChange?(editor.string)
+            boundEditorString = editor.string
+            boundDraft = ComposerDraft(attributedString: editor.attributedString())
+            onChange?(boundDraft)
             capturePosition()
         }
 
@@ -324,6 +332,30 @@ struct ComposerTextInput: NSViewRepresentable {
         var placeholder = "" { didSet { if oldValue != placeholder { needsDisplay = true } } }
         private static let caretWidth: CGFloat = 2
         private var refocusingClick: NSEvent?
+
+        // NSTextView still negotiates the legacy name for plain text on the Cmd-V path.
+        private func isPlainTextType(_ type: NSPasteboard.PasteboardType) -> Bool {
+            type == .string || type.rawValue == "NSStringPboardType"
+        }
+
+        override func readSelection(from pasteboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+            guard isPlainTextType(type) else { return super.readSelection(from: pasteboard, type: type) }
+            guard isEditable, let text = pasteboard.string(forType: type), !text.isEmpty else { return false }
+            let range = rangeForUserTextChange
+            guard range.location != NSNotFound else { return false }
+            let badge = NSAttributedString(attachment: ComposerPasteAttachment(text: text))
+            // Validated replacement participates in native cut/delete and undo/redo as one character.
+            return performValidatedReplacement(in: range, with: badge)
+        }
+
+        // The composer is a plain-text clipboard source. Never export an RTF attachment or its placeholder.
+        override var writablePasteboardTypes: [NSPasteboard.PasteboardType] { [.string] }
+        override func writeSelection(to pasteboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+            guard isPlainTextType(type) else { return false }
+            let content = attributedString()
+            let text = selectedRanges.map { ComposerDraft(attributedString: content.attributedSubstring(from: $0.rangeValue)).text }
+            return pasteboard.setString(text.joined(separator: "\n"), forType: type)
+        }
 
         override func mouseDown(with event: NSEvent) {
             // NSWindow can make us first responder before delivering mouseDown.

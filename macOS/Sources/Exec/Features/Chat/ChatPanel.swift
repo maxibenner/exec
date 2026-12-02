@@ -47,6 +47,10 @@ import Observation
     var canCompact: Bool { canNavigate && current.canCompact }
     var canClear: Bool { canNavigate && current.canClear }
     var canSelectWorkspace: Bool { canNavigate && current.canSelectWorkspace }
+    var composerDraft: ComposerDraft {
+        get { current.composerDraft }
+        set { if canNavigate { current.composerDraft = newValue } }
+    }
     var draft: String {
         get { current.draft }
         set { if canNavigate { current.draft = newValue } }

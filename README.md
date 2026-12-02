@@ -43,6 +43,8 @@ The optional [relay](relay/README.md) and [minimal iOS client](iOS/README.md) le
 
 Slash commands: `/model`, `/reasoning`, `/auto-approve`, `/compact`, `/fork`, `/clear`, `/finder`, `/terminal`.
 
+In the macOS composer, each text paste appears as an inline badge such as **300 pasted characters**. Type on either side or delete the badge as one item. Copying or sending it uses the original text, including line breaks.
+
 ![Exec showing an expanded Swift diff and three running subagents](docs/assets/screenshot-atlas-review.png)
 
 ## Development
