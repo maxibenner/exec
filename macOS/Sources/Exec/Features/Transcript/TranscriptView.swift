@@ -846,13 +846,14 @@ private struct VirtualTranscript: NSViewRepresentable {
 private struct ThinkingFooter: View {
     let label: String?
     var body: some View {
+        let title = label ?? "Thinking"
         HStack(spacing: 7) {
             WorkingIndicator().frame(width: 28, height: 16)
-            if let label { Text(verbatim: label).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+            Text(verbatim: title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(verbatim: label ?? "Thinking"))
+        .accessibilityLabel(Text(verbatim: title))
     }
 }
 

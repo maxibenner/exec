@@ -503,7 +503,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
             let view = UIHostingConfiguration {
                 HStack(spacing: 6) {
                     MobileWorkingIndicator(tintColor: blue).frame(width: 28, height: 16)
-                    if let label { Text(verbatim: label).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                    Text(verbatim: label ?? "Thinking").font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     Spacer(minLength: 0)
                 }
             }.margins(.all, 0).makeContentView()
