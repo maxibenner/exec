@@ -846,7 +846,7 @@ private struct VirtualTranscript: NSViewRepresentable {
 private struct ThinkingFooter: View {
     let label: String?
     var body: some View {
-        let title = label ?? "Thinking"
+        let title = label ?? "Reasoning"
         HStack(spacing: 7) {
             WorkingIndicator().frame(width: 28, height: 16)
             Text(verbatim: title).font(.caption).foregroundStyle(.secondary).lineLimit(1)

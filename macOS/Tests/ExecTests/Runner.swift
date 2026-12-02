@@ -101,6 +101,8 @@ import Foundation
             ("Provider removal leaves unrelated running sessions alone", { try await ProviderRemovalTests().unrelatedRunningSessionsDoNotPromptOrStop() }),
             ("Thinking immediately shows only the active shell description and preserves continuity", { try ThinkingIndicatorTests().activeShellContinuity() }),
             ("Thinking footer follows response gaps and terminal states", { try ThinkingIndicatorTests().responseActivity() }),
+            ("Reasoning follows the Atlantis paragraph, argument generation, active edit and completion", { try await ThinkingIndicatorTests().observesArgumentsAfterAtlantisParagraph() }),
+            ("Reasoning never appears from text silence or a brief argument phase", { try await ThinkingIndicatorTests().silenceAndBriefArgumentsStayHidden() }),
             ("Thinking footer belongs to transcript geometry", { try await ThinkingIndicatorTests().documentFooter() }),
             ("Thinking skips whitespace-only steps without changing streamed Markdown", { try ThinkingIndicatorTests().whitespaceOnlySteps() }),
             ("Thinking timing follows background session observation", { try await ThinkingIndicatorTests().backgroundObservation() }),

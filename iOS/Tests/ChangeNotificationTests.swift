@@ -129,13 +129,23 @@ private actor ObservationClock {
         try await until { store.lastChangeNotification == self.notice("2") }
         XCTAssertTrue(store.thinking.visible.isEmpty)
         XCTAssertEqual(store.selected, "other")
-        await transport.setConversation(gap)
+        // The text/row doesn't change; the hidden session's new phase arrives as snapshot metadata.
+        await transport.setConversation(.object(["id": streaming["id"], "operation": streaming["operation"],
+                                                "messages": streaming["messages"], "generatingToolArguments": .bool(true)]))
         await transport.emit(notice("3"))
         try await until { store.lastChangeNotification == self.notice("3") && store.thinking.visible == ["session"] }
         await store.open("session").value
         XCTAssertEqual(store.thinking.visible, ["session"], "Opening a warm gap does not restart its delay")
-        observer.cancel(); await observer.value
+
+        await transport.disconnect()
+        try await until { await clock.delays.count == 1 }
         XCTAssertTrue(store.thinking.visible.isEmpty)
+        await transport.setConversation(streaming) // The reconnect snapshot omits the now-false flag.
+        await transport.emit(notice("4")); await clock.advance()
+        try await until { store.lastChangeNotification == self.notice("4") }
+        XCTAssertEqual(store.snapshot["generatingToolArguments"], .null)
+        XCTAssertTrue(store.thinking.visible.isEmpty)
+        observer.cancel(); await observer.value
     }
 
     func testInitialNoticeClosesReadSubscribeRaceAndEpochForcesHiddenCatchup() async throws {

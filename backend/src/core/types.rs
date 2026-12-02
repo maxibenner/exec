@@ -259,6 +259,9 @@ pub struct ProviderRequest {
 pub enum ProviderEvent {
     Text(String),
     TextSnapshot(String),
+    /// A nonempty argument fragment was observed. Carries no call identity or data;
+    /// it is neither a staged call nor authorization to execute one.
+    ToolArgumentActivity,
     ToolCall(ToolCall),
     Metadata {
         state: Option<Value>,
@@ -795,6 +798,7 @@ impl ConversationSummary {
         self,
         messages: Vec<Message>,
         approval: Option<Approval>,
+        generating_tool_arguments: bool,
     ) -> ConversationSnapshot {
         ConversationSnapshot {
             id: self.id,
@@ -814,6 +818,7 @@ impl ConversationSummary {
             storage_error: self.storage_error,
             messages,
             approval,
+            generating_tool_arguments,
         }
     }
 }
@@ -837,6 +842,9 @@ pub struct ConversationSnapshot {
     pub messages: Vec<Message>,
     pub operation: Option<Operation>,
     pub approval: Option<Approval>,
+    /// A live response is streaming tool arguments, not executing a tool.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub generating_tool_arguments: bool,
     #[serde(rename = "activeToolCallID")]
     pub active_tool_call_id: Option<String>,
     /// Derived from the executing call before catalog snapshots strip messages.

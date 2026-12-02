@@ -63,9 +63,11 @@ struct NativeTranscript: UIViewControllerRepresentable {
             let sendPin: TranscriptSendPin?
             let showsThinkingIndicator: Bool
             var activityLabel: String? {
-                guard showsThinkingIndicator, let call = RemoteTranscriptRow.activeCall(in: snapshot),
-                      let name = call["name"].string else { return nil }
-                return ToolActivity.label(name: name, description: call["arguments"]["description"].string)
+                guard showsThinkingIndicator, snapshot["activeToolCallID"].string?.isEmpty == false else { return nil }
+                let call = RemoteTranscriptRow.activeCall(in: snapshot)
+                // The assistant call may be outside the loaded page.
+                return ToolActivity.label(name: call?["name"].string ?? snapshot["activeToolName"].string ?? "",
+                                          description: call?["arguments"]["description"].string)
             }
             let viewState: TranscriptViewState?
         }
@@ -503,7 +505,8 @@ struct NativeTranscript: UIViewControllerRepresentable {
             let view = UIHostingConfiguration {
                 HStack(spacing: 6) {
                     MobileWorkingIndicator(tintColor: blue).frame(width: 28, height: 16)
-                    Text(verbatim: label ?? "Thinking").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        .accessibilityHidden(true) // The visible status text is the single spoken label.
+                    Text(verbatim: label ?? "Reasoning").font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     Spacer(minLength: 0)
                 }
             }.margins(.all, 0).makeContentView()

@@ -268,6 +268,10 @@ async fn steering_commentary_continues_through_tools_to_final_and_replays_phase(
     let held = release.clone();
     let requests = Arc::new(AtomicUsize::new(0));
     let count = requests.clone();
+    // Hold the response inside its tool arguments so an observer can reconnect
+    // after the paragraph, but before any call has finalized or executed.
+    let arguments_gate = CancellationToken::new();
+    let gate = arguments_gate.clone();
     let tool_output = vec![
         json!({"id":"reasoning","type":"reasoning","encrypted_content":"retained-reasoning"}),
         phased_message("tool-preamble", json!("commentary"), "About to act"),
@@ -278,6 +282,7 @@ async fn steering_commentary_continues_through_tools_to_final_and_replays_phase(
         let held = held.clone();
         let count = count.clone();
         let tool_output = tool_output.clone();
+        let gate = gate.clone();
         async move {
             if matches!(request.endpoint, Endpoint::Models) {
                 return Ok(response(
@@ -334,7 +339,27 @@ async fn steering_commentary_continues_through_tools_to_final_and_replays_phase(
                         json!({"type":"response.completed","response":{"status":"completed","output":[]}}),
                     ]));
                 }
-                2 => tool_output,
+                2 => {
+                    use futures_util::StreamExt;
+                    let mut partial = wire(vec![
+                        json!({"type":"response.output_text.delta","delta":"About to act"}),
+                        json!({"type":"response.function_call_arguments.delta","delta":"{"}),
+                    ]);
+                    let end = wire(vec![
+                        json!({"type":"response.function_call_arguments.delta","delta":"}"}),
+                        json!({"type":"response.completed","response":{"status":"completed","output":tool_output}}),
+                    ]);
+                    partial.body = Box::pin(
+                        partial.body.chain(
+                            stream::once(async move {
+                                gate.cancelled().await;
+                                end.body
+                            })
+                            .flatten(),
+                        ),
+                    );
+                    return Ok(partial);
+                }
                 3 => {
                     assert!(
                         input.iter().any(
@@ -388,10 +413,19 @@ async fn steering_commentary_continues_through_tools_to_final_and_replays_phase(
         .steer(&run.operation_id, "Change direction".into())
         .unwrap();
     release.cancel();
+    support::until(&conversation, |s| s.generating_tool_arguments).await;
+    let (reconnected, _) = conversation.subscribe();
+    assert!(reconnected.generating_tool_arguments && reconnected.active_tool_call_id.is_none());
+    assert!(
+        matches!(reconnected.messages.last(), Some(Message::Assistant { text, calls, status: MessageStatus::Streaming, .. }) if text == "About to act" && calls.is_empty())
+    );
+    assert_eq!(effects.load(Ordering::SeqCst), 0);
+    arguments_gate.cancel();
     assert_eq!(
         support::complete(run).await.state,
         OperationState::Completed
     );
+    assert!(!conversation.snapshot().generating_tool_arguments);
     assert_eq!(requests.load(Ordering::SeqCst), 4);
     assert_eq!(effects.load(Ordering::SeqCst), 1);
     let record = conversation.record();

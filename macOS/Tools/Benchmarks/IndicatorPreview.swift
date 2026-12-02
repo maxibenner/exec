@@ -90,7 +90,7 @@ private struct Preview: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Thinking indicator variations").font(.title2.bold())
+                    Text("Reasoning indicator variations").font(.title2.bold())
                     Text("Choose a number. Left: actual size · Right: 3× detail").foregroundStyle(.secondary)
                 }
                 Spacer()

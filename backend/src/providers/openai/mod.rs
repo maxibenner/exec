@@ -511,9 +511,22 @@ impl OpenAIProvider {
                 if response.content_type.as_deref().is_some_and(|s| s.split(';').next().is_none_or(|t| !t.trim().eq_ignore_ascii_case("text/event-stream"))){return Err(Error::Provider(Failure::UnexpectedContentType));}Ok(response.body)
             };
             let bytes=tokio::select!{biased;_=cancel.cancelled()=>Err(Error::Cancelled),r=tokio::time::timeout(Duration::from_secs(120),work)=>r.unwrap_or(Err(Error::Provider(Failure::Timeout)))}?;
-            let mut source=super::response_stream::read_sse_bounded(bytes,5*1024*1024,Failure::MalformedResponse);let mut decoder=Decoder::default();let deadline=tokio::time::sleep(Duration::from_secs(600));tokio::pin!(deadline);let mut text_bytes=0;
+            let mut source=super::response_stream::read_sse_bounded(bytes,5*1024*1024,Failure::MalformedResponse);let mut decoder=Decoder::default();let deadline=tokio::time::sleep(Duration::from_secs(600));tokio::pin!(deadline);let mut text_bytes=0; let mut streaming_arguments=false;
             loop {let next=tokio::select!{biased;_=cancel.cancelled()=>Err(Error::Cancelled),_=&mut deadline=>Err(Error::Provider(Failure::Timeout)),r=source.next()=>Ok(r)}?;let Some(next)=next else {Err(Error::Provider(Failure::StreamEnded))?;unreachable!()};let event:Value=serde_json::from_str(&next?).map_err(|_|Error::Provider(Failure::MalformedResponse))?;
-                if matches!(event["type"].as_str(),Some("response.output_text.delta"|"response.refusal.delta")) {let delta=event["delta"].as_str().ok_or_else(invalid)?;text_bytes+=delta.len();if text_bytes>4*1024*1024{Err(invalid())?;}yield ResponseEvent::Text(delta.into());}
+                match event["type"].as_str() {
+                    Some("response.output_text.delta" | "response.refusal.delta") => {
+                        let delta = event["delta"].as_str().ok_or_else(invalid)?;
+                        text_bytes += delta.len();
+                        if text_bytes > 4*1024*1024 { Err(invalid())?; }
+                        if !delta.trim().is_empty() { streaming_arguments = false; }
+                        yield ResponseEvent::Text(delta.into());
+                    }
+                    Some("response.function_call_arguments.delta") if !streaming_arguments && event["delta"].as_str().is_some_and(|s| !s.is_empty()) => {
+                        streaming_arguments = true;
+                        yield ResponseEvent::ToolArgumentActivity;
+                    }
+                    _ => {}
+                }
                 if let Some((output,usage))=decoder.decode(&event)? {yield ResponseEvent::Completed(output,usage);break;}
             }
         })
@@ -521,6 +534,7 @@ impl OpenAIProvider {
 }
 enum ResponseEvent {
     Text(String),
+    ToolArgumentActivity,
     Completed(Vec<Value>, Option<TokenUsage>),
 }
 #[async_trait]
@@ -761,7 +775,9 @@ impl ChatProvider for OpenAIProvider {
         Box::pin(async_stream::try_stream! {
             let session=authentication.credentials(request.cancel.clone()).await?;let mut state=restore(request.provider_state.clone(),&session)?;
             let body=body(&request,&state)?;let mut source=Self::response(transport,session,body,request.cancel.clone());
-            while let Some(event)=source.next().await {match event? {ResponseEvent::Text(delta)=>yield ProviderEvent::Text(delta),ResponseEvent::Completed(output,usage)=>{
+            while let Some(event)=source.next().await {match event? {ResponseEvent::Text(delta)=>yield ProviderEvent::Text(delta),
+                ResponseEvent::ToolArgumentActivity => yield ProviderEvent::ToolArgumentActivity,
+                ResponseEvent::Completed(output,usage)=>{
                 let needs_continuation=needs_continuation(&output);
                 let calls=calls(&output)?;let final_text=text(&output);if final_text.is_empty()&&calls.is_empty(){Err(Error::Provider(Failure::EmptyResponse))?;}
                 yield ProviderEvent::TextSnapshot(final_text);
