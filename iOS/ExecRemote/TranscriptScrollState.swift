@@ -39,6 +39,7 @@ struct TranscriptScrollState {
         }
     }
 
+    mutating func disclosedTool() { intent = .reading }
 
     mutating func readerScrolled(towardLatest: Bool, atBottom: Bool) {
         if towardLatest && atBottom {
@@ -63,6 +64,7 @@ struct TranscriptViewState {
     let generation: Int
     var scrollState = TranscriptScrollState()
     var anchor: TranscriptViewportAnchor?
+    var expanded: Set<String> = []
     var rowHeights: [String: CGFloat] = [:]
     var imageAspectRatios: [UUID: CGFloat] = [:]
     var layoutWidth: CGFloat = 0

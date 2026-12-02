@@ -25,7 +25,8 @@ final class TranscriptScrollTests: XCTestCase {
         let terminal: RemoteJSON = .object(["id": .string("result-b"), "role": .string("tool"), "callID": .string("b"),
                                             "outcome": .string("completed"), "text": .string("Finished")])
         let after = RemoteTranscriptRow.project(snapshot([message("user"), calls, result, terminal, message("answer", "assistant")]))
-        XCTAssertEqual(after.map(\.id), ["user", "answer"])
+        XCTAssertEqual(after.map(\.id), ["user", "tool-run:result-b", "answer"])
+        XCTAssertEqual(after[1].content, .toolRun(count: 2, expanded: false))
     }
 
     func testInitialAndPrependedHistoryAreNotNewSends() {

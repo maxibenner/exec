@@ -83,7 +83,40 @@ import XCTest
         capture("native-markdown-blocks-last-column", app: app)
     }
 
-    func testActiveAndCompletedCallsStayOutOfTranscript() {
+    func testReplyDisclosesAndCollapsesItsToolRun() {
+        let app = launch(["--transcript-tools", "--transcript-tool-reply"])
+        let table = app.tables["native-transcript"]
+        let pill = table.buttons["Ran 3 tools"]
+        XCTAssertTrue(pill.waitForExistence(timeout: 5))
+        XCTAssertEqual(pill.value as? String, "Collapsed")
+        let first = table.cells["transcript-tool:result-first"]
+        XCTAssertFalse(first.exists)
+        pill.tap()
+        XCTAssertTrue(first.waitForExistence(timeout: 5))
+        XCTAssertEqual(pill.value as? String, "Expanded")
+        let reply = table.cells["transcript-message-reply"]
+        XCTAssertLessThan(pill.frame.midY, first.frame.midY)
+        XCTAssertLessThan(first.frame.midY, reply.frame.midY)
+        first.buttons.firstMatch.tap()
+        let output = first.staticTexts["Isolated first output"]
+        XCTAssertTrue(output.waitForExistence(timeout: 5))
+
+        // The two resident sessions have identical fixture row IDs. Only the
+        // one in which the user opened the trace should restore it that way.
+        app.navigationBars.buttons.firstMatch.tap()
+        app.buttons["session-fixture-2"].tap()
+        XCTAssertTrue(pill.waitForExistence(timeout: 5))
+        XCTAssertEqual(pill.value as? String, "Collapsed")
+        app.navigationBars.buttons.firstMatch.tap()
+        app.buttons["session-fixture-1"].tap()
+        XCTAssertTrue(output.waitForExistence(timeout: 5))
+        pill.tap()
+        wait(NSPredicate(format: "exists == false"), on: first)
+        XCTAssertEqual(pill.value as? String, "Collapsed")
+        XCTAssertTrue(reply.exists)
+    }
+
+    func testLiveToolsStayOutOfTranscript() {
         let app = launch(["--transcript-tools"])
         let table = app.tables["native-transcript"]
         XCTAssertTrue(table.cells["transcript-message-tool-question"].waitForExistence(timeout: 5))

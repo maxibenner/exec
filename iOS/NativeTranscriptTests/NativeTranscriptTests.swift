@@ -6,7 +6,7 @@ import ExecTranscript
 /// Logic-test runner only: this target compiles the transcript, not the app,
 /// RemoteStore or DeviceStore. No account, network, user defaults or screenshots.
 @MainActor final class NativeTranscriptTests: XCTestCase {
-    private let toolID = "tool:calls:second"
+    private let toolID = "tool:result-second"
     private func snapshot(lines: Int = 50) -> RemoteJSON {
         let history: [RemoteJSON] = (1...20).map { index in
             .object(["id": .string("history-\(index)"), "role": .string("user"), "text": .string("History \(index)")])

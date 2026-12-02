@@ -28,9 +28,16 @@ import ExecRemote
         }
         let tools = ProcessInfo.processInfo.arguments.contains("--transcript-tools")
         let markdown = ProcessInfo.processInfo.arguments.contains("--transcript-markdown")
-        // Two stable phases for accessibility checks, independent of poll timing.
-        let generatingArguments = tools && id == "fixture-2"
-        let messages = tools ? toolMessages(generatingArguments: generatingArguments) : markdown ? markdownMessages : scrollMessages(id)
+        // Stable phases for accessibility checks, independent of poll timing.
+        let replying = tools && ProcessInfo.processInfo.arguments.contains("--transcript-tool-reply")
+        let generatingArguments = tools && id == "fixture-2" && !replying
+        var messages = tools ? toolMessages(generatingArguments: generatingArguments) : markdown ? markdownMessages : scrollMessages(id)
+        if replying {
+            messages += [.object(["id": .string("result-active"), "role": .string("tool"), "callID": .string("active"),
+                                  "outcome": .string("completed"), "text": .string("Isolated final output")]),
+                         .object(["id": .string("reply"), "role": .string("assistant"), "text": .string("Here is the result."),
+                                  "status": .string("streaming")])]
+        }
         let query = URLComponents(string: "https://fixture.invalid\(path)")?.queryItems ?? []
         let before = query.first { $0.name == "before" }?.value
         let after = query.first { $0.name == "after" }?.value
@@ -60,7 +67,7 @@ import ExecRemote
                                    "state": .string(active ? "running" : "completed")])
         ]
         if generatingArguments { snapshot["generatingToolArguments"] = .bool(true) }
-        else if tools { snapshot["activeToolCallID"] = .string("active") }
+        else if tools && !replying { snapshot["activeToolCallID"] = .string("active") }
         return .object(["snapshot": .object(snapshot), "offset": .number(Double(start)), "total": .number(Double(messages.count)),
                         "reset": .bool(reset), "prefix": messages.isEmpty ? .null : .string(String(repeating: "a", count: 64))])
     }
