@@ -15,11 +15,12 @@ struct GeneratedImageView: View {
 struct ToolImageView: View {
     let preview: ChatImagePreview
     var maxHeight: CGFloat = 480
+    var cornerRadius = ChatImageAppearance.cornerRadius
 
     var body: some View {
         ChatImagePreviewButton(preview: preview) {
             Image(nsImage: preview.image).resizable().scaledToFit()
-                .clipShape(RoundedRectangle(cornerRadius: ChatImageAppearance.cornerRadius))
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
                 .frame(maxHeight: maxHeight)
                 .accessibilityLabel(Text(verbatim: preview.label))
         }

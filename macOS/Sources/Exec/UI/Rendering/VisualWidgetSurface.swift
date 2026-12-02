@@ -6,6 +6,15 @@ import WebKit
 @MainActor final class VisualWidgetSurface: NSView {
     private enum Phase { case installingRules, expectingShell, expectingFrame, expectingFrameResponse, sealed, failed }
     private var phase = Phase.installingRules
+    // A transcript row adopts the offered height. Fixed viewports (e.g. inspection) do not.
+    // Keep only geometry between mounts, never a renderer or a document.
+    final class RowFit {
+        fileprivate var sample: HeightSample?
+        let minimumHeight: CGFloat = 48
+        var height: CGFloat? { sample.map { max(minimumHeight, $0.offered) } }
+    }
+    private let rowFit: RowFit?
+    private var navigationFinished = false
     private let fallback: NSTextField
     private var webView: WKWebView?
     private let accentColor: @MainActor () -> NSColor
@@ -60,7 +69,7 @@ import WebKit
     // fit long documents without allowing arbitrary WebKit / AppKit geometry.
     private static let maxMeasuredWidth: CGFloat = 4096
     private static let maxMeasuredHeight: CGFloat = 32_768
-    private struct HeightSample {
+    fileprivate struct HeightSample {
         let viewport: CGSize
         let raw, offered: CGFloat
         let contentRevision: Int
@@ -87,6 +96,28 @@ import WebKit
     }
     private var lastSample: HeightSample?
 
+    // A resize can overtake a message in flight from WebKit.
+    private func isCurrent(_ viewport: CGSize) -> Bool {
+        viewport.width > 0 && viewport.height > 0 && abs(viewport.width - bounds.width) <= 1
+            && abs(viewport.height - bounds.height) <= 1
+    }
+
+    private func revealIfReady() {
+        guard navigationFinished, phase == .sealed, let view = webView, view.isHidden else { return }
+        if let rowFit {
+            guard let sample = lastSample, isCurrent(sample.viewport),
+                  abs(bounds.height - max(rowFit.minimumHeight, sample.offered)) <= 1 else { return }
+        }
+        view.isHidden = false
+        if rowFit != nil, window?.isVisible == true, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0
+            fade.toValue = 1
+            fade.duration = 0.12
+            view.layer?.add(fade, forKey: "illustrationEntrance")
+        }
+    }
+
     private func receiveMeasurement(_ message: WKScriptMessage) {
         guard phase == .sealed, superview != nil, message.webView === webView, !message.frameInfo.isMainFrame,
               message.frameInfo.request.url == VisualWidgetDocument.frame,
@@ -100,16 +131,22 @@ import WebKit
             updateAccent() // The native color may have changed while the document was loading.
         }
         let viewport = CGSize(width: metrics[2].doubleValue, height: metrics[3].doubleValue)
-        // WebKit can deliver a stale measurement after a resize.
-        guard viewport.width > 0, viewport.height > 0, abs(viewport.width - bounds.width) <= 1,
-              abs(viewport.height - bounds.height) <= 1 else { return }
+        guard isCurrent(viewport) else { return }
+        // On remount the same vh/% document may report a different raw height at
+        // its *fitted* viewport. Keep the prior offer if this layout still matches;
+        // never compare DOM revision counters across documents or viewport sizes.
+        let restored = rowFit?.sample.flatMap { $0.viewport == viewport ? $0 : nil }
         let sample = HeightSample(viewport: viewport, raw: ceil(metrics[1].doubleValue),
-                                  revision: metrics[4].intValue, previous: lastSample)
+                                  revision: metrics[4].intValue, previous: lastSample ?? restored)
         lastSample = sample
+        rowFit?.sample = sample
         let size = CGSize(width: ceil(metrics[0].doubleValue), height: sample.offered)
-        guard measuredContentSize != size else { return }
-        measuredContentSize = size
-        onContentSizeChange?(size)
+        if measuredContentSize != size {
+            measuredContentSize = size
+            onContentSizeChange?(size)
+        }
+        // The confirmation at the fitted viewport usually offers the *same* size.
+        revealIfReady()
     }
 
     // WebKit retains its handlers; the isolated world must not keep the surface alive.
@@ -127,8 +164,10 @@ import WebKit
             forIdentifier: "Exec-Offline-Visual-v1", encodedContentRuleList: VisualWidgetDocument.resourceRules)
     }
 
-    init(widget: VisualWidget, accentColor: @escaping @MainActor () -> NSColor = { .controlAccentColor }) {
+    init(widget: VisualWidget, rowFit: RowFit? = nil,
+         accentColor: @escaping @MainActor () -> NSColor = { .controlAccentColor }) {
         self.accentColor = accentColor
+        self.rowFit = rowFit
         let title = widget.title.isEmpty ? "Interactive visual" : widget.title
         let summary = widget.summary.isEmpty ? title : widget.summary
         fallback = NSTextField(wrappingLabelWithString: summary)
@@ -156,7 +195,7 @@ import WebKit
         let observer = SizeObserver()
         observer.surface = self
         configuration.userContentController.add(observer, contentWorld: Self.layoutWorld, name: "contentSize")
-        configuration.userContentController.addUserScript(WKUserScript(source: Self.measurementScript,
+        configuration.userContentController.addUserScript(WKUserScript(source: Self.measurementScript(intrinsicWidth: rowFit == nil),
             injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: Self.layoutWorld))
         let view = LocalWidgetWebView(frame: bounds, configuration: configuration)
         view.autoresizingMask = [.width, .height]
@@ -176,6 +215,7 @@ import WebKit
         addSubview(view)
         webView = view
 
+        fallback.isHidden = true // A failure state, not a loading placeholder.
         fallback.textColor = .secondaryLabelColor
         fallback.translatesAutoresizingMaskIntoConstraints = false
         addSubview(fallback)
@@ -200,7 +240,7 @@ import WebKit
 
     // Report intrinsic width separately from the height at the actual row width.
     // Restore the live containing block before yielding: no cloned DOM or second render.
-    private static let measurementScript = """
+    private static func measurementScript(intrinsicWidth: Bool) -> String { """
     (() => {
       if (self === top || parent !== top || location.href !== '\(VisualWidgetDocument.frame.absoluteString)') return;
       const probe = new CSSStyleSheet();
@@ -210,12 +250,15 @@ import WebKit
       // authored height wins, and the containing width never changes.
       const quirks = new CSSStyleSheet();
       quirks.replaceSync('@layer { :where(html,body) { height:fit-content } }');
-      let pending = false, resizing = false, revision = 0;
+      let pending = false, resizing = false, revision = 0, lastMeasure = -Infinity;
       const points = (n, limit) => Math.min(limit, Math.max(1, Math.ceil(n)));
       function measure() {
         pending = false;
+        lastMeasure = performance.now();
         const body = document.body;
-        if (!body || !innerWidth || !innerHeight) return;
+        // A local SVG image can still have zero intrinsic size while parsing.
+        // Its load is content, not a response to the host applying our height.
+        if (!body || !innerWidth || !innerHeight || document.readyState !== 'complete') return;
         const style = getComputedStyle(body), px = key => parseFloat(style[key]) || 0;
         function bounds() {
           const box = body.getBoundingClientRect();
@@ -239,17 +282,24 @@ import WebKit
         if (backCompat) document.adoptedStyleSheets.push(quirks);
         let height;
         try { height = liveHeight(); } finally { if (backCompat) document.adoptedStyleSheets.pop(); }
-        document.adoptedStyleSheets.push(probe);
-        let size;
-        try { size = bounds(); } finally { document.adoptedStyleSheets.pop(); }
-        // Percentage-only content may have no intrinsic width. Use its actual
-        // available width and corresponding height rather than collapsing it.
-        if (!size.hasWidth) size = bounds();
+        // Transcript rows always fill the column. Don't reflow a live chart to
+        // fit-content and back just to compute metadata the row never uses.
+        let width = points(innerWidth, \(maxMeasuredWidth));
+        if (\(intrinsicWidth)) {
+          document.adoptedStyleSheets.push(probe);
+          let size;
+          try { size = bounds(); } finally { document.adoptedStyleSheets.pop(); }
+          width = size.hasWidth ? size.width : bounds().width;
+        }
 
-        webkit.messageHandlers.contentSize.postMessage([size.width, height, innerWidth, innerHeight, revision]);
+        webkit.messageHandlers.contentSize.postMessage([width, height, innerWidth, innerHeight, revision]);
       }
       function schedule() {
-        if (!pending) { pending = true; setTimeout(measure, 100); }
+        // Next task after idle; at most about one layout probe per frame in a
+        // burst. Timers, unlike rAF, also deliver in a never-ordered window.
+        if (pending) return;
+        pending = true;
+        setTimeout(measure, Math.max(0, 16 - (performance.now() - lastMeasure)));
       }
       // A published document may replace the bootstrap parser's entire tree
       // at DOMContentLoaded. Observe the final body and install window listeners
@@ -265,12 +315,13 @@ import WebKit
         }, true);
         new MutationObserver(() => { if (!resizing) ++revision; schedule(); }).observe(document,
           {subtree:true, childList:true, attributes:true, characterData:true});
-        for (const event of ['load', 'input', 'change', 'transitionend', 'animationend'])
+        addEventListener('load', () => { ++revision; schedule(); }, true);
+        for (const event of ['input', 'change', 'transitionend', 'animationend'])
           addEventListener(event, schedule, true);
-        schedule();
+        measure();
       }, 0);
     })();
-    """
+    """ }
 
     private func showFallback() {
         phase = .failed
@@ -316,8 +367,17 @@ extension VisualWidgetSurface: WKNavigationDelegate, WKUIDelegate {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard phase == .sealed else { showFallback(); return }
-        webView.isHidden = false
-        fallback.isHidden = true
+        navigationFinished = true
+        revealIfReady()
+        guard webView.isHidden else { return }
+        // A loaded document must remain usable even if it supplies no valid
+        // geometry or its slot never adopts the offer. This isn't the normal
+        // reveal path and doesn't relax validation of size messages.
+        Task { [weak self, weak webView] in
+            try? await Task.sleep(for: .seconds(1))
+            guard let self, phase == .sealed, let webView, webView === self.webView else { return }
+            webView.isHidden = false
+        }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) { showFallback() }

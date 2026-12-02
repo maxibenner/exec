@@ -11,6 +11,9 @@ import Observation
     private(set) var preview: ChatMediaPreview?
     var imagePreview: ChatImagePreview? { preview?.content }
     @ObservationIgnored private let visualRows = NSMapTable<NSUUID, TranscriptVisual>.strongToWeakObjects()
+    // Session-local geometry survives row recycling and switching away. Eviction
+    // only costs a cold measurement, not the live owner of a mounted WebKit view.
+    @ObservationIgnored private let visualFits = NSCache<NSUUID, VisualWidgetSurface.RowFit>()
     @ObservationIgnored private weak var pendingFocusReturn: ChatMediaPreview?
     @ObservationIgnored weak var scrollView: TranscriptScrollView?
     @ObservationIgnored var anchor: TranscriptLayout.Anchor?
@@ -29,7 +32,9 @@ import Observation
     func visual(for messageID: UUID, widget: VisualWidget) -> TranscriptVisual {
         let key = messageID as NSUUID
         if let existing = visualRows.object(forKey: key), existing.widget == widget { return existing }
-        let visual = TranscriptVisual(widget: widget)
+        let fit = visualFits.object(forKey: key) ?? VisualWidgetSurface.RowFit()
+        visualFits.setObject(fit, forKey: key)
+        let visual = TranscriptVisual(widget: widget, fit: fit)
         visual.inlineHeightDidChange = { [weak self, weak visual] in
             guard let self, visualRows.object(forKey: key) === visual else { return }
             scrollView?.invalidateVisualHeight(for: messageID)

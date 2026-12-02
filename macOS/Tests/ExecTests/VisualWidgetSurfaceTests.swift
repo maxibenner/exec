@@ -275,6 +275,45 @@ import WebKit
         try expect(updates.count == 3)
     }
 
+    func fittedRowRevealsAtMeasuredHeight() async throws {
+        _ = NSApplication.shared
+        let widget = VisualWidget.document(name: "responsive.html", source: """
+            <!doctype html><style>article { height: 108px } @media(min-width:400px) { article { height: 32px } }</style>
+            <article>Ready</article>
+            """, title: "Responsive", summary: "Summary, not a loading placeholder", preferredHeight: 200)
+        let bounds = NSRect(x: 0, y: 0, width: 360, height: 200)
+        let window = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
+        let surface = VisualWidgetSurface(widget: widget, rowFit: .init())
+        surface.frame = bounds
+        window.contentView = surface
+        guard let web = surface.subviews.compactMap({ $0 as? WKWebView }).first,
+              let label = surface.subviews.compactMap({ $0 as? NSTextField }).first else {
+            throw CheckFailure(description: "Missing widget views")
+        }
+        func wait(_ description: String, for condition: () -> Bool) async throws {
+            for _ in 0..<300 {
+                if condition() { return }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            throw CheckFailure(description: description)
+        }
+        try expect(web.isHidden && label.isHidden)
+        try await wait("No initial measurement at the preferred height") {
+            !web.isLoading && surface.measuredContentSize?.height == 108
+        }
+        try expect(web.isHidden && label.isHidden)
+        // A width change overtakes the first height offer before the row can adopt it.
+        window.setContentSize(CGSize(width: 440, height: 108))
+        try await wait("No measurement at the new width") { surface.measuredContentSize?.height == 32 }
+        try expect(web.isHidden && label.isHidden)
+        window.setContentSize(CGSize(width: 440, height: 48)) // Host applies its floor.
+        try await wait("Fitted widget did not reveal") { !web.isHidden }
+        try expect(label.isHidden)
+        window.setContentSize(bounds.size)
+        try await wait("No live measurement after reveal") { surface.measuredContentSize?.height == 108 }
+        try expect(!web.isHidden && label.isHidden)
+    }
+
     func publishedGridMeasuresAtAvailableWidth() async throws {
         let source = """
             <!doctype html><style>

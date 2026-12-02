@@ -668,7 +668,7 @@ Inspection and publication take `path` and an exact `revision`. For documents us
 
 HTML runs in a nonpersistent WebKit view without file, network, or native tool access. For session HTML the viewer and private inspector apply Exec’s stylesheet before authored scripts run. There is no stylesheet to link or copy, and the saved file is unchanged. In the macOS transcript, unpainted areas let the chat show through; backgrounds painted by the document retain their colors and opacity.
 
-HTML and SVG are inline-only: they have no Expand or Download action. Their rows follow measured content height (up to 32,768 points), and wheel and trackpad gestures scroll the transcript. PNG/JPEG controls and Markdown images are unchanged.
+Show File does not round the corners of published content; captions and edge-to-edge drawings keep their authored shape. HTML and SVG are inline-only: they have no Expand or Download action. Their rows follow measured content height (up to 32,768 points) and reuse the last fit when remounted in the session. Wheel and trackpad gestures scroll the transcript. PNG/JPEG controls and Markdown images are unchanged.
 
 ## Wait tool
 

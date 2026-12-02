@@ -13,7 +13,8 @@ struct ToolMessageView: View {
             visualPreview(state.visual(for: message.id, widget: widget))
         case .shown(let shown):
             if let attachment = shown.attachment, let preview = ChatImagePreview(published: attachment, label: shown.title) {
-                ToolImageView(preview: preview, maxHeight: CGFloat(shown.preferredHeight)).accessibilityHint(Text(verbatim: shown.summary))
+                ToolImageView(preview: preview, maxHeight: CGFloat(shown.preferredHeight), cornerRadius: 0)
+                    .accessibilityHint(Text(verbatim: shown.summary))
             } else {
                 Text(verbatim: shown.summary)
             }
@@ -30,7 +31,6 @@ struct ToolMessageView: View {
         TranscriptVisualMount(visual: visual)
             .frame(maxWidth: .infinity)
             .frame(height: visual.inlineHeight)
-            .clipShape(.rect(cornerRadius: ChatImageAppearance.cornerRadius))
     }
 
 }

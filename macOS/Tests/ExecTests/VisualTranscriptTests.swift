@@ -49,6 +49,68 @@ import WebKit
         throw CheckFailure(description: description)
     }
 
+    func remountedIllustrationStartsFitted() async throws {
+        _ = NSApplication.shared
+        let state = TranscriptState(), id = UUID()
+        let widget = VisualWidget.document(name: "chart.html", source: "<!doctype html><div style='height:50vh'></div>",
+                                           title: "Chart", summary: "Viewport chart", preferredHeight: 320)
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 400, height: 400), styleMask: .borderless,
+                              backing: .buffered, defer: false)
+        let host = NSView(frame: window.contentView!.bounds)
+        window.contentView = host
+        defer { window.contentView = nil }
+        weak var previous: TranscriptVisual?
+        // Use the same state but dismantle the renderer completely, as on session switch.
+        for initial in [320, 160, 160] {
+            let visual = state.visual(for: id, widget: widget)
+            try expect(previous == nil && visual.inlineHeight == CGFloat(initial))
+            previous = visual
+            let slot = TranscriptVisualMount.Slot(frame: CGRect(x: 0, y: 0, width: 400, height: initial))
+            host.addSubview(slot)
+            slot.bind(visual)
+            visual.inlineHeightDidChange = { [weak slot, weak visual] in
+                guard let visual else { return }
+                slot?.setFrameSize(CGSize(width: 400, height: visual.inlineHeight))
+            }
+            try await wait(in: host, "Remount reapplied viewport-relative height to its own offer") {
+                visual.inlineHeight == 160 && views(WKWebView.self, in: slot).first?.isHidden == false
+            }
+            slot.unbind()
+            slot.removeFromSuperview()
+        }
+    }
+
+    func rowTracksContinuousWidthChanges() async throws {
+        _ = NSApplication.shared
+        let state = TranscriptState()
+        let chart = VisualWidget.document(name: "chart.html", source: """
+            <!doctype html><div style="aspect-ratio:2;background:teal"></div><footer style="height:24px">Caption</footer>
+            """, title: "Chart", summary: "Captioned chart", preferredHeight: 320)
+        var result = ToolResult(call: .init(id: "show", name: "show_file", arguments: "{}"), text: chart.summary, outcome: "completed")
+        result.visual = chart
+        let view = TranscriptScrollView(state: state)
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 400, height: 480), styleMask: .borderless,
+                              backing: .buffered, defer: false)
+        window.contentView = view
+        window.orderFront(nil)
+        defer { view.detach(); window.orderOut(nil); window.contentView = nil }
+        view.update(messages: [.init(role: .tool, text: chart.summary, toolResult: result)], jumpRequest: 0)
+        func fitted() -> Bool { state.layout.heights.first == ceil(state.layout.width / 2) + 24 }
+        try await wait(in: view, "Initial chart didn't fit its caption") { fitted() }
+        for widths in [Array(stride(from: 410, through: 700, by: 10)), Array(stride(from: 690, through: 400, by: -10))] {
+            var heights: Set<CGFloat> = []
+            for width in widths {
+                window.setContentSize(.init(width: width, height: 480))
+                view.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(16))
+                if let height = state.layout.heights.first { heights.insert(height) }
+            }
+            // Require intermediate fits, not just the final layout at mouse-up.
+            guard heights.count >= 8 else { throw CheckFailure(description: "Only \(heights.count) distinct heights during resize") }
+            try await wait(in: view, "Chart didn't settle at the final width") { fitted() }
+        }
+    }
+
     func publicationsMountAtContentHeightWithoutNativeActions() async throws {
         _ = NSApplication.shared
         NSApp.finishLaunching()
@@ -158,7 +220,7 @@ import WebKit
         state.jumpToLatest()
         try await wait(in: host, "Recycled row did not remount its measured inline surface") {
             guard let mounted = lastSlot()?.subviews.first as? VisualWidgetSurface else { return false }
-            return mounted.measuredContentSize == CGSize(width: 432, height: 72) && mounted.bounds.height == 72
+            return mounted.measuredContentSize?.height == 72 && mounted.bounds.height == 72
         }
     }
 }

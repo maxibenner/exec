@@ -3,14 +3,16 @@ import SwiftUI
 /// Mounted rows share one live renderer while SwiftUI replaces their native slots.
 @MainActor @Observable final class TranscriptVisual {
     let widget: VisualWidget
+    private let fit: VisualWidgetSurface.RowFit
     private(set) var inlineHeight: CGFloat
     @ObservationIgnored var inlineHeightDidChange: (() -> Void)?
     @ObservationIgnored private lazy var surface: VisualWidgetSurface = {
-        let surface = VisualWidgetSurface(widget: widget)
+        let surface = VisualWidgetSurface(widget: widget, rowFit: fit)
         surface.autoresizingMask = [.width, .height]
         surface.onContentSizeChange = { [weak self] size in
-            let height = max(48, size.height)
-            guard let self, inlineHeight != height else { return }
+            guard let self else { return }
+            let height = max(fit.minimumHeight, size.height)
+            guard inlineHeight != height else { return }
             inlineHeight = height
             inlineHeightDidChange?()
         }
@@ -20,9 +22,10 @@ import SwiftUI
     private struct WeakSlot { weak var view: NSView? }
     @ObservationIgnored private var slots: [WeakSlot] = []
 
-    init(widget: VisualWidget) {
+    init(widget: VisualWidget, fit: VisualWidgetSurface.RowFit) {
+        self.fit = fit
         self.widget = widget
-        inlineHeight = max(48, CGFloat(widget.preferredHeight))
+        inlineHeight = fit.height ?? max(fit.minimumHeight, CGFloat(widget.preferredHeight))
     }
 
     fileprivate func attach(_ slot: NSView) {
