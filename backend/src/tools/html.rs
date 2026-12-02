@@ -101,15 +101,6 @@ pub async fn authorized_html_snapshot(
     session_snapshot(files, context, name, revision).await
 }
 
-pub(super) const SESSION_HTML_GUIDANCE: &str = concat!(
-    "For session .html authored for show_file, the viewer automatically applies its stylesheet. ",
-    "Do not link or copy it or add a CSS reset. Prefer semantic HTML: headings, tables with captions, and native form controls. ",
-    "Use .exec-card for optional grouping. Keep html, body, and the outer wrapper transparent with zero outer margin and padding; let content set the height. ",
-    "Add inline CSS only if needed for layout; inline JS is optional. Theme colors: --exec-label, --exec-secondary-label, --exec-separator, --exec-accent; ",
-    "chart palette: --exec-series-1, --exec-series-2, --exec-series-3, --exec-series-4. SVG embedded in this HTML can inherit currentColor and use the palette. ",
-    "Optionally check the saved revision with inspect_file before publishing."
-);
-
 struct ShowFile {
     files: Arc<FileStore>,
     images: Option<Arc<ImageStore>>,
@@ -139,7 +130,10 @@ impl Tool for ShowFile {
             name: "show_file".into(),
             description: concat!(
                 "Display an immutable inline snapshot of a nonblank .html or .svg session file created with edit_file, or show an existing managed PNG or JPEG without creating a copy. ",
-                "For session .html, the viewer automatically applies its stylesheet. ",
+                "Use self-contained documents; no network or remote assets. For HTML, Exec automatically applies its native stylesheet: do not copy, link, or reset it. ",
+                "Prefer semantic headings, tables, captions and form controls; use .exec-card for grouping. Keep the outer page transparent with zero margin and padding and natural height. ",
+                "Use inline CSS for layout and optional inline JS for interaction. Theme colors: --exec-label, --exec-secondary-label, --exec-separator, --exec-accent and --exec-series-1 through --exec-series-4. ",
+                "Embedded SVG can inherit currentColor; standalone SVG renders as an isolated image. Optionally inspect the revision with inspect_file before publishing. ",
                 "Supply a short title, a plain-text fallback conveying the takeaway, and optionally an initial height in points (default 320)."
             ).into(),
             parameters: schema(
@@ -222,7 +216,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn html_authoring_guidance_is_scoped_to_session_edits_for_show_file() {
+    async fn html_authoring_guidance_belongs_to_show_file_not_edit_file() {
         let temp = tempfile::tempdir().unwrap();
         let files = FileStore::open(temp.path().join("files")).await.unwrap();
         let edit_description = |tools: Vec<Arc<dyn Tool>>| {
@@ -239,22 +233,14 @@ mod tests {
             .definition()
             .description;
         assert!(!workspace.contains("stylesheet") && !workspace.contains("show_file"));
-        assert!(
-            publisher
-                .contains("For session .html, the viewer automatically applies its stylesheet")
-        );
-
+        assert!(publisher.contains("automatically applies its native stylesheet"));
+        assert!(publisher.contains(".exec-card") && publisher.contains("--exec-accent"));
         for workspace_enabled in [false, true] {
             let edit = edit_description(create_persistent_file_tools(
                 workspace_enabled,
                 files.clone(),
             ));
-            let (general, html) = edit
-                .split_once("For session .html authored for show_file")
-                .unwrap();
-            assert!(general.contains("standalone .svg renders as an isolated image"));
-            assert!(html.contains("automatically applies its stylesheet"));
-            assert!(html.contains(".exec-card") && html.contains("--exec-accent"));
+            assert!(!edit.contains("stylesheet") && !edit.contains("show_file"));
         }
     }
 

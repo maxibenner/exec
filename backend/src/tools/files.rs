@@ -97,10 +97,6 @@ impl Tool for FileTool {
             }
             if self.session.is_some() {
                 description.push_str(" For scope 'session', path is a private conversation file (max 24 KiB): one ASCII basename starting with a letter or digit, using only letters, digits, dot, underscore and hyphen.");
-                if matches!(self.kind, Kind::Edit) {
-                    description.push_str(" For show_file, use a self-contained, nonblank .html or .svg session file with no remote assets or network. A standalone .svg renders as an isolated image. ");
-                    description.push_str(html::SESSION_HTML_GUIDANCE);
-                }
             }
         }
         ToolDefinition {
