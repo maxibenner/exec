@@ -63,17 +63,17 @@ import WebKit
         // Use the same state but dismantle the renderer completely, as on session switch.
         for initial in [320, 160, 160] {
             let visual = state.visual(for: id, widget: widget)
-            try expect(previous == nil && visual.inlineHeight == CGFloat(initial))
+            try expect(previous == nil && visual.widthFit.height == CGFloat(initial))
             previous = visual
             let slot = TranscriptVisualMount.Slot(frame: CGRect(x: 0, y: 0, width: 400, height: initial))
             host.addSubview(slot)
             slot.bind(visual)
-            visual.inlineHeightDidChange = { [weak slot, weak visual] in
+            visual.inlineFitDidChange = { [weak slot, weak visual] in
                 guard let visual else { return }
-                slot?.setFrameSize(CGSize(width: 400, height: visual.inlineHeight))
+                slot?.setFrameSize(CGSize(width: 400, height: visual.widthFit.height))
             }
             try await wait(in: host, "Remount reapplied viewport-relative height to its own offer") {
-                visual.inlineHeight == 160 && views(WKWebView.self, in: slot).first?.isHidden == false
+                visual.widthFit.height == 160 && views(WKWebView.self, in: slot).first?.isHidden == false
             }
             slot.unbind()
             slot.removeFromSuperview()
@@ -84,30 +84,74 @@ import WebKit
         _ = NSApplication.shared
         let state = TranscriptState()
         let chart = VisualWidget.document(name: "chart.html", source: """
-            <!doctype html><div style="aspect-ratio:2;background:teal"></div><footer style="height:24px">Caption</footer>
+            <!doctype html><style>footer {height:24px} @media (min-width:500px) {footer {height:64px}}</style>
+            <div style="aspect-ratio:2;background:teal"></div><footer>Caption</footer>
             """, title: "Chart", summary: "Captioned chart", preferredHeight: 320)
         var result = ToolResult(call: .init(id: "show", name: "show_file", arguments: "{}"), text: chart.summary, outcome: "completed")
         result.visual = chart
+        let publication = Message(role: .tool, text: chart.summary, toolResult: result)
+        let caption = Message(role: .assistant, text: "Text following the illustration.")
         let view = TranscriptScrollView(state: state)
-        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 400, height: 480), styleMask: .borderless,
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 400, height: 320), styleMask: .borderless,
                               backing: .buffered, defer: false)
         window.contentView = view
         window.orderFront(nil)
         defer { view.detach(); window.orderOut(nil); window.contentView = nil }
-        view.update(messages: [.init(role: .tool, text: chart.summary, toolResult: result)], jumpRequest: 0)
-        func fitted() -> Bool { state.layout.heights.first == ceil(state.layout.width / 2) + 24 }
-        try await wait(in: view, "Initial chart didn't fit its caption") { fitted() }
-        for widths in [Array(stride(from: 410, through: 700, by: 10)), Array(stride(from: 690, through: 400, by: -10))] {
-            var heights: Set<CGFloat> = []
-            for width in widths {
-                window.setContentSize(.init(width: width, height: 480))
-                view.layoutSubtreeIfNeeded()
-                try await Task.sleep(for: .milliseconds(16))
-                if let height = state.layout.heights.first { heights.insert(height) }
+        view.update(messages: [publication, caption], jumpRequest: 0, bottomInset: 96)
+        let document = view.documentView!
+        func geometry() -> (chart: CGRect, text: CGRect, measured: CGSize?)? {
+            // A tool-history pill may precede the publication. Inspect mounted views by ID, not array index.
+            guard let row = document.subviews.first(where: { view.rowID(containing: $0) == publication.id }),
+                  let surface = views(VisualWidgetSurface.self, in: row).first,
+                  let text = document.subviews.first(where: { view.rowID(containing: $0) == caption.id }) else { return nil }
+            return (surface.convert(surface.bounds, to: document), text.frame, surface.measuredContentSize)
+        }
+        func height(at width: CGFloat) -> CGFloat { ceil(width / 2) + (width >= 500 ? 64 : 24) }
+        func resize(_ width: Int) {
+            window.setContentSize(.init(width: width, height: 320))
+            view.layoutSubtreeIfNeeded(); view.viewWillDraw()
+        }
+        func settle(at width: Int) async throws {
+            resize(width)
+            try await wait(in: view, "Chart and text did not fit at window width \(width)") {
+                guard let g = geometry() else { return false }
+                let size = CGSize(width: g.text.width, height: height(at: g.text.width))
+                return g.measured == size && g.chart.size == size && abs(g.text.minY - g.chart.maxY - TranscriptLayout.spacing) <= 1
             }
-            // Require intermediate fits, not just the final layout at mouse-up.
-            guard heights.count >= 8 else { throw CheckFailure(description: "Only \(heights.count) distinct heights during resize") }
-            try await wait(in: view, "Chart didn't settle at the final width") { fitted() }
+        }
+        for (start, step) in [(400, 10), (700, -10)] {
+            // Establish real measurements on this side of the breakpoint before stressing the fit.
+            for i in 0..<3 { try await settle(at: start + i * step) }
+            guard let initial = geometry() else { throw CheckFailure(description: "Missing mounted rows") }
+            if step < 0 {
+                view.withReaderScroll { view.contentView.scroll(to: .init(x: 0, y: initial.chart.minY + 8)) }
+            }
+            func checkAnchor(_ chart: CGRect) throws {
+                try expect(state.followsLatest == (step > 0))
+                let error = step > 0 ? view.contentView.bounds.maxY - document.bounds.maxY : view.contentView.bounds.minY - chart.minY - 8
+                try expect(abs(error) <= 1)
+            }
+            var positions: Set<CGFloat> = [], worstError: CGFloat = 0
+            let sweep = 3...30
+            for i in sweep {
+                resize(start + i * step)
+                // Offer widths at roughly 120 Hz, without waiting for any particular WebKit report.
+                try await Task.sleep(for: .milliseconds(8))
+                view.layoutSubtreeIfNeeded(); view.viewWillDraw()
+                guard let g = geometry() else { throw CheckFailure(description: "Lost chart or following text during resize") }
+                let occupied = g.text.minY - g.chart.minY - TranscriptLayout.spacing
+                try expect(abs(occupied - g.chart.height) <= 1)
+                let error = abs(occupied - height(at: g.text.width))
+                worstError = max(worstError, error)
+                if error <= 5 { positions.insert(g.text.minY) } // Within one width step of the live CSS geometry.
+                try checkAnchor(g.chart)
+            }
+            let stats = "width step \(step): \(positions.count)/\(sweep.count) distinct nearby text positions, worst lag \(worstError) pt"
+            print("Illustration resize: \(stats)")
+            // Allow coalesced frames and a late CSS breakpoint correction, but not a half-rate text row.
+            guard positions.count >= 18 else { throw CheckFailure(description: stats) }
+            try await settle(at: start + sweep.upperBound * step)
+            if let g = geometry() { try checkAnchor(g.chart) }
         }
     }
 

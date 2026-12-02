@@ -30,7 +30,6 @@ struct ToolMessageView: View {
     private func visualPreview(_ visual: TranscriptVisual) -> some View {
         TranscriptVisualMount(visual: visual)
             .frame(maxWidth: .infinity)
-            .frame(height: visual.inlineHeight)
     }
 
 }

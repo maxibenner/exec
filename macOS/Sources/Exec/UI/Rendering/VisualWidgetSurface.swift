@@ -68,7 +68,7 @@ import WebKit
     // Width is intrinsic metadata. Height becomes a native transcript row, so
     // fit long documents without allowing arbitrary WebKit / AppKit geometry.
     private static let maxMeasuredWidth: CGFloat = 4096
-    private static let maxMeasuredHeight: CGFloat = 32_768
+    nonisolated static let maxMeasuredHeight: CGFloat = 32_768
     fileprivate struct HeightSample {
         let viewport: CGSize
         let raw, offered: CGFloat
@@ -250,10 +250,11 @@ import WebKit
       // authored height wins, and the containing width never changes.
       const quirks = new CSSStyleSheet();
       quirks.replaceSync('@layer { :where(html,body) { height:fit-content } }');
-      let pending = false, resizing = false, revision = 0, lastMeasure = -Infinity;
+      let pending = 0, resizing = false, revision = 0, lastMeasure = -Infinity;
       const points = (n, limit) => Math.min(limit, Math.max(1, Math.ceil(n)));
       function measure() {
-        pending = false;
+        clearTimeout(pending);
+        pending = 0;
         lastMeasure = performance.now();
         const body = document.body;
         // A local SVG image can still have zero intrinsic size while parsing.
@@ -298,8 +299,7 @@ import WebKit
         // Next task after idle; at most about one layout probe per frame in a
         // burst. Timers, unlike rAF, also deliver in a never-ordered window.
         if (pending) return;
-        pending = true;
-        setTimeout(measure, Math.max(0, 16 - (performance.now() - lastMeasure)));
+        pending = setTimeout(measure, Math.max(0, 16 - (performance.now() - lastMeasure)));
       }
       // A published document may replace the bootstrap parser's entire tree
       // at DOMContentLoaded. Observe the final body and install window listeners
@@ -311,8 +311,10 @@ import WebKit
         addEventListener('resize', () => {
           resizing = true;
           setTimeout(() => { resizing = false; }, 0);
-          schedule();
         }, true);
+        // WebKit already coalesces viewport resizes for rendering. Measure after
+        // the document's resize listeners without adding a timer tick.
+        addEventListener('resize', measure);
         new MutationObserver(() => { if (!resizing) ++revision; schedule(); }).observe(document,
           {subtree:true, childList:true, attributes:true, characterData:true});
         addEventListener('load', () => { ++revision; schedule(); }, true);

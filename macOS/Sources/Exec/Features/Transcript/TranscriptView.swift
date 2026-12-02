@@ -35,7 +35,7 @@ import Observation
         let fit = visualFits.object(forKey: key) ?? VisualWidgetSurface.RowFit()
         visualFits.setObject(fit, forKey: key)
         let visual = TranscriptVisual(widget: widget, fit: fit)
-        visual.inlineHeightDidChange = { [weak self, weak visual] in
+        visual.inlineFitDidChange = { [weak self, weak visual] in
             guard let self, visualRows.object(forKey: key) === visual else { return }
             scrollView?.invalidateVisualHeight(for: messageID)
         }
