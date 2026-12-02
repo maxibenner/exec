@@ -83,6 +83,7 @@ async fn empty_response_after_completed_tool_is_precise_private_and_recoverable(
             ProviderEvent::Done,
         ]),
         failure(Error::Provider(ProviderFailure::EmptyResponse)),
+        failure(Error::Provider(ProviderFailure::EmptyResponse)),
         answer(),
     ]);
     let executions = Arc::new(AtomicUsize::new(0));
@@ -102,8 +103,17 @@ async fn empty_response_after_completed_tool_is_precise_private_and_recoverable(
     let c = manager.create(opts).await.unwrap();
     let run = c.submit(PROMPT.into()).unwrap();
     let failed_operation = run.operation_id.clone();
-    assert_eq!(complete(run).await.state, OperationState::Failed);
-    assert_eq!(p.count(), 2, "the failed response must not be retried");
+    let operation = complete(run).await;
+    assert_eq!(operation.state, OperationState::Failed);
+    assert_eq!(
+        operation.error,
+        Some(Error::Provider(ProviderFailure::EmptyResponse).to_string())
+    );
+    assert_eq!(
+        p.count(),
+        3,
+        "retry the response once, not the completed tool"
+    );
     assert_eq!(executions.load(Ordering::SeqCst), 1);
     c.record().validate().unwrap();
     let messages = c.snapshot().messages;
@@ -139,6 +149,8 @@ async fn empty_response_after_completed_tool_is_precise_private_and_recoverable(
             (ResponseCompleted, Some(messages[1].id()), None),
             (ResponseStarted, Some(failed_message), None),
             (ResponseFailed, Some(failed_message), Some(reason.clone())),
+            (ResponseStarted, Some(failed_message), None),
+            (ResponseFailed, Some(failed_message), Some(reason.clone())),
             (OperationFailed, None, Some(reason)),
         ],
     );
@@ -155,14 +167,14 @@ async fn empty_response_after_completed_tool_is_precise_private_and_recoverable(
     .await
     .unwrap();
     let restored = manager.get(&c.id).unwrap();
-    assert_eq!(p.count(), 2, "reopening must not resume provider work");
+    assert_eq!(p.count(), 3, "reopening must not resume provider work");
     assert_eq!(restored.snapshot().messages, messages);
     assert_eq!(diagnostics(&profile, &c.id).0, before);
     let run = restored.submit(NEXT.into()).unwrap();
     let next_operation = run.operation_id.clone();
     assert_ne!(next_operation, failed_operation);
     assert_eq!(complete(run).await.state, OperationState::Completed);
-    assert_eq!(p.count(), 3);
+    assert_eq!(p.count(), 4);
     assert_eq!(executions.load(Ordering::SeqCst), 1);
     assert_eq!(restored.snapshot().messages[2], completed_tool);
     let final_messages = restored.snapshot().messages;
@@ -199,7 +211,9 @@ async fn empty_response_after_completed_tool_is_precise_private_and_recoverable(
                     if text == RESULT
             )));
         }
-        assert!(requests[2].incomplete_message_ids.contains(failed_message));
+        assert_eq!(requests[1].message_ids, requests[2].message_ids);
+        assert!(!requests[2].incomplete_message_ids.contains(failed_message));
+        assert!(requests[3].incomplete_message_ids.contains(failed_message));
     }
     for private in [
         PROMPT,

@@ -173,8 +173,9 @@ async fn cancelled_streaming_remains_in_context_as_an_incomplete_attempt() {
     assert_eq!(requests[1].message_ids[1], c.snapshot().messages[1].id());
 }
 #[tokio::test]
-async fn incomplete_output_retains_failed_context_without_executing_or_retrying_calls() {
+async fn incomplete_output_retains_failed_context_without_executing_partial_calls() {
     let p = FakeProvider::new(vec![
+        response(vec![ProviderEvent::Text("Discarded".into()), call("a")]),
         response(vec![ProviderEvent::Text("Partial".into()), call("a")]),
         answer(),
     ]);
@@ -186,7 +187,7 @@ async fn incomplete_output_retains_failed_context_without_executing_or_retrying_
         complete(c.submit("Change".into()).unwrap()).await.state,
         OperationState::Failed
     );
-    assert_eq!(p.count(), 1);
+    assert_eq!(p.count(), 2);
     assert!(
         matches!(&c.snapshot().messages[1],Message::Assistant{calls,status:MessageStatus::Failed,..} if calls.is_empty())
     );
@@ -194,7 +195,7 @@ async fn incomplete_output_retains_failed_context_without_executing_or_retrying_
     let record = c.record();
     record.validate().unwrap();
     let restored = Conversation::new(options(p.clone(), vec![]), Some(record)).unwrap();
-    assert_eq!(p.count(), 1);
+    assert_eq!(p.count(), 2);
     assert_eq!(
         complete(restored.submit("Continue explicitly".into()).unwrap())
             .await
@@ -204,28 +205,30 @@ async fn incomplete_output_retains_failed_context_without_executing_or_retrying_
     assert!(outcomes(&restored).is_empty());
     let requests = p.requests.lock().unwrap();
     assert!(matches!(
-        &requests[1].messages[2],
+        &requests[2].messages[2],
         ContextMessage::Assistant { text, calls }
         if text.contains("failed before completion") && text.ends_with("Partial")
+            && !text.contains("Discarded")
             && text.contains("No tool calls from this response were executed") && calls.is_empty()
     ));
-    assert_eq!(requests[1].messages.len(), requests[1].message_ids.len());
-    assert_eq!(requests[1].message_ids[2], c.snapshot().messages[1].id());
+    assert_eq!(requests[2].messages.len(), requests[2].message_ids.len());
+    assert_eq!(requests[2].message_ids[2], c.snapshot().messages[1].id());
 }
 #[tokio::test]
-async fn duplicate_call_ids_fail_before_execution() {
+async fn duplicate_call_ids_trigger_a_retry_without_execution() {
+    let p = FakeProvider::new(vec![
+        response(vec![call("a"), call("a"), ProviderEvent::Done]),
+        answer(),
+    ]);
     let c = conversation(
-        FakeProvider::new(vec![response(vec![
-            call("a"),
-            call("a"),
-            ProviderEvent::Done,
-        ])]),
+        p.clone(),
         vec![tool(None, |_| async { panic!("duplicate call executed") })],
     );
     assert_eq!(
         complete(c.submit("Change".into()).unwrap()).await.state,
-        OperationState::Failed
+        OperationState::Completed
     );
+    assert_eq!(p.count(), 2);
     assert!(outcomes(&c).is_empty());
 }
 #[tokio::test]

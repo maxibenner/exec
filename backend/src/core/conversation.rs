@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Error, Result, check_cancel};
+use crate::{Error, ProviderFailure, Result, check_cancel};
 use async_trait::async_trait;
 use futures_util::{FutureExt, StreamExt};
 use std::{
@@ -1825,7 +1825,7 @@ impl Conversation {
         ))
     }
     async fn respond(&self, cancel: &CancellationToken) -> Result<(Vec<ToolCall>, bool)> {
-        let (mut request, index, mut known) = {
+        let (mut request, index, known) = {
             let mut s = self.state();
             // Include input accepted during compaction too. This lock establishes
             // which instructions belong to the response that is about to start.
@@ -1892,79 +1892,126 @@ impl Conversation {
                 .await;
             let history = self.state().record.messages[..index].to_vec();
             self.resolve_images(&mut request, &history, false).await?;
-            let mut stream = self.provider.stream(request);
-            let mut calls = vec![];
-            let mut last_save: Option<Instant> = None;
+            check_cancel(cancel)?;
+            let mut retry_request = Some(request.clone());
+            let mut attempt_request = request;
             loop {
-                let event = tokio::select! {
-                    biased;
-                    _ = self.input_arrived.notified() => { self.checkpoint(None).await?; continue; }
-                    event = stream.next() => event,
-                };
-                let Some(event) = event else {
-                    break;
-                };
-                check_cancel(cancel)?;
-                match event? {
-                    ProviderEvent::TextSnapshot(value) => {
-                        let mut s = self.text_state();
-                        s.prefixes.invalidate(index);
-                        let Message::Assistant { text, .. } = &mut s.record.messages[index] else {
-                            unreachable!()
+                let mut known = known.clone();
+                let result = async {
+                    let mut stream = self.provider.stream(attempt_request);
+                    let mut calls = vec![];
+                    let mut last_save: Option<Instant> = None;
+                    loop {
+                        let event = tokio::select! {
+                            biased;
+                            _ = self.input_arrived.notified() => { self.checkpoint(None).await?; continue; }
+                            event = stream.next() => event,
                         };
-                        *text = value;
-                        self.changed(&s, index);
-                    }
-                    ProviderEvent::Text(delta) => {
-                        {
-                            let mut s = self.text_state();
-                            s.prefixes.invalidate(index);
-                            let Message::Assistant { id, text, .. } = &mut s.record.messages[index]
-                            else {
-                                unreachable!()
-                            };
-                            text.push_str(&delta);
-                            let message_id = id.clone();
-                            self.emit(&s, EventKind::Text { message_id, delta });
-                        }
-                        if last_save.is_none_or(|time| time.elapsed() >= Duration::from_secs(1)) {
-                            self.checkpoint(None).await?;
-                            last_save = Some(Instant::now());
-                        }
-                    }
-                    ProviderEvent::ToolCall(call) => {
-                        if call.id.is_empty()
-                            || call.id.starts_with("compaction:")
-                            || call.name.is_empty()
-                            || !known.insert(call.id.clone())
-                            || calls.len() >= 64
-                        {
-                            return Err(Error::Internal);
-                        }
-                        calls.push(call);
-                    }
-                    ProviderEvent::Metadata { state, usage } => {
-                        if usage.as_ref().is_some_and(|usage| !usage.valid()) {
-                            return Err(Error::Internal);
-                        }
-                        if metadata.is_some()
-                            || state.as_ref().is_some_and(|state| {
-                                !valid_json_depth(state, 0)
-                                    || serde_json::to_vec(state)
-                                        .map_or(true, |bytes| bytes.len() > 8 * 1024 * 1024)
-                            })
-                        {
-                            return Err(Error::Internal);
-                        }
-                        metadata = Some((state, usage));
-                    }
-                    end @ (ProviderEvent::Done | ProviderEvent::Continue) => {
+                        let Some(event) = event else {
+                            break;
+                        };
                         check_cancel(cancel)?;
-                        return Ok((calls, matches!(end, ProviderEvent::Continue)));
+                        match event? {
+                            ProviderEvent::TextSnapshot(value) => {
+                                let mut s = self.text_state();
+                                s.prefixes.invalidate(index);
+                                let Message::Assistant { text, .. } = &mut s.record.messages[index] else {
+                                    unreachable!()
+                                };
+                                *text = value;
+                                self.changed(&s, index);
+                            }
+                            ProviderEvent::Text(delta) => {
+                                {
+                                    let mut s = self.text_state();
+                                    s.prefixes.invalidate(index);
+                                    let Message::Assistant { id, text, .. } = &mut s.record.messages[index]
+                                    else {
+                                        unreachable!()
+                                    };
+                                    text.push_str(&delta);
+                                    let message_id = id.clone();
+                                    self.emit(&s, EventKind::Text { message_id, delta });
+                                }
+                                if last_save.is_none_or(|time| time.elapsed() >= Duration::from_secs(1)) {
+                                    self.checkpoint(None).await?;
+                                    last_save = Some(Instant::now());
+                                }
+                            }
+                            ProviderEvent::ToolCall(call) => {
+                                if call.id.is_empty()
+                                    || call.id.starts_with("compaction:")
+                                    || call.name.is_empty()
+                                    || !known.insert(call.id.clone())
+                                    || calls.len() >= 64
+                                {
+                                    return Err(Error::Provider(ProviderFailure::MalformedResponse));
+                                }
+                                calls.push(call);
+                            }
+                            ProviderEvent::Metadata { state, usage } => {
+                                if usage.as_ref().is_some_and(|usage| !usage.valid()) {
+                                    return Err(Error::Provider(ProviderFailure::MalformedResponse));
+                                }
+                                if metadata.is_some()
+                                    || state.as_ref().is_some_and(|state| {
+                                        !valid_json_depth(state, 0)
+                                            || serde_json::to_vec(state)
+                                                .map_or(true, |bytes| bytes.len() > 8 * 1024 * 1024)
+                                    })
+                                {
+                                    return Err(Error::Provider(ProviderFailure::MalformedResponse));
+                                }
+                                metadata = Some((state, usage));
+                            }
+                            end @ (ProviderEvent::Done | ProviderEvent::Continue) => {
+                                check_cancel(cancel)?;
+                                return Ok((calls, matches!(end, ProviderEvent::Continue)));
+                            }
+                        }
                     }
+                    Err(Error::Provider(ProviderFailure::StreamEnded))
                 }
+                .await;
+                let reason = match &result {
+                    Err(Error::Provider(reason) | Error::ProviderDetailed { reason, .. }) => reason,
+                    _ => return result,
+                };
+                let Some(next_request) = retry_request.take().filter(|_| {
+                    !cancel.is_cancelled() && matches!(reason,
+                        ProviderFailure::Response
+                        | ProviderFailure::EmptyResponse
+                        | ProviderFailure::IncompleteResponse
+                        | ProviderFailure::FailedResponse
+                        | ProviderFailure::StreamEnded
+                        | ProviderFailure::MalformedResponse
+                        | ProviderFailure::UnexpectedContentType
+                    )
+                }) else {
+                    return result;
+                };
+                self.diagnostic(DiagnosticEvent::ResponseFailed, Some(index), result.as_ref().err())
+                    .await;
+                check_cancel(cancel)?;
+                // Retry the same decision, not a new step. No staged calls or
+                // metadata survive, and the partial reply is not part of the request.
+                metadata = None;
+                {
+                    let mut s = self.text_state();
+                    s.prefixes.invalidate(index);
+                    let Message::Assistant { text, .. } = &mut s.record.messages[index] else {
+                        unreachable!()
+                    };
+                    text.clear();
+                    self.changed(&s, index);
+                }
+                self.checkpoint(None).await?;
+                check_cancel(cancel)?;
+                self.diagnostic(DiagnosticEvent::ResponseStarted, Some(index), None)
+                    .await;
+                check_cancel(cancel)?;
+                attempt_request = next_request;
             }
-            Err(Error::Internal)
         }
         .await;
         {

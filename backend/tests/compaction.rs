@@ -146,9 +146,10 @@ async fn automatic_compaction_uses_completed_prefix_keeps_new_input_and_visible_
 #[tokio::test]
 async fn compaction_preserves_failed_attempts_with_aligned_context_ids() {
     let failed = support::conversation(
-        support::FakeProvider::new(vec![support::response(vec![ProviderEvent::Text(
-            "Partial attempt".into(),
-        )])]),
+        support::FakeProvider::new(vec![
+            support::response(vec![]),
+            support::response(vec![ProviderEvent::Text("Partial attempt".into())]),
+        ]),
         vec![],
     );
     assert_eq!(

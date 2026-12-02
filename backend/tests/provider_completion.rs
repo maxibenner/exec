@@ -108,3 +108,78 @@ async fn failed_stream_after_progress_never_executes_partial_tools_or_retries() 
     ));
     conversation.record().validate().unwrap();
 }
+
+#[tokio::test]
+async fn unfinished_stream_retries_the_same_step_without_partial_output() {
+    let provider = FakeProvider::new(vec![
+        response(vec![
+            ProviderEvent::Text("Discarded partial text".into()),
+            call("partial"),
+            ProviderEvent::Metadata {
+                state: Some(serde_json::json!({"partial": true})),
+                usage: None,
+            },
+        ]),
+        answer(),
+    ]);
+    let mut opts = options(
+        provider.clone(),
+        vec![tool(None, |_| async { panic!("unfinished tool executed") })],
+    );
+    opts.max_steps = 1;
+    let conversation = Conversation::new(opts, None).unwrap();
+    let operation = complete(conversation.submit("Task".into()).unwrap()).await;
+    assert_eq!(operation.state, OperationState::Completed);
+    assert!(operation.error.is_none());
+    assert!(outcomes(&conversation).is_empty());
+    let record = conversation.record();
+    record.validate().unwrap();
+    assert_eq!(record.messages.len(), 2);
+    assert_eq!(record.messages[1].text(), "Completed answer");
+    assert!(record.provider_state.is_none());
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].messages, requests[1].messages);
+    assert_eq!(requests[0].message_ids, requests[1].message_ids);
+    assert!(requests[1].incomplete_message_ids.is_empty());
+    assert!(requests[1].provider_state.is_none());
+}
+
+#[tokio::test]
+async fn cancellation_at_retry_checkpoint_sends_no_second_request() {
+    let provider = FakeProvider::new(vec![response(vec![ProviderEvent::Text("Partial".into())])]);
+    let entered = CancellationToken::new();
+    let release = CancellationToken::new();
+    let ready = entered.clone();
+    let held = release.clone();
+    let probe = provider.clone();
+    let mut opts = options(provider.clone(), vec![]);
+    opts.checkpoint = Some(checkpoint(move |record| {
+        let ready = ready.clone();
+        let held = held.clone();
+        let block = probe.count() == 1
+            && matches!(record.messages.last(), Some(Message::Assistant {
+                text, status: MessageStatus::Streaming, ..
+            }) if text.is_empty());
+        async move {
+            record.validate().unwrap();
+            if block {
+                ready.cancel();
+                held.cancelled().await;
+            }
+            Ok(())
+        }
+    }));
+    let conversation = Conversation::new(opts, None).unwrap();
+    let run = conversation.submit("Task".into()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.cancelled())
+        .await
+        .unwrap();
+    assert!(conversation.cancel(&run.operation_id));
+    release.cancel();
+    let operation = complete(run).await;
+    assert_eq!(operation.state, OperationState::Interrupted);
+    assert!(operation.error.is_none());
+    assert_eq!(provider.count(), 1);
+    conversation.record().validate().unwrap();
+}

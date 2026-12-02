@@ -508,7 +508,11 @@ async fn commentary_needs_a_completed_envelope_and_unmarked_text_is_not_a_heuris
                 .iter()
                 .filter(|r| matches!(r.endpoint, Endpoint::Responses))
                 .count(),
-            1
+            if expected == OperationState::Failed {
+                2
+            } else {
+                1
+            }
         );
     }
 }
@@ -1235,7 +1239,11 @@ async fn missing_response_content_type_still_requires_a_valid_completed_stream()
                 .iter()
                 .filter(|r| matches!(r.endpoint, Endpoint::Responses))
                 .count(),
-            1
+            if expected == OperationState::Failed {
+                2
+            } else {
+                1
+            }
         );
     }
 }
