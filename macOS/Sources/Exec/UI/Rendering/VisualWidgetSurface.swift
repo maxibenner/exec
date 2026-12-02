@@ -124,6 +124,12 @@ import WebKit
         view.uiDelegate = self
         view.allowsLinkPreview = false
         view.underPageBackgroundColor = .clear
+        // The under-page color covers overscroll; WebKit still paints an opaque page canvas.
+        // macOS exposes the canvas switch via KVC. Guard the setter so a future WebKit
+        // without it keeps rendering rather than throwing an undefined-key exception.
+        if view.responds(to: NSSelectorFromString("_setDrawsBackground:")) {
+            view.setValue(false, forKey: "drawsBackground")
+        }
         view.setAllMediaPlaybackSuspended(true, completionHandler: nil)
         view.unregisterDraggedTypes()
         view.isHidden = true

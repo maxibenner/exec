@@ -190,6 +190,7 @@ import Foundation
             ("Visual widget only renders verified HTML publications", { try VisualResultTests().onlyVerifiedHTMLPublicationsRender() }),
             ("Visual widget runs authored documents with sandboxed parser lifecycle", { try await VisualWidgetSurfaceTests().authoredDocumentRunsWithPolicyAndParserLifecycle() }),
             ("Visual widget applies overridable native HTML defaults", { try await VisualWidgetSurfaceTests().semanticDefaultsYieldToAuthorStyles() }),
+            ("Visual widget preserves page transparency and authored colors", { try await VisualWidgetSurfaceTests().unpaintedCanvasPreservesTransparency() }),
             ("Visual widget measures a published grid at its available width", { try await VisualWidgetSurfaceTests().publishedGridMeasuresAtAvailableWidth() }),
             ("Visual widget only renders successful v1 tool results", { try VisualResultTests().onlyCompletedVisualsRender() }),
             ("Visual widget preserves interaction and appearance", { try await VisualWidgetSurfaceTests().interactiveStateSurvivesAppearanceAndReparenting() }),

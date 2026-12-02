@@ -134,6 +134,36 @@ import WebKit
         }
     }
 
+    func unpaintedCanvasPreservesTransparency() async throws {
+        let source = """
+            <!doctype html><style>
+              body { height: 100vh; background: linear-gradient(to right, red 0 33%, rgb(0 255 0 / 50%) 33% 67%, transparent 67%) }
+            </style><body id="stripes"></body>
+            """
+        let fixture = try await WidgetFixture(.document(name: "alpha.html", source: source,
+                                                       title: "Stripes", summary: "Paint and empty space", preferredHeight: 180))
+        for dark in [false, true] {
+            fixture.window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            try await fixture.waitFor("document.body.id === 'stripes' && matchMedia('(prefers-color-scheme:dark)').matches === \(dark)")
+            // Sample the renderer, not computed CSS: the page can report transparent while WebKit paints behind it.
+            guard let image = try await fixture.surface.inspectionSnapshot(of: fixture.webView),
+                  let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+                  let space = CGColorSpace(name: CGColorSpace.sRGB) else { throw CheckFailure(description: "Missing widget image") }
+            var rgba = [UInt8](repeating: 0, count: 12)
+            try rgba.withUnsafeMutableBytes { pixels in
+                guard let context = CGContext(data: pixels.baseAddress, width: 3, height: 1, bitsPerComponent: 8, bytesPerRow: 12,
+                                              space: space, bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue)
+                else { throw CheckFailure(description: "Cannot sample widget pixels") }
+                context.interpolationQuality = .none
+                context.setBlendMode(.copy)
+                context.draw(cg, in: CGRect(x: 0, y: 0, width: 3, height: 1))
+            }
+            try expect(rgba[0..<4].elementsEqual([255, 0, 0, 255]))
+            try expect((127...128).contains(rgba[7]) && rgba[4..<7].elementsEqual([0, rgba[7], 0]))
+            try expect(rgba[11] == 0)
+        }
+    }
+
     func interactiveStateSurvivesAppearanceAndReparenting() async throws {
         let widget = VisualWidget(title: "Counter", summary: "A local counter.",
             html: "<button>Increment</button><output>0</output>",
