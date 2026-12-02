@@ -112,7 +112,7 @@ struct TranscriptLayout {
         // Use the initial HTML height estimate, rather than mounting a screenful of
         // short estimated tool rows just to discover that most are offscreen.
         if message.status == .complete, let result = message.toolResult, result.outcome == "completed", let visual = result.visual {
-            return 80 + CGFloat(visual.preferredHeight)
+            return CGFloat(visual.preferredHeight)
         }
         if message.toolResult != nil || message.pendingTool != nil { return 80 }
         // Match the bubble's 40pt spacer, 600pt cap and 24pt horizontal padding.

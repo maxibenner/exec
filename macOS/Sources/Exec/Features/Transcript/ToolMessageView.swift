@@ -10,19 +10,12 @@ struct ToolMessageView: View {
         case .compaction:
             CompactionMessageView(status: message.status)
         case .visual(let widget):
-            let visual = state.visual(for: message.id, widget: widget)
-            VStack(alignment: .leading, spacing: 6) {
-                Text(verbatim: visual.widget.title).font(.headline)
-                visualPreview(visual)
-            }
+            visualPreview(state.visual(for: message.id, widget: widget))
         case .shown(let shown):
-            VStack(alignment: .leading, spacing: 6) {
-                Text(verbatim: shown.title).font(.headline)
-                if let attachment = shown.attachment, let preview = ChatImagePreview(published: attachment, label: shown.title) {
-                    ToolImageView(preview: preview, maxHeight: CGFloat(shown.preferredHeight)).accessibilityHint(Text(verbatim: shown.summary))
-                } else {
-                    Text(verbatim: shown.summary)
-                }
+            if let attachment = shown.attachment, let preview = ChatImagePreview(published: attachment, label: shown.title) {
+                ToolImageView(preview: preview, maxHeight: CGFloat(shown.preferredHeight)).accessibilityHint(Text(verbatim: shown.summary))
+            } else {
+                Text(verbatim: shown.summary)
             }
         case .generated(let attachment):
             GeneratedImageView(attachment: attachment)

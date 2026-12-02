@@ -121,10 +121,11 @@ import WebKit
             guard let transcript = state.scrollView else { return nil }
             return views(TranscriptVisualMount.Slot.self, in: transcript).first { transcript.rowID(containing: $0) == row.id }
         }
-        try await wait(in: host, "Last inline widget did not settle to its content height") {
-            lastSlot()?.subviews.first?.bounds.height == 72
+        try await wait(in: host, "Last inline publication did not fill its row at content height") {
+            lastSlot()?.subviews.first?.bounds.height == 72 && state.layout.heights.last == 72
         }
         let transcript = state.scrollView!, surface = lastSlot()!.subviews[0]
+        try expect(surface.accessibilityLabel() == widget.title)
         try expect(transcript.mountedRowCount < messages.count / 2)
         let rawSections = views(LinkedText.TextView.self, in: transcript).filter { transcript.rowID(containing: $0) == row.id }
         try expect(rawSections.isEmpty) // No raw input/output sections.
