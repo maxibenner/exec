@@ -63,6 +63,10 @@ pub(super) async fn read_response(
             Error::Tool(message) => ApiError::uncertain(502, message),
             other => other.into(),
         })?;
+    Ok(bounded_json(json, permit))
+}
+
+pub(super) fn bounded_json(json: Vec<u8>, permit: OwnedSemaphorePermit) -> Response<Body> {
     // Keep capacity until the client consumes the response (or disconnects).
     let length = json.len();
     let json = bytes::Bytes::from(json);
@@ -72,18 +76,18 @@ pub(super) async fn read_response(
             yield Ok::<_, std::io::Error>(json.slice(offset..(offset + 64 * 1024).min(length)));
         }
     };
-    Ok(Response::builder()
+    Response::builder()
         .status(200)
         .header("Content-Type", "application/json")
         .header("Cache-Control", "no-store")
         .header("Content-Length", length)
         .body(Body::from_stream(chunks))
-        .unwrap())
+        .unwrap()
 }
 
 pub(super) struct MarkdownImages {
-    workspace_tools: bool,
-    fetcher: ContentFetcher,
+    pub(super) workspace_tools: bool,
+    pub(super) fetcher: ContentFetcher,
     slots: Arc<Semaphore>,
 }
 
@@ -96,7 +100,7 @@ impl MarkdownImages {
         }
     }
 
-    fn admit(&self) -> Result<OwnedSemaphorePermit> {
+    pub(super) fn admit(&self) -> Result<OwnedSemaphorePermit> {
         self.slots
             .clone()
             .try_acquire_owned()
@@ -120,18 +124,20 @@ impl MarkdownImages {
             Source::Https(url) => Input::Downloaded(self.fetcher.fetch_image(&url, cancel).await?),
             Source::Local(path) => Input::Local(path),
         };
-        let worker_cancel = cancel.clone();
-        // The worker retains its slot even if the request stops awaiting it.
-        let mut worker = tokio::task::spawn_blocking(move || {
-            check_cancel(&worker_cancel)?;
+        encode_with_permit(permit, cancel, move |worker_cancel| {
             let bytes = match input {
-                Input::Local(path) => read_local(&path, Path::new(&workspace), &worker_cancel)
-                    .map_err(|error| match error {
-                        Error::Internal => Error::Invalid(
-                            "Could not read the image as a regular workspace file without symlinks.",
-                        ),
-                        other => other,
-                    })?,
+                Input::Local(path) => read_local(
+                    &path,
+                    Path::new(&workspace),
+                    MAX_IMAGE_BYTES,
+                    &worker_cancel,
+                )
+                .map_err(|error| match error {
+                    Error::Internal => Error::Invalid(
+                        "Could not read the image as a regular workspace file without symlinks.",
+                    ),
+                    other => other,
+                })?,
                 Input::Downloaded(bytes) => bytes,
             };
             check_cancel(&worker_cancel)?;
@@ -148,15 +154,31 @@ impl MarkdownImages {
             let json = serde_json::to_vec(&Payload {
                 base64: STANDARD.encode(bytes),
             })?;
-            Ok((json, permit))
-        });
-        tokio::select! { biased;
-            _ = cancel.cancelled() => {
-                worker.abort();
-                Err(Error::Cancelled)
-            }
-            result = &mut worker => result.map_err(|_| Error::Internal)?,
+            Ok(json)
+        })
+        .await
+    }
+}
+
+/// The blocking worker retains its slot even if the request stops awaiting it.
+/// On success the same permit follows the encoded bytes into the response body.
+pub(super) async fn encode_with_permit(
+    permit: OwnedSemaphorePermit,
+    cancel: &CancellationToken,
+    encode: impl FnOnce(CancellationToken) -> Result<Vec<u8>> + Send + 'static,
+) -> Result<(Vec<u8>, OwnedSemaphorePermit)> {
+    let token = cancel.clone();
+    let mut worker = tokio::task::spawn_blocking(move || {
+        check_cancel(&token)?;
+        let bytes = encode(token)?;
+        Ok((bytes, permit))
+    });
+    tokio::select! { biased;
+        _ = cancel.cancelled() => {
+            worker.abort();
+            Err(Error::Cancelled)
         }
+        result = &mut worker => result.map_err(|_| Error::Internal)?,
     }
 }
 
@@ -206,7 +228,12 @@ impl Source {
     }
 }
 
-fn read_local(path: &Path, workspace: &Path, cancel: &CancellationToken) -> Result<Vec<u8>> {
+pub(super) fn read_local(
+    path: &Path,
+    workspace: &Path,
+    limit: usize,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>> {
     check_cancel(cancel)?;
     if !workspace.is_absolute()
         || workspace
@@ -216,6 +243,9 @@ fn read_local(path: &Path, workspace: &Path, cancel: &CancellationToken) -> Resu
         return Err(Error::Invalid(
             "Local Markdown images require an absolute workspace directory.",
         ));
+    }
+    if path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(Error::Invalid("Invalid workspace-relative path."));
     }
     let absolute = workspace.join(path);
 
@@ -231,7 +261,7 @@ fn read_local(path: &Path, workspace: &Path, cancel: &CancellationToken) -> Resu
         let name =
             CString::new(name.as_bytes()).map_err(|_| Error::Invalid("Invalid image path."))?;
         if components.peek().is_none() {
-            return read_regular(&directory, &name, cancel);
+            return read_regular(&directory, &name, limit, cancel);
         }
         directory = open_at(&directory, &name, libc::O_DIRECTORY)?;
     }
@@ -254,8 +284,13 @@ fn open_at(directory: &File, name: &CStr, flags: libc::c_int) -> io::Result<File
     Ok(unsafe { File::from_raw_fd(descriptor) })
 }
 
-fn read_regular(directory: &File, name: &CStr, cancel: &CancellationToken) -> Result<Vec<u8>> {
-    let invalid = || Error::Invalid("Image source must be a regular file of at most 8 MiB.");
+fn read_regular(
+    directory: &File,
+    name: &CStr,
+    limit: usize,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>> {
+    let invalid = || Error::Invalid("Source must be a regular file within the size limit.");
     let mut stat = MaybeUninit::<libc::stat>::uninit();
     // SAFETY: the live directory and name are borrowed; fstatat writes to stat on success.
     let status = unsafe {
@@ -277,7 +312,7 @@ fn read_regular(directory: &File, name: &CStr, cancel: &CancellationToken) -> Re
     // Also check the opened file: the final name may have been replaced since fstatat.
     let file = open_at(directory, name, libc::O_NONBLOCK | libc::O_NOCTTY)?;
     let before = file.metadata()?;
-    if !before.is_file() || before.len() > MAX_IMAGE_BYTES as u64 {
+    if !before.is_file() || before.len() > limit as u64 {
         return Err(invalid());
     }
     let changed = || Error::Invalid("Image file changed during reading.");

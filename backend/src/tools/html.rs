@@ -101,6 +101,15 @@ pub async fn authorized_html_snapshot(
     session_snapshot(files, context, name, revision).await
 }
 
+// Shared by the author (who installs the listener) and the publisher (who declares its inputs).
+const LIVE_SOURCE_HELP: &str = concat!(
+    "For live HTML, declare up to four fixed, named sources at show_file. Saving or publishing does not read them. ",
+    "When the user opts in, the native macOS viewer refreshes them about every 30 seconds while visible. ",
+    "Listen with window.addEventListener('exec-source', ({detail:{name,kind,value}})=>{ /* update the view */ }); ",
+    "Text (plain text, CSV or JSON) arrives as a UTF-8 string and images (PNG or JPEG) as image data URLs. On failure the event has value:null. ",
+    "Include a useful static fallback for offline viewing and inspect_file. Live publications use preferred_height as the viewport. No raw fetch or writes. Use only public HTTPS URLs (no redirects; requires fetch_content), or safe workspace-relative files (requires workspace read_file). Never put secrets or private data in URLs."
+);
+
 struct CreateIllustration(Arc<FileStore>);
 
 pub fn create_illustration_tool(files: Arc<FileStore>) -> Arc<dyn Tool> {
@@ -112,15 +121,15 @@ impl Tool for CreateIllustration {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: ILLUSTRATION_TOOL_NAME.into(),
-            description: concat!(
+            description: [concat!(
                 "Save a private illustration draft in this conversation without displaying it. Supply the entire self-contained HTML document (up to 24 KiB UTF-8). Use expected_revision 'new' to create it or its exact current SHA-256 to replace it. Manual mode requires approval before saving. ",
                 "Exec supplies its native macOS stylesheet when rendering; do not link, copy, or reset it. Unless the user explicitly requests a different style, follow the app's light and dark appearance. ",
                 "Keep the page, outer wrapper, and drawing surface transparent. Use zero outer margin and padding (the viewer supplies the inset). Let content set the natural height; avoid a fixed page height or 100vh. ",
                 "Use meaningful semantic elements such as headings, figures with captions, tables with headers, and labeled form controls. Inherit system fonts, including for drawing labels. ",
                 "For grouped components use .exec-card, or tint their backgrounds with color-mix(in srgb, var(--exec-label) 4%, transparent). Use currentColor or var(--exec-label) for labels, var(--exec-secondary-label) for captions, and var(--exec-separator) for rules. ",
-                "When the user hasn't specified colors, prefer var(--exec-accent) for interactive marks, selections, and primary emphasis, and var(--exec-series-1) through var(--exec-series-4) for multiple data series. Follow the user's requested palette or styling instead when specified. Inline CSS and optional local inline JavaScript are supported; no external assets, file access, or network requests. ",
+                "When the user hasn't specified colors, prefer var(--exec-accent) for interactive marks, selections, and primary emphasis, and var(--exec-series-1) through var(--exec-series-4) for multiple data series. Follow the user's requested palette or styling instead when specified. Use inline CSS and optional inline JavaScript. The page has no direct file or network access; use named live sources for external data or images. ",
                 "If inspect_file is enabled, you may inspect the saved revision privately. Use show_file separately with that exact revision to publish."
-            ).into(),
+            ), LIVE_SOURCE_HELP].join(" "),
             parameters: schema(
                 json!({
                     "path":{"type":"string","maxLength":255,"pattern":"^[A-Za-z0-9][A-Za-z0-9._-]*\\.html$","description":"A single safe ASCII .html basename, never a workspace path or URL."},
@@ -191,14 +200,23 @@ impl Tool for ShowFile {
     fn definition(&self) -> ToolDefinition {
         let path = json!({"type":"string","description":"A .html or .svg session basename, or asset:<UUID> for an available conversation PNG or JPEG. Never a workspace or host path.","maxLength":255});
         let revision = json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":"Exact current session file revision, or the image metadata's sha256."});
+        let sources = json!({
+            "type":"array", "maxItems":4,
+            "description":"Optional for .html only. Omitted, null or [] means no live sources.",
+            "items":schema(json!({
+                "name":{"type":"string","pattern":"^[A-Za-z][A-Za-z0-9_-]{0,31}$","description":"Unique source name within this publication."},
+                "kind":{"type":"string","enum":["text","image"]},
+                "source":{"type":"string","minLength":1,"maxLength":2048,"description":"At most 2048 UTF-8 bytes. Public https:// URL without credentials or fragment, or workspace-relative file using ASCII letters, digits, dots, underscores or hyphens; no hidden components, symlinks, trailing dots or device names."}
+            }), &["name", "kind", "source"])
+        });
         ToolDefinition {
             name: "show_file".into(),
-            description: concat!(
+            description: [concat!(
                 "Publish an immutable inline snapshot of a nonblank session document at its exact current revision, or display an existing managed PNG or JPEG without creating a copy. ",
                 "Supply a short title, a plain-text fallback conveying the takeaway, and optionally an initial height in points (default 320)."
-            ).into(),
+            ), LIVE_SOURCE_HELP].join(" "),
             parameters: schema(
-                json!({"path":path,"revision":revision,"title":{"type":"string","minLength":1,"maxLength":160},"summary":{"type":"string","minLength":1,"maxLength":2048},"preferred_height":{"type":"integer","minimum":180,"maximum":520,"default":320}}),
+                json!({"path":path,"revision":revision,"title":{"type":"string","minLength":1,"maxLength":160},"summary":{"type":"string","minLength":1,"maxLength":2048},"preferred_height":{"type":"integer","minimum":180,"maximum":520,"default":320},"sources":sources}),
                 &["path", "revision", "title", "summary"],
             ),
         }
@@ -210,8 +228,16 @@ impl Tool for ShowFile {
     ) -> Result<Box<dyn PreparedTool>> {
         fields(
             &args,
-            &["path", "revision", "title", "summary", "preferred_height"],
+            &[
+                "path",
+                "revision",
+                "title",
+                "summary",
+                "preferred_height",
+                "sources",
+            ],
         )?;
+        parse_illustration_sources("show_file", &args)?;
         // Strict providers encode omitted optional fields as null.
         if args
             .get("preferred_height")
@@ -294,6 +320,36 @@ mod tests {
         assert!(!tool.supports_workspace());
         let def = tool.definition();
         assert_eq!(def.name, "create_illustration");
+        assert!(def.parameters["properties"].get("sources").is_none());
+        for description in [&def.description, &publisher.description] {
+            for hint in [
+                "show_file",
+                "opts in",
+                "exec-source",
+                "30 seconds",
+                "value:null",
+                "fallback",
+                "inspect_file",
+            ] {
+                assert!(description.contains(hint), "missing {hint}");
+            }
+        }
+        let manifest = &publisher.parameters["properties"]["sources"];
+        assert_eq!(
+            publisher.parameters["required"],
+            json!(["path", "revision", "title", "summary"])
+        );
+        assert_eq!(manifest["type"], "array");
+        assert_eq!(manifest["maxItems"], 4);
+        assert_eq!(manifest["items"]["additionalProperties"], false);
+        assert_eq!(
+            manifest["items"]["required"],
+            json!(["name", "kind", "source"])
+        );
+        assert_eq!(
+            manifest["items"]["properties"]["kind"]["enum"],
+            json!(["text", "image"])
+        );
         assert_eq!(
             def.parameters["required"],
             json!(["path", "expected_revision", "html"])
@@ -420,6 +476,12 @@ mod tests {
         .as_object()
         .unwrap()
         .clone();
+        let mut with_sources = args.clone();
+        with_sources.insert(
+            "sources".into(),
+            json!([{"name":"photo","kind":"image","source":"photo.png"}]),
+        );
+        assert!(tool.prepare(with_sources, context.clone()).await.is_err());
         let action = tool.prepare(args.clone(), context.clone()).await.unwrap();
         assert!(action.resources().is_empty());
         let result = action.execute_output().await.unwrap();

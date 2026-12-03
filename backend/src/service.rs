@@ -39,7 +39,10 @@ pub async fn private_directory(path: &Path) -> Result<PathBuf> {
 }
 pub use crate::service_auth::HttpAccess;
 
+mod illustration_source;
 mod markdown_image;
+#[cfg(test)]
+mod read_test_support;
 use markdown_image::MarkdownImages;
 
 pub const DEFAULT_ADDRESS: &str = "127.0.0.1:8765";
@@ -710,15 +713,17 @@ async fn handle(
     }
     // Acquire inside the tracked handler, after authorization and before body
     // allocation or effects. Disconnects cannot release an accepted write's slot.
-    // This read-only POST has a dedicated budget for its I/O and image decoding.
-    let markdown_image = request.method() == "POST"
-        && request
-            .uri()
-            .path()
-            .strip_prefix("/v1/conversations/")
-            .and_then(|tail| tail.split_once('/'))
-            .is_some_and(|(_, action)| action == "markdown-image");
-    let _mutation_permit = if request.method() == "GET" || markdown_image {
+    // These local read-only POSTs share a dedicated I/O and decoding budget.
+    let read_action = request
+        .uri()
+        .path()
+        .strip_prefix("/v1/conversations/")
+        .and_then(|tail| tail.split_once('/'))
+        .filter(|_| request.method() == "POST")
+        .map(|(_, action)| action);
+    let _mutation_permit = if request.method() == "GET"
+        || matches!(read_action, Some("markdown-image" | "illustration-source"))
+    {
         None
     } else {
         Some(host.mutations.clone().try_acquire_owned().map_err(|_| {
@@ -1126,7 +1131,10 @@ async fn handle(
         return Err(ApiError::rejected(404, "Route not found."));
     };
     let parts: Vec<_> = tail.split('/').collect();
-    if markdown_image {
+    if read_action == Some("illustration-source") {
+        return illustration_source::read_response(&host, parts[0], request, &request_cancel).await;
+    }
+    if read_action == Some("markdown-image") {
         return markdown_image::read_response(&host, parts[0], request, &request_cancel).await;
     }
     if method == "DELETE" && parts.len() == 3 && parts[1] == "images" {

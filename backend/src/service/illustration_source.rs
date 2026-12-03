@@ -1,0 +1,226 @@
+//! Read one input declared by a completed HTML publication. The request names a
+//! result message and manifest key, never a URL, path, call ID, or tool arguments.
+use super::{
+    ApiError, ApiResult, Host, LoopbackPeer, body_with_limit, identifier,
+    markdown_image::{bounded_json, encode_with_permit, read_local},
+};
+use crate::{
+    Error, Result, check_cancel,
+    content_fetch::{FETCH_DEADLINE, SOURCE_IMAGE_LIMIT, SOURCE_TEXT_LIMIT},
+    core::{
+        IllustrationSource, IllustrationSourceKind, MAX_HTML_BYTES, Message, MessageStatus,
+        ToolDetails, ToolOutcome, illustration_sources, valid_html_name,
+    },
+    images::validate_image,
+};
+use axum::{
+    body::Body,
+    http::{Request, Response},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use tokio_util::sync::CancellationToken;
+
+fn published_source(
+    messages: &[Message],
+    publication: &str,
+    key: &str,
+) -> Option<IllustrationSource> {
+    // Records preserve UUID spelling. Require a unique match for this UUID only,
+    // across all roles, before treating the selected message as a publication.
+    let mut matches = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.id().eq_ignore_ascii_case(publication));
+    let (index, message) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let Message::Tool {
+        call_id,
+        text,
+        outcome: ToolOutcome::Completed,
+        details:
+            Some(ToolDetails::Html {
+                version: 1,
+                name,
+                revision,
+                source,
+            }),
+        ..
+    } = message
+    else {
+        return None;
+    };
+    // Results follow their assistant batch in call order. Never search by a
+    // provider-supplied call ID across batches (including later history).
+    let assistant = messages[..index]
+        .iter()
+        .rposition(|m| !matches!(m, Message::Tool { .. }))?;
+    let Message::Assistant {
+        calls,
+        status: MessageStatus::Completed,
+        ..
+    } = &messages[assistant]
+    else {
+        return None;
+    };
+    let call = calls.get(index - assistant - 1)?;
+    let arg = |k| call.arguments.get(k).and_then(serde_json::Value::as_str);
+    if call.id != *call_id
+        || call.name != "show_file"
+        || !valid_html_name(name)
+        || arg("path") != Some(name)
+        || arg("revision") != Some(revision)
+        || arg("summary") != Some(text)
+        || source.len() > MAX_HTML_BYTES
+        || source.trim().is_empty()
+        || source.contains('\0')
+        || crate::tools::revision(source.as_bytes()) != *revision
+    {
+        return None;
+    }
+    illustration_sources(call)
+        .ok()?
+        .into_iter()
+        .find(|s| s.name == key)
+}
+
+fn unavailable() -> Error {
+    Error::Invalid("Illustration source unavailable.")
+}
+
+pub(super) async fn read_response(
+    host: &Host,
+    id: &str,
+    request: Request<Body>,
+    cancel: &CancellationToken,
+) -> ApiResult<Response<Body>> {
+    if request.extensions().get::<LoopbackPeer>().is_none() || !host.options.access.has_api_token()
+    {
+        return Err(ApiError::rejected(
+            403,
+            "Illustration sources require an authenticated local desktop connection.",
+        ));
+    }
+    identifier(id)?;
+    let reads = &host.markdown_images;
+    let permit = reads
+        .admit()
+        .map_err(|_| ApiError::rejected(503, "Read capacity is full."))?;
+    // A named-fields struct alone also accepts positional arrays in serde_json.
+    #[derive(Deserialize)]
+    #[serde(untagged, deny_unknown_fields)]
+    enum Input {
+        Fields {
+            #[serde(rename = "publicationID")]
+            publication: String,
+            name: String,
+        },
+    }
+    let Input::Fields { publication, name } = body_with_limit(request, cancel, 4096).await?;
+    identifier(&publication)?;
+    let missing = || ApiError::rejected(404, "Illustration source unavailable.");
+    let (source, workspace) = host
+        .options
+        .manager
+        .get(id)?
+        .authorize_illustration_read(|messages| published_source(messages, &publication, &name))
+        .ok_or_else(missing)?;
+
+    let token = cancel.child_token();
+    let _stop_worker = token.clone().drop_guard();
+    let run = async {
+        check_cancel(&token)?;
+        let kind = source.kind;
+        let downloaded = if source.source.starts_with("https://") {
+            Some(
+                reads
+                    .fetcher
+                    .fetch_declared(&source.source, kind, &token)
+                    .await?,
+            )
+        } else {
+            if !reads.workspace_tools {
+                return Err(unavailable());
+            }
+            None
+        };
+        encode_with_permit(permit, &token, move |worker| {
+            let (mime, bytes) = match downloaded {
+                Some(data) => data,
+                None => {
+                    let path = Path::new(&source.source);
+                    let (mime, limit) = local_type(path, kind).ok_or_else(unavailable)?;
+                    let bytes = read_local(path, Path::new(&workspace), limit, &worker)?;
+                    (mime.to_owned(), bytes)
+                }
+            };
+            check_cancel(&worker)?;
+            let value = source_value(kind, &mime, bytes)?;
+            check_cancel(&worker)?;
+            #[derive(Serialize)]
+            struct Payload {
+                value: String,
+            }
+            Ok(serde_json::to_vec(&Payload { value })?)
+        })
+        .await
+    };
+    let (json, permit) = tokio::select! { biased;
+        _ = token.cancelled() => Err(Error::Cancelled),
+        result = tokio::time::timeout(FETCH_DEADLINE, run) => {
+            result.map_err(|_| ApiError::uncertain(408, "Request timed out."))?
+        }
+    }
+    .map_err(|e| match e {
+        Error::Cancelled => ApiError::uncertain(408, "Request interrupted."),
+        Error::Tool(_) => ApiError::uncertain(502, "Illustration source unavailable."),
+        _ => ApiError::uncertain(400, "Illustration source unavailable."),
+    })?;
+    Ok(bounded_json(json, permit))
+}
+
+// Network types are allowlisted from the response Content-Type; workspace files
+// use the separate suffix allowlist below. Text is inert JSON string data, not
+// page extraction, markup, or executable code.
+fn source_value(kind: IllustrationSourceKind, mime: &str, bytes: Vec<u8>) -> Result<String> {
+    Ok(match kind {
+        IllustrationSourceKind::Text => {
+            let text = String::from_utf8(bytes).map_err(|_| unavailable())?;
+            if text
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+            {
+                return Err(unavailable());
+            }
+            if mime == "application/json" {
+                serde_json::from_str::<serde_json::Value>(&text).map_err(|_| unavailable())?;
+            }
+            text
+        }
+        IllustrationSourceKind::Image => {
+            let (media, _, _) = validate_image(&bytes)?;
+            if mime != media {
+                return Err(unavailable());
+            }
+            format!("data:{media};base64,{}", STANDARD.encode(bytes))
+        }
+    })
+}
+
+fn local_type(path: &Path, kind: IllustrationSourceKind) -> Option<(&'static str, usize)> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match (kind, extension.as_str()) {
+        (IllustrationSourceKind::Text, "txt") => ("text/plain", SOURCE_TEXT_LIMIT),
+        (IllustrationSourceKind::Text, "csv") => ("text/csv", SOURCE_TEXT_LIMIT),
+        (IllustrationSourceKind::Text, "json") => ("application/json", SOURCE_TEXT_LIMIT),
+        (IllustrationSourceKind::Image, "png") => ("image/png", SOURCE_IMAGE_LIMIT),
+        (IllustrationSourceKind::Image, "jpg" | "jpeg") => ("image/jpeg", SOURCE_IMAGE_LIMIT),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests;

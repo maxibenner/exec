@@ -26,6 +26,132 @@ pub(crate) fn valid_session_file_revision(revision: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum IllustrationSourceKind {
+    Text,
+    Image,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IllustrationSource {
+    pub name: String,
+    pub kind: IllustrationSourceKind,
+    pub source: String,
+}
+
+/// The manifest lives only on the publishing call. Parsing never contacts a host
+/// or consults the workspace: the reader must reject resolved private addresses
+/// and walk workspace components without following symlinks at the time of use.
+pub(crate) fn illustration_sources(call: &ToolCall) -> Result<Vec<IllustrationSource>> {
+    parse_illustration_sources(&call.name, &call.arguments)
+}
+
+pub(crate) fn parse_illustration_sources(
+    tool: &str,
+    args: &Arguments,
+) -> Result<Vec<IllustrationSource>> {
+    let Some(value) = args.get("sources").filter(|v| !v.is_null()) else {
+        return Ok(vec![]);
+    };
+    let items = value
+        .as_array()
+        .filter(|v| v.len() <= 4)
+        .ok_or(Error::Invalid(
+            "sources must be an array of at most four items.",
+        ))?;
+    if items.is_empty() {
+        return Ok(vec![]);
+    }
+    let path = args.get("path").and_then(|v| v.as_str());
+    if tool != "show_file" || !path.is_some_and(valid_html_name) {
+        return Err(Error::Invalid(
+            "Only an HTML show_file can declare live sources.",
+        ));
+    }
+    let mut sources = Vec::with_capacity(items.len());
+    for item in items {
+        let invalid = || Error::Invalid("A source must have exactly name, kind and source.");
+        let fields = item
+            .as_object()
+            .filter(|o| o.len() == 3)
+            .ok_or_else(invalid)?;
+        let field = |key| {
+            fields
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(invalid)
+        };
+        let name = field("name")?;
+        if name.len() > 32
+            || !name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || sources.iter().any(|s: &IllustrationSource| s.name == name)
+        {
+            return Err(Error::Invalid(
+                "Source names must be unique and match [A-Za-z][A-Za-z0-9_-]{0,31}.",
+            ));
+        }
+        let kind = match field("kind")? {
+            "text" => IllustrationSourceKind::Text,
+            "image" => IllustrationSourceKind::Image,
+            _ => return Err(Error::Invalid("Source kind must be text or image.")),
+        };
+        let source = field("source")?;
+        if !valid_illustration_source(source) {
+            return Err(Error::Invalid(
+                "Use a public HTTPS URL without credentials or fragment, or a safe relative workspace file.",
+            ));
+        }
+        sources.push(IllustrationSource {
+            name: name.into(),
+            kind,
+            source: source.into(),
+        });
+    }
+    Ok(sources)
+}
+
+fn valid_illustration_source(source: &str) -> bool {
+    if source.len() > 2048 {
+        return false;
+    }
+    if let Some(rest) = source.strip_prefix("https://") {
+        // public_url strips fragments and the URL parser normalizes empty userinfo,
+        // extra slashes and backslashes. Require an unambiguous original spelling.
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        return !authority.is_empty()
+            && !authority.contains('@')
+            && !source.contains(['#', '\\'])
+            && crate::content_fetch::public_url(source).is_ok();
+    }
+    source.split('/').all(|part| {
+        if part.is_empty()
+            || part.len() > 255
+            || part.starts_with('.')
+            || part.ends_with('.')
+            || !part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        {
+            return false;
+        }
+        // Windows treats these as device names even with an extension.
+        let stem = part
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        !matches!(stem.as_str(), "AUX" | "CON" | "PRN" | "NUL")
+            && !matches!(
+                stem.as_bytes(),
+                [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
+            )
+    })
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionFileRef {
@@ -121,6 +247,129 @@ impl SessionFiles {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    fn source_call(tool: &str, path: &str, sources: Value) -> ToolCall {
+        ToolCall {
+            name: tool.into(),
+            id: "show".into(),
+            arguments: json!({"path":path,"sources":sources})
+                .as_object()
+                .unwrap()
+                .clone(),
+        }
+    }
+
+    #[test]
+    fn live_sources_are_typed_fixed_and_exclusive_to_html_publications() {
+        let chart = json!({"name":"Plot_2-dark","kind":"image","source":"https://example.org/a.png?size=2"});
+        let data = json!({"name":"prices","kind":"text","source":"data/market.v2.json"});
+        let items = json!([chart, data]);
+        let parse = |v| illustration_sources(&source_call("show_file", "plot.html", v));
+        assert_eq!(
+            parse(items.clone()).unwrap(),
+            [
+                IllustrationSource {
+                    name: "Plot_2-dark".into(),
+                    kind: IllustrationSourceKind::Image,
+                    source: "https://example.org/a.png?size=2".into()
+                },
+                IllustrationSource {
+                    name: "prices".into(),
+                    kind: IllustrationSourceKind::Text,
+                    source: "data/market.v2.json".into()
+                },
+            ]
+        );
+        assert!(parse(Value::Null).unwrap().is_empty());
+        assert!(parse(json!([])).unwrap().is_empty());
+        for (tool, path) in [
+            ("show_html", "plot.html"),
+            ("create_illustration", "plot.html"),
+            ("inspect_file", "plot.html"),
+            ("show_file", "plot.svg"),
+            ("show_file", "asset:abc"),
+            ("show_file", "../plot.html"),
+        ] {
+            assert!(illustration_sources(&source_call(tool, path, items.clone())).is_err());
+        }
+        let numbered: Vec<_> = (0..5)
+            .map(|i| json!({"name":format!("data{i}"),"kind":"text","source":"data.txt"}))
+            .collect();
+        assert_eq!(parse(json!(&numbered[..4])).unwrap().len(), 4);
+        for malformed in [
+            json!(numbered),
+            json!([data, data]),
+            chart.clone(),
+            json!([null]),
+            json!([["name", "text", "a.txt"]]),
+            json!([{"name":"x","kind":"text"}]),
+            json!([{"name":"x","kind":"text","source":"a.txt","url":"b.txt"}]),
+        ] {
+            assert!(parse(malformed.clone()).is_err(), "{malformed}");
+        }
+        for (key, bad) in [
+            ("name", json!("")),
+            ("name", json!("2x")),
+            ("name", json!("x.y")),
+            ("name", json!("café")),
+            ("name", json!("x".repeat(33))),
+            ("kind", json!("Text")),
+            ("source", Value::Null),
+        ] {
+            let mut item = data.clone();
+            item[key] = bad;
+            assert!(parse(json!([item])).is_err(), "{item}");
+        }
+    }
+
+    #[test]
+    fn live_source_locations_are_public_https_or_unambiguous_relative_files() {
+        let url = "https://example.org/";
+        let longest = format!("{url}{}", "a".repeat(2048 - url.len()));
+        assert!(valid_illustration_source(&longest));
+        assert!(valid_illustration_source("data/plot_2-a.png"));
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../a",
+            "dir/../a",
+            "foo/./a",
+            ".env",
+            "dir/.git/config",
+            "foo//a",
+            "a/",
+            "C:/a",
+            "a\\b",
+            "a\nb",
+            "a\0b",
+            "a b",
+            "a#b",
+            "a?b",
+            "%2e%2e/a",
+            "CON",
+            "dir/lPt1.csv",
+            "folder./a",
+            "a.svg.",
+            &"a".repeat(256),
+            "file:///a",
+            "http://example.org/a",
+            "data:text/plain,x",
+            "//example.org/a",
+            "https:example.org",
+            "https:////example.org",
+            "https://example.org\\a",
+            "https://user@example.org",
+            "https://@example.org",
+            "https://example.org/#",
+            "https://example.org:8443",
+            "https://127.0.0.1",
+            "https://[::1]/a",
+            "https://intranet.local/a",
+            &format!("{}é", &longest[..2047]), // 2048 characters, 2049 UTF-8 bytes
+        ] {
+            assert!(!valid_illustration_source(bad), "accepted {bad:?}");
+        }
+    }
 
     fn write_fixture(tool: &str, arguments: Value, file: &SessionFileRef) -> Value {
         json!({
@@ -333,7 +582,8 @@ mod tests {
         let publisher = create_show_file_tool(store.clone(), images);
         let show = |revision: &str| {
             publisher.prepare(
-                json!({"path":first.name,"revision":revision,"title":"Plot","summary":"Updated"})
+                // A fixed source need not exist (or be read) to publish the offline snapshot.
+                json!({"path":first.name,"revision":revision,"title":"Plot","summary":"Updated", "sources":[{"name":"series","kind":"text","source":"future.json"}]})
                     .as_object()
                     .unwrap()
                     .clone(),

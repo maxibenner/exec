@@ -27,7 +27,10 @@ pub use html::{
     HtmlDraftRef, MAX_HTML_BYTES, MAX_SESSION_FILE_BYTES, SessionFileRef, SessionFiles,
     valid_session_file_name,
 };
-pub(crate) use html::{valid_html_name, valid_session_file_revision};
+pub(crate) use html::{
+    IllustrationSource, IllustrationSourceKind, illustration_sources, parse_illustration_sources,
+    valid_html_name, valid_session_file_revision,
+};
 mod files;
 pub use files::*;
 mod images;

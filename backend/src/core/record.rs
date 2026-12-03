@@ -256,6 +256,15 @@ impl ConversationRecord {
                     let Some(&call) = calls.get(call_id.as_str()) else {
                         return Err(bad);
                     };
+                    // Only publication calls give `sources` its manifest meaning. Failed
+                    // attempts grant nothing; a live manifest needs a matching HTML result.
+                    if *outcome == ToolOutcome::Completed
+                        && matches!(call.name.as_str(), "show_file" | "show_html")
+                        && !illustration_sources(call)?.is_empty()
+                        && !matches!(details, Some(ToolDetails::Html { .. }))
+                    {
+                        return Err(bad);
+                    }
                     if let Some(details) = details
                         && !sources.matches(call, details, message.text(), &self.resources)
                     {
@@ -597,15 +606,24 @@ fn integer_or_default(
 }
 
 fn valid_show_args(call: &ToolCall, text: &str, legacy: bool) -> bool {
-    let path_key = if legacy { "name" } else { "path" };
     let arg = |key| call.arguments.get(key).and_then(serde_json::Value::as_str);
     let Some(title) = arg("title") else {
         return false;
     };
-    only_args(
-        call,
-        &[path_key, "revision", "title", "summary", "preferred_height"],
-    ) && arg("summary") == Some(text)
+    let keys: &[_] = if legacy {
+        &["name", "revision", "title", "summary", "preferred_height"]
+    } else {
+        &[
+            "path",
+            "revision",
+            "title",
+            "summary",
+            "preferred_height",
+            "sources",
+        ]
+    };
+    only_args(call, keys)
+        && arg("summary") == Some(text)
         && !text.trim().is_empty()
         && text.len() <= 2048
         && !text.contains('\0')
@@ -801,6 +819,66 @@ mod file_result_tests {
         // Same ledger and valid final version, but the edit happened *after* show.
         record["messages"].as_array_mut().unwrap()[1..].rotate_left(2);
         assert!(parse(&record).validate().is_err());
+    }
+
+    #[test]
+    fn custom_tools_can_restore_their_own_sources_argument() {
+        let record = result_record("custom_tool", json!({"sources":"archive"}), Value::Null);
+        parse(&record).recover().unwrap();
+    }
+
+    #[test]
+    fn live_sources_survive_restore_only_on_a_matching_html_publication() {
+        let manifest = json!([{"name":"series","kind":"text","source":"data/latest.csv"}]);
+        let source = "<p>Offline chart</p>";
+        let revision = crate::tools::revision(source.as_bytes());
+        for (tool, path, path_key, kind) in [
+            ("show_file", "chart.html", "path", "html"),
+            ("show_file", "chart.svg", "path", "svg"),
+            ("show_html", "chart.html", "name", "html"),
+        ] {
+            let args = json!({path_key:path, "revision":revision, "title":"Chart", "summary":"Result", "preferred_height":240});
+            let details =
+                json!({"type":kind,"version":1,"name":path,"revision":revision,"source":source});
+            let mut record = result_record(tool, args, details);
+            insert_session_edit(&mut record, path, &revision);
+            parse(&record).recover().unwrap(); // Historical record with no sources field.
+            for empty in [Value::Null, json!([])] {
+                record["messages"][3]["calls"][0]["arguments"]["sources"] = empty;
+                assert_eq!(parse(&record).validate().is_ok(), tool == "show_file");
+            }
+            record["messages"][3]["calls"][0]["arguments"]["sources"] = manifest.clone();
+            if tool != "show_file" || kind != "html" {
+                assert!(parse(&record).validate().is_err());
+                continue;
+            }
+            let restored = parse(&record).recover().unwrap();
+            assert_eq!(
+                serde_json::to_value(restored.messages).unwrap()[3],
+                record["messages"][3]
+            );
+            rejects(
+                &record,
+                "/messages/3/calls/0/arguments/sources/0/source",
+                json!("../private"),
+            );
+            rejects(&record, "/messages/4/details", Value::Null);
+            rejects(
+                &record,
+                "/messages/4/details/revision",
+                json!("a".repeat(64)),
+            );
+            // An unrelated tool cannot publish HTML, even with matching arguments.
+            rejects(&record, "/messages/3/calls/0/name", json!("custom_tool"));
+        }
+        // Bad provider inputs remain recoverable as failed calls, not successful grants.
+        let mut failed = result_record(
+            "show_file",
+            json!({"path":"chart.html","sources":"malformed"}),
+            Value::Null,
+        );
+        failed["messages"][2]["outcome"] = json!("failed");
+        parse(&failed).recover().unwrap();
     }
 
     #[test]

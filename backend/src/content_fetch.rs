@@ -4,11 +4,13 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use reqwest::Url;
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
     sync::Arc,
     time::Duration,
 };
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
+pub(crate) const FETCH_DEADLINE: Duration = Duration::from_secs(30);
 const BODY_LIMIT: usize = 1024 * 1024;
 const TEXT_LIMIT: usize = 24000;
 fn failure() -> Error {
@@ -94,18 +96,44 @@ pub fn public_url(text: &str) -> Result<Url> {
     Ok(url)
 }
 pub use crate::core::FetchedContent;
+use crate::core::IllustrationSourceKind;
+pub(crate) const SOURCE_TEXT_LIMIT: usize = 128 * 1024;
+pub(crate) const SOURCE_IMAGE_LIMIT: usize = 2 * 1024 * 1024;
 #[async_trait]
 pub trait Resolver: Send + Sync {
     async fn resolve(&self, host: &str) -> Result<Vec<SocketAddr>>;
 }
 pub struct SystemResolver;
+static SYSTEM_DNS_SLOTS: Semaphore = Semaphore::const_new(4);
+
+async fn bounded_lookup(
+    slots: &'static Semaphore,
+    lookup: impl FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
+) -> Result<Vec<SocketAddr>> {
+    // Fail before queueing work. Once started, the OS lookup can outlive the
+    // request, so the blocking worker (not its async caller) must own the slot.
+    let slot = slots.try_acquire().map_err(|_| failure())?;
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        lookup().map_err(|_| failure())
+    })
+    .await
+    .map_err(|_| failure())?
+}
+
 #[async_trait]
 impl Resolver for SystemResolver {
     async fn resolve(&self, host: &str) -> Result<Vec<SocketAddr>> {
-        tokio::net::lookup_host((host, 443))
-            .await
-            .map(|addresses| addresses.collect())
-            .map_err(|_| failure())
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(vec![SocketAddr::new(ip, 443)]);
+        }
+        let host = host.to_owned();
+        bounded_lookup(&SYSTEM_DNS_SLOTS, move || {
+            (host.as_str(), 443)
+                .to_socket_addrs()
+                .map(Iterator::collect)
+        })
+        .await
     }
 }
 pub struct PageResponse {
@@ -118,18 +146,23 @@ pub struct PageResponse {
 pub enum FetchKind {
     Page,
     Image,
+    DeclaredText,
+    DeclaredImage,
 }
 impl FetchKind {
     fn accept(self) -> &'static str {
         match self {
             Self::Page => "text/html, text/plain, text/markdown, application/json;q=0.8",
-            Self::Image => "image/png, image/jpeg",
+            Self::Image | Self::DeclaredImage => "image/png, image/jpeg",
+            Self::DeclaredText => "application/json, text/csv, text/plain",
         }
     }
     fn body_limit(self) -> usize {
         match self {
             Self::Page => BODY_LIMIT,
             Self::Image => crate::core::MAX_IMAGE_BYTES,
+            Self::DeclaredText => SOURCE_TEXT_LIMIT,
+            Self::DeclaredImage => SOURCE_IMAGE_LIMIT,
         }
     }
     fn accepts(self, mime: &str) -> bool {
@@ -143,7 +176,8 @@ impl FetchKind {
                     ]
                     .contains(&mime)
             }
-            Self::Image => ["image/png", "image/jpeg"].contains(&mime),
+            Self::Image | Self::DeclaredImage => ["image/png", "image/jpeg"].contains(&mime),
+            Self::DeclaredText => ["application/json", "text/csv", "text/plain"].contains(&mime),
         }
     }
 }
@@ -189,6 +223,7 @@ impl PageTransport for PublicPageTransport {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
+            .referer(false)
             .no_proxy()
             .pool_max_idle_per_host(0)
             .timeout(Duration::from_secs(20))
@@ -260,7 +295,7 @@ impl ContentFetcher {
         let run = self.fetch_inner(url, &cancel);
         tokio::select! { biased;
             _ = cancel.cancelled() => Err(Error::Cancelled),
-            result = tokio::time::timeout(Duration::from_secs(30), run) => result.map_err(|_| failure())?,
+            result = tokio::time::timeout(FETCH_DEADLINE, run) => result.map_err(|_| failure())?,
         }
     }
     async fn fetch_inner(&self, url: &str, cancel: &CancellationToken) -> Result<FetchedContent> {
@@ -292,7 +327,7 @@ impl ContentFetcher {
         let run = self.download(url, FetchKind::Image, cancel);
         tokio::select! { biased;
             _ = cancel.cancelled() => Err(Error::Cancelled),
-            result = tokio::time::timeout(Duration::from_secs(30), run) => {
+            result = tokio::time::timeout(FETCH_DEADLINE, run) => {
                 match result {
                     Ok(Ok(download)) => Ok(download.bytes),
                     Ok(Err(Error::Cancelled)) => Err(Error::Cancelled),
@@ -300,6 +335,21 @@ impl ContentFetcher {
                 }
             },
         }
+    }
+    /// Only the declared resource: never follow redirects, even to the same origin.
+    /// The broker owns cancellation and the deadline across both download and decode.
+    pub(crate) async fn fetch_declared(
+        &self,
+        url: &str,
+        kind: IllustrationSourceKind,
+        cancel: &CancellationToken,
+    ) -> Result<(String, Vec<u8>)> {
+        let kind = match kind {
+            IllustrationSourceKind::Text => FetchKind::DeclaredText,
+            IllustrationSourceKind::Image => FetchKind::DeclaredImage,
+        };
+        let download = self.download(url, kind, cancel).await?;
+        Ok((download.mime, download.bytes))
     }
     async fn download(
         &self,
@@ -326,7 +376,9 @@ impl ContentFetcher {
                 .get_for(&url, &addresses, kind, cancel.clone())
                 .await?;
             if [301, 302, 303, 307, 308].contains(&response.status) {
-                if redirects == 3 {
+                if redirects == 3
+                    || matches!(kind, FetchKind::DeclaredText | FetchKind::DeclaredImage)
+                {
                     return Err(failure());
                 }
                 let mut target = url
@@ -419,4 +471,34 @@ pub fn extract_text(bytes: &[u8], mime: &str) -> Result<(String, bool)> {
     }
     text.truncate(end);
     Ok((text, truncated))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    #[tokio::test]
+    async fn cancelled_caller_does_not_release_a_running_dns_worker_slot() {
+        static SLOT: Semaphore = Semaphore::const_new(1);
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, stalled) = std::sync::mpsc::channel();
+        let caller = tokio::spawn(bounded_lookup(&SLOT, move || {
+            started.send(()).unwrap();
+            stalled.recv().unwrap();
+            Ok(vec![])
+        }));
+        running.await.unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        assert!(matches!(
+            bounded_lookup(&SLOT, || Ok(vec![])).now_or_never(),
+            Some(Err(_))
+        ));
+        release.send(()).unwrap();
+        let _slot = tokio::time::timeout(Duration::from_secs(3), SLOT.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }

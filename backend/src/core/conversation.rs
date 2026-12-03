@@ -339,6 +339,41 @@ impl Conversation {
     pub(crate) fn workspace(&self) -> String {
         self.state.lock().unwrap().record.workspace.clone()
     }
+    /// Resolve against borrowed history and current tool policy under one lock.
+    /// A read must not clone the transcript, or use stale policy from publication time.
+    pub(crate) fn authorize_illustration_read(
+        &self,
+        lookup: impl FnOnce(&[Message]) -> Option<IllustrationSource>,
+    ) -> Option<(IllustrationSource, String)> {
+        let state = self.state();
+        if state.disposed || state.updating || state.storage_error.is_some() {
+            return None;
+        }
+        let record = &state.record;
+        let context = ToolContext::idle(
+            self.id.clone(),
+            record.model.clone(),
+            record.configuration.as_ref()?.settings.search_model.clone(),
+            record.workspace.clone(),
+            None,
+        );
+        let enabled = |name| {
+            record.metadata.tool_enabled(name)
+                && self.tools.get(name).is_some_and(|tool| {
+                    tool.available(&context) && (name != "read_file" || tool.supports_workspace())
+                })
+        };
+        if !enabled("show_file") {
+            return None;
+        }
+        let source = lookup(&record.messages)?;
+        let reader = if source.source.starts_with("https://") {
+            "fetch_content"
+        } else {
+            "read_file"
+        };
+        enabled(reader).then_some((source, context.workspace))
+    }
     /// Read and validate a cursor under one lock, cloning only the requested page.
     pub fn sync(&self, cursor: SyncCursor<'_>) -> Result<ConversationSync> {
         use super::sync::{AFTER_LOOKUP_SIZE, PAGE_SIZE};
