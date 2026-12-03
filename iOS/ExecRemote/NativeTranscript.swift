@@ -915,43 +915,61 @@ struct QueuedMessageBubbles: View {
         let message: RemoteJSON
     }
 
+    @Environment(\.colorScheme) private var colorScheme
+    private static let cancelHitSize: CGFloat = 44
+
     private var bubbles: some View {
         let rows = messages.compactMap { message in message["id"].string.map { Row(id: $0, message: message) } }
         return VStack(spacing: 8) {
             ForEach(rows) { row in
-                let isCancellable = canCancel(row.id)
                 let shape = RoundedRectangle(cornerRadius: 10)
-                QueuedMessageText(message: row.message, rowID: row.id, isCancellable: isCancellable)
+                QueuedMessageText(message: row.message, rowID: row.id, cancelWidth: Self.cancelHitSize)
+                    .frame(minHeight: Self.cancelHitSize, alignment: .top)
                     .background {
                         shape.fill(Color(uiColor: .systemBackground))
                             .overlay { shape.fill(ToolCardAppearance.fill) }
                             .overlay { shape.strokeBorder(Color(uiColor: .separator)) }
                     }
-                    .overlay(alignment: .trailing) {
-                        if isCancellable {
-                            Button(role: .destructive) { cancel(row.id) } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(Color(uiColor: .secondaryLabel))
-                                    .frame(width: QueuedMessageText.cancelWidth, height: 36)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Cancel Queued Message")
-                            .accessibilityIdentifier("cancel-queued-message-\(row.id)")
-                        }
+                    .overlay(alignment: .topTrailing) {
+                        cancelButton(for: row.id, isEnabled: canCancel(row.id))
                     }
                     .frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
     }
+
+    private func cancelButton(for rowID: String, isEnabled: Bool) -> some View {
+        Button(role: .destructive) { cancel(rowID) } label: {
+            Circle()
+                .fill(colorScheme == .dark ? .white.opacity(0.20) : .black.opacity(0.42))
+                .frame(width: 13, height: 13)
+                .overlay {
+                    Path { path in
+                        path.move(to: .zero)
+                        path.addLine(to: CGPoint(x: 5, y: 5))
+                        path.move(to: CGPoint(x: 5, y: 0))
+                        path.addLine(to: CGPoint(x: 0, y: 5))
+                    }
+                    .stroke(.white, style: StrokeStyle(lineWidth: 1, lineCap: .round))
+                    .frame(width: 5, height: 5)
+                }
+                .padding(6)
+                .frame(width: Self.cancelHitSize, height: Self.cancelHitSize, alignment: .topTrailing)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+        .opacity(isEnabled ? 1 : 0.5)
+        .animation(!isEnabled ? .easeIn(duration: 0.12).delay(0.18) : nil, value: isEnabled)
+        .accessibilityLabel("Cancel Queued Message")
+        .accessibilityIdentifier("cancel-queued-message-\(rowID)")
+    }
 }
 
 private struct QueuedMessageText: UIViewRepresentable {
-    static let cancelWidth: CGFloat = 44
     let message: RemoteJSON
     let rowID: String
-    let isCancellable: Bool
+    let cancelWidth: CGFloat
 
     func makeUIView(context: Context) -> UITextView {
         let text = UITextView()
@@ -966,7 +984,11 @@ private struct QueuedMessageText: UIViewRepresentable {
 
     func updateUIView(_ view: UITextView, context: Context) {
         var insets = TranscriptMessageStyle.outgoingInsets
-        if isCancellable { insets.right = Self.cancelWidth }
+        if context.environment.layoutDirection == .rightToLeft {
+            insets.left = cancelWidth
+        } else {
+            insets.right = cancelWidth
+        }
         if view.textContainerInset != insets { view.textContainerInset = insets }
         let content = TranscriptMessageStyle.plainText(message)
         if view.text != content { view.text = content }
