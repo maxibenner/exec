@@ -48,12 +48,21 @@ import WebKit
     private let frameHTML: Data
     private let frameResponsePolicy: String
 
+    // Only the verified native projection carries a publication ID. Inspection,
+    // decoded snapshots, legacy fragments and standalone SVG stay offline.
+    static func liveSources(for widget: VisualWidget) -> [VisualWidget.LiveSource] {
+        guard widget.publicationID != nil, let file = widget.authoredDocument, file.format == nil else { return [] }
+        return widget.liveSources
+    }
+
     init(widget: VisualWidget, fallback: String, accent: String) {
         let isSVG = widget.authoredDocument?.format == .svg
+        let liveImages = Self.liveSources(for: widget).contains { $0.kind == .image }
+        let policy = isSVG ? Self.svgPolicy : Self.framePolicy + (liveImages ? "; img-src data:" : "")
         // WebKit's isolated-world layout observer needs timers, even for an
         // image. Keep the opaque sandbox; CSP forbids *all page scripts* for SVG.
-        frameResponsePolicy = (isSVG ? Self.svgPolicy : Self.framePolicy) + "; sandbox allow-scripts"
-        frameHTML = Data(Self.guestHTML(widget: widget, fallback: fallback, accent: accent).utf8)
+        frameResponsePolicy = policy + "; sandbox allow-scripts"
+        frameHTML = Data(Self.guestHTML(widget: widget, fallback: fallback, accent: accent, policy: policy).utf8)
     }
 
     private static func escapeHTML(_ string: String) -> String {
@@ -72,7 +81,7 @@ import WebKit
         """
     }
 
-    private static func guestHTML(widget: VisualWidget, fallback: String, accent: String) -> String {
+    private static func guestHTML(widget: VisualWidget, fallback: String, accent: String, policy: String) -> String {
         if let file = widget.authoredDocument, file.format == .svg { return svgHTML(source: file.source, fallback: fallback) }
         func encoded(_ string: String) -> String { Data(string.utf8).base64EncodedString() }
         let render: String
@@ -112,7 +121,7 @@ import WebKit
             """
         }
         return """
-        \(head(policy: framePolicy))
+        \(head(policy: policy))
         <style>:where(:root) { --exec-native-accent:\(accent) }
         \(theme)</style></head><body><p>\(escapeHTML(fallback))</p><script>
         (() => {

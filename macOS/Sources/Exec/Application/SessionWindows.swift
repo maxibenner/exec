@@ -89,6 +89,10 @@ import Observation
         let key = ObjectIdentifier(conversation)
         if let state = presentations[key] { return state }
         let state = TranscriptState()
+        state.readIllustrationSource = { [weak conversation] publication, name in
+            guard let conversation else { throw CancellationError() }
+            return try await conversation.readIllustrationSource(publication, name: name)
+        }
         presentations[key] = state
         return state
     }

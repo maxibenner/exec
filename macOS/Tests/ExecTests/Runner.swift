@@ -21,6 +21,7 @@ import Foundation
         }
         Task { @MainActor in
             let allChecks: [(String, @MainActor () async throws -> Void)] = [
+                ("Live illustration overscan and detach cancel reads", { try await LiveIllustrationTests().mountedOverscanAndDetachCancelReads() }),
                 ("Show file routes native wheel and click events", { try await VisualWheelTests().routesInlineEvents() }),
                 ("Fork native event routing control", {
                     try await ForkComposerRoutingTests().postedKeysFollowTheKeyWindow()
@@ -183,6 +184,10 @@ import Foundation
             ("Incremental delegation retains a hidden result row", { try DelegationProgressTests().projectsIncrementalResultsInOneActiveCard() }),
             ("Delegation preserves hidden results through cleanup", { try DelegationProgressTests().preservesResultsThroughCleanupFailureAndDisclosureChanges() }),
             ("Delegation sync replaces results without replaying work", { try await DelegationProgressTests().syncReplacesPartialAndFinalResultsWithoutReplayingWork() }),
+            ("Live illustration manifests bind to verified HTML results", { try VisualResultTests().liveSourcesRequireVerifiedHTMLPublication() }),
+            ("Live illustration consent, cadence and retry", { try await LiveIllustrationTests().consentCadenceAndExplicitRetry() }),
+            ("Live illustration sources push only declared data to the sealed guest", { try await VisualWidgetSurfaceTests().liveSourcesPushOnlyDeclaredDataToSealedGuest() }),
+            ("Live illustration inline pixels require a verified image declaration", { try await VisualWidgetSurfaceTests().inlinePixelsRequireVerifiedImageDeclaration() }),
             ("File publication verifies typed source, revision and metadata", { try VisualResultTests().typedPublicationsVerifySourceAndMetadata() }),
             ("File publication hydrates only shown images, never inspection pixels", { try VisualResultTests().onlyShownImageAuthorizesHydration() }),
             ("File publication mounts HTML and SVG inline without native actions", { try await VisualTranscriptTests().publicationsMountAtContentHeightWithoutNativeActions() }),

@@ -18,9 +18,44 @@ import WebKit
     private let fallback: NSTextField
     private var webView: WKWebView?
     private let accentColor: @MainActor () -> NSColor
-    private var accentFrame: WKFrameInfo?
+    private var guestFrame: WKFrameInfo?
     private var appliedAccent: String?
     private static let layoutWorld = WKContentWorld.world(name: "VisualWidgetLayout")
+    private let liveSources: [VisualWidget.LiveSource]
+    private var pendingSourceDetails: [String: [String: Any]] = [:]
+
+    /// Push state, not a guest request/reply API. Before both readiness signals arrive,
+    /// keep only the latest value (including null) for each declared source.
+    func deliverLiveSource(_ source: VisualWidget.LiveSource, value: String?) {
+        guard phase != .failed, liveSources.contains(where: {
+            $0.kind == source.kind && $0.name.utf8.elementsEqual(source.name.utf8) && $0.source.utf8.elementsEqual(source.source.utf8)
+        }) else { return }
+        if let value {
+            // The producer validates raster bytes. Bound the IPC payload and accept
+            // only inline PNG/JPEG values here, never a URL to be resolved by WebKit.
+            switch source.kind {
+            case .text: guard value.utf8.count <= 128 * 1024 else { return }
+            case .image:
+                let base64Limit = (2 * 1024 * 1024 + 2) / 3 * 4
+                guard let header = ["data:image/png;base64,", "data:image/jpeg;base64,"].first(where: value.hasPrefix),
+                      (1...base64Limit).contains(value.utf8.count - header.utf8.count) else { return }
+            }
+        }
+        pendingSourceDetails[source.name] = ["name": source.name, "kind": source.kind.rawValue, "value": value as Any? ?? NSNull()]
+        flushLiveSourcesIfReady()
+    }
+
+    private func flushLiveSourcesIfReady() {
+        guard phase == .sealed, navigationFinished, let frame = guestFrame, let webView,
+              webView.url == VisualWidgetDocument.shell else { return }
+        for detail in pendingSourceDetails.values {
+            // Construct the DOM event in the listener's realm. Its arguments are data;
+            // no source locator, handler, return value or native capability is exposed.
+            webView.callAsyncJavaScript("window.dispatchEvent(new CustomEvent('exec-source', {detail}));",
+                arguments: ["detail": detail], in: frame, in: .page, completionHandler: nil)
+        }
+        pendingSourceDetails.removeAll()
+    }
 
     private func resolvedAccent() -> String {
         var hex = "#007aff"
@@ -35,7 +70,7 @@ import WebKit
     @objc private func systemColorsDidChange(_ notification: Notification) { updateAccent() }
 
     private func updateAccent() {
-        guard phase == .sealed, let frame = accentFrame, let webView else { return }
+        guard phase == .sealed, let frame = guestFrame, let webView else { return }
         let accent = resolvedAccent()
         guard accent != appliedAccent else { return }
         appliedAccent = accent
@@ -62,6 +97,7 @@ import WebKit
         return ready() ? image : nil
     }
 
+    var onRenderFailure: (() -> Void)?
     var onContentSizeChange: ((CGSize) -> Void)?
     private(set) var measuredContentSize: CGSize?
 
@@ -126,9 +162,10 @@ import WebKit
               (1...Self.maxMeasuredWidth).contains(metrics[0].doubleValue),
               (1...Self.maxMeasuredHeight).contains(metrics[1].doubleValue) else { return }
         // The layout observer identifies the live, opaque guest without exposing a page-world bridge.
-        if accentFrame == nil {
-            accentFrame = message.frameInfo
+        if guestFrame == nil {
+            guestFrame = message.frameInfo
             updateAccent() // The native color may have changed while the document was loading.
+            flushLiveSourcesIfReady()
         }
         let viewport = CGSize(width: metrics[2].doubleValue, height: metrics[3].doubleValue)
         guard isCurrent(viewport) else { return }
@@ -166,6 +203,7 @@ import WebKit
 
     init(widget: VisualWidget, rowFit: RowFit? = nil,
          accentColor: @escaping @MainActor () -> NSColor = { .controlAccentColor }) {
+        liveSources = VisualWidgetDocument.liveSources(for: widget)
         self.accentColor = accentColor
         self.rowFit = rowFit
         let title = widget.title.isEmpty ? "Interactive visual" : widget.title
@@ -198,6 +236,7 @@ import WebKit
         configuration.userContentController.addUserScript(WKUserScript(source: Self.measurementScript(intrinsicWidth: rowFit == nil),
             injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: Self.layoutWorld))
         let view = LocalWidgetWebView(frame: bounds, configuration: configuration)
+        view.liveViewport = !liveSources.isEmpty
         view.autoresizingMask = [.width, .height]
         view.navigationDelegate = self
         view.uiDelegate = self
@@ -327,7 +366,9 @@ import WebKit
 
     private func showFallback() {
         phase = .failed
-        accentFrame = nil
+        onRenderFailure?()
+        guestFrame = nil
+        pendingSourceDetails.removeAll()
         let width = max(1, bounds.width - 16)
         let fit = fallback.cell?.cellSize(forBounds: CGRect(x: 0, y: 0, width: width, height: Self.maxMeasuredHeight)) ?? fallback.fittingSize
         let size = CGSize(width: min(Self.maxMeasuredWidth, ceil(min(width, fit.width)) + 16),
@@ -370,6 +411,7 @@ extension VisualWidgetSurface: WKNavigationDelegate, WKUIDelegate {
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard phase == .sealed else { showFallback(); return }
         navigationFinished = true
+        flushLiveSourcesIfReady()
         revealIfReady()
         guard webView.isHidden else { return }
         // A loaded document must remain usable even if it supplies no valid
@@ -408,7 +450,15 @@ extension VisualWidgetSurface: WKNavigationDelegate, WKUIDelegate {
 
 /// Don't expose WebKit's open/download/share menu, or files from native drops or paste.
 @MainActor private final class LocalWidgetWebView: WKWebView {
+    var liveViewport = false
     override func scrollWheel(with event: NSEvent) {
+        // Explicit live publications have a stable viewport. Let WebKit scroll
+        // overflowing content; ordinary auto-fitting publications stay inline.
+        if liveViewport, let surface = superview as? VisualWidgetSurface,
+           let height = surface.measuredContentSize?.height, height > bounds.height + 1 {
+            super.scrollWheel(with: event)
+            return
+        }
         // Forward the original event, including trackpad phase and momentum.
         if let scrollView = superview?.enclosingScrollView {
             scrollView.scrollWheel(with: event)

@@ -1,5 +1,6 @@
 import ExecTranscript
 import CryptoKit
+import Darwin
 import Foundation
 
 #if canImport(ExecRemote)
@@ -72,6 +73,18 @@ struct AgentCall: Decodable, Sendable, Equatable {
     let id: String
     let name: String
     let arguments: AgentJSON
+
+    fileprivate func matchesID(_ other: String?) -> Bool {
+        other?.utf8.elementsEqual(id.utf8) == true
+    }
+
+    // The pending-row cache uses String keys. Keep ordinary ASCII keys, but
+    // encode other wire IDs injectively instead of letting Swift normalize them.
+    fileprivate var pendingRowKey: String {
+        if id.utf8.allSatisfy({ $0 < 128 }), !id.hasPrefix("utf8:") { return id }
+        return "utf8:" + Data(id.utf8).base64EncodedString()
+    }
+
     func presentation() throws -> ToolCall {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
@@ -90,18 +103,42 @@ struct AgentMessage: Decodable, Sendable, Equatable {
     let images: [AgentImage]?
     let files: [AgentFile]?
 }
+/// Like the broker, resolve each result by ordinal after the last non-tool
+/// message on this page. A provider ID alone is not a publication binding.
+private struct RecordedToolResult {
+    let call: AgentCall
+    let result: AgentMessage
+    let completedPlan: Bool
+
+    init?(_ messages: [AgentMessage], at index: Int, after lastNonTool: Int?) {
+        guard let lastNonTool else { return nil }
+        let plan = messages[lastNonTool], ordinal = index - lastNonTool - 1
+        let result = messages[index]
+        guard result.role == "tool", plan.role == "assistant", let calls = plan.calls,
+              calls.indices.contains(ordinal), calls[ordinal].matchesID(result.callID) else { return nil }
+        self.call = calls[ordinal]
+        self.result = result
+        self.completedPlan = plan.status == "completed"
+    }
+}
+
 /// Only a settled, matching publication may create renderable content. Never
 /// look up the latest session draft: check the exact bytes in this result.
 struct FilePublication {
     let path, revision, title, summary: String
     let height: Int
+    private let details: AgentJSON
+    private let publicationID: UUID?
+    private let liveSources: [VisualWidget.LiveSource]
 
-    init?(call: AgentCall, result: AgentMessage) {
+    fileprivate init?(_ recorded: RecordedToolResult) {
+        let call = recorded.call, result = recorded.result
         let legacy = call.name == "show_html", key = legacy ? "name" : "path"
-        guard legacy || call.name == "show_file", result.outcome == "completed",
+        guard legacy || call.name == "show_file", result.outcome == "completed", let details = result.details,
               case .object(let args) = call.arguments,
-              args.keys.allSatisfy({ [key, "revision", "title", "summary", "preferred_height"].contains($0) }),
+              args.keys.allSatisfy({ (!legacy && $0 == "sources") || [key, "revision", "title", "summary", "preferred_height"].contains($0) }),
               let path = args[key]?.string, Self.validPath(path), !legacy || path.hasSuffix(".html"),
+              let sources = Self.sources(args["sources"]), sources.isEmpty || (recorded.completedPlan && !legacy && path.hasSuffix(".html")),
               let revision = args["revision"]?.string, revision.wholeMatch(of: #/[0-9a-f]{64}/#) != nil,
               let title = args["title"]?.string, title.utf8.count <= 160,
               !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -117,10 +154,89 @@ struct FilePublication {
         default: return nil
         }
         self.path = path; self.revision = revision; self.title = title; self.summary = summary
+        self.details = details; self.liveSources = sources
+        self.publicationID = sources.isEmpty ? nil : result.id
+    }
+
+    private static func sources(_ value: AgentJSON?) -> [VisualWidget.LiveSource]? {
+        switch value {
+        case nil, .null: return []
+        case .array(let items) where items.count <= 4:
+            var sources: [VisualWidget.LiveSource] = []
+            for item in items {
+                guard case .object(let fields) = item, fields.count == 3,
+                      let name = fields["name"]?.string, name.utf8.allSatisfy({ $0 < 128 }),
+                      name.wholeMatch(of: #/[A-Za-z][A-Za-z0-9_-]{0,31}/#) != nil,
+                      !sources.contains(where: { $0.name == name }),
+                      let kind = fields["kind"]?.string.flatMap(VisualWidget.LiveSource.Kind.init(rawValue:)),
+                      let source = fields["source"]?.string, validSource(source) else { return nil }
+                sources.append(.init(name: name, kind: kind, source: source))
+            }
+            return sources
+        default: return nil
+        }
+    }
+
+    private static func validSource(_ source: String) -> Bool {
+        guard !source.isEmpty, source.utf8.count <= 2048 else { return false }
+        if source.hasPrefix("https://") {
+            // Syntactic checks only; never resolve a name here. Public DNS
+            // addresses, redirects and actual reads are the server's decision.
+            let authority = source.utf8.dropFirst(8).prefix { $0 != UInt8(ascii: "/") && $0 != UInt8(ascii: "?") }
+            guard !authority.isEmpty, !authority.contains(UInt8(ascii: "@")),
+                  source.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil,
+                  !source.utf8.contains(UInt8(ascii: "\\")), !source.utf8.contains(UInt8(ascii: "#")),
+                  let url = URLComponents(string: source), let host = url.host, validSourceHost(host), url.url != nil,
+                  url.rangeOfPort == nil || url.port == 443 else { return false }
+            return true
+        }
+        // Match the server's literal, portable filename grammar; do not
+        // percent-decode, normalize, or consult the local filesystem.
+        guard source.utf8.allSatisfy({ $0 < 128 }) else { return false }
+        return source.split(separator: "/", omittingEmptySubsequences: false).allSatisfy { part in
+            guard (1...255).contains(part.utf8.count), part.first != ".", part.last != ".",
+                  part.wholeMatch(of: #/[A-Za-z0-9_.-]+/#) != nil else { return false }
+            let stem = part.prefix { $0 != "." }.uppercased()
+            return stem.wholeMatch(of: #/AUX|CON|PRN|NUL|COM[1-9]|LPT[1-9]/#) == nil
+        }
+    }
+
+    // Match content_fetch::public_url for reserved names and address literals.
+    // inet_aton/inet_pton parse bytes only (no DNS or other network access).
+    private static func validSourceHost(_ host: String) -> Bool {
+        var name = host.lowercased()
+        if name.hasPrefix("["), name.hasSuffix("]") { name = String(name.dropFirst().dropLast()) }
+        let unsafe = CharacterSet.whitespacesAndNewlines.union(.controlCharacters).union(CharacterSet(charactersIn: "/\\?#@%[]"))
+        guard !name.isEmpty, name.rangeOfCharacter(from: unsafe) == nil else { return false }
+        if name.contains(":") {
+            var ip = in6_addr()
+            guard inet_pton(AF_INET6, name, &ip) == 1 else { return false }
+            return withUnsafeBytes(of: ip) { b in
+                b[0] & 0xE0 == 0x20 && !(b[0] == 0x20 && b[1] == 1 && (b[2] < 2 || (b[2] == 0x0D && b[3] == 0xB8)))
+                    && !(b[0] == 0x20 && b[1] == 2) && !(b[0] == 0x3F && b[1] == 0xFF && b[2] & 0xF0 == 0)
+            }
+        }
+        while name.last == "." { name.removeLast() }
+        var ip = in_addr()
+        if inet_aton(name, &ip) != 0 {
+            return withUnsafeBytes(of: ip) { b in
+                switch (b[0], b[1], b[2]) {
+                case (0, _, _), (10, _, _), (100, 64...127, _), (127, _, _), (169, 254, _), (172, 16...31, _),
+                     (192, 0, 0), (192, 0, 2), (192, 88, 99), (192, 168, _), (198, 18...19, _), (198, 51, 100),
+                     (203, 0, 113), (224...255, _, _): false
+                default: true
+                }
+            }
+        }
+        // A numeric final label denotes an IPv4 literal, not a DNS fallback
+        // when the literal failed to parse (e.g. 999.999.999.999).
+        guard let last = name.split(separator: ".").last, last.wholeMatch(of: #/[0-9]+|0x[0-9a-f]*/#) == nil else { return false }
+        let reserved = ["localhost", "local", "internal", "home", "lan", "test", "invalid", "onion", "home.arpa"]
+        return name.contains(".") && !reserved.contains { name == $0 || name.hasSuffix("." + $0) }
     }
 
     static func validPath(_ path: String) -> Bool {
-        guard path.utf8.count <= 255 else { return false }
+        guard path.utf8.count <= 255, path.utf8.allSatisfy({ $0 < 128 }) else { return false }
         if path.hasPrefix("asset:") {
             let id = String(path.dropFirst(6))
             return id.utf8.count == 36 && UUID(uuidString: id) != nil
@@ -128,7 +244,7 @@ struct FilePublication {
         return path.wholeMatch(of: #/[A-Za-z0-9][A-Za-z0-9._-]*\.(html|svg)/#) != nil
     }
 
-    func widget(details: AgentJSON) -> VisualWidget? {
+    var widget: VisualWidget? {
         guard let type = details["type"].string, type == "html" || type == "svg", path.hasSuffix("." + type),
               details["version"].number == 1, details["name"].string?.utf8.elementsEqual(path.utf8) == true,
               details["revision"].string == revision,
@@ -136,10 +252,11 @@ struct FilePublication {
               !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               Self.digest(Data(source.utf8)) == revision else { return nil }
         return type == "svg" ? .svg(name: path, source: source, title: title, summary: summary, preferredHeight: height)
-            : .document(name: path, source: source, title: title, summary: summary, preferredHeight: height)
+            : .document(name: path, source: source, title: title, summary: summary, preferredHeight: height,
+                        publicationID: publicationID, liveSources: liveSources)
     }
 
-    func imageReference(details: AgentJSON) -> AgentImage? {
+    var imageReference: AgentImage? {
         guard details["type"].string == "shown_image", path.hasPrefix("asset:"),
               details["image"]["id"].string == String(path.dropFirst(6)),
               let image = try? details["image"].decoded(AgentImage.self), image.sha256 == revision,
@@ -258,7 +375,7 @@ extension AgentSnapshot {
                                                         generatingIllustration: generatingIllustration == true)
         }
         for message in messages.reversed() where message.role == "assistant" {
-            if let call = message.calls?.first(where: { $0.id == id }) {
+            if let call = message.calls?.first(where: { $0.matchesID(id) }) {
                 return ToolActivity.label(name: call.name, description: call.arguments["description"].string)
             }
         }
@@ -282,14 +399,11 @@ extension AgentSnapshot {
 
     /// Reconcile tool cards by stable message ID; pending cards never run tools locally.
     func transcript(images: [UUID: ImageAttachment], pendingIDs: inout [String: UUID]) throws -> [Message] {
-        var calls: [String: AgentCall] = [:]
-        var resultIndices: [String: Int] = [:]
-        for (index, message) in messages.enumerated() {
-            if message.role == "tool", let callID = message.callID { resultIndices[callID] = index }
-        }
+        var lastNonTool: Int?
         var result: [Message] = []
         var pendingAfter: [Int: [Message]] = [:]
         for (index, message) in messages.enumerated() {
+            if message.role != "tool" { lastNonTool = index }
             switch message.role {
             case "user":
                 result.append(userMessage(message, images: images))
@@ -300,29 +414,32 @@ extension AgentSnapshot {
                 case "interrupted": .interrupted
                 default: .complete
                 }
-                let plan = try (message.calls ?? []).map { call in
-                    calls[call.id] = call
-                    return try call.presentation()
-                }
+                let batch = message.calls ?? []
+                let plan = try batch.map { try $0.presentation() }
                 result.append(Message(id: message.id, role: .assistant, text: message.text, status: status, toolCalls: plan))
                 // Insert an entered/approval card after its preceding results, not before them.
                 // A running delegate result already owns its row; future calls still have no card.
                 var insertAfter = index
-                for call in plan {
-                    if let resultIndex = resultIndices[call.id] {
-                        insertAfter = max(insertAfter, resultIndex)
+                for (ordinal, call) in batch.enumerated() {
+                    let resultIndex = index + 1 + ordinal
+                    if messages.indices.contains(resultIndex), messages[resultIndex].role == "tool",
+                       call.matchesID(messages[resultIndex].callID) {
+                        insertAfter = resultIndex
                         continue
                     }
-                    guard activeToolCallID == call.id || approval?.call.id == call.id else { continue }
-                    let id = pendingIDs[call.id] ?? UUID()
-                    pendingIDs[call.id] = id
+                    let active = call.matchesID(activeToolCallID), awaiting = call.matchesID(approval?.call.id)
+                    guard active || awaiting else { continue }
+                    let key = call.pendingRowKey, id = pendingIDs[key] ?? UUID()
+                    pendingIDs[key] = id
                     pendingAfter[insertAfter, default: []].append(Message(id: id, role: .tool, text: "",
-                        status: activeToolCallID == call.id ? .streaming : .complete,
-                        pendingTool: .init(call: call, isAwaitingApproval: approval?.call.id == call.id)))
+                        status: active ? .streaming : .complete,
+                        pendingTool: .init(call: plan[ordinal], isAwaitingApproval: awaiting)))
                 }
             case "tool":
-                guard let callID = message.callID, let original = calls[callID] else { throw ExecError("The backend returned an unmatched tool result.") }
-                let call = try original.presentation()
+                guard let recorded = RecordedToolResult(messages, at: index, after: lastNonTool) else {
+                    throw ExecError("The backend returned an unmatched tool result.")
+                }
+                let call = try recorded.call.presentation()
                 let isInspection = call.name == "inspect_file" || message.details?["type"].string == "file_inspection"
                 let text = isInspection ? message.privateInspectionText : message.text
                 var tool = ToolResult(call: call, text: text)
@@ -330,9 +447,9 @@ extension AgentSnapshot {
                 if !isInspection, let details = message.details {
                     switch (call.name, details["type"].string) {
                     case ("show_file", _), ("show_html", _):
-                        if let publication = FilePublication(call: original, result: message) {
-                            tool.visual = publication.widget(details: details)
-                            if let ref = publication.imageReference(details: details) {
+                        if let publication = FilePublication(recorded) {
+                            tool.visual = publication.widget
+                            if let ref = publication.imageReference {
                                 // The cache can also contain earlier uploads. Match the bytes
                                 // to this immutable publication, not just its UUID.
                                 let attachment = images[ref.id].flatMap { image in
@@ -362,8 +479,8 @@ extension AgentSnapshot {
                     default: break
                     }
                 }
-                let running = activeToolCallID == callID || message.outcome == "running"
-                result.append(Message(id: pendingIDs[callID] ?? message.id, role: .tool, text: text,
+                let running = recorded.call.matchesID(activeToolCallID) || message.outcome == "running"
+                result.append(Message(id: pendingIDs[recorded.call.pendingRowKey] ?? message.id, role: .tool, text: text,
                                       status: running ? .streaming : .complete, toolResult: tool))
             default: throw ExecError("The backend returned an unknown message role.")
             }
@@ -373,17 +490,15 @@ extension AgentSnapshot {
     }
     var imageReferences: [AgentImage] {
         var refs = (messages + pendingInput).filter { $0.role == "user" }.flatMap { $0.images ?? [] }
-        var calls: [String: AgentCall] = [:]
-        for message in messages {
-            if message.role == "assistant" {
-                for call in message.calls ?? [] { calls[call.id] = call }
-            }
-            guard message.role == "tool", let id = message.callID, let call = calls[id], let details = message.details else { continue }
-            switch call.name {
+        var lastNonTool: Int?
+        for (index, message) in messages.enumerated() {
+            if message.role != "tool" { lastNonTool = index; continue }
+            guard let recorded = RecordedToolResult(messages, at: index, after: lastNonTool), let details = message.details else { continue }
+            switch recorded.call.name {
             case "inspect_file": break // Never hydrate inspector-only pixels, even for malformed markers.
             case "show_file":
-                if details["type"].string == "shown_image", let publication = FilePublication(call: call, result: message),
-                   let ref = publication.imageReference(details: details) { refs.append(ref) }
+                if details["type"].string == "shown_image", let publication = FilePublication(recorded),
+                   let ref = publication.imageReference { refs.append(ref) }
             default:
                 if details["type"].string == "image", let ref = try? details["image"].decoded(AgentImage.self) { refs.append(ref) }
             }

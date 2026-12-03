@@ -27,9 +27,19 @@ struct ToolMessageView: View {
         }
     }
 
-    private func visualPreview(_ visual: TranscriptVisual) -> some View {
-        TranscriptVisualMount(visual: visual)
-            .frame(maxWidth: .infinity)
+    @ViewBuilder private func visualPreview(_ visual: TranscriptVisual) -> some View {
+        let mount = TranscriptVisualMount(visual: visual).frame(maxWidth: .infinity)
+        if let live = visual.live, state.readIllustrationSource != nil {
+            VStack(alignment: .leading, spacing: 4) {
+                LiveIllustrationView(live: live) { [weak state] publicationID, name in
+                    guard let read = state?.readIllustrationSource else { throw CancellationError() }
+                    return try await read(publicationID, name)
+                }
+                mount
+            }
+        } else {
+            mount
+        }
     }
 
 }

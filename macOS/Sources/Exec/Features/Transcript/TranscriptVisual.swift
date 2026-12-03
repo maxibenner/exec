@@ -40,50 +40,67 @@ struct IllustrationWidthFit: Equatable {
 /// Mounted rows share one live renderer while SwiftUI replaces their native slots.
 @MainActor @Observable final class TranscriptVisual {
     let widget: VisualWidget
+    let live: LiveIllustration?
     private let fit: VisualWidgetSurface.RowFit
     private(set) var widthFit: IllustrationWidthFit
     @ObservationIgnored var inlineFitDidChange: (() -> Void)?
     @ObservationIgnored private lazy var surface: VisualWidgetSurface = {
-        let surface = VisualWidgetSurface(widget: widget, rowFit: fit)
+        // A live guest must not move itself into/out of the viewport by changing
+        // its DOM height after seeing private data. Only offline rows auto-fit.
+        let surface = VisualWidgetSurface(widget: widget, rowFit: live == nil ? fit : nil)
         surface.autoresizingMask = [.width, .height]
-        surface.onContentSizeChange = { [weak self] size in
-            guard let self else { return }
-            widthFit.record(size)
-            inlineFitDidChange?()
+        if let live {
+            surface.onRenderFailure = { [weak live] in live?.rendererFailed() }
+        } else {
+            surface.onContentSizeChange = { [weak self] size in
+                guard let self else { return }
+                widthFit.record(size)
+                inlineFitDidChange?()
+            }
         }
         return surface
     }()
 
-    private struct WeakSlot { weak var view: NSView? }
+    private struct WeakSlot { weak var view: TranscriptVisualMount.Slot? }
     @ObservationIgnored private var slots: [WeakSlot] = []
 
     init(widget: VisualWidget, fit: VisualWidgetSurface.RowFit) {
         self.fit = fit
         self.widget = widget
-        widthFit = .init(height: fit.height ?? CGFloat(widget.preferredHeight), minimumHeight: fit.minimumHeight)
+        live = LiveIllustration(widget: widget)
+        let preferred = CGFloat(widget.preferredHeight)
+        widthFit = .init(height: live == nil ? (fit.height ?? preferred) : preferred, minimumHeight: fit.minimumHeight)
+        live?.isVisible = { [weak self] in self?.slots.last?.view?.permitsLiveReads == true }
+        live?.deliver = { [weak self] source, value in self?.surface.deliverLiveSource(source, value: value) }
     }
 
-    fileprivate func attach(_ slot: NSView) {
+    fileprivate func attach(_ slot: TranscriptVisualMount.Slot) {
         slots.append(WeakSlot(view: slot))
         placeSurface()
     }
 
-    fileprivate func detach(_ slot: NSView) {
+    fileprivate func detach(_ slot: TranscriptVisualMount.Slot) {
         slots.removeAll { $0.view === slot }
         placeSurface()
+    }
+
+    fileprivate func windowChanged(for slot: TranscriptVisualMount.Slot) {
+        if slot.window == nil, slots.last?.view === slot { live?.stop() }
+        else { live?.visibilityChanged() }
     }
 
     private func placeSurface() {
         // Either host can be dismantled first. Keep the newest surviving slot.
         slots.removeAll { $0.view == nil }
-        let slot = slots.last?.view
-        guard surface.superview !== slot else { return }
-        if let slot {
-            surface.frame = slot.bounds
-            slot.addSubview(surface)
-        } else {
+        guard let slot = slots.last?.view else {
+            live?.stop()
             surface.removeFromSuperview()
+            return
         }
+        guard surface.superview !== slot else { return }
+        surface.frame = slot.bounds
+        slot.addSubview(surface)
+        windowChanged(for: slot)
     }
 }
 
@@ -107,19 +124,70 @@ struct TranscriptVisualMount: NSViewRepresentable {
     func updateNSView(_ view: Slot, context: Context) { view.bind(visual) }
     static func dismantleNSView(_ view: Slot, coordinator: ()) { view.unbind() }
 
-    final class Slot: NSView {
+    final class Slot: NSView, CursorExclusionUpdating {
         private var visual: TranscriptVisual?
+
+        fileprivate var permitsLiveReads: Bool {
+            guard let window, window.isVisible, !window.isMiniaturized, window.occlusionState.contains(.visible),
+                  !isHiddenOrHasHiddenAncestor, window.attachedSheet == nil else { return false }
+            // A transcript row host can outlive its viewport (overscan) or even
+            // its owning session's scroll view. Mount/onAppear is not visibility.
+            if let transcript = enclosingScrollView as? TranscriptScrollView,
+               transcript.state.scrollView !== transcript || transcript.state.preview != nil { return false }
+            var exposed = bounds.intersection(visibleRect).intersection(convert(window.contentLayoutRect, from: nil))
+            if let clip = enclosingScrollView?.contentView {
+                exposed = exposed.intersection(convert(clip.bounds, from: clip))
+            }
+            guard !exposed.isEmpty else { return false }
+            // Respect native overlays (composer, sheets, child panels). We only
+            // use our own window's geometry, never enumerate other apps' windows.
+            let panels = window.childWindows?.filter(\.isVisible) ?? []
+            return uncoveredCursorRects(in: exposed).contains { rect in
+                let screenRect = window.convertToScreen(convert(rect, to: nil))
+                return !panels.contains { $0.frame.intersects(screenRect) }
+            }
+        }
 
         func bind(_ visual: TranscriptVisual) {
             guard self.visual !== visual else { return }
             unbind()
             self.visual = visual
             visual.attach(self)
+            if visual.live != nil { observeVisibility() }
         }
 
         func unbind() {
+            if visual?.live != nil { removeVisibilityObservers() }
             visual?.detach(self)
             visual = nil
         }
+
+        private func removeVisibilityObservers() {
+            let center = NotificationCenter.default
+            center.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: nil)
+            center.removeObserver(self, name: NSView.boundsDidChangeNotification, object: nil)
+        }
+
+        private func observeVisibility() {
+            removeVisibilityObservers()
+            guard let window else { return }
+            let center = NotificationCenter.default
+            center.addObserver(self, selector: #selector(visibilityChanged), name: NSWindow.didChangeOcclusionStateNotification, object: window)
+            if let clip = enclosingScrollView?.contentView {
+                center.addObserver(self, selector: #selector(visibilityChanged), name: NSView.boundsDidChangeNotification, object: clip)
+            }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let visual, visual.live != nil else { return }
+            observeVisibility()
+            visual.windowChanged(for: self)
+        }
+
+        override func viewDidHide() { super.viewDidHide(); visibilityChanged() }
+        override func updateTrackingAreas() { super.updateTrackingAreas(); visibilityChanged() }
+        func refreshCursorExclusions() { visibilityChanged() }
+        @objc private func visibilityChanged() { visual?.live?.visibilityChanged() }
     }
 }

@@ -663,14 +663,37 @@ The macOS system accent (`var(--exec-accent)`) is the default recommendation for
 
 In the bundled catalog, old `inspect_html` or `show_html` opt-outs migrate to **Show File**, `read_html` to **Read File**, and `write_html` to both **Edit File** and **Create Illustration**. A legacy `show_visual` opt-out covers all four. An already-migrated `edit_file` setting remains edit-only; its original spelling is no longer available. Old publications remain readable.
 
-Inspection and publication take `path` and an exact `revision`. For documents use a session `.html` or `.svg` basename; for an already consumed, owned PNG or JPEG use `asset:<UUID>` and the `sha256` from its image metadata. Neither tool accepts a URL, workspace path, unsubmitted attachment, or another session’s asset.
+The publication `path` is always a conversation-owned file or image, not a URL or workspace path. Use the exact session file `revision`, or the `sha256` from the owned image’s metadata.
 
 - **`inspect_file(path, revision, width?)`** inspects without publishing. For PNG/JPEG the model gets image metadata and, if it supports vision, the original pixels. For HTML/SVG the packaged macOS helper samples its own offline WebKit view and returns text, layout dimensions, observed error/policy-event counts and a viewport image for vision models. Width is 240–1,440 CSS pixels (default 640), height 360. There is no desktop or window capture. Turning off Show File stops private inspection pixels from being attached to later requests; it cannot retract content previously sent to a provider.
-- **`show_file(path, revision, title, summary, preferred_height?)`** publishes that immutable revision directly in the macOS transcript, not as executable Markdown. `summary` is a plain-text fallback. `preferred_height` (180–520 points, default 320) is only the opening estimate. Later edits cannot alter a publication. Managed raster images reuse the original asset; SVG is rendered as an image, not active markup.
+- **`show_file(path, revision, title, summary, preferred_height?, sources?)`** publishes that immutable revision directly in the macOS transcript, not as executable Markdown. `summary` is a plain-text fallback. `preferred_height` is 180–520 points (default 320). Later edits cannot alter a publication. Managed raster images reuse the original asset; SVG is rendered as an image, not active markup.
 
-HTML runs in a nonpersistent WebKit view without file, network, or native tool access. For session HTML the viewer and private inspector apply Exec’s stylesheet before authored scripts run. There is no stylesheet to link or copy, and the saved file is unchanged. In the macOS transcript, unpainted areas let the chat show through; backgrounds painted by the document retain their colors and opacity.
+HTML runs in a nonpersistent WebKit view **without direct file, network, or native tool access**. The viewer and private inspector apply Exec’s stylesheet before authored scripts run. Unpainted areas let the chat show through. Show File does not round published content’s corners. Ordinary HTML and SVG rows fit their content (up to 32,768 points) and scroll with the transcript.
 
-Show File does not round the corners of published content; captions and edge-to-edge drawings keep their authored shape. HTML and SVG are inline-only: they have no Expand or Download action. Their rows follow measured content height (up to 32,768 points) and reuse the last fit when remounted in the session. Wheel and trackpad gestures scroll the transcript. PNG/JPEG controls and Markdown images are unchanged.
+### Live data and images in HTML illustrations (macOS)
+
+In `create_illustration`, write a static fallback and a listener for named inputs. At publication, declare up to four exact inputs in `show_file.sources`. Omitted, `null`, or `[]` keeps a publication offline. Each entry has a unique ASCII `name`, a `kind` of `text` or `image`, and a literal `source`. For example:
+
+```json
+{"sources":[{"name":"series","kind":"text","source":"data/series.json"},{"name":"map","kind":"image","source":"https://example.org/map.png"}]}
+```
+
+```html
+<output id="count">Waiting for a reading.</output><img id="map" alt="Regional map">
+<script>
+window.addEventListener('exec-source', ({detail: {name, value}}) => {
+  if (name === 'series') document.querySelector('#count').textContent =
+    value === null ? 'Reading unavailable' : String(JSON.parse(value).count);
+  if (name === 'map' && value !== null) document.querySelector('#map').src = value;
+});
+</script>
+```
+
+Saving, publishing, inspecting, or opening the review **does not fetch anything**. On the Mac, **Enable live data… → Allow** approves the displayed list for that mounted illustration. The host refreshes while visible, initially and about every 30 seconds; **Stop live data** revokes approval. Failed sources receive `value: null` and need an explicit retry. Detached rows lose approval. Treat returned text as data, not HTML or script. Live rows use `preferred_height` as a stable viewport and can scroll overflowing content. The private inspector and remote client do not run the live reader.
+
+Public URLs require Fetch Content to be enabled and must be credential-free HTTPS on port 443. Reads are GET-only with public address checks, no redirects, cookies, or provider credentials. Servers still see the request URL, IP, and timing: never put sensitive data in a URL. Workspace paths require workspace tools and Read File; absolute paths, hidden components, traversal, and symlinks are rejected. Text supports UTF-8 plain text, CSV and JSON (128 KiB per response); images support validated PNG/JPEG (2 MiB), delivered as data URLs. Live responses are not appended to chat history or sent to the model.
+
+The authenticated local desktop uses `POST /v1/conversations/{id}/illustration-source` with `{"publicationID":"<tool result message UUID>","name":"series"}`. The backend verifies the completed publication and current tool permissions before reading the declared source. Requests cannot supply a replacement URL, path, headers or body for the remote server. Browser and remote-client requests are denied.
 
 ## Wait tool
 

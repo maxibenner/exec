@@ -95,6 +95,82 @@ import WebKit
         try expect(fallbackOnly)
     }
 
+    // A single synthetic 1x1 PNG; no endpoint, filesystem or snapshot needed.
+    private let pixel = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPgEpEDAABoAD1UCKP3AAAAAElFTkSuQmCC"
+
+    func liveSourcesPushOnlyDeclaredDataToSealedGuest() async throws {
+        let caption = VisualWidget.LiveSource(name: "caption", kind: .text, source: "fixture.txt")
+        let image = VisualWidget.LiveSource(name: "pixel", kind: .image, source: "fixture.png")
+        let widget = VisualWidget.document(name: "live.html", source: """
+            <!doctype html><body><img id="pixel"><output></output><script>
+              const state = document.body.dataset;
+              state.isolated = String(self.origin === 'null' && self !== top && !window.webkit?.messageHandlers);
+              let count = 0;
+              window.addEventListener('exec-source', e => {
+                state.count = ++count;
+                if (!(e instanceof CustomEvent) || e.target !== window || Object.keys(e.detail).sort().join() !== 'kind,name,value')
+                  state.malformed = 'yes';
+                const {name, kind, value} = e.detail;
+                state.last = [name, kind, value === null ? 'null' : typeof value].join('/');
+                document.querySelector('output').textContent = value;
+                if (kind === 'image' && value !== null) document.querySelector('#pixel').src = value;
+              });
+              document.addEventListener('securitypolicyviolation', e => document.body.setAttribute('data-denied-' + e.effectiveDirective, ''));
+              const blocked = 'https://127.0.0.1:0/no-service';
+              fetch(blocked).catch(() => state.fetch = 'rejected');
+              const img = new Image(); img.src = blocked; document.body.append(img);
+              const script = document.createElement('script'); script.src = 'data:text/javascript,void(0)'; document.body.append(script);
+              const frame = document.createElement('iframe'); frame.src = 'data:text/html,blocked'; document.body.append(frame);
+            </script>
+            """, title: "Live", summary: "Local fixture", preferredHeight: 180, publicationID: UUID(), liveSources: [caption, image])
+        let literal = "\"'); throw new Error();//\n</script><em>é & 🌱</em>\u{2028}"
+        let fixture = try await WidgetFixture(widget, beforeNavigation: { surface in
+            surface.deliverLiveSource(caption, value: "superseded")
+            surface.deliverLiveSource(caption, value: literal)
+        })
+        try await fixture.waitFor("document.body.dataset.last === 'caption/text/string' && document.body.dataset.count === '1'")
+        let delivered = try await fixture.string("document.querySelector('output').textContent")
+        try expect(delivered == literal)
+        try await fixture.waitFor("""
+            document.body.matches('[data-isolated=true][data-fetch=rejected][data-denied-connect-src][data-denied-img-src][data-denied-frame-src]') &&
+              document.body.matches('[data-denied-script-src], [data-denied-script-src-elem]')
+            """)
+
+        fixture.surface.deliverLiveSource(.init(name: caption.name, kind: .text, source: "different.txt"), value: "mismatch")
+        fixture.surface.deliverLiveSource(.init(name: image.name, kind: .text, source: image.source), value: "wrong kind")
+        fixture.surface.deliverLiveSource(image, value: "https://127.0.0.1:0/not-pixels")
+        fixture.surface.deliverLiveSource(image, value: "file:///not-pixels")
+        fixture.surface.deliverLiveSource(image, value: "data:text/html,not-pixels")
+        fixture.surface.deliverLiveSource(image, value: pixel)
+        try await fixture.waitFor("document.body.dataset.last === 'pixel/image/string' && document.querySelector('#pixel').naturalWidth === 1")
+        let uri = try await fixture.string("document.querySelector('#pixel').src")
+        try expect(uri == pixel)
+        fixture.surface.deliverLiveSource(caption, value: nil)
+        try await fixture.waitFor("document.body.matches('[data-last=\"caption/text/null\"][data-count=\"3\"]:not([data-malformed])')")
+        try expect(fixture.webView.url == VisualWidgetDocument.shell)
+    }
+
+    func inlinePixelsRequireVerifiedImageDeclaration() async throws {
+        let image = VisualWidget.LiveSource(name: "pixel", kind: .image, source: "fixture.png")
+        let text = VisualWidget.LiveSource(name: "caption", kind: .text, source: "fixture.txt")
+        let source = """
+            <!doctype html><body><script>
+              window.addEventListener('exec-source', () => document.body.dataset.received = 'yes');
+              document.addEventListener('securitypolicyviolation', e => document.body.dataset.denied = e.effectiveDirective);
+            </script><img src="\(pixel)">
+            """
+        for (id, declarations): (UUID?, [VisualWidget.LiveSource]) in [(nil, [image]), (UUID(), [text])] {
+            let widget = VisualWidget.document(name: "offline.html", source: source, title: "Offline", summary: "Local fixture",
+                preferredHeight: 180, publicationID: id, liveSources: declarations)
+            let fixture = try await WidgetFixture(widget, beforeNavigation: { $0.deliverLiveSource(image, value: pixel) })
+            try await fixture.waitFor("document.body.dataset.denied === 'img-src' && document.images[0].naturalWidth === 0")
+            try await fixture.waitForSize { $0.height > 0 }
+            fixture.surface.deliverLiveSource(image, value: pixel)
+            let received = try await fixture.bool("!!document.body.dataset.received")
+            try expect(!received)
+        }
+    }
+
     func semanticDefaultsYieldToAuthorStyles() async throws {
         let markup = """
             <section class="exec-card"><h2>Activity</h2>
@@ -384,7 +460,7 @@ import WebKit
     private final class FrameProbe: NSObject, WKScriptMessageHandler {
         var frame: WKFrameInfo?
         func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-            if !message.frameInfo.isMainFrame { frame = message.frameInfo }
+            if !message.frameInfo.isMainFrame, message.frameInfo.request.url == VisualWidgetDocument.frame { frame = message.frameInfo }
         }
     }
 
@@ -395,6 +471,7 @@ import WebKit
     private let world = WKContentWorld.world(name: "VisualWidgetTest")
 
     init(_ widget: VisualWidget, simulateMissingLockdown: Bool = false,
+         beforeNavigation: (VisualWidgetSurface) -> Void = { _ in },
          accentColor: @escaping @MainActor () -> NSColor = { .controlAccentColor }) async throws {
         _ = NSApplication.shared
         let bounds = NSRect(x: 0, y: 0, width: 360, height: 200)
@@ -420,6 +497,7 @@ import WebKit
         controller.addUserScript(WKUserScript(source: "if (self !== top) webkit.messageHandlers.frame.postMessage(0)",
                                              injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: testWorld))
         defer { controller.removeScriptMessageHandler(forName: "frame", contentWorld: testWorld) }
+        beforeNavigation(surface)
         for _ in 0..<500 {
             if let loaded = probe.frame, !view.isLoading, !view.isHidden { frame = loaded; return }
             if view.superview == nil { break }

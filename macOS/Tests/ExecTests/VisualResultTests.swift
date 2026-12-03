@@ -4,18 +4,24 @@ import Foundation
 @MainActor struct VisualResultTests {
     private let fallback = "The value increased."
 
-    private func snapshot(_ name: String, _ outcome: String?, _ details: AgentJSON, _ args: AgentJSON, text: String? = nil) throws -> AgentSnapshot {
+    private func snapshot(_ messages: [AgentJSON], activeID: String? = nil) throws -> AgentSnapshot {
         guard case .object(var snapshot) = try AgentIntegrationTests.fixture(state: "completed", result: true) else {
             throw CheckFailure(description: "Missing snapshot")
         }
-        snapshot["messages"] = .array([.object([
-            "id": .string(UUID().uuidString), "role": .string("assistant"), "text": .string(""),
+        snapshot["messages"] = .array(messages)
+        snapshot["activeToolCallID"] = .optional(activeID)
+        return try AgentJSON.object(snapshot).decoded(AgentSnapshot.self)
+    }
+
+    private func snapshot(_ name: String, _ outcome: String?, _ details: AgentJSON, _ args: AgentJSON,
+                          text: String? = nil, resultID: UUID = UUID(), planStatus: String? = nil) throws -> AgentSnapshot {
+        try snapshot([.object([
+            "id": .string(UUID().uuidString), "role": .string("assistant"), "status": .optional(planStatus), "text": .string(""),
             "calls": .array([.object(["id": .string("v"), "name": .string(name), "arguments": args])])
         ]), .object([
-            "id": .string(UUID().uuidString), "role": .string("tool"), "text": .string(text ?? fallback),
+            "id": .string(resultID.uuidString), "role": .string("tool"), "text": .string(text ?? fallback),
             "callID": .string("v"), "outcome": .optional(outcome), "details": details
         ])])
-        return try AgentJSON.object(snapshot).decoded(AgentSnapshot.self)
     }
 
     private func result(_ name: String, _ outcome: String?, _ details: AgentJSON, _ args: AgentJSON) throws -> ToolResult {
@@ -34,6 +40,12 @@ import Foundation
         try expect(valid.visual == widget)
         try expect(ToolPresentation(call: valid.call).inputs.isEmpty) // A pending card must not print source either.
         try expect(ToolPresentation(call: valid.call, result: valid).summary == widget.title)
+        // A legacy call is decoded as a widget, but cannot supply live access.
+        guard case .object(var forged) = source else { throw CheckFailure(description: "Missing widget arguments") }
+        forged["publicationID"] = .string(UUID().uuidString)
+        forged["liveSources"] = .array([.object(["name": .string("data"), "kind": .string("text"), "source": .string("data.json")])])
+        let legacy = try result("show_visual", "completed", marker, .object(forged))
+        try expect(legacy.visual == widget && legacy.visual?.liveSources == [] && legacy.visual?.publicationID == nil)
         for invalid in [try result("show_visual", "failed", marker, source),
                         try result("show_visual", "running", marker, source),
                         try result("show_visual", "completed", .null, source),
@@ -110,6 +122,118 @@ import Foundation
         }
     }
 
+    func liveSourcesRequireVerifiedHTMLPublication() throws {
+        let source = "<output>12</output>", wireID = UUID(), rowID = UUID()
+        let revision = FilePublication.digest(Data(source.utf8))
+        func project(_ sources: AgentJSON?, tool: String = "show_file", format: String = "html",
+                     outcome: String = "completed", planStatus: String? = "completed", marker: [String: AgentJSON] = [:]) throws -> Message {
+            let name = "chart." + format
+            var args: [String: AgentJSON] = [tool == "show_html" ? "name" : "path": .string(name),
+                "revision": .string(revision), "title": .string("Chart"), "summary": .string(fallback), "preferred_height": .number(320)]
+            args["sources"] = sources
+            let details: [String: AgentJSON] = ["type": .string(format), "name": .string(name), "source": .string(source),
+                "version": .number(1), "revision": .string(revision)]
+            let snap = try snapshot(tool, outcome, .object(details.merging(marker) { $1 }), .object(args), resultID: wireID, planStatus: planStatus)
+            var pending = ["v": rowID]
+            guard let row = try snap.transcript(images: [:], pendingIDs: &pending).last else { throw CheckFailure(description: "Missing row") }
+            return row
+        }
+        func item(_ name: String, _ kind: String = "text", _ source: String = "data/metrics.json") -> AgentJSON {
+            .object(["name": .string(name), "kind": .string(kind), "source": .string(source)])
+        }
+        let name = "A" + String(repeating: "z", count: 31)
+        let url = "https://example.com/" + String(repeating: "é", count: 1014) // Exactly 2048 UTF-8 bytes.
+        let items = [item(name), item("plot-1", "image", url), item("X_y"), item("x_y")]
+        let declared = AgentJSON.array(items)
+        let row = try project(declared)
+        guard let widget = row.toolResult?.visual else { throw CheckFailure(description: "Missing verified HTML") }
+        try expect(row.id == rowID && widget.publicationID == wireID)
+        try expect(widget.liveSources == [.init(name: name, kind: .text, source: "data/metrics.json"),
+            .init(name: "plot-1", kind: .image, source: url), .init(name: "X_y", kind: .text, source: "data/metrics.json"),
+            .init(name: "x_y", kind: .text, source: "data/metrics.json")])
+
+        // Neither generic widget decoding nor attacker-supplied result fields convey authority.
+        let offline = try JSONDecoder().decode(VisualWidget.self, from: JSONEncoder().encode(widget))
+        try expect(offline.publicationID == nil && offline.liveSources.isEmpty)
+        for value: AgentJSON? in [nil, .null, .array([])] {
+            try expect(try project(value, marker: ["sources": declared, "publicationID": .string(wireID.uuidString)]).toolResult?.visual == offline)
+        }
+        for row in try [project(declared, tool: "show_html"), project(declared, tool: "inspect_file"),
+                        project(declared, tool: "fetch_content"), project(declared, format: "svg"),
+                        project(declared, outcome: "running"), project(declared, outcome: "failed"),
+                        project(declared, planStatus: nil), project(declared, planStatus: "streaming"),
+                        project(declared, planStatus: "failed"), project(declared, marker: ["source": .string("tampered")])] {
+            try expect(row.toolResult?.visual == nil)
+        }
+
+        let invalid: [AgentJSON] = [.object([:]), .array(items + [item("fifth")]), .array([items[0], items[0]]),
+            .array([items[0], .null]), .array([.object(["name": .string("x"), "kind": .string("text")])]),
+            .array([.object(["name": .string("x"), "kind": .string("text"), "source": .string("x"), "extra": .null])]),
+            .array([item("0bad")]), .array([item("name.dot")]), .array([item("K")]), .array([item(name + "a")]),
+            .array([item("x", "Text")]), .array([item("x", "text", url + "x")])]
+        for value in invalid { try expect(try project(value).toolResult?.visual == nil) }
+        for bad in ["", "/etc/passwd", "../a", "dir/./a", "dir/.secret", "a//b", "a/", "a.", "dir/cOn.txt", "LPT1",
+                    String(repeating: "a", count: 256), "a%2fb", "~/a", "C:\\file", "data:text/plain,x", "file:///x",
+                    "http://example.com", "https:///file", "https://user:pw@example.com", "https://@example.com",
+                    "https://example.com:8443", "https://example.com/a#", "https://example.com/a\\b",
+                    "https://intranet.local/a", "https://127.0.0.1", "https://[::1]/a"] {
+            try expect(try project(.array([items[0], item("bad", "text", bad)])).toolResult?.visual == nil)
+        }
+        try liveSourcesFollowRecordedBatch()
+    }
+
+    private func liveSourcesFollowRecordedBatch() throws {
+        let source = "<output></output>", name = "chart.html"
+        let revision = FilePublication.digest(Data(source.utf8))
+        let a = "\u{e9}", b = "e\u{301}"
+        try expect(a == b && !a.utf8.elementsEqual(b.utf8))
+        func call(_ id: String, _ path: String) -> AgentJSON {
+            let item: AgentJSON = .object(["name": .string("data"), "kind": .string("text"), "source": .string(path)])
+            return .object(["id": .string(id), "name": .string("show_file"), "arguments": .object([
+                "path": .string(name), "revision": .string(revision), "title": .string("Chart"), "summary": .string(fallback),
+                "sources": .array([item])])])
+        }
+        func plan(_ calls: [AgentJSON]) -> AgentJSON {
+            .object(["id": .string(UUID().uuidString), "role": .string("assistant"), "text": .string(""),
+                     "status": .string("completed"), "calls": .array(calls)])
+        }
+        func result(_ id: String, _ publication: UUID) -> AgentJSON {
+            .object(["id": .string(publication.uuidString), "role": .string("tool"), "callID": .string(id),
+                     "text": .string(fallback), "outcome": .string("completed"), "details": .object([
+                        "type": .string("html"), "version": .number(1), "name": .string(name),
+                        "revision": .string(revision), "source": .string(source)])])
+        }
+        var pending: [String: UUID] = [:]
+        func rows(_ messages: [AgentJSON], active: String? = nil) throws -> [Message] {
+            try snapshot(messages, activeID: active).transcript(images: [:], pendingIDs: &pending)
+        }
+
+        // Same source key and identical result metadata. Only the recorded slot
+        // distinguishes which path the broker would read for each publication.
+        let first = call(a, "one.txt"), second = call(b, "two.txt"), batch = plan([first, second])
+        let id1 = UUID(), id2 = UUID(), r1 = result(a, id1), r2 = result(b, id2)
+        let entered1 = try rows([batch], active: a), entered2 = try rows([batch, r1], active: b)
+        let settled = try rows([batch, r1, r2])
+        try expect(entered1.count == 2 && entered2.count == 3 && settled.count == 3)
+        try expect(entered1[1].id == settled[1].id && entered2[2].id == settled[2].id && settled[1].id != settled[2].id)
+        for (row, publication, path) in [(settled[1], id1, "one.txt"), (settled[2], id2, "two.txt")] {
+            let widget = row.toolResult?.visual
+            try expect(widget?.publicationID == publication && widget?.liveSources == [.init(name: "data", kind: .text, source: path)])
+        }
+
+        let user: AgentJSON = .object(["id": .string(UUID().uuidString), "role": .string("user"), "text": .string("")])
+        for malformed in [[batch, r2],                         // Wrong ordinal, canonically equal ID.
+                          [plan([first]), r2],                 // No byte-exact ID anywhere.
+                          [plan([first]), r1, plan([second]), result(a, UUID())], // Only an earlier batch matches.
+                          [plan([first]), r1, result(a, UUID())], // Beyond the end of the batch.
+                          [plan([first]), user, r1], [r1]] {   // Intervening boundary or plan outside the page.
+            do {
+                _ = try rows(malformed)
+                throw CheckFailure(description: "Accepted an unmatched publication")
+            } catch is ExecError { /* Unmatched result; no projection. */ }
+        }
+    }
+
     func onlyShownImageAuthorizesHydration() throws {
         let bytes = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPgEpEDAABoAD1UCKP3AAAAAElFTkSuQmCC")!
         let id = UUID(), digest = FilePublication.digest(bytes)
@@ -142,6 +266,8 @@ import Foundation
                                  project("inspect_file", "shown_image"), project("inspect_file", "image"),
                                  project("show_file", "file_inspection"), project("show_file", "image"),
                                  project("show_file", "shown_image", outcome: "running"),
+                                 project("show_file", "shown_image", extra: ["sources": .array([.object([
+                                     "name": .string("data"), "kind": .string("text"), "source": .string("data.json")])])]),
                                  project("show_file", "shown_image", extra: ["path": .string("asset:" + UUID().uuidString.lowercased())]),
                                  project("show_file", "shown_image", extra: ["revision": .string(String(repeating: "a", count: 64))])] {
             try expect(refs.isEmpty && row.shownImage == nil && row.screenshot == nil && row.generatedImage == nil && row.visual == nil)

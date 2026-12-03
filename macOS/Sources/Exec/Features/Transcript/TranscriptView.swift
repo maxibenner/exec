@@ -11,6 +11,7 @@ import ExecTranscript
     var workspaceRoot: URL?
     private(set) var preview: ChatMediaPreview?
     var imagePreview: ChatImagePreview? { preview?.content }
+    @ObservationIgnored var readIllustrationSource: LiveIllustration.Reader?
     @ObservationIgnored private let visualRows = NSMapTable<NSUUID, TranscriptVisual>.strongToWeakObjects()
     // Session-local geometry survives row recycling and switching away. Eviction
     // only costs a cold measurement, not the live owner of a mounted WebKit view.

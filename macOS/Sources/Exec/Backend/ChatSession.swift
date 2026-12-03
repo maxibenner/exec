@@ -222,6 +222,21 @@ import CryptoKit
     private var clearTask: Task<Void, Never>?
     private var pendingIDs: [String: UUID] = [:]
     let conversationImages = ConversationImages()
+
+    /// Local desktop broker only. The client sends an immutable publication ID and a
+    /// declared name, not a URL, a filesystem path, or any data supplied by the page.
+    func readIllustrationSource(_ publicationID: UUID, name: String) async throws -> String {
+        struct Input: Encodable { let publicationID, name: String }
+        struct Output: Decodable { let value: String }
+        guard let id = currentSessionID, !commandsClosed, !deletedRemotely else { throw CancellationError() }
+        try Task.checkCancellation()
+        let input = Input(publicationID: publicationID.uuidString.lowercased(), name: name)
+        let data = try await api.transport.request("POST", AgentAPI.path(id, "/illustration-source"), body: JSONEncoder().encode(input))
+        try Task.checkCancellation()
+        guard currentSessionID == id, !commandsClosed, !deletedRemotely else { throw CancellationError() }
+        guard data.count <= 3 * 1024 * 1024 else { throw ExecError("Illustration source response is too large.") }
+        return try JSONDecoder().decode(Output.self, from: data).value
+    }
     private var failedImageIDs: Set<UUID> = []
     private var imageTask: Task<Void, Never>?
     private let sleepPrevention: SessionSleepPrevention
