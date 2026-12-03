@@ -7,10 +7,14 @@ public struct ToolDisplayMetadata: Equatable, Identifiable, Sendable {
     public let transcriptTitle: String
     public var id: String { name }
 
-    public static func isUnsuccessful(_ outcome: String?) -> Bool {
-        switch outcome {
-        case "failed", "denied", "interrupted", "not_executed": true
-        default: false
+    public enum TranscriptStyle: Sendable { case action, activityOnly, publication }
+
+    /// Successful calls only. Failure and approval visibility never depend on this style.
+    public var transcriptStyle: TranscriptStyle {
+        switch name {
+        case "list_files", "inspect_file", "inspect_html", "create_illustration", "wait": .activityOnly
+        case "show_file", "show_html", "show_visual", "generate_image", "take_screenshot": .publication
+        default: .action
         }
     }
 

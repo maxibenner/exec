@@ -16,10 +16,11 @@ final class TranscriptProjectionTests: XCTestCase {
         RemoteTranscriptRow.project(.object(["messages": .array(messages), "operation": .object(["state": .string(state)])]), expanded: expanded)
     }
 
-    func testGroupCountsAllFinalCallsAndExpandsEachInResultOrder() {
-        let names = ["read_file", "list_files", "search_text", "shell", "edit_file", "fetch_content", "web_search", "delegate", "custom_tool"]
+    func testGroupCountsOnlyVisibleActionsAndExpandsEachInResultOrder() {
+        let names = ["read_file", "search_text", "shell", "edit_file", "fetch_content", "web_search", "delegate", "custom_tool"]
         let pairs = names.map { [plan($0, tool: $0), result($0)] }
-        let messages = pairs.flatMap { $0 }
+        let quiet = [plan("quiet", tool: "list_files"), result("quiet")]
+        let messages = pairs[0] + quiet + pairs.dropFirst().flatMap { $0 }
         let ids = names.map { "tool:result-\($0)" }
         let group = "tool-run:result-custom_tool"
         XCTAssertEqual(rows(messages).map(\.content), [.toolRun(count: names.count, expanded: false)])
@@ -56,7 +57,7 @@ final class TranscriptProjectionTests: XCTestCase {
         for name in quiet + ["show_file", "generate_image", "take_screenshot", "shell"] {
             let assistant = plan("c", tool: name)
             if quiet.contains(name) {
-                XCTAssertEqual(rows([assistant, result("c", details: .object(["type": .string("html"), "source": .string("private")]))]).map(\.content), [.toolRun(count: 1, expanded: false)], name)
+                XCTAssertTrue(rows([assistant, result("c", details: .object(["type": .string("html"), "source": .string("private")]))]).isEmpty, name)
             }
             for outcome in ["failed", "denied", "interrupted", "not_executed"] {
                 let terminal = result("c", outcome: outcome)
@@ -82,7 +83,7 @@ final class TranscriptProjectionTests: XCTestCase {
         XCTAssertEqual(rows([failure]).map(\.id), rows([plan("c", tool: "list_files"), failure]).map(\.id))
     }
 
-    func testPublicationCallsAreGroupedAndTheirOutputsStayOutsideOnce() {
+    func testPublicationsStayAtTheirResultPositionOnceWithoutAnActionRow() {
         for (name, kind, expected) in [("show_file", "html", "Title\nSummary"), ("show_file", "svg", "Title\nSummary"),
                                         ("show_file", "shown_image", "Title\nSummary"), ("show_html", "html", "Title\nSummary"),
                                         ("show_visual", "visual", "Title\nSummary"), ("generate_image", "image", "Generated image: Diagram")] {
@@ -93,9 +94,9 @@ final class TranscriptProjectionTests: XCTestCase {
             let output = result("output", details: details)
             let messages = [plan("a", tool: "read_file", text: "Checking."), result("a"), assistant, output, output,
                             plan("b", tool: "search_text"), result("b")]
-            let projected = rows(messages, expanded: ["tool:result-output", "tool-run:result-output"])
-            XCTAssertEqual(projected.map(\.id), ["plan-a", "tool-run:result-output", "tool:result-a", "tool:result-output", "result-output", "tool-run:result-b"], name)
-            XCTAssertEqual(rows(messages, state: "running").map(\.id), ["plan-a", "tool-run:result-output", "result-output"], name)
+            let projected = rows(messages, expanded: ["tool:result-output", "tool-run:result-a"])
+            XCTAssertEqual(projected.map(\.id), ["plan-a", "tool-run:result-a", "tool:result-a", "result-output", "tool-run:result-b"], name)
+            XCTAssertEqual(rows(messages, state: "running").map(\.id), ["plan-a", "tool-run:result-a", "result-output"], name)
             XCTAssertEqual(projected.first { $0.id == "result-output" }?.message["text"].string, expected, name)
         }
     }
@@ -109,8 +110,8 @@ final class TranscriptProjectionTests: XCTestCase {
                 XCTAssertEqual(projected.map(\.content), [.toolRun(count: 1, expanded: true),
                     .tool(call: assistant["calls"].array[0], result: output, expanded: true)])
             } else {
-                XCTAssertEqual(projected.map(\.id), ["tool-run:result-capture", "tool:result-capture", "result-capture"])
-                XCTAssertEqual(projected.last?.message["text"].string, "Screenshot — preview unavailable")
+                XCTAssertEqual(projected.map(\.id), ["result-capture"])
+                XCTAssertEqual(projected.first?.message["text"].string, "Screenshot — preview unavailable")
             }
         }
     }

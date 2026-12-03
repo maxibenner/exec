@@ -52,14 +52,24 @@ enum TranscriptItem: Equatable {
                let call = message.toolResult?.call ?? message.pendingTool?.call,
                !(call.name == "compact" && call.id.hasPrefix("compaction:")) {
                 // Pending calls belong to the live indicator or approval surface, not history rows.
-                guard let result = message.toolResult, result.outcome != "running" else { continue }
+                guard let result = message.toolResult else { continue }
                 let entry: Entry = (owners[call.id] ?? message.id, call, message)
-                calls.append(entry)
-                if ToolDisplayMetadata.isUnsuccessful(result.outcome) { lastIssue = entry }
-                // The call belongs in the run; its typed output also has its own row.
-                if message.isVisibleInTranscript {
-                    flush()
-                    rows.append(.message(message))
+                if ["failed", "denied", "interrupted", "not_executed"].contains(result.outcome) {
+                    lastIssue = entry
+                    calls.append(entry)
+                    continue
+                }
+                switch ToolDisplayMetadata(name: call.name).transcriptStyle {
+                case .activityOnly: continue
+                case .action: calls.append(entry)
+                case .publication:
+                    if message.isVisibleInTranscript {
+                        flush()
+                        rows.append(.message(message))
+                    } else if result.outcome == "completed" {
+                        // Window lists and older results with no typed artifact remain inspectable.
+                        calls.append(entry)
+                    }
                 }
             } else {
                 if message.isVisibleInTranscript {

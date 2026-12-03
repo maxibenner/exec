@@ -21,29 +21,38 @@ import AppKit
         let artifact = Message(role: .tool, text: "Published", toolResult: publication)
         history.append(artifact)
         let collapsed = rows(active: true)
-        guard collapsed.count == 2, case .run(let id, 5, false) = collapsed[0], collapsed[1] == .message(artifact) else {
-            throw CheckFailure(description: "All five finalized calls should count, with the published image outside")
+        guard collapsed.count == 2, case .run(let id, 2, false) = collapsed[0], collapsed[1] == .message(artifact) else {
+            throw CheckFailure(description: "Only the read and search should count before the publication")
         }
         let open = rows(open: [id])
-        let groupedCalls = open.compactMap { row -> ToolCall? in
-            if case .card(_, let call, _, _, _) = row { return call }; return nil
+        guard open.count == 4, case .card(_, read, readResult, true, false) = open[1],
+              case .card(_, search, searchResult, false, true) = open[2] else {
+            throw CheckFailure(description: "Each read and search needs its own expandable card")
         }
-        try expect(groupedCalls == [read, list, search, inspect, show] && open.last == .message(artifact))
         history.removeAll { $0.id == pending.id }
         try expect(rows(open: [id]) == open)
-        history = [plan, readResult]
-        guard case .run(let singleID, 1, false) = rows().first,
-              case .card(_, read, readResult, true, true) = rows(open: [singleID]).last else {
-            throw CheckFailure(description: "A single finalized call should get a disclosure")
+        history = [plan, readResult, result(list)]
+        let single = rows()
+        guard single.count == 1, case .run(let singleID, 1, false) = single[0] else {
+            throw CheckFailure(description: "A single visible action should start behind a collapsed badge")
         }
+        let singleOpen = rows(open: [singleID])
+        guard singleOpen.count == 2, singleOpen[0] == .run(id: singleID, count: 1, expanded: true),
+              case .card(_, read, readResult, true, true) = singleOpen[1] else {
+            throw CheckFailure(description: "Opening the single-action badge should reveal the read card")
+        }
+        history = [plan, result(list), result(inspect)]
+        try expect(rows().isEmpty)
         for outcome in ["interrupted", "failed", "denied", "not_executed"] {
             let unsuccessful = result(inspect, outcome)
-            history = [plan, readResult, unsuccessful, searchResult]
+            history = [plan, readResult, result(list), unsuccessful, searchResult, artifact]
             let closed = rows(active: true)
-            guard closed.count == 1, case .run(let group, 3, false) = closed[0],
-                  case .card(_, inspect, unsuccessful, false, false) = rows(active: true, open: [group])[2] else {
-                throw CheckFailure(description: "An unsuccessful call should stay inspectable inside the run: \(outcome)")
+            guard closed.count == 2, case .run(let group, 3, false) = closed[0], closed[1] == .message(artifact),
+                  case .card(_, inspect, unsuccessful, false, false) = rows(open: [group])[2] else {
+                throw CheckFailure(description: "Only visible actions and the unsuccessful call belong in the badge: \(outcome)")
             }
+            history.removeLast() // A failure remains inspectable even before the next visible boundary.
+            try expect(rows(active: true) == [.run(id: group, count: 3, expanded: false)])
         }
     }
 

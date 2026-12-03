@@ -109,12 +109,12 @@ import XCTest
         let disclosure = shell.buttons.firstMatch
         let read = table.cells["transcript-tool:result-second"]
         let reply = table.cells["transcript-message-reply"]
-        let group = table.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Ran 5 tools")).firstMatch
+        let group = table.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Ran 4 tools")).firstMatch
         let failure = table.cells["transcript-tool:result-inspect"]
         let last = table.cells["transcript-tool:result-active"]
         XCTAssertTrue(group.waitForExistence(timeout: 5))
         XCTAssertEqual(group.value as? String, "Collapsed")
-        XCTAssertEqual(group.label, "Ran 5 tools")
+        XCTAssertEqual(group.label, "Ran 4 tools")
         XCTAssertFalse(shell.exists)
         XCTAssertFalse(failure.exists)
         XCTAssertFalse(last.exists)
@@ -122,14 +122,13 @@ import XCTest
         group.tap()
         XCTAssertTrue(shell.waitForExistence(timeout: 5))
         XCTAssertTrue(last.exists)
-        let quiet = table.cells["transcript-tool:result-quiet"]
-        let cards = [shell, quiet, read, failure, last].map { $0.buttons.firstMatch }
+        let cards = [shell, read, failure, last].map { $0.buttons.firstMatch }
         for (upper, lower) in zip(cards, cards.dropFirst()) {
             XCTAssertEqual(upper.frame.maxY, lower.frame.minY, accuracy: 2, "Adjacent cards should meet without a gap")
         }
         XCTAssertTrue(last.buttons.firstMatch.label.contains("Print active"))
         XCTAssertFalse(last.buttons.firstMatch.label.contains("printf"))
-        XCTAssertTrue(quiet.exists)
+        XCTAssertFalse(table.cells["transcript-tool:result-quiet"].exists)
         XCTAssertEqual(disclosure.value as? String, "Collapsed")
         XCTAssertTrue(disclosure.label.contains("Run shell command"))
         XCTAssertFalse(disclosure.label.contains("pwd"))

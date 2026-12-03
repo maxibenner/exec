@@ -128,7 +128,7 @@ public struct ToolPresentation: Sendable {
             // References and background options remain in the request, not the card.
             if let prompt = arguments?.prompt { inputs.append(Field(title: "Prompt", text: prompt)) }
         case "create_illustration":
-            // The call is listed in history, but its private draft is not published.
+            // Drafting is activity only. Neither partial arguments nor a result are a publication.
             output = ""
             outputTitle = nil
             showsOutput = false
