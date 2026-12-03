@@ -953,27 +953,26 @@ private struct QueuedMessageText: UIViewRepresentable {
     let rowID: String
     let isCancellable: Bool
 
-    func makeUIView(context: Context) -> UITextView {
-        let text = UITextView()
+    func makeUIView(context: Context) -> MessagePasteTextView {
+        let text = MessagePasteTextView()
         TranscriptMessageStyle.configure(text)
         text.backgroundColor = .clear
-        text.font = UIFont.preferredFont(forTextStyle: TranscriptMessageStyle.fontStyle)
-        text.textColor = .label
+        text.configurePasteRendering()
         text.tintColor = AppColors.nativeBlue
         text.accessibilityHint = "Queued message"
         return text
     }
 
-    func updateUIView(_ view: UITextView, context: Context) {
+    func updateUIView(_ view: MessagePasteTextView, context: Context) {
         var insets = TranscriptMessageStyle.outgoingInsets
         if isCancellable { insets.right = Self.cancelWidth }
         if view.textContainerInset != insets { view.textContainerInset = insets }
-        let content = TranscriptMessageStyle.plainText(message)
-        if view.text != content { view.text = content }
+        let pastes = MessagePasteRun.resolve(message["pasteRanges"], in: message["text"].string ?? "")
+        view.update(source: TranscriptMessageStyle.plainText(message), pastes: pastes, color: .label)
         view.accessibilityIdentifier = "queued-message-\(rowID)"
     }
 
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: MessagePasteTextView, context: Context) -> CGSize? {
         guard let contentWidth = proposal.width, contentWidth.isFinite else { return nil }
         let width = TranscriptMessageStyle.outgoingWidth(in: contentWidth)
         let height = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
@@ -981,13 +980,14 @@ private struct QueuedMessageText: UIViewRepresentable {
     }
 }
 
-@MainActor private final class MessageCell: UITableViewCell, UITextViewDelegate {
+@MainActor private final class MessageCell: UITableViewCell {
     static let verticalContentInset: CGFloat = 10
-    private let text = UITextView()
+    private let text = MessagePasteTextView()
     private let markdownBody = UIKitMarkdownView()
     private let body = UIStackView()
     private var textWidth: NSLayoutConstraint!
     private var sourceText: String?
+    private var pasteRuns: [MessagePasteRun] = []
     private var markdown = false
     private var isUser = false
     private var blocks: [MarkdownBlock] = []
@@ -997,7 +997,8 @@ private struct QueuedMessageText: UIViewRepresentable {
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
         TranscriptMessageStyle.configure(text)
-        text.backgroundColor = .clear; text.delegate = self
+        text.backgroundColor = .clear
+        text.configurePasteRendering()
         text.translatesAutoresizingMaskIntoConstraints = false
         body.axis = .vertical
         body.translatesAutoresizingMaskIntoConstraints = false
@@ -1012,16 +1013,12 @@ private struct QueuedMessageText: UIViewRepresentable {
             body.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -Self.verticalContentInset),
             textWidth
         ])
-        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (cell: MessageCell, _: UITraitCollection) in
-            // The Markdown body handles its own attributed-font trait changes.
-            if !cell.markdown { cell.render(width: TranscriptMessageStyle.contentWidth(in: cell.contentView.bounds.width)) }
-        }
     }
     required init?(coder: NSCoder) { fatalError("Use init(style:reuseIdentifier:)") }
     override func prepareForReuse() {
         super.prepareForReuse()
-        sourceText = nil; blocks = []; imageIDs = []; imageAspectRatios = [:]
-        text.attributedText = nil; text.selectedRange = NSRange(location: 0, length: 0)
+        sourceText = nil; pasteRuns = []; blocks = []; imageIDs = []; imageAspectRatios = [:]
+        text.resetPasteRendering()
         markdownBody.reset()
     }
     override func layoutSubviews() {
@@ -1037,9 +1034,10 @@ private struct QueuedMessageText: UIViewRepresentable {
         let content = TranscriptMessageStyle.plainText(message)
         let useMarkdown = message["role"].string == "assistant"
         let user = message["role"].string == "user"
-        let contentChanged = sourceText != content || markdown != useMarkdown || isUser != user
+        let pastes = user ? MessagePasteRun.resolve(message["pasteRanges"], in: message["text"].string ?? "") : []
+        let contentChanged = sourceText?.utf8.elementsEqual(content.utf8) != true || pasteRuns != pastes || markdown != useMarkdown || isUser != user
         if contentChanged {
-            sourceText = content; markdown = useMarkdown; isUser = user
+            sourceText = content; pasteRuns = pastes; markdown = useMarkdown; isUser = user
             blocks = useMarkdown ? MarkdownDocument.parse(content) : []
             imageIDs = TranscriptMarkdownImages.assetIDs(in: blocks)
             text.isHidden = useMarkdown; markdownBody.isHidden = !useMarkdown
@@ -1061,13 +1059,7 @@ private struct QueuedMessageText: UIViewRepresentable {
         if markdown {
             markdownBody.update(blocks, source: sourceText, width: renderedWidth, imageAspectRatios: imageAspectRatios)
         } else {
-            text.attributedText = NSAttributedString(string: sourceText, attributes: [
-                .font: UIFont.preferredFont(forTextStyle: TranscriptMessageStyle.fontStyle, compatibleWith: traitCollection),
-                .foregroundColor: isUser ? UIColor.white : UIColor.label
-            ])
+            text.update(source: sourceText, pastes: pasteRuns, color: isUser ? .white : .label)
         }
-    }
-    func textView(_ textView: UITextView, shouldInteractWith URL: URL, in characterRange: NSRange, interaction: UITextItemInteraction) -> Bool {
-        MarkdownDocument.allowsLink(URL)
     }
 }

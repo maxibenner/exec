@@ -32,6 +32,8 @@ import ExecRemote
         let replying = tools && ProcessInfo.processInfo.arguments.contains("--transcript-tool-reply")
         let generatingArguments = tools && id == "fixture-2" && !replying
         var messages = tools ? toolMessages(generatingArguments: generatingArguments) : markdown ? markdownMessages : scrollMessages(id)
+        let pasteBadges = ProcessInfo.processInfo.arguments.contains("--transcript-paste-badges")
+        if pasteBadges { messages = [pasteMessage(id: "sent-paste", text: "Original sent paste\nSecond sent line")] }
         if replying {
             messages += [.object(["id": .string("result-inspect"), "role": .string("tool"), "callID": .string("inspect"),
                                   "outcome": .string("failed"), "text": .string("The file could not be inspected.")]),
@@ -68,6 +70,9 @@ import ExecRemote
             "operation": .object(["id": .string(turns[id] == nil ? "transcript-idle-\(id)" : "transcript-operation-\(id)"),
                                    "state": .string(active ? "running" : "completed")])
         ]
+        if pasteBadges {
+            snapshot["pendingInput"] = .array([pasteMessage(id: "queued-paste", text: "Original queued paste\nSecond queued line")])
+        }
         if generatingArguments { snapshot["generatingToolArguments"] = .bool(true) }
         else if tools && !replying { snapshot["activeToolCallID"] = .string("active") }
         return .object(["snapshot": .object(snapshot), "offset": .number(Double(start)), "total": .number(Double(messages.count)),
@@ -87,6 +92,10 @@ import ExecRemote
                          .object(["id": .string("streaming-answer"), "role": .string("assistant"), "text": .string(text), "status": .string(count < 60 ? "streaming" : "completed")])]
         }
         return messages
+    }
+    private static func pasteMessage(id: String, text: String) -> RemoteJSON {
+        .object(["id": .string(id), "role": .string("user"), "text": .string(text),
+                 "pasteRanges": .array([.object(["start": .number(0), "length": .number(Double(text.utf8.count))])])])
     }
     private static var markdownMessages: [RemoteJSON] {
         let answer = """

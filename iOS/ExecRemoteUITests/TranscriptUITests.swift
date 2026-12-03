@@ -22,6 +22,25 @@ import XCTest
         attachment.name = name; attachment.lifetime = .keepAlways
         add(attachment)
     }
+    func testSentAndQueuedPasteBadgesOpenOriginalText() {
+        let app = launch(["--transcript-paste-badges"])
+        let sent = app.cells["transcript-message-sent-paste"].textViews.firstMatch
+        let queued = app.textViews["queued-message-queued-paste"]
+        XCTAssertTrue(sent.waitForExistence(timeout: 5))
+        XCTAssertTrue(queued.waitForExistence(timeout: 5))
+        for (bubble, source) in [(sent, "Original sent paste\nSecond sent line"),
+                                 (queued, "Original queued paste\nSecond queued line")] {
+            XCTAssertEqual(bubble.value as? String, source)
+            XCTAssertLessThan(bubble.frame.height, 45, "A compact paste should fit on one body line.")
+            // The attachment starts at the bubble's 12 pt inset; tap inside the badge, not the trailing empty space.
+            bubble.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 45, dy: bubble.frame.height / 2)).tap()
+            let done = app.navigationBars.buttons["Done"]
+            XCTAssertTrue(done.waitForExistence(timeout: 3))
+            XCTAssertTrue(app.textViews.matching(NSPredicate(format: "value == %@", source)).firstMatch.exists)
+            done.tap()
+        }
+    }
+
     func testMarkdownUsesOneMultilineCodeSurfaceAndFullSizeScrollableTable() {
         let app = launch(["--transcript-markdown"])
         print("Markdown accessibility hierarchy before horizontal scrolling:\n\(app.debugDescription)")
