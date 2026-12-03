@@ -222,7 +222,7 @@ impl Tool for ShowFile {
             name: "show_file".into(),
             description: [concat!(
                 "Publish an immutable inline snapshot of a nonblank session document at its exact current revision, or display an existing managed PNG or JPEG without creating a copy. ",
-                "Supply a short title, a plain-text fallback conveying the takeaway, and optionally an initial height in points (default 320)."
+                "Supply a short title, a plain-text takeaway to record with the publication, and optionally an initial height in points (default 320)."
             ), LIVE_SOURCE_HELP].join(" "),
             parameters: schema(
                 json!({"path":path,"revision":revision,"title":{"type":"string","minLength":1,"maxLength":160},"summary":{"type":"string","minLength":1,"maxLength":2048},"preferred_height":{"type":"integer","minimum":180,"maximum":520,"default":320},"sources":sources}),
