@@ -44,7 +44,9 @@ struct IllustrationWidthFit: Equatable {
     private let fit: VisualWidgetSurface.RowFit
     private(set) var widthFit: IllustrationWidthFit
     @ObservationIgnored var inlineFitDidChange: (() -> Void)?
-    @ObservationIgnored private lazy var surface: VisualWidgetSurface = {
+    @ObservationIgnored private var surface: VisualWidgetSurface?
+
+    private func makeSurface() -> VisualWidgetSurface {
         // A live guest must not move itself into/out of the viewport by changing
         // its DOM height after seeing private data. Only offline rows auto-fit.
         let surface = VisualWidgetSurface(widget: widget, rowFit: live == nil ? fit : nil)
@@ -59,19 +61,21 @@ struct IllustrationWidthFit: Equatable {
             }
         }
         return surface
-    }()
+    }
 
     private struct WeakSlot { weak var view: TranscriptVisualMount.Slot? }
     @ObservationIgnored private var slots: [WeakSlot] = []
 
-    init(widget: VisualWidget, fit: VisualWidgetSurface.RowFit) {
+    init(widget: VisualWidget, fit: VisualWidgetSurface.RowFit, liveInterval: Duration = LiveIllustration.defaultInterval) {
         self.fit = fit
         self.widget = widget
-        live = LiveIllustration(widget: widget)
+        let live = LiveIllustration(widget: widget, interval: liveInterval)
+        self.live = live
         let preferred = CGFloat(widget.preferredHeight)
         widthFit = .init(height: live == nil ? (fit.height ?? preferred) : preferred, minimumHeight: fit.minimumHeight)
         live?.isVisible = { [weak self] in self?.slots.last?.view?.permitsLiveReads == true }
-        live?.deliver = { [weak self] source, value in self?.surface.deliverLiveSource(source, value: value) }
+        live?.deliver = { [weak self] source, value in self?.surface?.deliverLiveSource(source, value: value) }
+        live?.resetSurface = { [weak self] in self?.resetSurface() }
     }
 
     fileprivate func attach(_ slot: TranscriptVisualMount.Slot) {
@@ -80,7 +84,9 @@ struct IllustrationWidthFit: Equatable {
     }
 
     fileprivate func detach(_ slot: TranscriptVisualMount.Slot) {
+        let wasCurrent = slots.last?.view === slot
         slots.removeAll { $0.view === slot }
+        if wasCurrent, live?.hasLibraries == true { live?.stop() }
         placeSurface()
     }
 
@@ -89,14 +95,25 @@ struct IllustrationWidthFit: Equatable {
         else { live?.visibilityChanged() }
     }
 
+    private func resetSurface() {
+        // Drop the only owned reference to the old guest, not just its last
+        // delivered values. A late failure from it can't revoke the new guest.
+        surface?.onRenderFailure = nil
+        surface?.removeFromSuperview()
+        surface = nil
+        if slots.last?.view != nil { placeSurface() }
+    }
+
     private func placeSurface() {
         // Either host can be dismantled first. Keep the newest surviving slot.
         slots.removeAll { $0.view == nil }
         guard let slot = slots.last?.view else {
             live?.stop()
-            surface.removeFromSuperview()
+            surface?.removeFromSuperview()
             return
         }
+        let surface = self.surface ?? makeSurface()
+        self.surface = surface
         guard surface.superview !== slot else { return }
         surface.frame = slot.bounds
         slot.addSubview(surface)

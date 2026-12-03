@@ -186,6 +186,8 @@ import Foundation
             ("Delegation sync replaces results without replaying work", { try await DelegationProgressTests().syncReplacesPartialAndFinalResultsWithoutReplayingWork() }),
             ("Live illustration manifests bind to verified HTML results", { try VisualResultTests().liveSourcesRequireVerifiedHTMLPublication() }),
             ("Live illustration consent, cadence and retry", { try await LiveIllustrationTests().consentCadenceAndExplicitRetry() }),
+            ("Live illustration library consent and revocation restore the offline view", { try await LiveIllustrationTests().libraryConsentAndRevocation() }),
+            ("Live illustration libraries and assets run only in the sealed guest", { try await VisualWidgetSurfaceTests().approvedLibrariesAndAssetsStayInGuest() }),
             ("Live illustration sources push only declared data to the sealed guest", { try await VisualWidgetSurfaceTests().liveSourcesPushOnlyDeclaredDataToSealedGuest() }),
             ("Live illustration inline pixels require a verified image declaration", { try await VisualWidgetSurfaceTests().inlinePixelsRequireVerifiedImageDeclaration() }),
             ("File publication verifies typed source, revision and metadata", { try VisualResultTests().typedPublicationsVerifySourceAndMetadata() }),

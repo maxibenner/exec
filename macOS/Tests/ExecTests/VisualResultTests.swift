@@ -138,19 +138,25 @@ import Foundation
             guard let row = try snap.transcript(images: [:], pendingIDs: &pending).last else { throw CheckFailure(description: "Missing row") }
             return row
         }
-        func item(_ name: String, _ kind: String = "text", _ source: String = "data/metrics.json") -> AgentJSON {
-            .object(["name": .string(name), "kind": .string(kind), "source": .string(source)])
+        func item(_ name: String, _ kind: String = "text", _ source: String = "data/metrics.json", pin: AgentJSON? = nil) -> AgentJSON {
+            var fields: [String: AgentJSON] = ["name": .string(name), "kind": .string(kind), "source": .string(source)]
+            fields["sha256"] = pin
+            return .object(fields)
         }
         let name = "A" + String(repeating: "z", count: 31)
         let url = "https://example.com/" + String(repeating: "é", count: 1014) // Exactly 2048 UTF-8 bytes.
-        let items = [item(name), item("plot-1", "image", url), item("X_y"), item("x_y")]
+        let libraryURL = "https://example.com/library?version=2"
+        let items = [item(name, pin: .null), item("plot-1", "image", url, pin: .null),
+                     item("X_y", "script", libraryURL, pin: .string(revision)), item("x_y", "script", "lib/plot.js")]
         let declared = AgentJSON.array(items)
         let row = try project(declared)
         guard let widget = row.toolResult?.visual else { throw CheckFailure(description: "Missing verified HTML") }
         try expect(row.id == rowID && widget.publicationID == wireID)
         try expect(widget.liveSources == [.init(name: name, kind: .text, source: "data/metrics.json"),
-            .init(name: "plot-1", kind: .image, source: url), .init(name: "X_y", kind: .text, source: "data/metrics.json"),
-            .init(name: "x_y", kind: .text, source: "data/metrics.json")])
+            .init(name: "plot-1", kind: .image, source: url), .init(name: "X_y", kind: .script, source: libraryURL, sha256: revision),
+            .init(name: "x_y", kind: .script, source: "lib/plot.js")])
+        let unpinned = try project(.array([item("lib", "script", libraryURL, pin: .null)]))
+        try expect(unpinned.toolResult?.visual?.liveSources == [.init(name: "lib", kind: .script, source: libraryURL)])
 
         // Neither generic widget decoding nor attacker-supplied result fields convey authority.
         let offline = try JSONDecoder().decode(VisualWidget.self, from: JSONEncoder().encode(widget))
@@ -170,8 +176,14 @@ import Foundation
             .array([items[0], .null]), .array([.object(["name": .string("x"), "kind": .string("text")])]),
             .array([.object(["name": .string("x"), "kind": .string("text"), "source": .string("x"), "extra": .null])]),
             .array([item("0bad")]), .array([item("name.dot")]), .array([item("K")]), .array([item(name + "a")]),
-            .array([item("x", "Text")]), .array([item("x", "text", url + "x")])]
+            .array([item("x", "Text")]), .array([item("x", "text", url + "x")]),
+            .array([item("x", pin: .string(revision))]), .array([item("x", "image", url, pin: .string(revision))]),
+            .array([item("x", "script", "lib/not-js.txt")]), .array([item("x", "script", "../lib.js")])]
         for value in invalid { try expect(try project(value).toolResult?.visual == nil) }
+        for pin: AgentJSON in [.number(1), .string(""), .string(String(revision.dropLast())), .string(revision + "0"),
+                               .string(revision.uppercased()), .string(String(repeating: "g", count: 64))] {
+            try expect(try project(.array([item("lib", "script", libraryURL, pin: pin)])).toolResult?.visual == nil)
+        }
         for bad in ["", "/etc/passwd", "../a", "dir/./a", "dir/.secret", "a//b", "a/", "a.", "dir/cOn.txt", "LPT1",
                     String(repeating: "a", count: 256), "a%2fb", "~/a", "C:\\file", "data:text/plain,x", "file:///x",
                     "http://example.com", "https:///file", "https://user:pw@example.com", "https://@example.com",

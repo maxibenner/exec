@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import WebKit
 
 /// Owns one offline renderer for its lifetime. Moving this view between containers
@@ -23,25 +24,44 @@ import WebKit
     private static let layoutWorld = WKContentWorld.world(name: "VisualWidgetLayout")
     private let liveSources: [VisualWidget.LiveSource]
     private var pendingSourceDetails: [String: [String: Any]] = [:]
+    private enum LibraryState { case queued(String?), attempted, installed }
+    private var libraries: [String: LibraryState] = [:]
+
+    private static func validLibrary(_ code: String, pin: String?) -> Bool {
+        guard code.utf8.count <= 1024 * 1024, !code.utf8.contains(0),
+              code.unicodeScalars.contains(where: { !$0.properties.isWhitespace && $0.value != 0xfeff }) else { return false }
+        guard let pin else { return true }
+        let digest = SHA256.hash(data: Data(code.utf8)).map { String(format: "%02x", $0) }.joined()
+        return digest == pin
+    }
 
     /// Push state, not a guest request/reply API. Before both readiness signals arrive,
     /// keep only the latest value (including null) for each declared source.
     func deliverLiveSource(_ source: VisualWidget.LiveSource, value: String?) {
-        guard phase != .failed, liveSources.contains(where: {
-            $0.kind == source.kind && $0.name.utf8.elementsEqual(source.name.utf8) && $0.source.utf8.elementsEqual(source.source.utf8)
+        guard phase != .failed, let declared = liveSources.first(where: {
+            $0.kind == source.kind && $0.name.utf8.elementsEqual(source.name.utf8)
+                && $0.source.utf8.elementsEqual(source.source.utf8) && $0.sha256 == source.sha256
         }) else { return }
-        if let value {
-            // The producer validates raster bytes. Bound the IPC payload and accept
-            // only inline PNG/JPEG values here, never a URL to be resolved by WebKit.
-            switch source.kind {
-            case .text: guard value.utf8.count <= 128 * 1024 else { return }
-            case .image:
-                let base64Limit = (2 * 1024 * 1024 + 2) / 3 * 4
-                guard let header = ["data:image/png;base64,", "data:image/jpeg;base64,"].first(where: value.hasPrefix),
-                      (1...base64Limit).contains(value.utf8.count - header.utf8.count) else { return }
+        switch declared.kind {
+        case .script:
+            switch libraries[declared.name] {
+            case .attempted, .installed: return // Insertions cannot be revoked or replayed on this surface.
+            default: break
             }
+            libraries[declared.name] = .queued(value.flatMap { Self.validLibrary($0, pin: declared.sha256) ? $0 : nil })
+        case .text, .image:
+            if let value {
+                if declared.kind == .text {
+                    guard value.utf8.count <= 128 * 1024 else { return }
+                } else {
+                    // The producer validates raster bytes; never pass WebKit a URL to resolve.
+                    let base64Limit = (2 * 1024 * 1024 + 2) / 3 * 4
+                    guard let header = ["data:image/png;base64,", "data:image/jpeg;base64,"].first(where: value.hasPrefix),
+                          (1...base64Limit).contains(value.utf8.count - header.utf8.count) else { return }
+                }
+            }
+            pendingSourceDetails[declared.name] = ["name": declared.name, "kind": declared.kind.rawValue, "value": value as Any? ?? NSNull()]
         }
-        pendingSourceDetails[source.name] = ["name": source.name, "kind": source.kind.rawValue, "value": value as Any? ?? NSNull()]
         flushLiveSourcesIfReady()
     }
 
@@ -49,12 +69,37 @@ import WebKit
         guard phase == .sealed, navigationFinished, let frame = guestFrame, let webView,
               webView.url == VisualWidgetDocument.shell else { return }
         for detail in pendingSourceDetails.values {
-            // Construct the DOM event in the listener's realm. Its arguments are data;
-            // no source locator, handler, return value or native capability is exposed.
-            webView.callAsyncJavaScript("window.dispatchEvent(new CustomEvent('exec-source', {detail}));",
+            webView.callAsyncJavaScript(VisualWidgetDocument.deliverSource,
                 arguments: ["detail": detail], in: frame, in: .page, completionHandler: nil)
         }
         pendingSourceDetails.removeAll()
+
+        // Declaration order is dependency order. A pre-insertion failure announces
+        // unavailable and holds the suffix until an explicit valid redelivery. Other
+        // failures, text and pixels can still be reported while a library is waiting.
+        var predecessorsInstalled = true
+        for library in liveSources where library.kind == .script {
+            let name = library.name
+            switch libraries[name] {
+            case .installed: continue
+            case .queued(nil):
+                libraries[name] = nil
+                webView.callAsyncJavaScript(VisualWidgetDocument.deliverLibrary,
+                    arguments: ["name": name, "code": NSNull()], in: frame, in: .page, completionHandler: nil)
+            case .queued(let code?) where predecessorsInstalled:
+                // Claim before IPC. A lost acknowledgement is ambiguous: never retry
+                // this insertion or release dependent code without a positive result.
+                libraries[name] = .attempted
+                webView.callAsyncJavaScript(VisualWidgetDocument.deliverLibrary,
+                    arguments: ["name": name, "code": code], in: frame, in: .page) { [weak self] result in
+                        guard let self, phase == .sealed, case .success(let inserted as Bool) = result, inserted else { return }
+                        libraries[name] = .installed
+                        flushLiveSourcesIfReady()
+                    }
+            default: break
+            }
+            predecessorsInstalled = false
+        }
     }
 
     private func resolvedAccent() -> String {
@@ -369,6 +414,7 @@ import WebKit
         onRenderFailure?()
         guestFrame = nil
         pendingSourceDetails.removeAll()
+        libraries.removeAll()
         let width = max(1, bounds.width - 16)
         let fit = fallback.cell?.cellSize(forBounds: CGRect(x: 0, y: 0, width: width, height: Self.maxMeasuredHeight)) ?? fallback.fittingSize
         let size = CGSize(width: min(Self.maxMeasuredWidth, ceil(min(width, fit.width)) + 16),

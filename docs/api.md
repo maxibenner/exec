@@ -676,28 +676,35 @@ The publication `path` is always a conversation-owned file or image, not a URL o
 
 HTML runs in a nonpersistent WebKit view **without direct file, network, or native tool access**. The viewer and private inspector apply Exec’s stylesheet before authored scripts run. Unpainted areas let the chat show through. Show File does not round published content’s corners. Ordinary HTML and SVG rows fit their content (up to 32,768 points) and scroll with the transcript.
 
-### Live data and images in HTML illustrations (macOS)
+### Libraries, images and live data in HTML illustrations (macOS)
 
-In `create_illustration`, write a static fallback and a listener for named inputs. At publication, declare up to four exact inputs in `show_file.sources`. Omitted, `null`, or `[]` keeps a publication offline. Each entry has a unique ASCII `name`, a `kind` of `text` or `image`, and a literal `source`. For example:
+Write an offline fallback in `create_illustration`. At publication, declare up to four exact inputs in `show_file.sources`. Omitted, `null`, or `[]` keeps a publication offline. Each input has a unique ASCII `name`, a `kind` (`text`, `image`, or `script`) and a literal `source`. For example, this loads D3 from a versioned CDN URL, displays an image from the workspace, and makes local notes available as an inline preview:
 
 ```json
-{"sources":[{"name":"series","kind":"text","source":"data/series.json"},{"name":"map","kind":"image","source":"https://example.org/map.png"}]}
+{"sources":[
+  {"name":"d3","kind":"script","source":"https://cdn.jsdelivr.net/npm/d3@7.9.0/dist/d3.min.js"},
+  {"name":"photo","kind":"image","source":"assets/survey.png"},
+  {"name":"notes","kind":"text","source":"data/notes.txt"}
+]}
 ```
 
 ```html
-<output id="count">Waiting for a reading.</output><img id="map" alt="Regional map">
+<output id="chart">Library not loaded.</output>
+<img data-exec-source="photo" alt="Survey site">
+<details><summary>Read the field notes</summary><pre data-exec-source="notes"></pre></details>
 <script>
-window.addEventListener('exec-source', ({detail: {name, value}}) => {
-  if (name === 'series') document.querySelector('#count').textContent =
-    value === null ? 'Reading unavailable' : String(JSON.parse(value).count);
-  if (name === 'map' && value !== null) document.querySelector('#map').src = value;
+window.addEventListener('exec-library', ({detail: {name, available}}) => {
+  if (name === 'd3' && available && window.d3)
+    document.querySelector('#chart').textContent = `Mean reading: ${d3.mean([2, 4, 6])}`;
 });
 </script>
 ```
 
-Saving, publishing, inspecting, or opening the review **does not fetch anything**. On the Mac, **Enable live data… → Allow** approves the displayed list for that mounted illustration. The host refreshes while visible, initially and about every 30 seconds; **Stop live data** revokes approval. Failed sources receive `value: null` and need an explicit retry. Detached rows lose approval. Treat returned text as data, not HTML or script. Live rows use `preferred_height` as a stable viewport and can scroll overflowing content. The private inspector and remote client do not run the live reader.
-
-Public URLs require Fetch Content to be enabled and must be credential-free HTTPS on port 443. Reads are GET-only with public address checks, no redirects, cookies, or provider credentials. Servers still see the request URL, IP, and timing: never put sensitive data in a URL. Workspace paths require workspace tools and Read File; absolute paths, hidden components, traversal, and symlinks are rejected. Text supports UTF-8 plain text, CSV and JSON (128 KiB per response); images support validated PNG/JPEG (2 MiB), delivered as data URLs. Live responses are not appended to chat history or sent to the model.
+- **Consent and revocation.** Saving, publishing, inspecting, or reviewing the list fetches nothing. Select **Enable libraries… → Allow** (or **Enable live data…** for data only) to approve the exact sources on that mounted illustration. **Stop and reset illustration** discards the running library and restores the offline document. Detached rows lose approval. Private inspection and the remote client always stay offline.
+- **JavaScript libraries.** Use self-contained classic browser bundles (UMD/IIFE), up to 1 MiB. Remote scripts must be served as `application/javascript` or `text/javascript`; local scripts must be `.js` files. Libraries are installed once per approval in declaration order. A failed read requires explicit retry and holds later libraries, not text or images. `exec-library` reports insertion, not error-free execution: check the expected global. Imports, workers, raw network requests and dependency downloads are not supported.
+- **Data and images.** Text and images refresh initially and about every 30 seconds while visible. Use `window.addEventListener('exec-source', ({detail: {name, kind, value}}) => { /* update */ })`; `value` is UTF-8 text, a PNG/JPEG data URL, or `null` on read failure. The `<pre>` and `<img>` bindings above need no listener. Text (plain text/CSV/JSON) is limited to 128 KiB and raster images to 2 MiB. Live rows use `preferred_height` as a stable viewport.
+- **Source locations.** Any supported kind can reference an exact, public, credential-free HTTPS URL on port 443 (requires Fetch Content) or a safe path relative to the selected workspace (requires workspace tools and Read File). GET only; no redirects, ambient cookies or provider credentials. Absolute paths, hidden components, traversal, and symlinks are rejected. This is not a `file://` browser: files can be displayed inside the illustration, not opened in other apps by its JavaScript.
+- **Risk profile.** An approved library can inspect all data delivered to that illustration, alter its rendering, collect input typed into it, or make it unresponsive. It does not get a native tool bridge, arbitrary networking, or disk access. Each contacted server sees the URL, client IP and timing, so keep secrets out of URLs. Unpinned code may change even at a versioned URL. For reproducible libraries, set the optional `sha256` on the `script` entry to the trusted digest of the exact bundle bytes (64 lowercase hex characters); a mismatch prevents execution. A matching pin identifies bytes, not whether they are trustworthy. Live responses are not appended to chat history or sent to the model.
 
 The authenticated local desktop uses `POST /v1/conversations/{id}/illustration-source` with `{"publicationID":"<tool result message UUID>","name":"series"}`. The backend verifies the completed publication and current tool permissions before reading the declared source. Requests cannot supply a replacement URL, path, headers or body for the remote server. Browser and remote-client requests are denied.
 

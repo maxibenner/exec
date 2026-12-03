@@ -81,6 +81,45 @@ import WebKit
         """
     }
 
+    // A measurement can also identify the fallback document. Apply the bootstrap's
+    // offline-realm check to deliveries too; a failed lockdown check stays inert.
+    private static let requireOfflineGuest = """
+        if (self === top || parent !== top || self.origin !== 'null') return;
+        if ('RTCPeerConnection' in self || 'webkitRTCPeerConnection' in self || 'WebTransport' in self) return;
+        """
+
+    // Called only in the sealed guest's page world. Names, data and script bytes
+    // are structured arguments, never interpolated into markup or these functions.
+    static let deliverSource = """
+        \(requireOfflineGuest)
+        if (detail.kind === 'image') {
+          for (const img of document.querySelectorAll('img[data-exec-source]')) {
+            if (img.getAttribute('data-exec-source') !== detail.name) continue;
+            if (detail.value === null) img.removeAttribute('src'); else img.src = detail.value;
+          }
+        } else if (detail.kind === 'text') {
+          for (const pre of document.querySelectorAll('pre[data-exec-source]')) {
+            if (pre.getAttribute('data-exec-source') === detail.name) pre.textContent = detail.value ?? '';
+          }
+        }
+        window.dispatchEvent(new CustomEvent('exec-source', {detail}));
+        """
+
+    static let deliverLibrary = """
+        \(requireOfflineGuest)
+        let available = false;
+        if (code !== null) {
+          try {
+            const script = document.createElement('script');
+            script.textContent = code;
+            (document.head || document.documentElement).append(script);
+            available = true;
+          } catch { /* No safe replay if an insertion failed partway through. */ }
+        }
+        window.dispatchEvent(new CustomEvent('exec-library', {detail: {name, available}}));
+        return available;
+        """
+
     private static func guestHTML(widget: VisualWidget, fallback: String, accent: String, policy: String) -> String {
         if let file = widget.authoredDocument, file.format == .svg { return svgHTML(source: file.source, fallback: fallback) }
         func encoded(_ string: String) -> String { Data(string.utf8).base64EncodedString() }
@@ -125,8 +164,7 @@ import WebKit
         <style>:where(:root) { --exec-native-accent:\(accent) }
         \(theme)</style></head><body><p>\(escapeHTML(fallback))</p><script>
         (() => {
-          if (self === top || self.origin !== 'null') return;
-          if ('RTCPeerConnection' in self || 'webkitRTCPeerConnection' in self || 'WebTransport' in self) return;
+          \(requireOfflineGuest)
           const decode = s => new TextDecoder().decode(Uint8Array.from(atob(s), c => c.charCodeAt(0)));
           \(render)
         })();

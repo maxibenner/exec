@@ -66,6 +66,96 @@ import AppKit
         try expect(live.unavailable && !live.enabled && calls == stopped)
     }
 
+    func libraryConsentAndRevocation() async throws {
+        _ = NSApplication.shared
+        let code = "document.querySelector('div').style.height = '1200px';"
+        let library = VisualWidget.LiveSource(name: "plot", kind: .script, source: "https://example.com/plot.js",
+                                              sha256: FilePublication.digest(Data(code.utf8)))
+        let visual = TranscriptVisual(widget: widget(UUID(), [library, local]), fit: .init(), liveInterval: .milliseconds(25))
+        guard let live = visual.live else { throw CheckFailure(description: "Missing library consent owner") }
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 320, height: 180), styleMask: .borderless,
+                              backing: .buffered, defer: false)
+        let slot = TranscriptVisualMount.Slot(frame: window.contentView!.bounds)
+        window.contentView = slot
+        slot.bind(visual)
+        var visible = true
+        live.isVisible = { visible } // Exercise the real surfaces without depending on window occlusion.
+        func surface() -> VisualWidgetSurface? { slot.subviews.first as? VisualWidgetSurface }
+        var libraryReads = 0, dataReads = 0, deliveries: [String] = []
+        var pending: CheckedContinuation<String, Never>?, wasCancelled: Bool?
+        defer { slot.unbind(); pending?.resume(returning: "cleanup"); window.contentView = nil }
+        let deliver = live.deliver
+        live.deliver = { source, value in
+            if source.kind == .script, let value { deliveries.append(value) }
+            deliver(source, value)
+        }
+        let read: LiveIllustration.Reader = { _, name in
+            guard name == library.name else { dataReads += 1; return "fixture" }
+            libraryReads += 1
+            switch libraryReads {
+            case 1: throw CheckFailure(description: "Synthetic library fetch failure")
+            case 2, 5:
+                let result = await withCheckedContinuation { pending = $0 }
+                wasCancelled = Task.isCancelled
+                return result
+            case 4:
+                visible = false // Visibility loss discovered on return, before any notification.
+                return code
+            default: return code
+            }
+        }
+        func allow() { live.reviewing = true; live.allow(read) }
+
+        live.reviewing = true
+        try await wait("Offline fixture did not render") { (surface()?.measuredContentSize?.height ?? 0) > 700 }
+        let offlineHeight = surface()?.measuredContentSize?.height
+        try expect(libraryReads == 0 && dataReads == 0)
+        allow()
+        try await wait("Healthy data did not refresh after the library failed") { live.failed == [library.name] && dataReads >= 3 }
+        try expect(libraryReads == 1 && deliveries.isEmpty)
+        live.retryFailed()
+        try await wait("Library retry did not start") { pending != nil }
+        visible = false
+        live.visibilityChanged()
+        live.retryFailed() // An offscreen retry must not release the spent attempt.
+        try expect(live.failed == [library.name])
+        visible = true
+        let beforeRetry = dataReads
+        try await wait("Data did not resume while the interrupted library awaited retry") { dataReads >= beforeRetry + 3 }
+        try expect(libraryReads == 2 && deliveries.isEmpty)
+        live.retryFailed()
+        try await wait("Retried library did not change the illustration") { (surface()?.measuredContentSize?.height ?? 0) >= 1200 }
+        pending?.resume(returning: "stale"); pending = nil
+        try await wait("Scrolled-out read did not return") { wasCancelled != nil }
+        try expect(wasCancelled == true && live.failed.isEmpty)
+        wasCancelled = nil
+        let afterRetry = dataReads
+        try await wait("Data refresh stopped after library delivery") { dataReads >= afterRetry + 3 }
+        try expect(libraryReads == 3 && deliveries == [code])
+
+        weak var first = surface()
+        live.stop()
+        try expect(!live.enabled && !live.unavailable && surface() != nil && surface() !== first)
+        try await wait("Stop did not release the library surface and restore the offline document") {
+            first == nil && surface()?.measuredContentSize?.height == offlineHeight
+        }
+
+        allow()
+        try await wait("Offscreen library completion was not marked retryable") { live.failed == [library.name] }
+        try expect(!visible && deliveries == [code])
+        visible = true
+        live.retryFailed()
+        try await wait("Visible retry did not start a fresh read") { pending != nil }
+        weak var second = surface()
+        slot.unbind(); slot.bind(visual)
+        try expect(!live.enabled && surface() != nil && surface() !== second)
+        allow()
+        try await wait("Remounted consent did not deliver the library") { deliveries == [code, code] }
+        pending?.resume(returning: "stale"); pending = nil
+        try await wait("Revoked read did not return") { wasCancelled != nil }
+        try expect(wasCancelled == true && live.failed.isEmpty && deliveries == [code, code] && libraryReads == 6)
+    }
+
     func mountedOverscanAndDetachCancelReads() async throws {
         _ = NSApplication.shared
         let visual = TranscriptVisual(widget: widget(UUID(), [local]), fit: .init())

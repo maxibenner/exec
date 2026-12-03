@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Network
 import WebKit
 
@@ -102,7 +103,9 @@ import WebKit
         let caption = VisualWidget.LiveSource(name: "caption", kind: .text, source: "fixture.txt")
         let image = VisualWidget.LiveSource(name: "pixel", kind: .image, source: "fixture.png")
         let widget = VisualWidget.document(name: "live.html", source: """
-            <!doctype html><body><img id="pixel"><output></output><script>
+            <!doctype html><body><img id="pixel"><output></output>
+            <pre data-exec-source="caption"></pre><pre data-exec-source="other">other</pre><span data-exec-source="caption">static</span>
+            <script>
               const state = document.body.dataset;
               state.isolated = String(self.origin === 'null' && self !== top && !window.webkit?.messageHandlers);
               let count = 0;
@@ -111,6 +114,12 @@ import WebKit
                 if (!(e instanceof CustomEvent) || e.target !== window || Object.keys(e.detail).sort().join() !== 'kind,name,value')
                   state.malformed = 'yes';
                 const {name, kind, value} = e.detail;
+                if (kind === 'text') {
+                  const preview = document.querySelector('pre[data-exec-source="caption"]');
+                  if (preview.textContent !== (value ?? '') || preview.childElementCount !== 0 ||
+                      document.querySelector('pre[data-exec-source="other"]').textContent !== 'other' ||
+                      document.querySelector('span').textContent !== 'static') state.malformed = 'yes';
+                }
                 state.last = [name, kind, value === null ? 'null' : typeof value].join('/');
                 document.querySelector('output').textContent = value;
                 if (kind === 'image' && value !== null) document.querySelector('#pixel').src = value;
@@ -148,6 +157,94 @@ import WebKit
         fixture.surface.deliverLiveSource(caption, value: nil)
         try await fixture.waitFor("document.body.matches('[data-last=\"caption/text/null\"][data-count=\"3\"]:not([data-malformed])')")
         try expect(fixture.webView.url == VisualWidgetDocument.shell)
+    }
+
+    func approvedLibrariesAndAssetsStayInGuest() async throws {
+        let base = VisualWidget.LiveSource(name: "base", kind: .script, source: "base.js")
+        let image = VisualWidget.LiveSource(name: "icon", kind: .image, source: "icon.png")
+        let baseCode = "const localLabel = () => '</script>'; document.body.dataset.trace += 'A';"
+        let addOnCode = """
+            document.body.dataset.trace += 'B';
+            document.body.dataset.label = localLabel() + 'e\u{301}';
+            document.body.dataset.guest = String(self !== top && self.origin === 'null' && !window.webkit?.messageHandlers &&
+              document.readyState === 'complete' && document.currentScript?.src === '');
+            const blocked = 'http://127.0.0.1:0/not-a-library';
+            fetch(blocked).catch(() => document.body.dataset.fetch = 'denied');
+            const remote = document.createElement('script'); remote.src = blocked; document.head.append(remote);
+            new Image().src = blocked;
+            fetch('file:///not-an-approved-source').catch(() => document.body.dataset.file = 'denied');
+            """
+        let pin = SHA256.hash(data: Data(addOnCode.utf8)).map { String(format: "%02x", $0) }.joined()
+        let addOn = VisualWidget.LiveSource(name: "extra", kind: .script, source: "extra.js", sha256: pin)
+        let markup = """
+            <!doctype html><body data-trace=""><img data-exec-source="icon"><img data-exec-source="other"><script>
+              const state = document.body.dataset;
+              window.addEventListener('exec-library', e => {
+                if (e.target !== window || !(e instanceof CustomEvent) || Object.keys(e.detail).sort().join() !== 'available,name')
+                  state.malformed = 'yes';
+                const {name, available} = e.detail;
+                if (available === true) state.trace += ':' + name + ';';
+                else if (available === false) state[name] = Number(state[name] || 0) + 1;
+                else state.malformed = 'yes';
+              });
+              window.addEventListener('exec-source', ({detail: {name, kind, value}}) => {
+                if (name !== 'icon' || kind !== 'image' || document.images[0].getAttribute('src') !== value) state.malformed = 'yes';
+                state.icon = value === null ? 'cleared' : 'set';
+              });
+              document.addEventListener('securitypolicyviolation', e => document.body.setAttribute('data-denied-' + e.effectiveDirective, ''));
+            </script>
+            """
+        func widget(_ id: UUID?) -> VisualWidget {
+            .document(name: "figure.html", source: markup, title: "Figure", summary: "Static fallback", preferredHeight: 180,
+                      publicationID: id, liveSources: [base, image, addOn])
+        }
+        let fixture = try await WidgetFixture(widget(UUID()), beforeNavigation: { surface in
+            // Byte-different but canonically equal; the declared pin must be checked over UTF-8.
+            surface.deliverLiveSource(addOn, value: addOnCode.precomposedStringWithCanonicalMapping)
+            surface.deliverLiveSource(base, value: baseCode)
+            surface.deliverLiveSource(base, value: nil) // Stop before the renderer is ready.
+        })
+        let surface = fixture.surface
+        try await fixture.waitFor("document.body.matches('[data-base=\"1\"][data-extra=\"1\"][data-trace=\"\"]')")
+        surface.deliverLiveSource(addOn, value: addOnCode) // Arrives first; cannot run ahead of base.
+        // A different descriptor (even one with the same name/URL but no pin) cannot revoke or replace it.
+        surface.deliverLiveSource(.init(name: addOn.name, kind: .script, source: addOn.source), value: nil)
+        surface.deliverLiveSource(.init(name: addOn.name, kind: .script, source: "other.js", sha256: pin), value: nil)
+        for (i, bad) in [" \t\n", "/*\0*/", String(repeating: "é", count: 512 * 1024) + " "].enumerated() {
+            surface.deliverLiveSource(base, value: bad)
+            try await fixture.waitFor("document.body.dataset.base === '\(i + 2)' && !document.body.dataset.trace")
+        }
+        surface.deliverLiveSource(image, value: pixel)
+        try await fixture.waitFor("document.body.dataset.icon === 'set' && document.images[0].naturalWidth === 1 && !document.images[1].hasAttribute('src')")
+
+        let atLimit = baseCode + String(repeating: " ", count: 1024 * 1024 - baseCode.utf8.count)
+        surface.deliverLiveSource(base, value: atLimit)
+        surface.deliverLiveSource(base, value: baseCode) // Retry races the insertion acknowledgement.
+        try await fixture.waitFor("document.body.dataset.trace === 'A:base;B:extra;' && document.body.dataset.guest === 'true'")
+        let label = try await fixture.string("document.body.dataset.label")
+        try expect(label.utf8.elementsEqual("</script>e\u{301}".utf8))
+        try await fixture.waitFor("""
+            document.body.matches('[data-fetch=denied][data-file=denied][data-denied-connect-src][data-denied-img-src]') &&
+            document.body.matches('[data-denied-script-src], [data-denied-script-src-elem]')
+            """)
+        surface.deliverLiveSource(base, value: nil) // Installed code cannot be unloaded.
+        surface.deliverLiveSource(base, value: baseCode)
+        surface.deliverLiveSource(addOn, value: addOnCode)
+        surface.deliverLiveSource(image, value: nil)
+        try await fixture.waitFor("""
+            document.body.matches('[data-icon=cleared][data-trace="A:base;B:extra;"][data-base="4"][data-extra="1"]:not([data-malformed])') &&
+              !document.images[0].hasAttribute('src')
+            """)
+        try expect(fixture.webView.url == VisualWidgetDocument.shell)
+
+        // Neither an unverified document nor a lockdown fallback may install even local bytes.
+        for missingLockdown in [false, true] {
+            let offline = try await WidgetFixture(widget(missingLockdown ? UUID() : nil), simulateMissingLockdown: missingLockdown,
+                                                   beforeNavigation: { $0.deliverLiveSource(base, value: baseCode) })
+            try await offline.waitForSize { $0.height > 0 }
+            let ran = try await offline.bool("!!document.body.dataset.trace || [...document.scripts].some(s => s.textContent.startsWith('const localLabel'))")
+            try expect(!ran)
+        }
     }
 
     func inlinePixelsRequireVerifiedImageDeclaration() async throws {

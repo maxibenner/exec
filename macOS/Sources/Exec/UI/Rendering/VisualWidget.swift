@@ -4,10 +4,11 @@ import Foundation
 /// from one immutable, digest-checked result (never a live draft lookup).
 struct VisualWidget: Codable, Equatable, Sendable {
     struct LiveSource: Codable, Equatable, Sendable {
-        enum Kind: String, Codable, Sendable { case text, image }
+        enum Kind: String, Codable, Sendable { case text, image, script }
         let name: String
         let kind: Kind
         let source: String
+        var sha256: String? = nil
     }
 
     struct AuthoredDocument: Codable, Equatable, Sendable {
