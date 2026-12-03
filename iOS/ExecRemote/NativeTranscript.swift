@@ -19,8 +19,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
     let saveViewState: (String, TranscriptViewState) -> Void
     let bottomPadding: CGFloat
     let hasEarlier: Bool
-    let isLoadingEarlier: Bool
-    let loadEarlier: () -> Void
+    let loadEarlier: @MainActor () async -> Void
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeUIViewController(context: Context) -> UITableViewController {
         let controller = TranscriptViewController(style: .plain)
@@ -47,8 +46,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
         guard let table = controller.tableView as? TranscriptTableView else { return }
         table.contentInset.bottom = bottomPadding + 12
         table.verticalScrollIndicatorInsets.bottom = bottomPadding
-        table.configureEarlierHistory(conversationID: conversationID, hasEarlier: hasEarlier,
-                                      isLoadingEarlier: isLoadingEarlier, loadEarlier: loadEarlier)
+        table.configureEarlierHistory(conversationID: conversationID, hasEarlier: hasEarlier, loadEarlier: loadEarlier)
         context.coordinator.update(conversationID: conversationID, snapshot: snapshot, sendPin: sendPin,
                                    showsThinkingIndicator: showsThinkingIndicator,
                                    viewState: viewState, table: table)
@@ -125,7 +123,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
                     }
                 }
             }
-            table.finishedFollowing = { [weak self, weak table] in
+            table.readyForUpdates = { [weak self, weak table] in
                 guard let self, let table, self.pendingUpdate != nil else { return }
                 self.scheduleUpdate(table)
             }
@@ -185,7 +183,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
             scheduleUpdate(table)
         }
         private func scheduleUpdate(_ table: TranscriptTableView) {
-            guard attached, !scheduled, !applying, !table.animatingScroll else { return }
+            guard attached, !scheduled, !applying, !table.defersContentUpdates else { return }
             scheduled = true
             // Streaming snapshots and disclosure changes arriving before the next
             // run-loop turn share one diffable/self-sizing update.
@@ -196,7 +194,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
             }
         }
         private func applyUpdate(_ table: TranscriptTableView) {
-            guard attached, !table.animatingScroll, let source, let update = pendingUpdate ?? currentUpdate else { return }
+            guard attached, !table.defersContentUpdates, let source, let update = pendingUpdate ?? currentUpdate else { return }
             pendingUpdate = nil
             let changedConversation = conversationID != update.conversationID || presentation?.generation != update.viewState?.generation
             let initial = changedConversation || currentUpdate == nil
@@ -410,16 +408,16 @@ private struct MobileToolCard: View {
 
 @MainActor final class TranscriptTableView: UITableView {
     private var hasEarlier = false
-    private var isLoadingEarlier = false
-    private var loadEarlier: (() -> Void)?
+    private var loadEarlier: (@MainActor () async -> Void)?
     private var pagingConversationID: String?
-    private var requestedEarlier = false
+    private var earlierHistoryTask: Task<Void, Never>?
+    var defersContentUpdates: Bool { animatingScroll || earlierHistoryTask != nil }
     private let earlierRefreshControl = UIRefreshControl()
     var rowTop: ((String) -> CGFloat?)?
     var turnTop: ((String) -> CGFloat?)?
     var readingPosition: (() -> TranscriptViewportAnchor?)?
     var didLayoutRows: (() -> Void)?
-    var finishedFollowing: (() -> Void)?
+    var readyForUpdates: (() -> Void)?
     var prepareInitialRows: (() -> Void)?
     var didChangeViewState: (() -> Void)?
     var scrollState = TranscriptScrollState()
@@ -479,51 +477,72 @@ private struct MobileToolCard: View {
     /// beginRefreshing(), reaching the top, nor layout/offset changes request data.
     @objc func pulledEarlierHistory() {
         guard earlierRefreshControl.isRefreshing else { return }
-        guard hasEarlier, !isLoadingEarlier, !requestedEarlier, let loadEarlier else {
-            if !isLoadingEarlier && !requestedEarlier { earlierRefreshControl.endRefreshing() }
+        guard earlierHistoryTask == nil else { return }
+        guard hasEarlier, let loadEarlier else {
+            earlierRefreshControl.endRefreshing()
             return
         }
-        requestedEarlier = true // Close the gap before the store publishes loading.
+        cancelScrollAnimation()
         scrollState.readerScrolled(towardLatest: false, atBottom: false)
-        if let anchor = readingAnchor ?? readingPosition?() {
-            // Native refresh expands adjustedContentInset before valueChanged.
-            // Use the reading anchor from before that expansion, not a later row
-            // now reported beneath the spinner's extra inset.
-            readingAnchor = TranscriptViewportAnchor(rowID: anchor.rowID, offset: min(0, anchor.offset))
+        earlierHistoryTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            await loadEarlier()
+            guard !Task.isCancelled, let self else { return }
+            await self.finishEarlierHistory()
         }
-        loadEarlier()
     }
 
     func configureEarlierHistory(conversationID: String?, hasEarlier: Bool,
-                                 isLoadingEarlier: Bool, loadEarlier: @escaping () -> Void) {
-        let changedConversation = pagingConversationID != conversationID
-        if changedConversation { stopEarlierHistory() }
+                                 loadEarlier: @escaping @MainActor () async -> Void) {
+        if pagingConversationID != conversationID { stopEarlierHistory() }
         pagingConversationID = conversationID
-        let completed = self.isLoadingEarlier && !isLoadingEarlier
-        let exhausted = !hasEarlier && (self.hasEarlier || requestedEarlier)
         self.hasEarlier = hasEarlier
-        self.isLoadingEarlier = isLoadingEarlier
         self.loadEarlier = loadEarlier
-        if completed || (exhausted && !isLoadingEarlier) {
-            requestedEarlier = false
-            earlierRefreshControl.endRefreshing()
-            restoringReadingAnchor = scrollState.intent == .reading && readingAnchor != nil
-            scheduleAlignment(immediate: true)
-        }
-        // Keep an active control until its request finishes, even if that page
-        // exhausts history. No refresh control is needed once history is complete.
-        let enabled = conversationID != nil && (hasEarlier || isLoadingEarlier || requestedEarlier)
+        updateRefreshAvailability()
+    }
+
+    private func updateRefreshAvailability() {
+        let enabled = pagingConversationID != nil && (hasEarlier || earlierHistoryTask != nil)
         if enabled && refreshControl == nil { refreshControl = earlierRefreshControl }
         if !enabled && refreshControl != nil { refreshControl = nil }
-        // External loading does not synthesize a pull or move the viewport.
-        if isLoadingEarlier && !earlierRefreshControl.isRefreshing {
-            earlierRefreshControl.beginRefreshing()
+    }
+
+    private func finishEarlierHistory() async {
+        // UIKit manages the refresh inset and animates its collapse. Applying
+        // the page during that animation competes with UIKit for contentOffset.
+        var previous: CGPoint?
+        while window != nil {
+            if isTracking || isDragging || isDecelerating {
+                previous = nil
+            } else if earlierRefreshControl.isRefreshing {
+                earlierRefreshControl.endRefreshing()
+                previous = nil
+            } else {
+                layoutIfNeeded()
+                let displayed = layer.presentation()?.bounds.origin ?? contentOffset
+                let geometry = CGPoint(x: adjustedContentInset.top, y: displayed.y)
+                // endRefreshing() has no completion callback. Wait until the
+                // displayed scroll position has caught up with UIKit's model.
+                if abs(displayed.y - contentOffset.y) < 0.5, geometry == previous { break }
+                previous = geometry
+            }
+            do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
         }
+        earlierRefreshControl.endRefreshing() // Also stop if the table left the window.
+
+        earlierHistoryTask = nil
+        updateRefreshAvailability()
+        // The spinner is gone. Anchor what is actually on screen (including
+        // any scrolling during the fetch), then allow the coalesced page diff.
+        restoringReadingAnchor = false
+        rememberReadingPosition()
+        readyForUpdates?()
+        scheduleAlignment()
     }
 
     func stopEarlierHistory() {
-        requestedEarlier = false
-        isLoadingEarlier = false
+        earlierHistoryTask?.cancel()
+        earlierHistoryTask = nil
         hasEarlier = false
         loadEarlier = nil
         earlierRefreshControl.endRefreshing()
@@ -579,7 +598,7 @@ private struct MobileToolCard: View {
     func rememberReadingPosition() {
         // Refresh inset expansion and rubber-band rebound are not a new reading
         // position. Keep the pre-page row anchor until the native spinner ends.
-        guard !earlierRefreshControl.isRefreshing else { return }
+        guard earlierHistoryTask == nil, !earlierRefreshControl.isRefreshing else { return }
         if !restoringReadingAnchor, scrollState.intent == .reading, let anchor = readingPosition?() { readingAnchor = anchor }
     }
     /// Growing or shrinking the trace keeps the tapped header in place, rather
@@ -691,7 +710,7 @@ private struct MobileToolCard: View {
         scrollAnimator = nil
         didChangeViewState?()
         scheduleAlignment()
-        finishedFollowing?()
+        readyForUpdates?()
     }
     private func cancelScrollAnimation() {
         guard let animator = scrollAnimator else { return }
@@ -703,7 +722,7 @@ private struct MobileToolCard: View {
         correctingOffset = true
         setContentOffset(displayed, animated: false)
         correctingOffset = false
-        finishedFollowing?()
+        readyForUpdates?()
     }
     @objc private func motionPolicyChanged() {
         if UIAccessibility.isReduceMotionEnabled {
@@ -750,7 +769,7 @@ private struct MobileToolCard: View {
     }
     private func alignViewport() {
         alignmentScheduled = false
-        guard !(requestedEarlier && earlierRefreshControl.isRefreshing),
+        guard earlierHistoryTask == nil,
               alignmentNeeded, contentReady, !updatingContent,
               restoringReadingAnchor || (!isTracking && !isDragging && !isDecelerating),
               window != nil, bounds.height > 0 else { return }
@@ -925,65 +944,86 @@ struct QueuedMessageBubbles: View {
         let message: RemoteJSON
     }
 
+    @Environment(\.colorScheme) private var colorScheme
+    private static let cancelHitSize: CGFloat = 44
+
     private var bubbles: some View {
         let rows = messages.compactMap { message in message["id"].string.map { Row(id: $0, message: message) } }
         return VStack(spacing: 8) {
             ForEach(rows) { row in
-                let isCancellable = canCancel(row.id)
                 let shape = RoundedRectangle(cornerRadius: 10)
-                QueuedMessageText(message: row.message, rowID: row.id, isCancellable: isCancellable)
+                QueuedMessageText(message: row.message, rowID: row.id, cancelWidth: Self.cancelHitSize)
+                    .frame(minHeight: Self.cancelHitSize, alignment: .top)
                     .background {
                         shape.fill(Color(uiColor: .systemBackground))
                             .overlay { shape.fill(ToolCardAppearance.fill) }
                             .overlay { shape.strokeBorder(Color(uiColor: .separator)) }
                     }
-                    .overlay(alignment: .trailing) {
-                        if isCancellable {
-                            Button(role: .destructive) { cancel(row.id) } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(Color(uiColor: .secondaryLabel))
-                                    .frame(width: QueuedMessageText.cancelWidth, height: 36)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Cancel Queued Message")
-                            .accessibilityIdentifier("cancel-queued-message-\(row.id)")
-                        }
+                    .overlay(alignment: .topTrailing) {
+                        cancelButton(for: row.id, isEnabled: canCancel(row.id))
                     }
                     .frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
     }
+
+    private func cancelButton(for rowID: String, isEnabled: Bool) -> some View {
+        Button(role: .destructive) { cancel(rowID) } label: {
+            Circle()
+                .fill(colorScheme == .dark ? .white.opacity(0.20) : .black.opacity(0.42))
+                .frame(width: 13, height: 13)
+                .overlay {
+                    Path { path in
+                        path.move(to: .zero)
+                        path.addLine(to: CGPoint(x: 5, y: 5))
+                        path.move(to: CGPoint(x: 5, y: 0))
+                        path.addLine(to: CGPoint(x: 0, y: 5))
+                    }
+                    .stroke(.white, style: StrokeStyle(lineWidth: 1, lineCap: .round))
+                    .frame(width: 5, height: 5)
+                }
+                .padding(6)
+                .frame(width: Self.cancelHitSize, height: Self.cancelHitSize, alignment: .topTrailing)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+        .opacity(isEnabled ? 1 : 0.5)
+        .animation(!isEnabled ? .easeIn(duration: 0.12).delay(0.18) : nil, value: isEnabled)
+        .accessibilityLabel("Cancel Queued Message")
+        .accessibilityIdentifier("cancel-queued-message-\(rowID)")
+    }
 }
 
 private struct QueuedMessageText: UIViewRepresentable {
-    static let cancelWidth: CGFloat = 44
     let message: RemoteJSON
     let rowID: String
-    let isCancellable: Bool
+    let cancelWidth: CGFloat
 
-    func makeUIView(context: Context) -> UITextView {
-        let text = UITextView()
+    func makeUIView(context: Context) -> MessagePasteTextView {
+        let text = MessagePasteTextView()
         TranscriptMessageStyle.configure(text)
         text.backgroundColor = .clear
-        text.font = UIFont.preferredFont(forTextStyle: TranscriptMessageStyle.fontStyle)
-        text.textColor = .label
+        text.configurePasteRendering()
         text.tintColor = AppColors.nativeBlue
         text.accessibilityHint = "Queued message"
         return text
     }
 
-    func updateUIView(_ view: UITextView, context: Context) {
+    func updateUIView(_ view: MessagePasteTextView, context: Context) {
         var insets = TranscriptMessageStyle.outgoingInsets
-        if isCancellable { insets.right = Self.cancelWidth }
+        if context.environment.layoutDirection == .rightToLeft {
+            insets.left = cancelWidth
+        } else {
+            insets.right = cancelWidth
+        }
         if view.textContainerInset != insets { view.textContainerInset = insets }
-        let content = TranscriptMessageStyle.plainText(message)
-        if view.text != content { view.text = content }
+        let pastes = MessagePasteRun.resolve(message["pasteRanges"], in: message["text"].string ?? "")
+        view.update(source: TranscriptMessageStyle.plainText(message), pastes: pastes, color: .label)
         view.accessibilityIdentifier = "queued-message-\(rowID)"
     }
 
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: MessagePasteTextView, context: Context) -> CGSize? {
         guard let contentWidth = proposal.width, contentWidth.isFinite else { return nil }
         let width = TranscriptMessageStyle.outgoingWidth(in: contentWidth)
         let height = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
@@ -991,13 +1031,14 @@ private struct QueuedMessageText: UIViewRepresentable {
     }
 }
 
-@MainActor private final class MessageCell: UITableViewCell, UITextViewDelegate {
+@MainActor private final class MessageCell: UITableViewCell {
     static let verticalContentInset: CGFloat = 10
-    private let text = UITextView()
+    private let text = MessagePasteTextView()
     private let markdownBody = UIKitMarkdownView()
     private let body = UIStackView()
     private var textWidth: NSLayoutConstraint!
     private var sourceText: String?
+    private var pasteRuns: [MessagePasteRun] = []
     private var markdown = false
     private var isUser = false
     private var blocks: [MarkdownBlock] = []
@@ -1007,7 +1048,8 @@ private struct QueuedMessageText: UIViewRepresentable {
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
         TranscriptMessageStyle.configure(text)
-        text.backgroundColor = .clear; text.delegate = self
+        text.backgroundColor = .clear
+        text.configurePasteRendering()
         text.translatesAutoresizingMaskIntoConstraints = false
         body.axis = .vertical
         body.translatesAutoresizingMaskIntoConstraints = false
@@ -1022,16 +1064,12 @@ private struct QueuedMessageText: UIViewRepresentable {
             body.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -Self.verticalContentInset),
             textWidth
         ])
-        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (cell: MessageCell, _: UITraitCollection) in
-            // The Markdown body handles its own attributed-font trait changes.
-            if !cell.markdown { cell.render(width: TranscriptMessageStyle.contentWidth(in: cell.contentView.bounds.width)) }
-        }
     }
     required init?(coder: NSCoder) { fatalError("Use init(style:reuseIdentifier:)") }
     override func prepareForReuse() {
         super.prepareForReuse()
-        sourceText = nil; blocks = []; imageIDs = []; imageAspectRatios = [:]
-        text.attributedText = nil; text.selectedRange = NSRange(location: 0, length: 0)
+        sourceText = nil; pasteRuns = []; blocks = []; imageIDs = []; imageAspectRatios = [:]
+        text.resetPasteRendering()
         markdownBody.reset()
     }
     override func layoutSubviews() {
@@ -1047,9 +1085,10 @@ private struct QueuedMessageText: UIViewRepresentable {
         let content = TranscriptMessageStyle.plainText(message)
         let useMarkdown = message["role"].string == "assistant"
         let user = message["role"].string == "user"
-        let contentChanged = sourceText != content || markdown != useMarkdown || isUser != user
+        let pastes = user ? MessagePasteRun.resolve(message["pasteRanges"], in: message["text"].string ?? "") : []
+        let contentChanged = sourceText?.utf8.elementsEqual(content.utf8) != true || pasteRuns != pastes || markdown != useMarkdown || isUser != user
         if contentChanged {
-            sourceText = content; markdown = useMarkdown; isUser = user
+            sourceText = content; pasteRuns = pastes; markdown = useMarkdown; isUser = user
             blocks = useMarkdown ? MarkdownDocument.parse(content) : []
             imageIDs = TranscriptMarkdownImages.assetIDs(in: blocks)
             text.isHidden = useMarkdown; markdownBody.isHidden = !useMarkdown
@@ -1071,13 +1110,7 @@ private struct QueuedMessageText: UIViewRepresentable {
         if markdown {
             markdownBody.update(blocks, source: sourceText, width: renderedWidth, imageAspectRatios: imageAspectRatios)
         } else {
-            text.attributedText = NSAttributedString(string: sourceText, attributes: [
-                .font: UIFont.preferredFont(forTextStyle: TranscriptMessageStyle.fontStyle, compatibleWith: traitCollection),
-                .foregroundColor: isUser ? UIColor.white : UIColor.label
-            ])
+            text.update(source: sourceText, pastes: pasteRuns, color: isUser ? .white : .label)
         }
-    }
-    func textView(_ textView: UITextView, shouldInteractWith URL: URL, in characterRange: NSRange, interaction: UITextItemInteraction) -> Bool {
-        MarkdownDocument.allowsLink(URL)
     }
 }
