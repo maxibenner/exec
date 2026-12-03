@@ -1054,7 +1054,6 @@ private struct QueuedMessageText: UIViewRepresentable {
         body.axis = .vertical
         body.translatesAutoresizingMaskIntoConstraints = false
         body.addArrangedSubview(text); body.addArrangedSubview(markdownBody)
-        markdownBody.tintColor = AppColors.nativeBlue
         contentView.addSubview(body)
         textWidth = body.widthAnchor.constraint(equalToConstant: 100)
         NSLayoutConstraint.activate([

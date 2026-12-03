@@ -30,7 +30,7 @@ struct RemoteAccessSettingsView: View {
                 }
             } footer: {
                 Text("Exec must remain open and the Mac awake. The default relay is shared and provided as a courtesy. For increased usage consider [hosting your own](https://github.com/maxibenner/exec/tree/main/relay).")
-                    .tint(AppColors.blue)
+                    .tint(AppColors.systemAccent)
             }
             if status["enabled"].bool || !status["devices"].array.isEmpty {
                 Section {

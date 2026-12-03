@@ -53,13 +53,16 @@ struct LinkedText: NSViewRepresentable {
         view.isVerticallyResizable = false
         view.textContainer?.heightTracksTextView = false
         view.isAutomaticLinkDetectionEnabled = false
-        view.linkTextAttributes = [.foregroundColor: AppColors.nativeBlue, .cursor: NSCursor.pointingHand]
+        // Link runs supply the base color; the layout manager can dim just the pressed run.
+        view.linkTextAttributes = [.cursor: NSCursor.pointingHand]
+        view.addGestureRecognizer(view.linkPress)
         view.delegate = context.coordinator
         return view
     }
 
     func updateNSView(_ view: TextView, context: Context) {
         context.coordinator.open = { url in openURL(url) }
+        view.linkPress.isEnabled = context.environment.isEnabled
         view.presentImage = context.environment.isEnabled ? showChatImage : nil
         view.update(text, imageRatios: imageRatios)
         view.updateImageAttachments(imageAttachments)
@@ -95,6 +98,7 @@ struct LinkedText: NSViewRepresentable {
             if intent.contains(.strikethrough) { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
             if let url = run.link, MarkdownDocument.allowsLink(url) {
                 attributes[.link] = url
+                attributes[.foregroundColor] = AppColors.nativeSystemAccent
                 attributes[.cursor] = NSCursor.pointingHand
             }
             text.append(NSAttributedString(string: String(source[run.range].characters), attributes: attributes))
@@ -103,6 +107,7 @@ struct LinkedText: NSViewRepresentable {
     }
 
     final class TextView: NSTextView, CursorExclusionUpdating {
+        fileprivate let linkPress = MarkdownLinkPress(target: nil, action: nil)
         private var lastCursorExclusions: [CGRect] = []
 
         func refreshCursorExclusions() {
@@ -378,6 +383,7 @@ struct LinkedText: NSViewRepresentable {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             if window == nil {
+                linkPress.clear()
                 spinnerRefresh?.task.cancel()
                 spinnerRefresh = nil
                 clearImageSpinners()
@@ -483,6 +489,7 @@ struct LinkedText: NSViewRepresentable {
             defer { changingLayout = wasChanging }
             if ratiosChanged { container?.imageRatios = imageRatios }
             if textChanged {
+                linkPress.clear()
                 renderedText = NSAttributedString(attributedString: text)
                 let selection = selectedRange()
                 let edit = RenderedTextEdit(from: string, to: text.string)

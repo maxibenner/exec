@@ -19,7 +19,7 @@ struct ToolHistoryCard: View {
     private func headerLink(presentation: ToolPresentation) -> ToolHeaderLink? {
         guard !isRunning else { return nil }
         if call.name == "fetch_content", let address = presentation.summary, let url = WebLink.url(from: address) {
-            return ToolHeaderLink(text: address, color: AppColors.blue, url: url)
+            return ToolHeaderLink(text: address, color: AppColors.systemAccent, url: url)
         }
         guard let result, let root = state.workspaceRoot else { return nil }
         let path: String?
@@ -35,7 +35,7 @@ struct ToolHistoryCard: View {
         }
         // Session-scoped files are not children of the selected workspace.
         guard let path, presentation.summary == path, let target = ToolFileTarget(path: path) else { return nil }
-        return ToolHeaderLink(prefix: target.directory, text: target.filename, color: AppColors.blue) {
+        return ToolHeaderLink(prefix: target.directory, text: target.filename, color: AppColors.systemAccent) {
             let workspace = NSWorkspace.shared
             switch target.openAction(in: root) {
             case .defaultApp(let file):

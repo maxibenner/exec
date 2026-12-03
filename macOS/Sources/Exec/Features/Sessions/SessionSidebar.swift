@@ -138,7 +138,7 @@ private struct SidebarPressFeedback: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .opacity(pressedID == id && enabled ? 0.75 : 1) // Matches a pressed .plain button.
+            .opacity(pressedID == id && enabled ? AppColors.plainButtonPressedOpacity : 1)
             .onLongPressGesture(minimumDuration: .infinity, perform: {}, onPressingChanged: { pressing in
                 if pressing && enabled { pressedID = id }
                 else if pressedID == id { pressedID = nil }
