@@ -92,18 +92,26 @@ import XCTest
         let reply = table.cells["transcript-message-reply"]
         let group = table.buttons["Ran 2 tools"]
         let failure = table.cells["transcript-tool:result-inspect"]
+        let singleGroup = table.buttons["Ran 1 tool"]
         let single = table.cells["transcript-tool:result-active"]
         XCTAssertTrue(group.waitForExistence(timeout: 5))
         XCTAssertEqual(group.value as? String, "Collapsed")
         XCTAssertFalse(shell.exists)
         XCTAssertTrue(failure.exists)
-        XCTAssertTrue(single.exists)
+        XCTAssertTrue(singleGroup.exists)
+        XCTAssertEqual(singleGroup.value as? String, "Collapsed")
+        XCTAssertFalse(single.exists)
+        XCTAssertLessThan(group.frame.midY, failure.frame.midY)
+        XCTAssertLessThan(failure.frame.midY, singleGroup.frame.midY)
+        XCTAssertLessThan(singleGroup.frame.midY, reply.frame.midY)
+        singleGroup.tap()
+        XCTAssertTrue(single.waitForExistence(timeout: 5))
+        XCTAssertEqual(singleGroup.value as? String, "Expanded")
+        XCTAssertEqual(single.buttons.firstMatch.value as? String, "Collapsed")
         XCTAssertTrue(single.buttons.firstMatch.label.contains("Print active"))
         XCTAssertFalse(single.buttons.firstMatch.label.contains("printf"))
-        XCTAssertLessThan(group.frame.midY, failure.frame.midY)
-        XCTAssertLessThan(failure.frame.midY, single.frame.midY)
-        XCTAssertLessThan(single.frame.midY, reply.frame.midY)
-        XCTAssertFalse(table.buttons["Ran 1 tool"].exists)
+        singleGroup.tap()
+        wait(NSPredicate(format: "exists == false"), on: single)
         group.tap()
         XCTAssertTrue(shell.waitForExistence(timeout: 5))
         XCTAssertLessThan(shell.frame.midY, read.frame.midY)
@@ -134,7 +142,8 @@ import XCTest
         wait(NSPredicate(format: "exists == false"), on: shell)
         XCTAssertEqual(group.value as? String, "Collapsed")
         XCTAssertTrue(failure.exists)
-        XCTAssertTrue(single.exists)
+        XCTAssertEqual(singleGroup.value as? String, "Collapsed")
+        XCTAssertFalse(single.exists)
         XCTAssertTrue(reply.exists)
     }
 

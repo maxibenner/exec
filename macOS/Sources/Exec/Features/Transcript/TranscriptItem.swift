@@ -39,13 +39,11 @@ enum TranscriptItem: Equatable {
         func flush() {
             guard let last = calls.last else { return }
             defer { calls.removeAll(keepingCapacity: true) }
-            if calls.count > 1 {
-                // Backfilling older calls must not reset an open group's disclosure.
-                let id = traceID("run", owner: last.owner, call: last.call.id)
-                let expanded = expandedRuns.contains(id)
-                rows.append(.run(id: id, count: calls.count, expanded: expanded))
-                guard expanded else { return }
-            }
+            // Backfilling older calls must not reset an open group's disclosure.
+            let id = traceID("run", owner: last.owner, call: last.call.id)
+            let expanded = expandedRuns.contains(id)
+            rows.append(.run(id: id, count: calls.count, expanded: expanded))
+            guard expanded else { return }
             for (i, entry) in calls.enumerated() {
                 rows.append(card(entry, first: i == 0, last: i == calls.count - 1))
             }

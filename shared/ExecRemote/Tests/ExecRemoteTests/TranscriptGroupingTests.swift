@@ -25,7 +25,7 @@ final class TranscriptProjectionTests: XCTestCase {
         let group = "tool-run:result-custom_tool"
         XCTAssertEqual(rows(messages).map(\.content), [.toolRun(count: names.count, expanded: false)])
         // Prepending older actions preserves both the group's and the children's IDs.
-        XCTAssertEqual(rows(pairs.suffix(2).flatMap { $0 }).map(\.id), [group])
+        XCTAssertEqual(rows(pairs.suffix(1).flatMap { $0 }).map(\.id), [group])
         let projected = rows(messages, expanded: [group, ids[2]])
         XCTAssertEqual(projected.map(\.id), [group] + ids)
         for (index, row) in projected.dropFirst().enumerated() {
@@ -34,19 +34,22 @@ final class TranscriptProjectionTests: XCTestCase {
         }
     }
 
-    func testSingleVisibleActionHasNoCountAndLiveTailWaitsForBoundary() {
+    func testSingleVisibleActionGetsADisclosureAndLiveTailWaitsForBoundary() {
         let compact = "compaction:summary"
         let read = plan("read", tool: "read_file")
         let messages = [read, result("read"), plan(compact, tool: "compact"), result(compact), plan("proposed", tool: "shell", text: " \t")]
         for state in ["running", "awaiting_approval", "cancelling"] {
             XCTAssertTrue(rows(messages, state: state).isEmpty, state)
         }
-        let card = RemoteTranscriptRow.Content.tool(call: read["calls"].array[0], result: result("read"), expanded: false)
+        let badge = RemoteTranscriptRow.Content.toolRun(count: 1, expanded: false)
         for state in ["completed", "failed", "interrupted"] {
-            XCTAssertEqual(rows(messages, state: state).map(\.content), [card], state)
+            XCTAssertEqual(rows(messages, state: state).map(\.content), [badge], state)
         }
+        XCTAssertEqual(rows(messages, expanded: ["tool-run:result-read"]).map(\.content), [
+            .toolRun(count: 1, expanded: true), .tool(call: read["calls"].array[0], result: result("read"), expanded: false)
+        ])
         let user: RemoteJSON = .object(["id": .string("next"), "role": .string("user")])
-        XCTAssertEqual(rows(messages + [user], state: "running").map(\.content), [card, .message(user)])
+        XCTAssertEqual(rows(messages + [user], state: "running").map(\.content), [badge, .message(user)])
     }
 
     func testQuietSuccessesDoNotHideFailuresOrPublishPrivateDetails() {
@@ -80,9 +83,9 @@ final class TranscriptProjectionTests: XCTestCase {
             let output = result("output", details: details)
             let messages = [plan("a", tool: "read_file", text: "Checking."), result("a"), assistant, output, output,
                             plan("b", tool: "search_text"), result("b")]
-            let projected = rows(messages, expanded: ["tool:result-output", "tool:result-a"])
-            XCTAssertEqual(projected.map(\.id), ["plan-a", "tool:result-a", "result-output", "tool:result-b"], name)
-            XCTAssertEqual(rows(messages, state: "running").map(\.id), ["plan-a", "tool:result-a", "result-output"], name)
+            let projected = rows(messages, expanded: ["tool:result-output", "tool-run:result-a"])
+            XCTAssertEqual(projected.map(\.id), ["plan-a", "tool-run:result-a", "tool:result-a", "result-output", "tool-run:result-b"], name)
+            XCTAssertEqual(rows(messages, state: "running").map(\.id), ["plan-a", "tool-run:result-a", "result-output"], name)
             XCTAssertEqual(projected.first { $0.id == "result-output" }?.message["text"].string, expected, name)
         }
     }
@@ -91,9 +94,10 @@ final class TranscriptProjectionTests: XCTestCase {
         for target in ["list_windows", "desktop", "window"] {
             let assistant = plan("capture", tool: "take_screenshot", arguments: .object(["target": .string(target)]))
             let output = result("capture", details: .object(["type": .string(target == "list_windows" ? "windows" : "image"), "origin": .string("screenshot")]))
-            let projected = rows([assistant, output], expanded: ["tool:result-capture"])
+            let projected = rows([assistant, output], expanded: ["tool-run:result-capture", "tool:result-capture"])
             if target == "list_windows" {
-                XCTAssertEqual(projected.map(\.content), [.tool(call: assistant["calls"].array[0], result: output, expanded: true)])
+                XCTAssertEqual(projected.map(\.content), [.toolRun(count: 1, expanded: true),
+                    .tool(call: assistant["calls"].array[0], result: output, expanded: true)])
             } else {
                 XCTAssertEqual(projected.map(\.id), ["result-capture"])
                 XCTAssertEqual(projected.first?.message["text"].string, "Screenshot — preview unavailable")

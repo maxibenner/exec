@@ -52,12 +52,10 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
         func finishRun() {
             guard let last = actions.last else { return }
             defer { actions.removeAll(keepingCapacity: true) }
-            if actions.count > 1 {
-                // Prepending older actions must not change an open group's identity.
-                let id = "tool-run:\(last.id)", open = expanded.contains(id)
-                rows.append(Self(id: id, content: .toolRun(count: actions.count, expanded: open)))
-                guard open else { return }
-            }
+            // Prepending older actions must not change an open group's identity.
+            let id = "tool-run:\(last.id)", open = expanded.contains(id)
+            rows.append(Self(id: id, content: .toolRun(count: actions.count, expanded: open)))
+            guard open else { return }
             for (index, action) in actions.enumerated() {
                 appendCard(action, first: index == 0, last: index == actions.count - 1)
             }

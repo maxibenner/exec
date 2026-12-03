@@ -45,7 +45,7 @@ public struct ToolRunDisclosure: View {
         let shape = RoundedRectangle(cornerRadius: ToolCardAppearance.cornerRadius)
         Button(action: toggle) {
             HStack(spacing: 6) {
-                Text("Ran \(count) tools")
+                Text(count == 1 ? "Ran 1 tool" : "Ran \(count) tools")
                 Image(systemName: expanded ? "chevron.up" : "chevron.down")
                     .imageScale(.small).accessibilityHidden(true)
             }

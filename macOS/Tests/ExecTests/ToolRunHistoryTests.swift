@@ -33,8 +33,13 @@ import AppKit
         try expect(rows(open: [id]) == open)
         history = [plan, readResult, result(list)]
         let single = rows()
-        guard single.count == 1, case .card(_, read, readResult, true, true) = single[0] else {
-            throw CheckFailure(description: "A single visible action needs no wrapper")
+        guard single.count == 1, case .run(let singleID, 1, false) = single[0] else {
+            throw CheckFailure(description: "A single visible action should start behind a collapsed badge")
+        }
+        let singleOpen = rows(open: [singleID])
+        guard singleOpen.count == 2, singleOpen[0] == .run(id: singleID, count: 1, expanded: true),
+              case .card(_, read, readResult, true, true) = singleOpen[1] else {
+            throw CheckFailure(description: "Opening the single-action badge should reveal the read card")
         }
         history = [plan, result(list), result(inspect)]
         try expect(rows().isEmpty)
