@@ -19,8 +19,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
     let saveViewState: (String, TranscriptViewState) -> Void
     let bottomPadding: CGFloat
     let hasEarlier: Bool
-    let isLoadingEarlier: Bool
-    let loadEarlier: () -> Void
+    let loadEarlier: @MainActor () async -> Void
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeUIViewController(context: Context) -> UITableViewController {
         let controller = TranscriptViewController(style: .plain)
@@ -47,8 +46,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
         guard let table = controller.tableView as? TranscriptTableView else { return }
         table.contentInset.bottom = bottomPadding + 12
         table.verticalScrollIndicatorInsets.bottom = bottomPadding
-        table.configureEarlierHistory(conversationID: conversationID, hasEarlier: hasEarlier,
-                                      isLoadingEarlier: isLoadingEarlier, loadEarlier: loadEarlier)
+        table.configureEarlierHistory(conversationID: conversationID, hasEarlier: hasEarlier, loadEarlier: loadEarlier)
         context.coordinator.update(conversationID: conversationID, snapshot: snapshot, sendPin: sendPin,
                                    showsThinkingIndicator: showsThinkingIndicator,
                                    viewState: viewState, table: table)
@@ -125,7 +123,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
                     }
                 }
             }
-            table.finishedFollowing = { [weak self, weak table] in
+            table.readyForUpdates = { [weak self, weak table] in
                 guard let self, let table, self.pendingUpdate != nil else { return }
                 self.scheduleUpdate(table)
             }
@@ -183,7 +181,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
             scheduleUpdate(table)
         }
         private func scheduleUpdate(_ table: TranscriptTableView) {
-            guard attached, !scheduled, !applying, !table.animatingScroll else { return }
+            guard attached, !scheduled, !applying, !table.defersContentUpdates else { return }
             scheduled = true
             // Streaming snapshots and disclosure changes arriving before the next
             // run-loop turn share one diffable/self-sizing update.
@@ -194,7 +192,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
             }
         }
         private func applyUpdate(_ table: TranscriptTableView) {
-            guard attached, !table.animatingScroll, let source, let update = pendingUpdate ?? currentUpdate else { return }
+            guard attached, !table.defersContentUpdates, let source, let update = pendingUpdate ?? currentUpdate else { return }
             pendingUpdate = nil
             let changedConversation = conversationID != update.conversationID || presentation?.generation != update.viewState?.generation
             let initial = changedConversation || currentUpdate == nil
@@ -408,16 +406,16 @@ private struct MobileToolCard: View {
 
 @MainActor final class TranscriptTableView: UITableView {
     private var hasEarlier = false
-    private var isLoadingEarlier = false
-    private var loadEarlier: (() -> Void)?
+    private var loadEarlier: (@MainActor () async -> Void)?
     private var pagingConversationID: String?
-    private var requestedEarlier = false
+    private var earlierHistoryTask: Task<Void, Never>?
+    var defersContentUpdates: Bool { animatingScroll || earlierHistoryTask != nil }
     private let earlierRefreshControl = UIRefreshControl()
     var rowTop: ((String) -> CGFloat?)?
     var turnTop: ((String) -> CGFloat?)?
     var readingPosition: (() -> TranscriptViewportAnchor?)?
     var didLayoutRows: (() -> Void)?
-    var finishedFollowing: (() -> Void)?
+    var readyForUpdates: (() -> Void)?
     var prepareInitialRows: (() -> Void)?
     var didChangeViewState: (() -> Void)?
     var scrollState = TranscriptScrollState()
@@ -477,51 +475,72 @@ private struct MobileToolCard: View {
     /// beginRefreshing(), reaching the top, nor layout/offset changes request data.
     @objc func pulledEarlierHistory() {
         guard earlierRefreshControl.isRefreshing else { return }
-        guard hasEarlier, !isLoadingEarlier, !requestedEarlier, let loadEarlier else {
-            if !isLoadingEarlier && !requestedEarlier { earlierRefreshControl.endRefreshing() }
+        guard earlierHistoryTask == nil else { return }
+        guard hasEarlier, let loadEarlier else {
+            earlierRefreshControl.endRefreshing()
             return
         }
-        requestedEarlier = true // Close the gap before the store publishes loading.
+        cancelScrollAnimation()
         scrollState.readerScrolled(towardLatest: false, atBottom: false)
-        if let anchor = readingAnchor ?? readingPosition?() {
-            // Native refresh expands adjustedContentInset before valueChanged.
-            // Use the reading anchor from before that expansion, not a later row
-            // now reported beneath the spinner's extra inset.
-            readingAnchor = TranscriptViewportAnchor(rowID: anchor.rowID, offset: min(0, anchor.offset))
+        earlierHistoryTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            await loadEarlier()
+            guard !Task.isCancelled, let self else { return }
+            await self.finishEarlierHistory()
         }
-        loadEarlier()
     }
 
     func configureEarlierHistory(conversationID: String?, hasEarlier: Bool,
-                                 isLoadingEarlier: Bool, loadEarlier: @escaping () -> Void) {
-        let changedConversation = pagingConversationID != conversationID
-        if changedConversation { stopEarlierHistory() }
+                                 loadEarlier: @escaping @MainActor () async -> Void) {
+        if pagingConversationID != conversationID { stopEarlierHistory() }
         pagingConversationID = conversationID
-        let completed = self.isLoadingEarlier && !isLoadingEarlier
-        let exhausted = !hasEarlier && (self.hasEarlier || requestedEarlier)
         self.hasEarlier = hasEarlier
-        self.isLoadingEarlier = isLoadingEarlier
         self.loadEarlier = loadEarlier
-        if completed || (exhausted && !isLoadingEarlier) {
-            requestedEarlier = false
-            earlierRefreshControl.endRefreshing()
-            restoringReadingAnchor = scrollState.intent == .reading && readingAnchor != nil
-            scheduleAlignment(immediate: true)
-        }
-        // Keep an active control until its request finishes, even if that page
-        // exhausts history. No refresh control is needed once history is complete.
-        let enabled = conversationID != nil && (hasEarlier || isLoadingEarlier || requestedEarlier)
+        updateRefreshAvailability()
+    }
+
+    private func updateRefreshAvailability() {
+        let enabled = pagingConversationID != nil && (hasEarlier || earlierHistoryTask != nil)
         if enabled && refreshControl == nil { refreshControl = earlierRefreshControl }
         if !enabled && refreshControl != nil { refreshControl = nil }
-        // External loading does not synthesize a pull or move the viewport.
-        if isLoadingEarlier && !earlierRefreshControl.isRefreshing {
-            earlierRefreshControl.beginRefreshing()
+    }
+
+    private func finishEarlierHistory() async {
+        // UIKit manages the refresh inset and animates its collapse. Applying
+        // the page during that animation competes with UIKit for contentOffset.
+        var previous: CGPoint?
+        while window != nil {
+            if isTracking || isDragging || isDecelerating {
+                previous = nil
+            } else if earlierRefreshControl.isRefreshing {
+                earlierRefreshControl.endRefreshing()
+                previous = nil
+            } else {
+                layoutIfNeeded()
+                let displayed = layer.presentation()?.bounds.origin ?? contentOffset
+                let geometry = CGPoint(x: adjustedContentInset.top, y: displayed.y)
+                // endRefreshing() has no completion callback. Wait until the
+                // displayed scroll position has caught up with UIKit's model.
+                if abs(displayed.y - contentOffset.y) < 0.5, geometry == previous { break }
+                previous = geometry
+            }
+            do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
         }
+        earlierRefreshControl.endRefreshing() // Also stop if the table left the window.
+
+        earlierHistoryTask = nil
+        updateRefreshAvailability()
+        // The spinner is gone. Anchor what is actually on screen (including
+        // any scrolling during the fetch), then allow the coalesced page diff.
+        restoringReadingAnchor = false
+        rememberReadingPosition()
+        readyForUpdates?()
+        scheduleAlignment()
     }
 
     func stopEarlierHistory() {
-        requestedEarlier = false
-        isLoadingEarlier = false
+        earlierHistoryTask?.cancel()
+        earlierHistoryTask = nil
         hasEarlier = false
         loadEarlier = nil
         earlierRefreshControl.endRefreshing()
@@ -577,7 +596,7 @@ private struct MobileToolCard: View {
     func rememberReadingPosition() {
         // Refresh inset expansion and rubber-band rebound are not a new reading
         // position. Keep the pre-page row anchor until the native spinner ends.
-        guard !earlierRefreshControl.isRefreshing else { return }
+        guard earlierHistoryTask == nil, !earlierRefreshControl.isRefreshing else { return }
         if !restoringReadingAnchor, scrollState.intent == .reading, let anchor = readingPosition?() { readingAnchor = anchor }
     }
     /// Growing or shrinking the trace keeps the tapped header in place, rather
@@ -684,7 +703,7 @@ private struct MobileToolCard: View {
         scrollAnimator = nil
         didChangeViewState?()
         scheduleAlignment()
-        finishedFollowing?()
+        readyForUpdates?()
     }
     private func cancelScrollAnimation() {
         guard let animator = scrollAnimator else { return }
@@ -696,7 +715,7 @@ private struct MobileToolCard: View {
         correctingOffset = true
         setContentOffset(displayed, animated: false)
         correctingOffset = false
-        finishedFollowing?()
+        readyForUpdates?()
     }
     @objc private func motionPolicyChanged() {
         if UIAccessibility.isReduceMotionEnabled {
@@ -740,7 +759,7 @@ private struct MobileToolCard: View {
     }
     private func alignViewport() {
         alignmentScheduled = false
-        guard !(requestedEarlier && earlierRefreshControl.isRefreshing),
+        guard earlierHistoryTask == nil,
               alignmentNeeded, contentReady, !updatingContent,
               restoringReadingAnchor || (!isTracking && !isDragging && !isDecelerating),
               window != nil, bounds.height > 0 else { return }
