@@ -23,6 +23,7 @@ import Foundation
             let allChecks: [(String, @MainActor () async throws -> Void)] = [
                 ("Live illustration focused session and viewport control execution", { try await LiveIllustrationTests().nativeFocusAndViewport() }),
                 ("Live illustration only runs in the selected owned row", { try await LiveIllustrationTests().nativeRowOwnership() }),
+                ("Published HTML illustration remounts after conversation selection", { try await LiveIllustrationTests().publishedHTMLRemountsAfterSessionSelection() }),
                 ("Show file routes native wheel and click events", { try await VisualWheelTests().routesInlineEvents() }),
                 ("Fork native event routing control", {
                     try await ForkComposerRoutingTests().postedKeysFollowTheKeyWindow()

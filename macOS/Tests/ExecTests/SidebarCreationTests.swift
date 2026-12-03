@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import SwiftUI
 
-@MainActor private struct ForkFocusHost: View {
+@MainActor struct ChatWindowTestHost: View {
     let library: ChatLibrary
     let windows: SessionWindows
     var initiallyShowsSidebar = false
@@ -401,7 +401,7 @@ actor SidebarCreationTransport: AgentTransport {
         let fixture = try await SidebarCreationFixture(topLevelCount: count, messages: messages)
         defer { fixture.close() }
         let library = fixture.library, windows = fixture.windows
-        let host = NSHostingView(rootView: ForkFocusHost(library: library, windows: windows, initiallyShowsSidebar: sidebar))
+        let host = NSHostingView(rootView: ChatWindowTestHost(library: library, windows: windows, initiallyShowsSidebar: sidebar))
         let window = ForkComposerEventWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
                                             styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false

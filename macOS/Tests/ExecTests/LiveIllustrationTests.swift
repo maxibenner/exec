@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import WebKit
 
 @MainActor struct LiveIllustrationTests {
@@ -88,6 +89,51 @@ import WebKit
         }
 
         func close() { closed = true; finish(failing: true) }
+    }
+
+    func publishedHTMLRemountsAfterSessionSelection() async throws {
+        let rowID = UUID(), html = "<!doctype html><style>body{margin:0}</style><main style='height:96px;background:teal'>Chart</main>"
+        let revision = AgentJSON.string(FilePublication.digest(Data(html.utf8)))
+        let name = AgentJSON.string("chart.html"), summary = AgentJSON.string("A chart")
+        let call: AgentJSON = .object(["id": .string("chart"), "name": .string("show_file"), "arguments": .object([
+            "path": name, "revision": revision, "title": .string("Chart"), "summary": summary])])
+        let fixture = try await SidebarCreationFixture(messages: [
+            .object(["id": .string(UUID().uuidString), "role": .string("assistant"), "status": .string("completed"),
+                     "text": .string(""), "calls": .array([call])]),
+            .object(["id": .string(rowID.uuidString), "role": .string("tool"), "callID": .string("chart"), "outcome": .string("completed"),
+                     "text": summary, "details": .object(["type": .string("html"), "version": .number(1), "name": name,
+                                                        "revision": revision, "source": .string(html)])])])
+        defer { fixture.close() }
+        let library = fixture.library, windows = fixture.windows, main = window()
+        guard let id = library.currentSessionID, let otherID = try fixture.child?.decoded(AgentSnapshot.self).id else {
+            throw CheckFailure(description: "Missing fixture sessions")
+        }
+        let host = NSHostingView(rootView: ChatWindowTestHost(library: library, windows: windows, initiallyShowsSidebar: true))
+        main.setContentSize(.init(width: 900, height: 600))
+        main.contentView = host
+        main.center()
+        main.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        defer { main.orderOut(nil); main.contentView = nil; main.close() }
+
+        let state = windows.presentation(for: library.current)
+        func chartIsVisible() -> Bool {
+            guard library.currentSessionID == id, main.isKeyWindow, NSApp.isActive, state.isSelectedSession?(main) == true,
+                  let scroll = state.scrollView, let slot = find(Slot.self, in: scroll), scroll.rowID(containing: slot) == rowID,
+                  slot.window === main, !slot.visibleRect.isEmpty else { return false }
+            return rendered(slot, height: 96) // A cached fit or a native summary isn't a visible guest.
+        }
+        try await SessionLifecycleTests.wait("published chart to render before leaving", until: chartIsVisible)
+        windows.openSession(otherID)
+        await library.waitForNavigation()
+        // Wait for actual view replacement, not just the synchronous change of selection.
+        try await SessionLifecycleTests.wait("other conversation to replace the chart transcript") {
+            library.currentSessionID == otherID && windows.presentation(for: library.current).scrollView?.window === main &&
+                find(Slot.self, in: host) == nil
+        }
+        windows.openSession(id)
+        await library.waitForNavigation()
+        try await SessionLifecycleTests.wait("published chart to render again in the selected window", until: chartIsVisible)
     }
 
     func nativeFocusAndViewport() async throws {
