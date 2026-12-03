@@ -60,6 +60,11 @@ struct RootView: View {
     @State private var createdSession: String?
     @State private var renaming = false
     @State private var hostNameDraft = ""
+    @State private var sessionToDelete: String?
+
+    private var isConfirmingDeletion: Binding<Bool> {
+        Binding(get: { sessionToDelete != nil }, set: { if !$0 { sessionToDelete = nil } })
+    }
 
     private var canChangeHost: Bool { workspace.activeStore === store && workspace.canChangeHost }
     private var selectedHost: SavedHost? {
@@ -94,6 +99,14 @@ struct RootView: View {
                         .scrollContentBackground(.hidden)
                         .background(Color(uiColor: .systemGroupedBackground))
                         .refreshable { await store.poll() }
+                        .alert("Delete Session?", isPresented: isConfirmingDeletion, presenting: sessionToDelete) { id in
+                            Button("Cancel", role: .cancel) {}
+                            Button("Delete", role: .destructive) {
+                                Task { await store.deleteConversation(id) }
+                            }
+                        } message: { _ in
+                            Text("This stops any running work and permanently deletes the session.")
+                        }
                         .overlay {
                             if store.conversations.isEmpty {
                                 if store.isLoadingConversations {
@@ -284,8 +297,10 @@ struct RootView: View {
         .listRowSeparator(.hidden)
         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
             if !row.isSubagent {
-                Button("Delete", systemImage: "trash", role: .destructive) {
-                    Task { await store.deleteConversation(conversation.id) }
+                // A destructive swipe role would animate the row away before confirmation.
+                Button("Delete", systemImage: "trash") {
+                    guard store.canDeleteConversation(conversation) else { return }
+                    sessionToDelete = conversation.id
                 }
                 .disabled(!store.canDeleteConversation(conversation))
                 .tint(.red)

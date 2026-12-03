@@ -1120,11 +1120,42 @@ import UIKit
         XCTAssertFalse(app.buttons["session-fixture-1"].exists)
     }
 
+    func testRunningSessionFullSwipeAndRevealedActionRequireConfirmation() {
+        let app = launch(["--activity-fixture"])
+        let row = app.buttons["session-fixture-1"]
+        let activity = element("session-active-fixture-1", in: app)
+        XCTAssertTrue(activity.exists)
+        let alert = app.alerts["Delete Session?"]
+
+        row.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5))
+            .press(forDuration: 0.05, thenDragTo: row.coordinate(withNormalizedOffset: CGVector(dx: 0.05, dy: 0.5)))
+        XCTAssertTrue(alert.waitForExistence(timeout: 3))
+        XCTAssertTrue(row.exists, "A full swipe must not remove the session before confirmation.")
+        alert.buttons["Cancel"].tap()
+        XCTAssertTrue(row.isHittable)
+        XCTAssertTrue(activity.exists, "Cancelling the alert must leave the session running.")
+
+        row.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5))
+            .press(forDuration: 0.05, thenDragTo: row.coordinate(withNormalizedOffset: CGVector(dx: 0.55, dy: 0.5)))
+        XCTAssertFalse(alert.exists, "A partial swipe only reveals the action.")
+        let action = app.buttons["Delete"].firstMatch
+        XCTAssertTrue(action.isEnabled)
+        action.tap()
+        XCTAssertTrue(alert.waitForExistence(timeout: 3))
+        XCTAssertTrue(row.exists)
+        alert.buttons["Delete"].tap()
+        wait(NSPredicate(format: "exists == false"), on: row)
+        XCTAssertTrue(app.buttons["session-fixture-2"].exists, "Confirmation must only delete the targeted session.")
+    }
+
     private func deleteMiddleSession(_ app: XCUIApplication) {
         let row = app.buttons["session-fixture-3"]
         row.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5))
             .press(forDuration: 0.05, thenDragTo: row.coordinate(withNormalizedOffset: CGVector(dx: 0.55, dy: 0.5)))
         app.buttons["Delete"].firstMatch.tap()
+        let alert = app.alerts["Delete Session?"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 3))
+        alert.buttons["Delete"].tap()
         // The fake host takes three seconds to respond. Check the actual row
         // removal now, not just UIKit's transient destructive-swipe animation.
         XCTAssertFalse(row.exists)
