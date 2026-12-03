@@ -9,12 +9,12 @@ import ExecTranscript
     var jumpRequest = 0
     var trailingInset: CGFloat = 0
     var workspaceRoot: URL?
-    private(set) var preview: ChatMediaPreview?
+    private(set) var preview: ChatMediaPreview? { didSet { illustrationVisibilityChanged() } }
     var imagePreview: ChatImagePreview? { preview?.content }
     @ObservationIgnored var readIllustrationSource: LiveIllustration.Reader?
-    // A user stop belongs to the publication, not its recyclable renderer.
-    // Pending reads and loaded libraries belong to the renderer.
-    @ObservationIgnored private var pausedPublications: Set<UUID> = []
+    @ObservationIgnored var streamIllustrationSource: LiveIllustration.StreamReader?
+    // A standalone transcript (including a measurement host) is not a session window.
+    @ObservationIgnored var isSelectedSession: ((NSWindow) -> Bool)?
     @ObservationIgnored private let visualRows = NSMapTable<NSUUID, TranscriptVisual>.strongToWeakObjects()
     // Session-local geometry survives row recycling and switching away. Eviction
     // only costs a cold measurement, not the live owner of a mounted WebKit view.
@@ -39,11 +39,8 @@ import ExecTranscript
         if let existing = visualRows.object(forKey: key), existing.widget == widget { return existing }
         let fit = visualFits.object(forKey: key) ?? VisualWidgetSurface.RowFit()
         visualFits.setObject(fit, forKey: key)
-        let publication = widget.publicationID
-        let visual = TranscriptVisual(widget: widget, fit: fit, startsPaused: publication.map(pausedPublications.contains) ?? false) { [weak self] paused in
-            guard let self, let publication else { return }
-            if paused { pausedPublications.insert(publication) } else { pausedPublications.remove(publication) }
-        }
+        let visual = TranscriptVisual(widget: widget, fit: fit, sessionManaged: isSelectedSession != nil)
+        visual.streamReader = streamIllustrationSource
         visual.readerForSlot = { [weak self, weak visual] slot in
             guard let self, visualRows.object(forKey: key) === visual,
                   let scrollView, scrollView.owns(slot, inRow: messageID) else { return nil }
@@ -55,6 +52,14 @@ import ExecTranscript
         }
         visualRows.setObject(visual, forKey: key)
         return visual
+    }
+
+    // Navigation and preview changes need not move or lay out a native row.
+    func illustrationVisibilityChanged() {
+        guard let rows = visualRows.objectEnumerator() else { return }
+        for case let visual as TranscriptVisual in rows {
+            visual.sessionVisibilityChanged()
+        }
     }
 
     func showImage(_ image: ChatImagePreview) {

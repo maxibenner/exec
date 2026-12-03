@@ -10,7 +10,7 @@ struct ToolMessageView: View {
         case .compaction:
             CompactionMessageView(status: message.status)
         case .visual(let widget):
-            visualPreview(state.visual(for: message.id, widget: widget))
+            TranscriptVisualMount(visual: state.visual(for: message.id, widget: widget))
         case .shown(let shown):
             if let attachment = shown.attachment, let preview = ChatImagePreview(published: attachment, label: shown.title) {
                 ToolImageView(preview: preview, maxHeight: CGFloat(shown.preferredHeight), cornerRadius: 0)
@@ -24,18 +24,6 @@ struct ToolMessageView: View {
             if let image = NSImage(data: attachment.data) {
                 ToolImageView(preview: ChatImagePreview(attachment: attachment, image: image, label: "Captured screenshot"))
             }
-        }
-    }
-
-    @ViewBuilder private func visualPreview(_ visual: TranscriptVisual) -> some View {
-        let mount = TranscriptVisualMount(visual: visual).frame(maxWidth: .infinity)
-        if let live = visual.live, state.readIllustrationSource != nil {
-            VStack(alignment: .leading, spacing: 4) {
-                LiveIllustrationView(live: live)
-                mount
-            }
-        } else {
-            mount
         }
     }
 

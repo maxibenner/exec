@@ -186,7 +186,9 @@ private struct HTTPBodyReader {
                 buffer.removeSubrange(..<range.upperBound)
                 return value
             }
-            guard buffer.count <= maximum else { throw ExecError("Invalid backend HTTP framing.") }
+            // A trailing CR may be the first byte of a split delimiter, including
+            // the empty line after a chunk body (maximum == 0).
+            guard buffer.count - (buffer.last == 13 ? 1 : 0) <= maximum else { throw ExecError("Invalid backend HTTP framing.") }
             let bytes = try await socket.read()
             guard !bytes.isEmpty else { throw ExecError("The backend response ended unexpectedly.") }
             buffer.append(bytes)

@@ -166,13 +166,14 @@ struct FilePublication {
             var sources: [VisualWidget.LiveSource] = []
             for item in items {
                 guard case .object(let fields) = item,
-                      fields.keys.allSatisfy({ ["name", "kind", "source", "sha256"].contains($0) }),
+                      fields.keys.allSatisfy({ ["name", "kind", "source", "sha256", "refresh"].contains($0) }),
                       let name = fields["name"]?.string, name.utf8.allSatisfy({ $0 < 128 }),
                       name.wholeMatch(of: #/[A-Za-z][A-Za-z0-9_-]{0,31}/#) != nil,
                       !sources.contains(where: { $0.name == name }),
                       let kind = fields["kind"]?.string.flatMap(VisualWidget.LiveSource.Kind.init(rawValue:)),
                       let source = fields["source"]?.string, validSource(source),
-                      kind != .script || source.hasPrefix("https://") || source.hasSuffix(".js") else { return nil }
+                      kind != .script || source.hasPrefix("https://") || source.hasSuffix(".js"),
+                      kind != .stream || (source.hasPrefix("https://") && !sources.contains { $0.kind == .stream }) else { return nil }
                 let pin: String?
                 switch fields["sha256"] {
                 case nil, .null: pin = nil
@@ -180,7 +181,13 @@ struct FilePublication {
                     pin = digest
                 default: return nil
                 }
-                sources.append(.init(name: name, kind: kind, source: source, sha256: pin))
+                let refresh: Bool?
+                switch fields["refresh"] {
+                case nil, .null: refresh = nil
+                case .bool(let value) where !value || kind.supportsRefresh: refresh = value
+                default: return nil
+                }
+                sources.append(.init(name: name, kind: kind, source: source, sha256: pin, refresh: refresh))
             }
             return sources
         default: return nil

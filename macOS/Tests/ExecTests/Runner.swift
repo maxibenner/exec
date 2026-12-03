@@ -21,8 +21,8 @@ import Foundation
         }
         Task { @MainActor in
             let allChecks: [(String, @MainActor () async throws -> Void)] = [
-                ("Live illustration native row attachment and persistent stop", { try await LiveIllustrationTests().nativeRowAttachmentAndPersistentStop() }),
-                ("Live illustration overscan and detach cancel reads", { try await LiveIllustrationTests().mountedOverscanAndDetachCancelReads() }),
+                ("Live illustration focused session and viewport control execution", { try await LiveIllustrationTests().nativeFocusAndViewport() }),
+                ("Live illustration only runs in the selected owned row", { try await LiveIllustrationTests().nativeRowOwnership() }),
                 ("Show file routes native wheel and click events", { try await VisualWheelTests().routesInlineEvents() }),
                 ("Fork native event routing control", {
                     try await ForkComposerRoutingTests().postedKeysFollowTheKeyWindow()
@@ -186,8 +186,12 @@ import Foundation
             ("Delegation preserves hidden results through cleanup", { try DelegationProgressTests().preservesResultsThroughCleanupFailureAndDisclosureChanges() }),
             ("Delegation sync replaces results without replaying work", { try await DelegationProgressTests().syncReplacesPartialAndFinalResultsWithoutReplayingWork() }),
             ("Live illustration manifests bind to verified HTML results", { try VisualResultTests().liveSourcesRequireVerifiedHTMLPublication() }),
-            ("Live illustration mixed sources attach automatically and respect backend denials", { try await LiveIllustrationTests().mixedSourcesAttachAutomaticallyAndRespectDenials() }),
-            ("Live illustration library retry and revocation restore the offline view", { try await LiveIllustrationTests().remoteLibraryRetryAndRevocation() }),
+            ("Live illustration static and periodic cadence", { try await IllustrationSchedulerTests().staticAndLiveCadence() }),
+            ("Live illustration cancelled work and failure recovery", { try await IllustrationSchedulerTests().cancellationAndFailureRecovery() }),
+            ("Live illustration stream follows exposure", { try await IllustrationSchedulerTests().streamFollowsExposure() }),
+            ("Live illustration delivers bounded dashboard samples in order", { try await VisualWidgetSurfaceTests().dashboardStreamKeepsBoundedOrderedSamples() }),
+            ("Live illustration stream wire contract", { try await VisualResultTests().illustrationStreamWireContract() }),
+            ("Live illustration guest timers stop and restart without hidden execution", { try await VisualWidgetSurfaceTests().guestExecutionSuspendsAndResumes() }),
             ("Live illustration libraries and assets run only in the sealed guest", { try await VisualWidgetSurfaceTests().approvedLibrariesAndAssetsStayInGuest() }),
             ("Live illustration sources push only declared data to the sealed guest", { try await VisualWidgetSurfaceTests().liveSourcesPushOnlyDeclaredDataToSealedGuest() }),
             ("Live illustration inline pixels require a verified image declaration", { try await VisualWidgetSurfaceTests().inlinePixelsRequireVerifiedImageDeclaration() }),

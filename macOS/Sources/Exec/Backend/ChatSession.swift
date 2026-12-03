@@ -223,19 +223,66 @@ import CryptoKit
     private var pendingIDs: [String: UUID] = [:]
     let conversationImages = ConversationImages()
 
+    private struct IllustrationInput: Encodable { let publicationID, name: String }
+    private struct IllustrationRecord: Decodable { let value: String }
+
+    private func checkIllustrationSession(_ id: UUID) throws {
+        try Task.checkCancellation()
+        guard currentSessionID == id, !commandsClosed, !deletedRemotely else { throw CancellationError() }
+    }
+
     /// Local desktop broker only. The client sends an immutable publication ID and a
     /// declared name, not a URL, a filesystem path, or any data supplied by the page.
     func readIllustrationSource(_ publicationID: UUID, name: String) async throws -> String {
-        struct Input: Encodable { let publicationID, name: String }
-        struct Output: Decodable { let value: String }
-        guard let id = currentSessionID, !commandsClosed, !deletedRemotely else { throw CancellationError() }
-        try Task.checkCancellation()
-        let input = Input(publicationID: publicationID.uuidString.lowercased(), name: name)
+        guard let id = currentSessionID else { throw CancellationError() }
+        try checkIllustrationSession(id)
+        let input = IllustrationInput(publicationID: publicationID.uuidString.lowercased(), name: name)
         let data = try await api.transport.request("POST", AgentAPI.path(id, "/illustration-source"), body: JSONEncoder().encode(input))
-        try Task.checkCancellation()
-        guard currentSessionID == id, !commandsClosed, !deletedRemotely else { throw CancellationError() }
+        try checkIllustrationSession(id)
         guard data.count <= 3 * 1024 * 1024 else { throw ExecError("Illustration source response is too large.") }
-        return try JSONDecoder().decode(Output.self, from: data).value
+        return try JSONDecoder().decode(IllustrationRecord.self, from: data).value
+    }
+
+    func streamIllustrationSource(_ publicationID: UUID, name: String, stillEligible: @MainActor () -> Bool, yield: @escaping @MainActor (String) -> Void) async throws {
+        try await streamIllustrationSource(publicationID, name: name, now: { .now }, stillEligible: stillEligible, yield: yield)
+    }
+
+    func streamIllustrationSource(_ publicationID: UUID, name: String, now: () -> ContinuousClock.Instant,
+                                  stillEligible: @MainActor () -> Bool = { true }, yield: @escaping @MainActor (String) -> Void) async throws {
+        guard let id = currentSessionID else { throw CancellationError() }
+        let input = IllustrationInput(publicationID: publicationID.uuidString.lowercased(), name: name)
+        let body = try JSONEncoder().encode(input), path = AgentAPI.path(id, "/illustration-stream")
+        let limit = VisualWidget.LiveSource.maxStreamValueBytes, decoder = JSONDecoder()
+        // Allow a little scheduling skew around the broker's five-minute slice.
+        let renewalWindow: ClosedRange<Duration> = .seconds(295) ... .seconds(310)
+        lease: while true {
+            try checkIllustrationSession(id)
+            guard stillEligible() else { throw CancellationError() }
+            let start = now()
+            var receivedValue = false
+            // Pull on the owning task so cancellation reaches the in-flight socket read.
+            for try await data in api.transport.events("POST", path, body: body) {
+                try checkIllustrationSession(id)
+                guard data.count <= limit * 6 + 1024 else { throw ExecError("Illustration stream record is too large.") }
+                let record = try decoder.decode([String: String].self, from: data)
+                guard record.count == 1 else { throw ExecError("Invalid illustration stream record.") }
+                if let value = record["value"] {
+                    guard value.utf8.count <= limit else { throw ExecError("Illustration stream value is too large.") }
+                    receivedValue = true
+                    yield(value)
+                    try checkIllustrationSession(id)
+                } else if record["control"] == "end" {
+                    return // Do not read past the terminal marker into generic transport EOF.
+                } else if record["control"] == "renew", receivedValue,
+                          renewalWindow.contains(start.duration(to: now())) {
+                    continue lease // Fresh request and authorization, never a transport retry.
+                } else {
+                    throw ExecError("Invalid illustration stream record.")
+                }
+            }
+            try checkIllustrationSession(id)
+            throw ExecError("Illustration stream ended without a terminal record.")
+        }
     }
     private var failedImageIDs: Set<UUID> = []
     private var imageTask: Task<Void, Never>?

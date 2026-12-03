@@ -356,6 +356,122 @@ import WebKit
         try expect(second == "2")
     }
 
+    func dashboardStreamKeepsBoundedOrderedSamples() async throws {
+        let feed = VisualWidget.LiveSource(name: "station", kind: .stream, source: "https://example.org/station", refresh: false)
+        let widget = VisualWidget.document(name: "station.html", source: """
+            <!doctype html><output></output><script>
+              const samples = []; addEventListener('exec-source', ({detail}) => {
+                if (detail.kind === 'stream' && detail.name === 'station') {
+                  samples.push(detail.value); document.querySelector('output').value = samples.join(',');
+                }
+              });
+            </script>
+            """, title: "Station", summary: "Offline", preferredHeight: 180, publicationID: UUID(), liveSources: [feed])
+        let fixture = try await WidgetFixture(widget, beforeNavigation: { surface in
+            for n in 0..<20 { surface.deliverLiveSource(feed, value: String(n)) }
+        })
+        let newest = (4..<20).map(String.init).joined(separator: ",")
+        try await fixture.waitFor("document.querySelector('output').value === '\(newest)'")
+    }
+
+    func guestExecutionSuspendsAndResumes() async throws {
+        // A test-only isolated-world listener forwards the guest timer's DOM event.
+        // It doesn't retain the web view or rely on the surface accepting IPC.
+        final class Clock: NSObject, WKScriptMessageHandler {
+            weak var view: WKWebView?
+            var ticks = 0
+            var last: [String] = []
+            func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+                guard let state = message.body as? [String] else { return }
+                ticks += 1
+                last = state
+            }
+        }
+        let feed = VisualWidget.LiveSource(name: "feed", kind: .stream, source: "fixture.txt")
+        let icon = VisualWidget.LiveSource(name: "icon", kind: .image, source: "fixture.png")
+        let base = VisualWidget.LiveSource(name: "base", kind: .script, source: "base.js")
+        let extra = VisualWidget.LiveSource(name: "extra", kind: .script, source: "extra.js")
+        let widget = VisualWidget.document(name: "clock.html", source: """
+            <!doctype html><body style="height:72px"><img data-exec-source="icon"><script>
+              const state = document.body.dataset;
+              Object.assign(state, {boot: String(Date.now()), feed:'', icon:'', libs:'', error:''});
+              onerror = () => { state.error = 'error' };
+              onunhandledrejection = () => { state.error = 'rejection' };
+              addEventListener('exec-source', ({detail: {name, kind, value}}) => {
+                state[name] += kind === 'image' ? String(document.images[0].src === value) : kind + ':' + value;
+              });
+              addEventListener('exec-library', ({detail: {name, available}}) => state.libs += ':' + name + ':' + available + ';');
+              setInterval(() => dispatchEvent(new Event('tick')), 50);
+            </script>
+            """, title: "Clock", summary: "Local timer", preferredHeight: 180, publicationID: UUID(), liveSources: [base, extra, feed, icon])
+        _ = NSApplication.shared
+        let bounds = NSRect(x: 0, y: 0, width: 360, height: 200)
+        let window = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
+        let surface = VisualWidgetSurface(widget: widget, initiallyActive: false)
+        surface.frame = bounds
+        window.contentView = surface
+        var failures = 0
+        surface.onRenderFailure = { failures += 1 }
+        func wait(_ description: String, until condition: () -> Bool) async throws {
+            for _ in 0..<300 {
+                if condition() { return }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            throw CheckFailure(description: description)
+        }
+        func activate(_ clock: Clock) throws {
+            surface.setExecutionActive(true)
+            guard let view = surface.subviews.compactMap({ $0 as? WKWebView }).first else { throw CheckFailure(description: "Missing renderer") }
+            clock.view = view
+            let world = WKContentWorld.world(name: "ClockTest")
+            let controller = view.configuration.userContentController
+            controller.add(clock, contentWorld: world, name: "tick")
+            controller.addUserScript(WKUserScript(source: """
+                if (self !== top) setTimeout(() => addEventListener('tick', () => {
+                  const {boot, feed, icon, libs, error} = document.body.dataset;
+                  webkit.messageHandlers.tick.postMessage([boot, feed, icon, libs, error]);
+                }), 0);
+                """, injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: world))
+        }
+
+        surface.deliverLiveSource(extra, value: "state.libs += dependency + 'B'") // Arrives before its dependency.
+        surface.deliverLiveSource(base, value: "const dependency = 'A'; state.libs += dependency")
+        surface.deliverLiveSource(feed, value: "first")
+        surface.deliverLiveSource(icon, value: pixel)
+        try await Task.sleep(for: .milliseconds(150))
+        try expect(!surface.subviews.contains { $0 is WKWebView } && surface.measuredContentSize == nil)
+
+        let first = Clock(), libraries = "A:base:true;AB:extra:true;"
+        try activate(first)
+        try await wait("First guest did not tick with ordered libraries and live data") {
+            first.ticks >= 2 && first.last.dropFirst().elementsEqual(["stream:first", "true", libraries, ""]) && surface.measuredContentSize?.height == 72
+        }
+        let boot = first.last[0], size = surface.measuredContentSize
+        surface.setExecutionActive(false)
+        surface.deliverLiveSource(feed, value: "obsolete")
+        surface.deliverLiveSource(feed, value: "latest")
+        surface.deliverLiveSource(feed, value: String(repeating: "é", count: 64 * 1024 + 1)) // Over the UTF-8 limit.
+        try await wait("Retired renderer was retained") { first.view == nil }
+        let stopped = first.ticks
+        try await Task.sleep(for: .milliseconds(2200)) // Longer than two throttled ticks; no JS evaluation to wake WebKit.
+        try expect(first.ticks == stopped && surface.measuredContentSize == size && surface.frame == bounds && surface.window === window)
+
+        // A visibility flip before rule installation must not load this view,
+        // nor can a late delegate callback from it fail the replacement.
+        let interrupted = Clock()
+        try activate(interrupted)
+        guard let unstarted = interrupted.view else { throw CheckFailure(description: "Missing pending renderer") }
+        surface.setExecutionActive(false)
+        let second = Clock()
+        try activate(second)
+        surface.webViewWebContentProcessDidTerminate(unstarted)
+        try expect(second.view?.frame == surface.bounds)
+        try await wait("Fresh guest did not replay the latest inputs once in dependency order") {
+            second.ticks >= 2 && second.last[0] != boot && second.last.dropFirst().elementsEqual(["stream:latest", "true", libraries, ""])
+        }
+        try expect(first.ticks == stopped && interrupted.ticks == 0 && unstarted.url == nil && failures == 0)
+    }
+
     func interactiveStateSurvivesAppearanceAndReparenting() async throws {
         let widget = VisualWidget(title: "Counter", summary: "A local counter.",
             html: "<button>Increment</button><output>0</output>",

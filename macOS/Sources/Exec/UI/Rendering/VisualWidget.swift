@@ -4,11 +4,17 @@ import Foundation
 /// from one immutable, digest-checked result (never a live draft lookup).
 struct VisualWidget: Codable, Equatable, Sendable {
     struct LiveSource: Codable, Equatable, Sendable {
-        enum Kind: String, Codable, Sendable { case text, image, script }
+        enum Kind: String, Codable, Sendable {
+            case text, image, script, stream
+            var supportsRefresh: Bool { self == .text || self == .image }
+        }
+        static let maxStreamValueBytes = 128 * 1024
         let name: String
         let kind: Kind
         let source: String
         var sha256: String? = nil
+        var refresh: Bool? = nil
+        var refreshes: Bool { kind.supportsRefresh && (refresh ?? true) }
     }
 
     struct AuthoredDocument: Codable, Equatable, Sendable {

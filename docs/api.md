@@ -678,39 +678,46 @@ HTML runs in a nonpersistent WebKit view **without direct file, network, or nati
 
 ### Libraries, images and live data in HTML illustrations (macOS)
 
-Write an offline fallback in `create_illustration`. At publication, declare up to four exact inputs in `show_file.sources`. Omitted, `null`, or `[]` keeps a publication offline. Each input has a unique ASCII `name`, a `kind` (`text`, `image`, or `script`) and a literal `source`. For example, this loads D3 from a versioned CDN URL, displays an image from the workspace, and makes local notes available as an inline preview:
+Write an offline fallback in `create_illustration`. To opt in to external inputs, declare up to four sources on the HTML publication’s `show_file.sources`. Omitted, `null` or `[]` keeps it offline. Each entry has a unique ASCII `name`, a `kind`, a fixed `source` and an explicit `refresh`:
+
+| `kind` | What the viewer delivers | When it reads |
+|---|---|---|
+| `text`, `image` | UTF-8 plain text/CSV/JSON (128 KiB), or a PNG/JPEG data URL (2 MiB of image bytes) | `refresh:false` loads a static asset once per mount. `refresh:true` reads initially and about every 30 seconds while eligible. |
+| `script` | A classic UMD/IIFE library (up to 1 MiB); workspace `.js` or HTTPS `application/javascript` / `text/javascript` | `refresh:false` only. Libraries normally load once per mount and are inserted in declaration order. |
+| `stream` | A string for each complete SSE `data` message | `refresh:false` only: one open feed, not polling. At most one stream per publication; it must be public HTTPS `text/event-stream`. Omit `sha256`. |
+
+Older manifests with omitted or `null` `refresh` still poll text and images, never scripts. For text and images, `exec-source` supplies `detail:{name,kind,value}`; `value` is `null` on read failure. `<pre data-exec-source="notes"></pre>` and `<img data-exec-source="photo" alt="Survey site">` need no listener. For libraries, listen for `exec-library` on `window` with `detail:{name,available}` and check the expected global: insertion does not guarantee successful execution. Only scripts accept an optional `sha256` pin (64 lowercase hex characters). A pin verifies bytes, not safety; an unpinned library can change even at a versioned URL.
+
+**Dashboard example.** Declare the fixed feed in `show_file` and install the matching listener in the published HTML. An upstream `data: 18.6 °C` followed by a blank line updates the temperature without waiting for a refresh:
 
 ```json
-{"sources":[
-  {"name":"d3","kind":"script","source":"https://cdn.jsdelivr.net/npm/d3@7.9.0/dist/d3.min.js"},
-  {"name":"photo","kind":"image","source":"assets/survey.png"},
-  {"name":"notes","kind":"text","source":"data/notes.txt"}
-]}
+{"sources":[{"name":"temperature","kind":"stream","source":"https://example.org/station/events","refresh":false}]}
 ```
 
 ```html
-<output id="chart">Library not loaded.</output>
-<img data-exec-source="photo" alt="Survey site">
-<details><summary>Read the field notes</summary><pre data-exec-source="notes"></pre></details>
+<output id="temperature">No station reading available.</output>
 <script>
-window.addEventListener('exec-library', ({detail: {name, available}}) => {
-  if (name === 'd3' && available && window.d3)
-    document.querySelector('#chart').textContent = `Mean reading: ${d3.mean([2, 4, 6])}`;
+window.addEventListener('exec-source', ({detail: {name, kind, value}}) => {
+  if (name === 'temperature' && kind === 'stream')
+    document.querySelector('#temperature').textContent = value ?? 'Station feed unavailable.';
 });
 </script>
 ```
 
-- **When sources load.** Only while a verified publication is visible in the native macOS transcript does the viewer automatically read its declared sources. A row mounted offscreen does not count. Authoring, publishing, private inspection (`inspect_file`) and remote clients do not read them.
-- **Permissions.** Public HTTPS sources require **Fetch Content**. Workspace-relative files require workspace tools and **Read File**. There is no separate review or approval for either. With both enabled, viewing the example reads D3, the photo and the notes; expanding the notes preview is not what authorizes the read.
-- **Inspect, stop or retry.** **Sources…** lists the exact URLs, paths and library pins; opening it is optional. **Stop and reset illustration** discards the running page and pauses future reads for this publication in the current transcript, even if its row is recycled. **Resume sources** starts it again. To block future HTTPS reads, disable **Fetch Content** before viewing or reopening the transcript; for workspace reads, disable **Read File** or workspace tools. Neither stopping nor revoking permission can undo a request already sent or retract data already disclosed. A failed read requires explicit retry; the refresh timer does not retry it.
-- **JavaScript libraries.** Use self-contained classic browser bundles (UMD/IIFE), up to 1 MiB. Remote scripts must be served as `application/javascript` or `text/javascript`; local scripts must be `.js` files. The viewer installs eligible libraries once in declaration order. A failed library read holds later eligible libraries, not text or images. `exec-library` reports insertion, not error-free execution: check the expected global. Imports, workers, raw network requests and dependency downloads are not supported.
-- **Data and images.** Text and images refresh initially and about every 30 seconds while visible. Use `window.addEventListener('exec-source', ({detail: {name, kind, value}}) => { /* update */ })`; `value` is UTF-8 text, a PNG/JPEG data URL, or `null` on read failure. The `<pre>` and `<img>` bindings above need no listener. Text (plain text/CSV/JSON) is limited to 128 KiB and raster images to 2 MiB. Live rows use `preferred_height` as a stable viewport.
-- **Source locations.** Any supported kind can reference an exact, public, credential-free HTTPS URL on port 443 or a safe path relative to the selected workspace. HTTPS reads use GET only; no redirects, ambient cookies or provider credentials. Absolute paths, hidden components, traversal, and symlinks are rejected. The guest has no direct network or file access.
-- **Workspace privacy.** All code in the same illustration, including remote libraries, can read the local data the viewer delivers. The page can display sensitive workspace contents without prompting. Declare only files suitable for display and for every script in that illustration. Live responses are not appended to chat history or returned to the model by the source reader.
-- **HTTPS privacy.** Viewing or reopening the illustration can contact the listed servers. Each request discloses the requested URL (including its path and query), client IP and timing to the server. Never include secrets or private data in a source URL: if the model puts workspace or conversation data in the URL, the server receives it too.
-- **Library trust.** An unpinned library can change between views, even at a versioned URL. An optional `sha256` on a `script` entry pins the exact bundle bytes to a trusted digest (64 lowercase hex characters); a mismatch prevents execution. A matching pin identifies bytes, not whether they are trustworthy. Like inline scripts, a library can change the rendering, collect input typed into the illustration, or make it unresponsive. It has no native tool bridge.
+**Access and privacy.** Only the authenticated loopback desktop can use these read-only POSTs. Both accept only the completed `show_file` **result message UUID** and declared name, e.g. `{"publicationID":"<result UUID>","name":"temperature"}`:
 
-The authenticated local desktop uses `POST /v1/conversations/{id}/illustration-source` with `{"publicationID":"<tool result message UUID>","name":"series"}`. The backend verifies the completed publication and current tool permissions before reading the declared source. Requests cannot supply a replacement URL, path, headers or body for the remote server. Browser and remote-client requests are denied.
+- `POST /v1/conversations/{id}/illustration-source` returns one `{"value":"…"}` for text, an image or a script.
+- `POST /v1/conversations/{id}/illustration-stream` opens one upstream GET and returns NDJSON `{"value":"…"}` records for the declared stream. The page receives named messages only; there is no `WebSocket`, `EventSource` or `fetch` bridge, or way to supply a URL, headers or request body upstream.
+
+The backend verifies the publication and current **Show File** permission. HTTPS also requires **Fetch Content** and a fixed public URL on port 443; no redirects, proxies, cookies or credentials. Only non-stream sources can use a workspace-relative path; this requires workspace tools and **Read File** (no absolute paths, hidden components, traversal or symlinks). Authoring, publishing, private inspection and remote clients do not read sources. There are no host source controls, per-read approval prompts or manual retries. Disable the relevant permission before viewing to prevent reads; revocation cannot undo a disclosure. The server sees the URL (including path and query), IP and timing. Keep secrets out of URLs. Every script can read and display delivered workspace data; the reader does not send values to the model or append them to history.
+
+**Stream limits and endings.** The host admits two concurrent streams (503 when full) and rechecks permission while open. Per request: 10 s to open, 45 s without a data message, 2 MiB total, 8 KiB per line, 16 KiB per event, at most 1,024 messages and 8 messages per second. Only complete UTF-8 `data` messages are forwarded; SSE comments, IDs and retry hints are not. The Mac serializes delivery to the page and retains the newest 16 pending samples if a slow dashboard falls behind. Use it for current readings, not a lossless event log.
+
+- Clean upstream EOF discards any unfinished message and sends `{"control":"end"}`. The viewer keeps the last value (or fallback) and does not reconnect during that visibility period.
+- At 299 s, just before the 300 s hard deadline, a healthy lease can end with `{"control":"renew"}`. If the viewer received a value on that lease and is still eligible, it opens a newly authorized POST. Neither control record is a page event.
+- A limit, timeout, malformed stream or transport failure is not a renewal. A genuine failure while visible delivers `value:null`; no retry loop runs. A new visibility period can open a fresh stream.
+
+**Presentation lifecycle.** A verified publication with sources uses `preferred_height` as a stable viewport. It runs only while actually exposed in the focused macOS transcript session and window, with the app active. Detaching a WebKit view alone did not stop its JavaScript. When the row is truly offscreen or loses focus, the viewer cancels reads, closes the feed and discards the guest page without synthesizing source errors. When the same mounted slot becomes eligible again, it rebuilds the page and replays the last native value for each source, including loaded libraries without refetching them. JavaScript-local state resets; a recycled row is a new mount and can load its sources anew.
 
 ## Wait tool
 

@@ -19,7 +19,29 @@ import Observation
     private(set) var composerFocusRequest = 0
     private(set) var sidebarRevealRequest = 0
 
-    init(library: ChatLibrary) { self.library = library }
+    @ObservationIgnored private var switchingMainSession = false
+
+    init(library: ChatLibrary) {
+        self.library = library
+        observeMainSelection()
+    }
+
+    private func observeMainSelection() {
+        // Observation fires *before* mutation. Revoke the outgoing selection now,
+        // even for two resident switches in one run-loop turn with no row layout.
+        _ = withObservationTracking { library.current } onChange: { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.switchingMainSession = true
+                self.presentations[ObjectIdentifier(self.library.current)]?.illustrationVisibilityChanged()
+                DispatchQueue.main.async {
+                    self.switchingMainSession = false
+                    self.observeMainSelection()
+                    self.presentations[ObjectIdentifier(self.library.current)]?.illustrationVisibilityChanged()
+                }
+            }
+        }
+    }
 
     func newConversation() {
         let previousIDs = topLevelSessionIDs
@@ -89,9 +111,18 @@ import Observation
         let key = ObjectIdentifier(conversation)
         if let state = presentations[key] { return state }
         let state = TranscriptState()
+        state.isSelectedSession = { [weak self, weak conversation] window in
+            guard let self, let conversation, let id = conversation.currentSessionID else { return false }
+            if library.detachedSessionIDs.contains(id) { return controllers[id]?.window === window }
+            return !switchingMainSession && mainWindow === window && library.current === conversation
+        }
         state.readIllustrationSource = { [weak conversation] publication, name in
             guard let conversation else { throw CancellationError() }
             return try await conversation.readIllustrationSource(publication, name: name)
+        }
+        state.streamIllustrationSource = { [weak conversation] publication, name, eligible, yield in
+            guard let conversation else { throw CancellationError() }
+            try await conversation.streamIllustrationSource(publication, name: name, stillEligible: eligible, yield: yield)
         }
         presentations[key] = state
         return state

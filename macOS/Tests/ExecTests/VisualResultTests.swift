@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 
 @MainActor struct VisualResultTests {
     private let fallback = "The value increased."
@@ -138,16 +139,18 @@ import Foundation
             guard let row = try snap.transcript(images: [:], pendingIDs: &pending).last else { throw CheckFailure(description: "Missing row") }
             return row
         }
-        func item(_ name: String, _ kind: String = "text", _ source: String = "data/metrics.json", pin: AgentJSON? = nil) -> AgentJSON {
+        func item(_ name: String, _ kind: String = "text", _ source: String = "data/metrics.json",
+                  pin: AgentJSON? = nil, refresh: AgentJSON? = nil) -> AgentJSON {
             var fields: [String: AgentJSON] = ["name": .string(name), "kind": .string(kind), "source": .string(source)]
             fields["sha256"] = pin
+            fields["refresh"] = refresh
             return .object(fields)
         }
         let name = "A" + String(repeating: "z", count: 31)
         let url = "https://example.com/" + String(repeating: "é", count: 1014) // Exactly 2048 UTF-8 bytes.
         let libraryURL = "https://example.com/library?version=2"
-        let items = [item(name, pin: .null), item("plot-1", "image", url, pin: .null),
-                     item("X_y", "script", libraryURL, pin: .string(revision)), item("x_y", "script", "lib/plot.js")]
+        let items = [item(name, pin: .null), item("plot-1", "image", url, pin: .null, refresh: .null),
+                     item("X_y", "script", libraryURL, pin: .string(revision)), item("x_y", "script", "lib/plot.js", refresh: .null)]
         let declared = AgentJSON.array(items)
         let row = try project(declared)
         guard let widget = row.toolResult?.visual else { throw CheckFailure(description: "Missing verified HTML") }
@@ -155,8 +158,16 @@ import Foundation
         try expect(widget.liveSources == [.init(name: name, kind: .text, source: "data/metrics.json"),
             .init(name: "plot-1", kind: .image, source: url), .init(name: "X_y", kind: .script, source: libraryURL, sha256: revision),
             .init(name: "x_y", kind: .script, source: "lib/plot.js")])
-        let unpinned = try project(.array([item("lib", "script", libraryURL, pin: .null)]))
-        try expect(unpinned.toolResult?.visual?.liveSources == [.init(name: "lib", kind: .script, source: libraryURL)])
+        try expect(widget.liveSources.map(\.refreshes) == [true, true, false, false])
+        let explicit = try project(.array([item("metrics", refresh: .bool(true)), item("photo", "image", url, refresh: .bool(false)),
+                                           item("lib", "script", libraryURL, pin: .null, refresh: .bool(false))])).toolResult?.visual?.liveSources
+        try expect(explicit?.map(\.refresh) == [true, false, false] && explicit?.map(\.refreshes) == [true, false, false])
+        let feedURL = "https://example.com/feed"
+        for refresh: AgentJSON? in [nil, .null, .bool(false)] {
+            let feed = item("updates", "stream", feedURL, pin: .null, refresh: refresh)
+            let sources = try project(.array([items[0], feed])).toolResult?.visual?.liveSources
+            try expect(sources?.count == 2 && sources?.last?.kind == .stream && sources?.last?.refreshes == false)
+        }
 
         // Neither generic widget decoding nor attacker-supplied result fields convey authority.
         let offline = try JSONDecoder().decode(VisualWidget.self, from: JSONEncoder().encode(widget))
@@ -178,6 +189,12 @@ import Foundation
             .array([item("0bad")]), .array([item("name.dot")]), .array([item("K")]), .array([item(name + "a")]),
             .array([item("x", "Text")]), .array([item("x", "text", url + "x")]),
             .array([item("x", pin: .string(revision))]), .array([item("x", "image", url, pin: .string(revision))]),
+            .array([item("x", refresh: .string("false"))]), .array([item("x", refresh: .number(1))]),
+            .array([item("first", "stream", feedURL), item("second", "stream", feedURL + "/2")]),
+            .array([item("x", "Stream", feedURL)]), .array([item("x", "stream", "feed.ndjson")]),
+            .array([item("x", "stream", "http://example.com/feed")]), .array([item("x", "stream", "https://127.0.0.1/feed")]),
+            .array([item("x", "stream", feedURL, pin: .string(revision))]), .array([item("x", "stream", feedURL, refresh: .bool(true))]),
+            .array([item("x", "script", libraryURL, refresh: .bool(true))]),
             .array([item("x", "script", "lib/not-js.txt")]), .array([item("x", "script", "../lib.js")])]
         for value in invalid { try expect(try project(value).toolResult?.visual == nil) }
         for pin: AgentJSON in [.number(1), .string(""), .string(String(revision.dropLast())), .string(revision + "0"),
@@ -192,6 +209,85 @@ import Foundation
             try expect(try project(.array([items[0], item("bad", "text", bad)])).toolResult?.visual == nil)
         }
         try liveSourcesFollowRecordedBatch()
+    }
+
+    // Exercise the session-to-transport boundary without starting a service or
+    // consulting any live connection/keychain configuration.
+    func illustrationStreamWireContract() async throws {
+        struct Fixture: AgentTransport {
+            let path: String, publicationID: UUID, batches: [[Data]]
+            let calls = OSAllocatedUnfairLock(initialState: 0)
+            func request(_ method: String, _ path: String, body: Data?) async throws -> Data {
+                throw CheckFailure(description: "Stream must use the events transport")
+            }
+            func events(_ method: String, _ path: String, body: Data?) -> AsyncThrowingStream<Data, Error> {
+                AsyncThrowingStream { stream in
+                    guard method == "POST", path == self.path, let body,
+                          (try? JSONDecoder().decode([String: String].self, from: body)) ==
+                              ["publicationID": publicationID.uuidString.lowercased(), "name": "updates"] else {
+                        stream.finish(throwing: CheckFailure(description: "Unexpected illustration stream request")); return
+                    }
+                    let index = calls.withLock { n in defer { n += 1 }; return n }
+                    guard batches.indices.contains(index) else {
+                        stream.finish(throwing: CheckFailure(description: "Unexpected illustration stream retry")); return
+                    }
+                    for record in batches[index] { stream.yield(record) }
+                    // Like HTTPAgentTransport, even a clean socket EOF throws if read.
+                    stream.finish(throwing: ExecError("Fixture EOF"))
+                }
+            }
+        }
+        let snapshot = try AgentIntegrationTests.fixture(state: "completed", result: true).decoded(AgentSnapshot.self)
+        let path = AgentAPI.path(snapshot.id, "/illustration-stream"), publicationID = UUID()
+        let full = String(repeating: "é", count: 64 * 1024)
+        func record(_ value: String) throws -> Data { try JSONEncoder().encode(["value": value]) }
+        let end = Data(#"{"control":"end"}"#.utf8), renew = Data(#"{"control":"renew"}"#.utf8)
+        let prefix = try [record(""), record(full)], next = try record("next")
+        let cases: [(last: Data?, age: Duration, second: [Data]?, fails: Bool)] = [
+            (end, .zero, nil, false),                   // Keep the last value; don't read EOF.
+            (renew, .seconds(299), [next, end], false), // One fresh bounded request.
+            (renew, .seconds(299), [next, renew], true), // Lease age resets with each request.
+            (renew, .seconds(1), nil, true), (renew, .seconds(600), nil, true),
+            (nil, .seconds(299), nil, true),            // Transport EOF is never a renewal.
+            (Data(#"{"value":"x","control":"renew"}"#.utf8), .seconds(299), nil, true),
+            (Data(#"{"control":"unknown"}"#.utf8), .seconds(299), nil, true),
+            (Data(#"{"value":null}"#.utf8), .zero, nil, true), (try record(full + "!"), .zero, nil, true)
+        ]
+        for (last, age, second, fails) in cases {
+            let batches = [prefix + (last.map { [$0] } ?? [])] + (second.map { [$0] } ?? [])
+            let transport = Fixture(path: path, publicationID: publicationID, batches: batches)
+            let store = ChatStore(provider: AgentAccounts(api: AgentAPI(transport: transport)))
+            defer { store.closePresentation() }
+            try store.apply(snapshot)
+            var now = ContinuousClock.now, values: [String] = [], failed = false
+            do {
+                try await store.streamIllustrationSource(publicationID, name: "updates", now: { now }) { value in
+                    values.append(value)
+                    if value == full { now += age }
+                }
+            } catch is DecodingError { failed = true }
+            catch is ExecError { failed = true }
+            try expect(transport.calls.withLock { $0 } == batches.count && failed == fails)
+            try expect(values == ["", full] + (second == nil ? [] : ["next"]))
+        }
+
+        for closeSession in [false, true] {
+            let transport = Fixture(path: path, publicationID: publicationID, batches: [[next, renew]])
+            let store = ChatStore(provider: AgentAccounts(api: AgentAPI(transport: transport)))
+            defer { store.closePresentation() }
+            try store.apply(snapshot)
+            let read = Task {
+                var now = ContinuousClock.now
+                try await store.streamIllustrationSource(publicationID, name: "updates", now: { now }) { _ in
+                    now += .seconds(299)
+                    if closeSession { store.closePresentation() }
+                    else { withUnsafeCurrentTask { $0?.cancel() } } // Focus lost with renew already buffered.
+                }
+            }
+            do { try await read.value; throw CheckFailure(description: "Read survived cancellation") }
+            catch is CancellationError {}
+            try expect(transport.calls.withLock { $0 } == 1)
+        }
     }
 
     private func liveSourcesFollowRecordedBatch() throws {

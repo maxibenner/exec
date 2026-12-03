@@ -1,364 +1,265 @@
 import AppKit
+import WebKit
 
 @MainActor struct LiveIllustrationTests {
-    private let local = VisualWidget.LiveSource(name: "caption", kind: .text, source: "data/caption.txt")
-    private let localLibrary = VisualWidget.LiveSource(name: "helper", kind: .script, source: "data/helper.js")
-    private let remote = VisualWidget.LiveSource(name: "weather", kind: .text, source: "https://example.com/weather.txt")
+    private typealias Slot = TranscriptVisualMount.Slot
+    // An observable, non-idempotent install: replaying the library grows the plot again.
+    private let plotScript = "(() => { const p = document.querySelector('main'); p.style.height = (p.offsetHeight + 100) + 'px'; })()"
 
-    private func widget(_ id: UUID?, _ sources: [VisualWidget.LiveSource]) -> VisualWidget {
-        .document(name: "fixture.html", source: "<!doctype html><div style='height:790px'>Fixture</div>",
-                  title: "Fixture", summary: "Static fallback", preferredHeight: 180, publicationID: id, liveSources: sources)
-    }
-
-    private func wait(_ description: @autoclosure () -> String, until ready: @MainActor () async throws -> Bool) async throws {
-        for _ in 0..<500 {
-            if try await ready() { return }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        throw CheckFailure(description: description())
-    }
-
-    func mixedSourcesAttachAutomaticallyAndRespectDenials() async throws {
+    private func publication() -> (VisualWidget, Message) {
         let id = UUID()
-        let library = localLibrary
-        func scheduler(_ widget: VisualWidget) -> LiveIllustration? {
-            LiveIllustration(widget: widget, interval: .milliseconds(25), startsPaused: false, onPauseChanged: { _ in })
-        }
-        try expect(scheduler(widget(nil, [local])) == nil && scheduler(widget(id, [])) == nil)
-        guard let live = scheduler(widget(id, [local, library, remote])) else {
-            throw CheckFailure(description: "Missing verified sources")
-        }
-        defer { live.detach() }
-        var visible = true, denied = Set([local.name, remote.name]), wrongID = false
-        var calls: [String: Int] = [:], deliveries: [String] = []
-        live.isVisible = { visible }
-        live.deliver = { source, value in deliveries.append("\(source.name):\(value ?? "null")") }
-        let read: LiveIllustration.Reader = { publication, name in
-            if publication != id { wrongID = true }
-            calls[name, default: 0] += 1
-            if denied.contains(name) { throw AgentHTTPError(status: 403, message: "Source permission disabled") }
-            return "ok"
-        }
-
-        live.attach(read)
-        try await wait("Visible attach did not attempt every declared source") {
-            live.failed == denied && deliveries.contains("helper:ok")
-        }
-        try expect(calls == [local.name: 1, library.name: 1, remote.name: 1])
-        try expect(Set(deliveries) == ["caption:null", "weather:null", "helper:ok"])
-        denied.remove(remote.name)
-        live.retryFailed()
-        try await wait("Permitted HTTPS data did not refresh independently of denied workspace data") {
-            calls[remote.name, default: 0] >= 3 && live.failed == [local.name]
-        }
-        try expect(calls[local.name] == 2 && deliveries.contains("weather:ok"))
-
-        visible = false
-        live.visibilityChanged()
-        let hidden = calls
-        denied.remove(local.name)
-        live.retryFailed()
-        try await Task.sleep(for: .milliseconds(100)) // Several refresh ticks and an explicit retry, all hidden.
-        try expect(calls == hidden && live.failed == [local.name])
-        visible = true
-        live.visibilityChanged()
-        try await wait("Visible data did not resume on the clock") { calls[remote.name] != hidden[remote.name] }
-        try expect(calls[local.name] == 2 && calls[library.name] == 1)
-        live.retryFailed()
-        try await wait("Explicit retry did not deliver newly permitted workspace data") { deliveries.contains("caption:ok") }
-        try expect(live.failed.isEmpty && calls[library.name] == 1 && !wrongID)
-
-        live.detach()
-        let detached = calls
-        try await Task.sleep(for: .milliseconds(100))
-        try expect(calls == detached)
-        live.attach(read)
-        try await wait("Reattachment did not restart both data sources") {
-            calls[local.name] != detached[local.name] && calls[remote.name] != detached[remote.name]
-        }
-        live.rendererFailed()
-        let stopped = calls
-        live.attach(read); live.resume(); live.retryFailed()
-        try await Task.sleep(for: .milliseconds(100))
-        try expect(live.unavailable && calls == stopped && !wrongID)
-    }
-
-    func remoteLibraryRetryAndRevocation() async throws {
-        _ = NSApplication.shared
-        let code = "document.querySelector('div').style.height = '1200px';"
-        let library = VisualWidget.LiveSource(name: "plot", kind: .script, source: "https://example.com/plot.js",
-                                              sha256: FilePublication.digest(Data(code.utf8)))
-        let visual = TranscriptVisual(widget: widget(UUID(), [library, remote]), fit: .init(), liveInterval: .milliseconds(25))
-        guard let live = visual.live else { throw CheckFailure(description: "Missing library owner") }
-        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 320, height: 180), styleMask: .borderless,
-                              backing: .buffered, defer: false)
-        let slot = TranscriptVisualMount.Slot(frame: window.contentView!.bounds)
-        window.contentView = slot
-        slot.bind(visual)
-        var visible = true
-        live.isVisible = { visible } // Exercise the real surfaces without depending on window occlusion.
-        func surface() -> VisualWidgetSurface? { slot.subviews.first as? VisualWidgetSurface }
-        var libraryReads = 0, dataReads = 0, deliveries: [String] = []
-        var pending: CheckedContinuation<String, Never>?, wasCancelled: Bool?
-        defer { slot.unbind(); pending?.resume(returning: "cleanup"); window.contentView = nil }
-        let deliver = live.deliver
-        live.deliver = { source, value in
-            if source.kind == .script, let value { deliveries.append(value) }
-            deliver(source, value)
-        }
-        let read: LiveIllustration.Reader = { _, name in
-            guard name == library.name else { dataReads += 1; return "fixture" }
-            libraryReads += 1
-            switch libraryReads {
-            case 1: throw CheckFailure(description: "Synthetic library fetch failure")
-            case 2, 5:
-                let result = await withCheckedContinuation { pending = $0 }
-                wasCancelled = Task.isCancelled
-                return result
-            case 4:
-                visible = false // Visibility loss discovered on return, before any notification.
-                return code
-            default: return code
-            }
-        }
-        try await wait("Offline fixture did not render") { (surface()?.measuredContentSize?.height ?? 0) > 700 }
-        let offlineHeight = surface()?.measuredContentSize?.height
-        try expect(libraryReads == 0 && dataReads == 0)
-        live.attach(read)
-        try await wait("Healthy data did not refresh after the library failed") { live.failed == [library.name] && dataReads >= 3 }
-        try expect(libraryReads == 1 && deliveries.isEmpty)
-        live.retryFailed()
-        try await wait("Library retry did not start") { pending != nil }
-        visible = false
-        live.visibilityChanged()
-        live.retryFailed() // An offscreen retry must not release the spent attempt.
-        try expect(live.failed == [library.name])
-        visible = true
-        let beforeRetry = dataReads
-        try await wait("Data did not resume while the interrupted library awaited retry") { dataReads >= beforeRetry + 3 }
-        try expect(libraryReads == 2 && deliveries.isEmpty)
-        live.retryFailed()
-        try await wait("Retried library did not change the illustration") { (surface()?.measuredContentSize?.height ?? 0) >= 1200 }
-        pending?.resume(returning: "stale"); pending = nil
-        try await wait("Scrolled-out read did not return") { wasCancelled != nil }
-        try expect(wasCancelled == true && live.failed.isEmpty)
-        wasCancelled = nil
-        let afterRetry = dataReads
-        try await wait("Data refresh stopped after library delivery") { dataReads >= afterRetry + 3 }
-        try expect(libraryReads == 3 && deliveries == [code])
-
-        weak var first = surface()
-        live.stop()
-        try expect(!live.unavailable && surface() != nil && surface() !== first)
-        try await wait("Stop did not release the library surface and restore the offline document") {
-            first == nil && surface()?.measuredContentSize?.height == offlineHeight
-        }
-
-        live.resume()
-        try await wait("Offscreen library completion was not marked retryable") { live.failed == [library.name] }
-        try expect(!visible && deliveries == [code])
-        visible = true
-        live.retryFailed()
-        try await wait("Visible retry did not start a fresh read") { pending != nil }
-        weak var second = surface()
-        slot.unbind(); slot.bind(visual)
-        try expect(surface() != nil && surface() !== second)
-        live.attach(read)
-        try await wait("Remounted renderer did not deliver the remote library") { deliveries == [code, code] }
-        pending?.resume(returning: "stale"); pending = nil
-        try await wait("Revoked read did not return") { wasCancelled != nil }
-        try expect(wasCancelled == true && live.failed.isEmpty && deliveries == [code, code] && libraryReads == 6)
-    }
-
-    private func publicationRow(_ widget: VisualWidget) -> Message {
-        let call = ToolCall(id: "visual", name: "show_file", arguments: "{}")
-        var result = ToolResult(call: call, text: widget.summary)
+        let widget = VisualWidget.document(name: "fixture.html", source: "<!doctype html><style>body{margin:0}</style><main style='height:790px'>Fixture</main>",
+            title: "Fixture", summary: "Static fallback", preferredHeight: 180, publicationID: id, liveSources: [
+                .init(name: "plot", kind: .script, source: "data/plot.js", refresh: false),
+                .init(name: "weather", kind: .text, source: "https://example.com/weather.txt", refresh: false)])
+        var result = ToolResult(call: ToolCall(id: "visual", name: "show_file", arguments: "{}"), text: widget.summary)
         result.visual = widget
         result.outcome = "completed"
-        return Message(role: .tool, text: result.text, toolResult: result)
+        return (widget, Message(id: id, role: .tool, text: result.text, toolResult: result))
     }
 
-    private func findSlot(in view: NSView) -> TranscriptVisualMount.Slot? {
-        if let slot = view as? TranscriptVisualMount.Slot { return slot }
-        return view.subviews.lazy.compactMap { findSlot(in: $0) }.first
-    }
-
-    private func geometry(_ view: NSView?, scroll: TranscriptScrollView, window: NSWindow) -> String {
-        let surface = view?.subviews.first as? VisualWidgetSurface
-        return "window=\(window.isVisible)/\(window.occlusionState.rawValue), clip=\(scroll.contentView.bounds), slot=\(String(describing: view?.frame))/\(String(describing: view?.visibleRect)), measured=\(String(describing: surface?.measuredContentSize)), current=\(scroll.state.scrollView === scroll)"
-    }
-
-    private func fixtureWindow(_ transcript: TranscriptScrollView) -> NSWindow {
-        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 580, height: 360), styleMask: [.titled, .closable],
-                              backing: .buffered, defer: false)
-        transcript.frame = window.contentView!.bounds
-        window.contentView = transcript
+    private func window() -> NSWindow {
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 580, height: 360), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.tabbingMode = .disallowed
         window.center()
         return window
     }
 
-    func nativeRowAttachmentAndPersistentStop() async throws {
-        let id = UUID(), state = TranscriptState()
-        let library = VisualWidget.LiveSource(name: "plot", kind: .script, source: "https://example.com/plot.js")
-        let sources = [local, localLibrary, library, remote]
-        let widget = widget(id, sources), scroll = TranscriptScrollView(state: state)
-        let row = publicationRow(widget), window = fixtureWindow(scroll)
-        let transport = FakeAgentTransport()
-        let store = ChatStore(provider: AgentAccounts(api: AgentAPI(transport: transport)))
-        defer { scroll.detach(); window.orderOut(nil); window.contentView = nil; store.closePresentation() }
-        let snapshot = try AgentIntegrationTests.fixture(state: "completed", result: true).decoded(AgentSnapshot.self)
-        try store.apply(snapshot)
-        let path = AgentAPI.path(snapshot.id, "/illustration-source")
-        try await transport.reply(path, .object(["value": .string("/* fixture */")]))
-        state.readIllustrationSource = store.readIllustrationSource(_:name:)
-        // Observe the broker, not a second scheduler or a test-only visibility predicate.
-        func counts() async throws -> [String: Int] {
-            var counts: [String: Int] = [:]
-            for request in await transport.requests {
-                try expect(request.method == "POST" && request.path == path)
-                guard let body = request.body else { throw CheckFailure(description: "Missing illustration-source body") }
-                let fields = try JSONDecoder().decode([String: String].self, from: body)
-                guard let name = fields["name"], sources.contains(where: { $0.name == name }) else {
-                    throw CheckFailure(description: "Broker received an undeclared source")
-                }
-                try expect(fields == ["publicationID": id.uuidString.lowercased(), "name": name])
-                counts[name, default: 0] += 1
-            }
-            return counts
-        }
-        func expected(_ n: Int) -> [String: Int] { Dictionary(uniqueKeysWithValues: sources.map { ($0.name, n) }) }
-        let visual = state.visual(for: row.id, widget: widget)
-        guard let live = visual.live else { throw CheckFailure(description: "Missing live row owner") }
-        // The probe is visible in a real row of the very same transcript, but not
-        // the publication's row. Mounting a renderer there conveys no authority.
-        let other = Message(role: .user, text: "Unrelated message")
-        scroll.update(messages: [other], jumpRequest: 0)
-        scroll.layoutSubtreeIfNeeded()
-        guard let host = scroll.documentView?.subviews.first(where: { scroll.rowID(containing: $0) == other.id }) else {
-            throw CheckFailure(description: "Missing unrelated row host")
-        }
-        let probe = TranscriptVisualMount.Slot(frame: host.bounds)
-        host.addSubview(probe); probe.bind(visual)
-        window.orderFrontRegardless()
-        try await wait("Wrong-row probe was not displayed: \(geometry(probe, scroll: scroll, window: window))") {
-            window.occlusionState.contains(.visible) && !probe.visibleRect.isEmpty &&
-                ((probe.subviews.first as? VisualWidgetSurface)?.measuredContentSize?.height ?? 0) > 700
-        }
-        try expect(probe.enclosingScrollView === scroll && scroll.rowID(containing: probe) == other.id && !live.isVisible())
-        let wrongRowReads = try await counts()
-        try expect(wrongRowReads.isEmpty)
-        probe.unbind(); probe.removeFromSuperview(); window.orderOut(nil)
-
-        scroll.update(messages: [row], jumpRequest: 0)
-        try await Task.sleep(for: .milliseconds(100))
-        let hiddenReads = try await counts()
-        guard let slot = findSlot(in: scroll) else { throw CheckFailure(description: "Missing production slot") }
-        try expect(scroll.rowID(containing: slot) == row.id && !live.isVisible() && hiddenReads.isEmpty)
-        window.orderFrontRegardless()
-        var initial: [String: Int] = [:]
-        try await wait("Visible production row did not auto-load all four workspace and HTTPS sources: \(geometry(slot, scroll: scroll, window: window)), visible=\(live.isVisible()), requests=\(initial), unavailable=\(live.unavailable), failures=\(live.failed), paused=\(live.paused)") {
-            initial = try await counts()
-            return initial == expected(1)
-        }
-        for _ in 0..<5 {
-            slot.needsLayout = true
-            scroll.refresh(); slot.layoutSubtreeIfNeeded()
-        }
-        try await Task.sleep(for: .milliseconds(100)) // Well inside the production 30s cadence.
-        let afterLayout = try await counts()
-        try expect(live.isVisible() && live.failed.isEmpty && afterLayout == expected(1))
-
-        live.stop()
-        // A different message ID forces a new owner for the same publication.
-        let recycled = publicationRow(widget)
-        scroll.update(messages: [recycled], jumpRequest: 0)
-        guard let replacement = state.visual(for: recycled.id, widget: widget).live else { throw CheckFailure(description: "No recycled owner") }
-        try await wait("Recycled paused row did not mount") { replacement.isVisible() }
-        try await Task.sleep(for: .milliseconds(100))
-        let pausedReads = try await counts()
-        try expect(replacement !== live && pausedReads == expected(1))
-        replacement.resume()
-        try await wait("Resume did not restart all sources in the new guest") { try await counts() == expected(2) }
-        let next = publicationRow(widget)
-        scroll.update(messages: [next], jumpRequest: 0)
-        try await wait("Resume preference did not survive recycling") { try await counts() == expected(3) }
+    private func find<T: NSView>(_ type: T.Type, in root: NSView) -> T? {
+        (root as? T) ?? root.subviews.lazy.compactMap { find(type, in: $0) }.first
     }
 
-    func mountedOverscanAndDetachCancelReads() async throws {
-        let state = TranscriptState(), widget = widget(UUID(), [local, remote])
-        let row = publicationRow(widget), scroll = TranscriptScrollView(state: state)
-        let window = fixtureWindow(scroll)
-        var pending: [Int: CheckedContinuation<String, Never>] = [:], cancelled: [Int: Bool] = [:]
-        var deliveries: [String] = [], remoteReads = 0, localReads = 0
-        state.readIllustrationSource = { _, name in
-            guard name == local.name else { remoteReads += 1; return "fixture" }
-            localReads += 1
-            let attempt = localReads
-            let result = await withCheckedContinuation { pending[attempt] = $0 }
-            cancelled[attempt] = Task.isCancelled
-            return result
+    private func mountedSlot(for row: Message, in scroll: TranscriptScrollView) async throws -> Slot {
+        try await SessionLifecycleTests.wait("mount publication row") {
+            scroll.layoutSubtreeIfNeeded()
+            return find(Slot.self, in: scroll).map { scroll.rowID(containing: $0) == row.id } == true
         }
-        defer {
-            scroll.detach(); window.orderOut(nil); window.contentView = nil
-            for read in pending.values { read.resume(returning: "cleanup") }
+        guard let slot = find(Slot.self, in: scroll) else { throw CheckFailure(description: "Missing publication slot") }
+        return slot
+    }
+
+    private func expectCold(_ slot: Slot) async throws {
+        // Give deferred attachment/layout a turn. A native summary (or no surface yet)
+        // is fine; neither an attached WebKit page nor a prior DOM measurement is.
+        for _ in 0..<6 {
+            try expect(find(WKWebView.self, in: slot) == nil && find(VisualWidgetSurface.self, in: slot)?.measuredContentSize == nil)
+            try await Task.sleep(for: .milliseconds(50))
         }
-        let visual = state.visual(for: row.id, widget: widget)
-        guard let live = visual.live else { throw CheckFailure(description: "Missing live owner") }
-        let deliver = live.deliver
-        live.deliver = { source, value in
-            if source == local, let value { deliveries.append(value) }
-            deliver(source, value)
-        }
-        window.orderFrontRegardless()
-        scroll.update(messages: (0..<24).map { Message(role: .user, text: "Earlier message \($0)") } + [row], jumpRequest: 0)
-        try await wait("Visible mixed row did not start workspace and HTTPS reads independently: \(geometry(findSlot(in: scroll), scroll: scroll, window: window)) counts=\(localReads)/\(remoteReads)") { pending[1] != nil && remoteReads == 1 }
-        guard let slot = findSlot(in: scroll), let doc = scroll.documentView else { throw CheckFailure(description: "Missing native slot") }
-        try await wait("Offline document did not render inside its fixed viewport") {
-            ((slot.subviews.first as? VisualWidgetSurface)?.measuredContentSize?.height ?? 0) > 700
-        }
-        try expect(visual.widthFit.height == 180 && live.isVisible() && scroll.rowID(containing: slot) == row.id)
-        let origin = scroll.contentView.bounds.origin
-        let y = slot.convert(slot.bounds, to: doc).minY - scroll.contentView.bounds.height - 4
-        scroll.withReaderScroll { scroll.contentView.scroll(to: .init(x: 0, y: y)) }
-        scroll.refresh()
-        guard slot.window === window, !live.isVisible() else {
-            throw CheckFailure(description: "Offscreen fixture not in overscan: clip=\(scroll.contentView.bounds), slot=\(slot.frame), doc=\(doc.bounds)")
-        }
-        scroll.withReaderScroll { scroll.contentView.scroll(to: origin) }
-        try expect(live.isVisible())
-        // A noncooperative reader returns after the row is visible again.
-        pending.removeValue(forKey: 1)?.resume(returning: "stale after scroll")
-        try await wait("Overscan read did not return") { cancelled[1] != nil }
-        try expect(cancelled[1] == true && deliveries.isEmpty)
-        do {
-            // Cover the illustration, not the entire transcript window.
-            let coveredRect = window.convertToScreen(slot.convert(slot.bounds, to: nil)).insetBy(dx: -2, dy: -2)
-            let cover = NSWindow(contentRect: coveredRect, styleMask: .borderless, backing: .buffered, defer: false)
-            window.addChildWindow(cover, ordered: .above)
-            cover.setFrame(coveredRect, display: true)
-            cover.orderFront(nil)
-            defer { window.removeChildWindow(cover); cover.orderOut(nil) }
-            do { try await wait("Covered slot was reported visible") { !live.isVisible() } }
-            catch {
-                throw CheckFailure(description: "Child visible=\(cover.isVisible), panels=\(window.childWindows?.count ?? 0), cover=\(cover.frame), slot=\(window.convertToScreen(slot.convert(slot.visibleRect, to: nil)))")
+    }
+
+    private func rendered(_ slot: Slot, height: CGFloat) -> Bool {
+        guard let web = find(WKWebView.self, in: slot), web.window != nil, !web.isHiddenOrHasHiddenAncestor else { return false }
+        return find(VisualWidgetSurface.self, in: slot)?.measuredContentSize?.height == height
+    }
+
+    // Wrap the actual session reader and forward every delivery to WebKit. A held
+    // completion can fail or return stale data even after the row is visible again.
+    @MainActor private final class SourceProbe {
+        private(set) var calls: [String: Int] = [:], deliveries: [String: [String?]] = [:]
+        private(set) var cancelled: [Bool] = []
+        private var pending: CheckedContinuation<Bool, Never>?
+        private var closed = false
+        var waiting: Bool { pending != nil }
+
+        init(holding held: String, state: TranscriptState, live: LiveIllustration) throws {
+            guard let broker = state.readIllustrationSource else { throw CheckFailure(description: "Missing session broker") }
+            state.readIllustrationSource = { [self] publication, name in
+                calls[name, default: 0] += 1
+                let value = try await broker(publication, name)
+                guard name == held else { return value }
+                guard !closed, pending == nil else { throw CheckFailure(description: "Unexpected overlapping read") }
+                let fail = await withCheckedContinuation { pending = $0 }
+                cancelled.append(Task.isCancelled)
+                if fail { throw CancellationError() }
+                return Task.isCancelled ? "stale" : value
+            }
+            let deliver = live.deliver
+            live.deliver = { [self] source, value in
+                deliveries[source.name, default: []].append(value)
+                deliver(source, value)
             }
         }
-        try await wait("Uncovered slot did not become visible") { live.isVisible() }
-        window.orderOut(nil)
-        try expect(!live.isVisible())
-        window.orderFrontRegardless()
-        try await wait("Window did not become visible") { live.isVisible() }
-        live.stop(); live.resume()
-        try await wait("Missing read before session detach") { pending[2] != nil }
-        window.contentView = nil // Window detach can precede SwiftUI dismantle.
-        try expect(!live.isVisible())
-        let before = remoteReads
-        window.contentView = scroll
-        try await wait("Reattached row did not resume both reads") { pending[3] != nil && remoteReads > before }
-        pending.removeValue(forKey: 3)?.resume(returning: "fresh")
-        try await wait("Fresh workspace result was not delivered") { deliveries == ["fresh"] }
-        pending.removeValue(forKey: 2)?.resume(returning: "stale after detach")
-        try await wait("Detached read did not return") { cancelled[2] != nil }
-        try expect(cancelled == [1: true, 2: true, 3: false] && deliveries == ["fresh"] && localReads == 3)
+
+        func finish(failing: Bool = false) {
+            let read = pending
+            pending = nil
+            read?.resume(returning: failing)
+        }
+
+        func close() { closed = true; finish(failing: true) }
+    }
+
+    func nativeFocusAndViewport() async throws {
+        // Temporary workspace/preferences, in-memory service (including illustration-source).
+        let fixture = try await SidebarCreationFixture()
+        defer { fixture.close() }
+        let windows = fixture.windows, main = window(), id = try fixture.roots[0].decoded(AgentSnapshot.self).id
+        windows.mainWindow = main
+        defer { main.close() }
+        main.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        let state = windows.presentation(for: fixture.library.current)
+        windows.detach(id)
+        defer { windows.attach(id) }
+        try await SessionLifecycleTests.wait("actual detached session key") {
+            NSApp.isActive && windows.activeDetachedID == id && NSApp.keyWindow !== main
+        }
+        guard let detached = NSApp.keyWindow else { throw CheckFailure(description: "Missing detached key window") }
+        main.makeKeyAndOrderFront(nil)
+        try await SessionLifecycleTests.wait("main key") { NSApp.keyWindow === main }
+
+        let (widget, row) = publication(), scroll = TranscriptScrollView(state: state)
+        scroll.frame = detached.contentLayoutRect
+        detached.contentView = scroll
+        defer { scroll.detach(); detached.contentView = nil }
+        let visual = state.visual(for: row.id, widget: widget)
+        guard let live = visual.live else { throw CheckFailure(description: "Missing live publication") }
+        let path = AgentAPI.path(id, "/illustration-source")
+        try await fixture.transport.responses.reply(path, .object(["value": .string(plotScript)]))
+        let probe = try SourceProbe(holding: "weather", state: state, live: live)
+        defer { probe.close() }
+        scroll.update(messages: (0..<40).map { Message(role: .user, text: "Earlier message \($0)") } + [row], jumpRequest: state.jumpRequest + 1)
+        let slot = try await mountedSlot(for: row, in: scroll)
+        guard let doc = scroll.documentView else { throw CheckFailure(description: "Missing transcript document") }
+        try await SessionLifecycleTests.wait("mounted, onscreen row in non-key session") {
+            slot.window === detached && detached.occlusionState.contains(.visible) && main.isKeyWindow && !slot.visibleRect.isEmpty
+        }
+        try await expectCold(slot)
+        try expect(!live.isVisible() && probe.calls.isEmpty)
+
+        let origin = scroll.contentView.bounds.origin
+        var overscan: NSPoint { .init(x: origin.x, y: slot.convert(slot.bounds, to: doc).minY - scroll.contentView.bounds.height - 4) }
+        func move(_ point: NSPoint) { scroll.withReaderScroll { scroll.contentView.scroll(to: point) }; scroll.refresh() }
+        move(overscan)
+        detached.makeKeyAndOrderFront(nil)
+        try await SessionLifecycleTests.wait("mounted overscan row in key session") {
+            detached.isKeyWindow && windows.activeDetachedID == id && slot.window === detached && slot.visibleRect.isEmpty
+        }
+        try await expectCold(slot)
+        try expect(!live.isVisible() && probe.calls.isEmpty)
+
+        move(origin)
+        try await SessionLifecycleTests.wait("exposed guest executed the workspace library while HTTPS is pending") {
+            live.isVisible() && probe.waiting && rendered(slot, height: 890)
+        }
+        guard let guest = find(WKWebView.self, in: slot) else { throw CheckFailure(description: "Missing eligible WebKit guest") }
+        try expect(probe.calls == ["plot": 1, "weather": 1])
+        try await fixture.transport.responses.reply(path, .object(["value": .string("fresh")]))
+
+        main.makeKeyAndOrderFront(nil)
+        try await SessionLifecycleTests.wait("blur suspended WebKit without unmounting the row") {
+            main.isKeyWindow && slot.window === detached && !slot.visibleRect.isEmpty && guest.window == nil && !live.isVisible()
+        }
+        detached.makeKeyAndOrderFront(nil)
+        try await SessionLifecycleTests.wait("focus rebuilt the guest with the cached library") {
+            detached.isKeyWindow && find(WKWebView.self, in: slot) !== guest && rendered(slot, height: 890)
+        }
+        probe.finish(failing: true) // Late cancellation is not a null delivery to the refocused guest.
+        try await SessionLifecycleTests.wait("retry after blur") { probe.cancelled == [true] && probe.waiting }
+
+        let visibleOrigin = scroll.contentView.bounds.origin
+        move(overscan)
+        try await SessionLifecycleTests.wait("leaving viewport suspended a previously measured guest") {
+            detached.isKeyWindow && slot.window === detached && slot.visibleRect.isEmpty && guest.window == nil && !live.isVisible()
+        }
+        probe.finish() // A noncooperative stale result while suspended is discarded too.
+        try await SessionLifecycleTests.wait("overscan cancelled HTTPS") { probe.cancelled == [true, true] }
+        try expect(probe.calls == ["plot": 1, "weather": 2] && probe.deliveries == ["plot": [plotScript]])
+        move(visibleOrigin)
+        try await SessionLifecycleTests.wait("viewport restored WebKit and retried HTTPS") {
+            probe.waiting && find(WKWebView.self, in: slot) !== guest && rendered(slot, height: 890)
+        }
+        probe.finish()
+        try await SessionLifecycleTests.wait("only fresh data delivered, no library replay") {
+            probe.deliveries == ["plot": [plotScript], "weather": ["fresh"]] && probe.cancelled == [true, true, false]
+        }
+        let requests = await fixture.transport.responses.requests.filter { $0.path.hasSuffix("/illustration-source") }
+        var counts: [String: Int] = [:]
+        for request in requests {
+            try expect(request.method == "POST" && request.path == path)
+            let body = try JSONDecoder().decode([String: String].self, from: request.body ?? Data())
+            guard let name = body["name"] else { throw CheckFailure(description: "Unnamed broker request") }
+            try expect(body == ["publicationID": row.id.uuidString.lowercased(), "name": name])
+            counts[name, default: 0] += 1
+        }
+        try expect(counts == ["plot": 1, "weather": 3] && rendered(slot, height: 890))
+    }
+
+    func nativeRowOwnership() async throws {
+        let fixture = try await SidebarCreationFixture(topLevelCount: 2)
+        defer { fixture.close() }
+        let library = fixture.library, windows = fixture.windows, main = window()
+        let id = try fixture.roots[0].decoded(AgentSnapshot.self).id, otherID = try fixture.roots[1].decoded(AgentSnapshot.self).id
+        let state = windows.presentation(for: library.current), scroll = TranscriptScrollView(state: state)
+        windows.mainWindow = main
+        scroll.frame = main.contentLayoutRect
+        main.contentView = scroll
+        defer { scroll.detach(); main.contentView = nil; main.close() }
+        let (widget, row) = publication(), other = Message(role: .user, text: "Not the publication")
+        let visual = state.visual(for: row.id, widget: widget)
+        guard let live = visual.live else { throw CheckFailure(description: "Missing live owner") }
+        try await fixture.transport.responses.reply(AgentAPI.path(id, "/illustration-source"), .object(["value": .string("fresh")]))
+        let reads = try SourceProbe(holding: "plot", state: state, live: live)
+        defer { reads.close() }
+        main.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        scroll.update(messages: [other], jumpRequest: 0)
+        guard let host = scroll.documentView?.subviews.first(where: { scroll.rowID(containing: $0) == other.id }) else {
+            throw CheckFailure(description: "Missing unrelated row")
+        }
+        do {
+            let probe = Slot(frame: host.bounds)
+            host.addSubview(probe); probe.bind(visual)
+            defer { probe.unbind(); probe.removeFromSuperview() }
+            try await SessionLifecycleTests.wait("visible wrong row in key session") {
+                NSApp.isActive && main.isKeyWindow && main.occlusionState.contains(.visible) && !probe.visibleRect.isEmpty
+            }
+            try await expectCold(probe)
+            try expect(scroll.rowID(containing: probe) == other.id && !live.isVisible() && reads.calls.isEmpty)
+        }
+
+        main.orderOut(nil)
+        scroll.update(messages: [row], jumpRequest: 0)
+        let slot = try await mountedSlot(for: row, in: scroll)
+        try await expectCold(slot)
+        try expect(slot.window === main && !main.isVisible && !live.isVisible() && reads.calls.isEmpty)
+        main.makeKeyAndOrderFront(nil)
+        try await SessionLifecycleTests.wait("owned row rendered; HTTPS finished while workspace read is held") {
+            live.isVisible() && rendered(slot, height: 790) && reads.waiting && reads.deliveries == ["weather": ["fresh"]]
+        }
+        guard let guest = find(WKWebView.self, in: slot),
+              let host = scroll.documentView?.subviews.first(where: { scroll.rowID(containing: $0) == row.id }) else {
+            throw CheckFailure(description: "Missing publication host or WebKit guest")
+        }
+        // No native source controls, caption, or gap: the mount fills the entire row.
+        try expect(slot.convert(slot.bounds, to: host) == host.bounds && host.bounds.height == CGFloat(widget.preferredHeight))
+        let sheet = window()
+        main.beginSheet(sheet, completionHandler: nil)
+        defer { if main.attachedSheet === sheet { main.endSheet(sheet) }; sheet.close() }
+        try await SessionLifecycleTests.wait("sheet suspended its parent guest") {
+            main.attachedSheet === sheet && !live.isVisible() && guest.window == nil
+        }
+        reads.finish(failing: true)
+        try await SessionLifecycleTests.wait("sheet cancelled workspace read") { reads.cancelled == [true] }
+        main.endSheet(sheet)
+        try await SessionLifecycleTests.wait("sheet dismissal resumed mounted row") { reads.waiting && rendered(slot, height: 790) && live.isVisible() }
+
+        library.openSession(otherID)
+        await library.waitForNavigation()
+        try await SessionLifecycleTests.wait("different selection in the same key window") {
+            library.currentSessionID == otherID && main.isKeyWindow && slot.window === main && guest.window == nil && !live.isVisible()
+        }
+        library.openSession(id)
+        try await SessionLifecycleTests.wait("resident selection restored without remount") {
+            library.currentSessionID == id && live.isVisible() && find(WKWebView.self, in: slot) !== guest && rendered(slot, height: 790)
+        }
+        reads.finish()
+        try await SessionLifecycleTests.wait("programmatic switch cancelled prior read") { reads.cancelled == [true, true] && reads.waiting }
+        scroll.detach()
+        reads.finish()
+        try await SessionLifecycleTests.wait("explicit detach cancelled read") { reads.cancelled == [true, true, true] }
+        try expect(!live.isVisible() && guest.window == nil && reads.deliveries == ["weather": ["fresh"]])
+        try expect(reads.calls == ["plot": 3, "weather": 1])
     }
 }

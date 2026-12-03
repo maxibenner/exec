@@ -2,11 +2,13 @@ import AppKit
 import CryptoKit
 import WebKit
 
-/// Owns one offline renderer for its lifetime. Moving this view between containers
-/// doesn't reload its document. The host chooses bounds from the reported content size.
+/// Owns the native slot and its geometry. Reparenting alone preserves the guest;
+/// an explicit execution pause retires it, so no hidden document keeps running.
 @MainActor final class VisualWidgetSurface: NSView {
-    private enum Phase { case installingRules, expectingShell, expectingFrame, expectingFrameResponse, sealed, failed }
-    private var phase = Phase.installingRules
+    private enum Phase { case dormant, installingRules, expectingShell, expectingFrame, expectingFrameResponse, sealed, failed }
+    private var phase = Phase.dormant
+    private let widget: VisualWidget
+    private var rendererTask: Task<Void, Never>?
     // A transcript row adopts the offered height. Fixed viewports (e.g. inspection) do not.
     // Keep only geometry between mounts, never a renderer or a document.
     final class RowFit {
@@ -23,9 +25,18 @@ import WebKit
     private var appliedAccent: String?
     private static let layoutWorld = WKContentWorld.world(name: "VisualWidgetLayout")
     private let liveSources: [VisualWidget.LiveSource]
-    private var pendingSourceDetails: [String: [String: Any]] = [:]
-    private enum LibraryState { case queued(String?), attempted, installed }
-    private var libraries: [String: LibraryState] = [:]
+    // Native inputs only, scoped to this publication/surface. A present entry with
+    // nil value is an explicit unavailable delivery, not a missing input.
+    private struct Input { let value: String? }
+    private var latest: [String: Input] = [:]
+    // One feed per publication. Bound the IPC backlog even if the guest blocks;
+    // a dashboard wants the newest sample, not an unbounded replay log.
+    private var streamQueue: [Input] = []
+    private var streamDeliveryPending = false
+    // Per guest: data and unavailable notices can be updated; a library insertion
+    // cannot be retried, even if its acknowledgement is lost.
+    private enum Delivery { case sent, inserting, installed }
+    private var deliveries: [String: Delivery] = [:]
 
     private static func validLibrary(_ code: String, pin: String?) -> Bool {
         guard code.utf8.count <= 1024 * 1024, !code.utf8.contains(0),
@@ -35,70 +46,91 @@ import WebKit
         return digest == pin
     }
 
-    /// Push state, not a guest request/reply API. Before both readiness signals arrive,
-    /// keep only the latest value (including null) for each declared source.
+    /// Push state, not a guest request/reply API. Keep the latest bounded value
+    /// for each declared source, including while there is no guest.
     func deliverLiveSource(_ source: VisualWidget.LiveSource, value: String?) {
         guard phase != .failed, let declared = liveSources.first(where: {
             $0.kind == source.kind && $0.name.utf8.elementsEqual(source.name.utf8)
                 && $0.source.utf8.elementsEqual(source.source.utf8) && $0.sha256 == source.sha256
         }) else { return }
+        let input: String?
         switch declared.kind {
         case .script:
-            switch libraries[declared.name] {
-            case .attempted, .installed: return // Insertions cannot be revoked or replayed on this surface.
-            default: break
-            }
-            libraries[declared.name] = .queued(value.flatMap { Self.validLibrary($0, pin: declared.sha256) ? $0 : nil })
-        case .text, .image:
+            input = value.flatMap { Self.validLibrary($0, pin: declared.sha256) ? $0 : nil }
+        case .text, .stream:
+            if let value, value.utf8.count > VisualWidget.LiveSource.maxStreamValueBytes { return }
+            input = value
+        case .image:
             if let value {
-                if declared.kind == .text {
-                    guard value.utf8.count <= 128 * 1024 else { return }
-                } else {
-                    // The producer validates raster bytes; never pass WebKit a URL to resolve.
-                    let base64Limit = (2 * 1024 * 1024 + 2) / 3 * 4
-                    guard let header = ["data:image/png;base64,", "data:image/jpeg;base64,"].first(where: value.hasPrefix),
-                          (1...base64Limit).contains(value.utf8.count - header.utf8.count) else { return }
-                }
+                // The producer validates raster bytes; never pass WebKit a URL to resolve.
+                let base64Limit = (2 * 1024 * 1024 + 2) / 3 * 4
+                guard let header = ["data:image/png;base64,", "data:image/jpeg;base64,"].first(where: value.hasPrefix),
+                      (1...base64Limit).contains(value.utf8.count - header.utf8.count) else { return }
             }
-            pendingSourceDetails[declared.name] = ["name": declared.name, "kind": declared.kind.rawValue, "value": value as Any? ?? NSNull()]
+            input = value
         }
+        if declared.kind == .stream, phase != .dormant {
+            if streamQueue.count == 16 { streamQueue.removeFirst() }
+            streamQueue.append(Input(value: input))
+        }
+        latest[declared.name] = Input(value: input)
+        if deliveries[declared.name] == .sent { deliveries[declared.name] = nil }
         flushLiveSourcesIfReady()
     }
 
     private func flushLiveSourcesIfReady() {
         guard phase == .sealed, navigationFinished, let frame = guestFrame, let webView,
               webView.url == VisualWidgetDocument.shell else { return }
-        for detail in pendingSourceDetails.values {
+        for source in liveSources where source.kind != .script {
+            if source.kind == .stream {
+                guard !streamDeliveryPending else { continue }
+                // On remount replay the previous sample once; while active,
+                // dispatch queued samples in order with at most one IPC in flight.
+                let next: Input?
+                if !streamQueue.isEmpty { next = streamQueue.removeFirst() }
+                else { next = deliveries[source.name] == nil ? latest[source.name] : nil }
+                guard let next else { continue }
+                streamDeliveryPending = true
+                deliveries[source.name] = .sent
+                let detail: [String: Any] = ["name": source.name, "kind": "stream", "value": next.value as Any? ?? NSNull()]
+                webView.callAsyncJavaScript(VisualWidgetDocument.deliverSource, arguments: ["detail": detail], in: frame, in: .page) { [weak self, weak webView] _ in
+                    guard let self, let webView, webView === self.webView else { return }
+                    streamDeliveryPending = false
+                    flushLiveSourcesIfReady()
+                }
+                continue
+            }
+            let name = source.name
+            guard deliveries[name] == nil, let input = latest[name] else { continue }
+            deliveries[name] = .sent
+            let detail: [String: Any] = ["name": name, "kind": source.kind.rawValue, "value": input.value as Any? ?? NSNull()]
             webView.callAsyncJavaScript(VisualWidgetDocument.deliverSource,
                 arguments: ["detail": detail], in: frame, in: .page, completionHandler: nil)
         }
-        pendingSourceDetails.removeAll()
-
-        // Declaration order is dependency order. A pre-insertion failure announces
-        // unavailable and holds the suffix until an explicit valid redelivery. Other
-        // failures, text and pixels can still be reported while a library is waiting.
+        // Declaration order is dependency order. A missing or unacknowledged
+        // library blocks dependent code, not unavailable notices or data.
         var predecessorsInstalled = true
         for library in liveSources where library.kind == .script {
             let name = library.name
-            switch libraries[name] {
-            case .installed: continue
-            case .queued(nil):
-                libraries[name] = nil
+            if deliveries[name] == .installed { continue }
+            let canInsert = predecessorsInstalled
+            predecessorsInstalled = false
+            guard deliveries[name] == nil, let input = latest[name] else { continue }
+            guard let code = input.value else {
+                deliveries[name] = .sent
                 webView.callAsyncJavaScript(VisualWidgetDocument.deliverLibrary,
                     arguments: ["name": name, "code": NSNull()], in: frame, in: .page, completionHandler: nil)
-            case .queued(let code?) where predecessorsInstalled:
-                // Claim before IPC. A lost acknowledgement is ambiguous: never retry
-                // this insertion or release dependent code without a positive result.
-                libraries[name] = .attempted
-                webView.callAsyncJavaScript(VisualWidgetDocument.deliverLibrary,
-                    arguments: ["name": name, "code": code], in: frame, in: .page) { [weak self] result in
-                        guard let self, phase == .sealed, case .success(let inserted as Bool) = result, inserted else { return }
-                        libraries[name] = .installed
-                        flushLiveSourcesIfReady()
-                    }
-            default: break
+                continue
             }
-            predecessorsInstalled = false
+            guard canInsert else { continue }
+            deliveries[name] = .inserting
+            webView.callAsyncJavaScript(VisualWidgetDocument.deliverLibrary,
+                arguments: ["name": name, "code": code], in: frame, in: .page) { [weak self, weak webView] result in
+                    guard let self, let webView, webView === self.webView,
+                          case .success(let inserted as Bool) = result, inserted else { return }
+                    deliveries[name] = .installed
+                    flushLiveSourcesIfReady()
+                }
         }
     }
 
@@ -246,9 +278,11 @@ import WebKit
             forIdentifier: "Exec-Offline-Visual-v1", encodedContentRuleList: VisualWidgetDocument.resourceRules)
     }
 
-    init(widget: VisualWidget, rowFit: RowFit? = nil,
+    init(widget: VisualWidget, rowFit: RowFit? = nil, initiallyActive: Bool = true,
          accentColor: @escaping @MainActor () -> NSColor = { .controlAccentColor }) {
-        liveSources = VisualWidgetDocument.liveSources(for: widget)
+        self.widget = widget
+        let sources = VisualWidgetDocument.liveSources(for: widget)
+        liveSources = sources.count <= 4 ? sources : []
         self.accentColor = accentColor
         self.rowFit = rowFit
         let title = widget.title.isEmpty ? "Interactive visual" : widget.title
@@ -259,7 +293,30 @@ import WebKit
         setAccessibilityRole(.group)
         setAccessibilityLabel(title)
         setAccessibilityHelp(summary)
+        fallback.textColor = .secondaryLabelColor
+        fallback.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(fallback)
+        NSLayoutConstraint.activate([
+            fallback.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            fallback.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            fallback.topAnchor.constraint(equalTo: topAnchor, constant: 8)
+        ])
+        NotificationCenter.default.addObserver(self, selector: #selector(systemColorsDidChange(_:)),
+            name: NSColor.systemColorsDidChangeNotification, object: nil)
+        setExecutionActive(initiallyActive)
+    }
 
+    func setExecutionActive(_ active: Bool) {
+        guard phase != .failed else { return }
+        if active {
+            if phase == .dormant { mountRenderer() }
+        } else if phase != .dormant {
+            retireRenderer(to: .dormant)
+        }
+    }
+
+    private func mountRenderer() {
+        phase = .installingRules
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         configuration.defaultWebpagePreferences.isLockdownModeEnabled = true
@@ -271,9 +328,7 @@ import WebKit
         configuration.allowsAirPlayForMediaPlayback = false
         let accent = resolvedAccent()
         appliedAccent = accent
-        NotificationCenter.default.addObserver(self, selector: #selector(systemColorsDidChange(_:)),
-            name: NSColor.systemColorsDidChangeNotification, object: nil)
-        configuration.setURLSchemeHandler(VisualWidgetDocument(widget: widget, fallback: summary, accent: accent),
+        configuration.setURLSchemeHandler(VisualWidgetDocument(widget: widget, fallback: fallback.stringValue, accent: accent),
                                           forURLScheme: VisualWidgetDocument.scheme)
         let observer = SizeObserver()
         observer.surface = self
@@ -296,27 +351,38 @@ import WebKit
         view.setAllMediaPlaybackSuspended(true, completionHandler: nil)
         view.unregisterDraggedTypes()
         view.isHidden = true
-        addSubview(view)
         webView = view
+        addSubview(view, positioned: .below, relativeTo: fallback)
+        fallback.isHidden = true
 
-        fallback.isHidden = true // A failure state, not a loading placeholder.
-        fallback.textColor = .secondaryLabelColor
-        fallback.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(fallback)
-        NSLayoutConstraint.activate([
-            fallback.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            fallback.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-            fallback.topAnchor.constraint(equalTo: topAnchor, constant: 8)
-        ])
-
-        Task { [weak self] in
+        rendererTask = Task { [weak self, weak view] in
+            guard !Task.isCancelled else { return }
             let rules = await Self.rules.value
-            guard let self, self.phase == .installingRules, let view = self.webView else { return }
+            guard !Task.isCancelled, let self, let view, view === self.webView else { return }
             guard let rules else { self.showFallback(); return }
             view.configuration.userContentController.add(rules)
             self.phase = .expectingShell
             view.load(URLRequest(url: VisualWidgetDocument.shell))
         }
+    }
+
+    private func retireRenderer(to next: Phase) {
+        phase = next
+        rendererTask?.cancel()
+        rendererTask = nil
+        let old = webView
+        webView = nil // Invalidate callback identity before touching WebKit.
+        guestFrame = nil
+        navigationFinished = false
+        lastSample = nil // DOM revisions belong to the old document, not the native slot.
+        deliveries.removeAll()
+        streamQueue.removeAll()
+        streamDeliveryPending = false
+        old?.navigationDelegate = nil
+        old?.uiDelegate = nil
+        old?.stopLoading()
+        old?.removeFromSuperview()
+        fallback.isHidden = false
     }
 
     @available(*, unavailable)
@@ -410,23 +476,15 @@ import WebKit
     """ }
 
     private func showFallback() {
-        phase = .failed
+        retireRenderer(to: .failed)
+        latest.removeAll()
         onRenderFailure?()
-        guestFrame = nil
-        pendingSourceDetails.removeAll()
-        libraries.removeAll()
         let width = max(1, bounds.width - 16)
         let fit = fallback.cell?.cellSize(forBounds: CGRect(x: 0, y: 0, width: width, height: Self.maxMeasuredHeight)) ?? fallback.fittingSize
         let size = CGSize(width: min(Self.maxMeasuredWidth, ceil(min(width, fit.width)) + 16),
                           height: min(Self.maxMeasuredHeight, ceil(fit.height) + 16))
         measuredContentSize = size
         onContentSizeChange?(size)
-        webView?.navigationDelegate = nil
-        webView?.uiDelegate = nil
-        webView?.stopLoading()
-        webView?.removeFromSuperview()
-        webView = nil
-        fallback.isHidden = false
     }
 }
 
@@ -434,7 +492,7 @@ extension VisualWidgetSurface: WKNavigationDelegate, WKUIDelegate {
     // Two one-shot navigations, both initiated by the host. A popup has no
     // targetFrame. Subsequent links, redirects, reloads and downloads all fail shut.
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
-        guard action.navigationType == .other, !action.shouldPerformDownload,
+        guard webView === self.webView, action.navigationType == .other, !action.shouldPerformDownload,
               action.sourceFrame.isMainFrame, let target = action.targetFrame,
               action.request.httpMethod == "GET" else { return .cancel }
         switch (phase, target.isMainFrame, action.request.url) {
@@ -446,7 +504,7 @@ extension VisualWidgetSurface: WKNavigationDelegate, WKUIDelegate {
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse) async -> WKNavigationResponsePolicy {
-        guard response.canShowMIMEType, response.response.mimeType == "text/html" else { return .cancel }
+        guard webView === self.webView, response.canShowMIMEType, response.response.mimeType == "text/html" else { return .cancel }
         switch (phase, response.isForMainFrame, response.response.url) {
         case (.expectingFrame, true, VisualWidgetDocument.shell): return .allow
         case (.expectingFrameResponse, false, VisualWidgetDocument.frame): phase = .sealed; return .allow
@@ -455,6 +513,7 @@ extension VisualWidgetSurface: WKNavigationDelegate, WKUIDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard webView === self.webView else { return }
         guard phase == .sealed else { showFallback(); return }
         navigationFinished = true
         flushLiveSourcesIfReady()
@@ -463,16 +522,22 @@ extension VisualWidgetSurface: WKNavigationDelegate, WKUIDelegate {
         // A loaded document must remain usable even if it supplies no valid
         // geometry or its slot never adopts the offer. This isn't the normal
         // reveal path and doesn't relax validation of size messages.
-        Task { [weak self, weak webView] in
+        rendererTask = Task { [weak self, weak webView] in
             try? await Task.sleep(for: .seconds(1))
-            guard let self, phase == .sealed, let webView, webView === self.webView else { return }
+            guard !Task.isCancelled, let self, let webView, webView === self.webView else { return }
             webView.isHidden = false
         }
     }
 
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) { showFallback() }
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) { showFallback() }
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { showFallback() }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
+        if webView === self.webView { showFallback() }
+    }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
+        if webView === self.webView { showFallback() }
+    }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        if webView === self.webView { showFallback() }
+    }
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? { nil }
