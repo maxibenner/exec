@@ -18,7 +18,6 @@ import WebKit
     }
     private let rowFit: RowFit?
     private var navigationFinished = false
-    private let fallback: NSTextField
     private var webView: WKWebView?
     private let accentColor: @MainActor () -> NSColor
     private var guestFrame: WKFrameInfo?
@@ -161,11 +160,11 @@ import WebKit
     }
 
     // A snapshot is valid only for this surface's live, sealed renderer. A load failure
-    // or WebContent termination can switch to fallback even while WebKit is snapshotting.
+    // or WebContent termination can retire it even while WebKit is snapshotting.
     func inspectionSnapshot(of view: WKWebView) async throws -> NSImage? {
         func ready() -> Bool {
             phase == .sealed && webView === view && view.superview === self && !view.isHidden
-                && fallback.isHidden && !view.isLoading && view.url == VisualWidgetDocument.shell
+                && !view.isLoading && view.url == VisualWidgetDocument.shell
         }
         guard ready() else { return nil }
         let configuration = WKSnapshotConfiguration()
@@ -287,20 +286,11 @@ import WebKit
         self.rowFit = rowFit
         let title = widget.title.isEmpty ? "Interactive visual" : widget.title
         let summary = widget.summary.isEmpty ? title : widget.summary
-        fallback = NSTextField(wrappingLabelWithString: summary)
         super.init(frame: .zero)
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
         setAccessibilityLabel(title)
         setAccessibilityHelp(summary)
-        fallback.textColor = .secondaryLabelColor
-        fallback.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(fallback)
-        NSLayoutConstraint.activate([
-            fallback.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            fallback.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-            fallback.topAnchor.constraint(equalTo: topAnchor, constant: 8)
-        ])
         NotificationCenter.default.addObserver(self, selector: #selector(systemColorsDidChange(_:)),
             name: NSColor.systemColorsDidChangeNotification, object: nil)
         setExecutionActive(initiallyActive)
@@ -328,7 +318,7 @@ import WebKit
         configuration.allowsAirPlayForMediaPlayback = false
         let accent = resolvedAccent()
         appliedAccent = accent
-        configuration.setURLSchemeHandler(VisualWidgetDocument(widget: widget, fallback: fallback.stringValue, accent: accent),
+        configuration.setURLSchemeHandler(VisualWidgetDocument(widget: widget, accent: accent),
                                           forURLScheme: VisualWidgetDocument.scheme)
         let observer = SizeObserver()
         observer.surface = self
@@ -352,14 +342,13 @@ import WebKit
         view.unregisterDraggedTypes()
         view.isHidden = true
         webView = view
-        addSubview(view, positioned: .below, relativeTo: fallback)
-        fallback.isHidden = true
+        addSubview(view)
 
         rendererTask = Task { [weak self, weak view] in
             guard !Task.isCancelled else { return }
             let rules = await Self.rules.value
             guard !Task.isCancelled, let self, let view, view === self.webView else { return }
-            guard let rules else { self.showFallback(); return }
+            guard let rules else { self.rendererFailed(); return }
             view.configuration.userContentController.add(rules)
             self.phase = .expectingShell
             view.load(URLRequest(url: VisualWidgetDocument.shell))
@@ -382,7 +371,6 @@ import WebKit
         old?.uiDelegate = nil
         old?.stopLoading()
         old?.removeFromSuperview()
-        fallback.isHidden = false
     }
 
     @available(*, unavailable)
@@ -475,16 +463,10 @@ import WebKit
     })();
     """ }
 
-    private func showFallback() {
+    private func rendererFailed() {
         retireRenderer(to: .failed)
         latest.removeAll()
         onRenderFailure?()
-        let width = max(1, bounds.width - 16)
-        let fit = fallback.cell?.cellSize(forBounds: CGRect(x: 0, y: 0, width: width, height: Self.maxMeasuredHeight)) ?? fallback.fittingSize
-        let size = CGSize(width: min(Self.maxMeasuredWidth, ceil(min(width, fit.width)) + 16),
-                          height: min(Self.maxMeasuredHeight, ceil(fit.height) + 16))
-        measuredContentSize = size
-        onContentSizeChange?(size)
     }
 }
 
@@ -514,7 +496,7 @@ extension VisualWidgetSurface: WKNavigationDelegate, WKUIDelegate {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard webView === self.webView else { return }
-        guard phase == .sealed else { showFallback(); return }
+        guard phase == .sealed else { rendererFailed(); return }
         navigationFinished = true
         flushLiveSourcesIfReady()
         revealIfReady()
@@ -530,13 +512,13 @@ extension VisualWidgetSurface: WKNavigationDelegate, WKUIDelegate {
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
-        if webView === self.webView { showFallback() }
+        if webView === self.webView { rendererFailed() }
     }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
-        if webView === self.webView { showFallback() }
+        if webView === self.webView { rendererFailed() }
     }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        if webView === self.webView { showFallback() }
+        if webView === self.webView { rendererFailed() }
     }
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,

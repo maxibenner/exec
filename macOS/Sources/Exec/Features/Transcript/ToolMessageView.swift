@@ -15,8 +15,6 @@ struct ToolMessageView: View {
             if let attachment = shown.attachment, let preview = ChatImagePreview(published: attachment, label: shown.title) {
                 ToolImageView(preview: preview, maxHeight: CGFloat(shown.preferredHeight), cornerRadius: 0)
                     .accessibilityHint(Text(verbatim: shown.summary))
-            } else {
-                Text(verbatim: shown.summary)
             }
         case .generated(let attachment):
             GeneratedImageView(attachment: attachment)

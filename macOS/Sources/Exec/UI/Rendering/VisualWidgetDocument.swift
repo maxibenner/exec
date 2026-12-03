@@ -55,33 +55,29 @@ import WebKit
         return widget.liveSources
     }
 
-    init(widget: VisualWidget, fallback: String, accent: String) {
+    init(widget: VisualWidget, accent: String) {
         let isSVG = widget.authoredDocument?.format == .svg
         let liveImages = Self.liveSources(for: widget).contains { $0.kind == .image }
         let policy = isSVG ? Self.svgPolicy : Self.framePolicy + (liveImages ? "; img-src data:" : "")
         // WebKit's isolated-world layout observer needs timers, even for an
         // image. Keep the opaque sandbox; CSP forbids *all page scripts* for SVG.
         frameResponsePolicy = policy + "; sandbox allow-scripts"
-        frameHTML = Data(Self.guestHTML(widget: widget, fallback: fallback, accent: accent, policy: policy).utf8)
-    }
-
-    private static func escapeHTML(_ string: String) -> String {
-        string.replacingOccurrences(of: "&", with: "&amp;")
-            .replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
-            .replacingOccurrences(of: "\"", with: "&quot;")
+        frameHTML = Data(Self.guestHTML(widget: widget, accent: accent, policy: policy).utf8)
     }
 
     // SVG is always decoded by WebKit's restricted image renderer. Neither XML,
     // foreignObject markup nor URLs from the original become part of this DOM.
-    private static func svgHTML(source: String, fallback: String) -> String {
+    private static func svgHTML(source: String) -> String {
+        // WebKit collapses a failed inline image with empty alt text. A block
+        // image paints a broken-image icon instead. Avoid inline baseline space.
         """
         \(head(policy: svgPolicy))
-        <style>html,body{margin:0}img{display:block;max-width:100%;height:auto;pointer-events:none}</style>
-        </head><body><img alt="\(escapeHTML(fallback))" draggable="false" src="data:image/svg+xml;base64,\(Data(source.utf8).base64EncodedString())"></body></html>
+        <style>html,body{margin:0}body{line-height:0}img{display:inline;vertical-align:top;max-width:100%;height:auto;pointer-events:none}</style>
+        </head><body><img alt="" draggable="false" src="data:image/svg+xml;base64,\(Data(source.utf8).base64EncodedString())"></body></html>
         """
     }
 
-    // A measurement can also identify the fallback document. Apply the bootstrap's
+    // A measurement can also identify the empty bootstrap. Apply the bootstrap's
     // offline-realm check to deliveries too; a failed lockdown check stays inert.
     private static let requireOfflineGuest = """
         if (self === top || parent !== top || self.origin !== 'null') return;
@@ -120,8 +116,8 @@ import WebKit
         return available;
         """
 
-    private static func guestHTML(widget: VisualWidget, fallback: String, accent: String, policy: String) -> String {
-        if let file = widget.authoredDocument, file.format == .svg { return svgHTML(source: file.source, fallback: fallback) }
+    private static func guestHTML(widget: VisualWidget, accent: String, policy: String) -> String {
+        if let file = widget.authoredDocument, file.format == .svg { return svgHTML(source: file.source) }
         func encoded(_ string: String) -> String { Data(string.utf8).base64EncodedString() }
         let render: String
         if let file = widget.authoredDocument {
@@ -144,11 +140,10 @@ import WebKit
             """
         } else {
             render = """
-            const summary = document.querySelector('p');
             const style = document.createElement('style');
-            const showSummary = () => { style.remove(); document.body.replaceChildren(summary); };
-            window.addEventListener('error', showSummary);
-            window.addEventListener('unhandledrejection', showSummary);
+            const clearGuest = () => { style.remove(); document.body.replaceChildren(); };
+            window.addEventListener('error', clearGuest);
+            window.addEventListener('unhandledrejection', clearGuest);
             try {
               style.textContent = decode('\(encoded(widget.css))');
               document.head.append(style);
@@ -156,13 +151,13 @@ import WebKit
               const script = document.createElement('script');
               script.textContent = decode('\(encoded(widget.javascript))');
               document.body.append(script);
-            } catch { showSummary(); }
+            } catch { clearGuest(); }
             """
         }
         return """
         \(head(policy: policy))
         <style>:where(:root) { --exec-native-accent:\(accent) }
-        \(theme)</style></head><body><p>\(escapeHTML(fallback))</p><script>
+        \(theme)</style></head><body><script data-exec-bootstrap>
         (() => {
           \(requireOfflineGuest)
           const decode = s => new TextDecoder().decode(Uint8Array.from(atob(s), c => c.charCodeAt(0)));

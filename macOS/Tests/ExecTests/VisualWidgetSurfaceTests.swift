@@ -92,8 +92,9 @@ import WebKit
         try await fixture.waitFor(hostStyle)
 
         let unsafe = try await WidgetFixture(widget, simulateMissingLockdown: true)
-        let fallbackOnly = try await unsafe.bool("document.body.innerText.trim() === 'Summary' && !document.querySelector('#authored,button')")
-        try expect(fallbackOnly)
+        try await unsafe.waitFor("""
+            document.readyState === 'complete' && document.body.innerText.trim() === '' && !document.querySelector('#authored,button')
+            """)
     }
 
     // A single synthetic 1x1 PNG; no endpoint, filesystem or snapshot needed.
@@ -241,7 +242,9 @@ import WebKit
         for missingLockdown in [false, true] {
             let offline = try await WidgetFixture(widget(missingLockdown ? UUID() : nil), simulateMissingLockdown: missingLockdown,
                                                    beforeNavigation: { $0.deliverLiveSource(base, value: baseCode) })
-            try await offline.waitForSize { $0.height > 0 }
+            // Give even a blank guest real geometry so the size observer identifies its frame for delivery.
+            _ = try await offline.bool("document.body.style.minHeight = '64px'; true")
+            try await offline.waitForSize { $0.height >= 64 }
             let ran = try await offline.bool("!!document.body.dataset.trace || [...document.scripts].some(s => s.textContent.startsWith('const localLabel'))")
             try expect(!ran)
         }
@@ -575,10 +578,10 @@ import WebKit
         let surface = VisualWidgetSurface(widget: widget, rowFit: .init())
         surface.frame = bounds
         window.contentView = surface
-        guard let web = surface.subviews.compactMap({ $0 as? WKWebView }).first,
-              let label = surface.subviews.compactMap({ $0 as? NSTextField }).first else {
-            throw CheckFailure(description: "Missing widget views")
+        guard let web = surface.subviews.compactMap({ $0 as? WKWebView }).first else {
+            throw CheckFailure(description: "Missing fitted renderer")
         }
+        try expect(!surface.subviews.contains { $0 is NSTextField })
         func wait(_ description: String, for condition: () -> Bool) async throws {
             for _ in 0..<300 {
                 if condition() { return }
@@ -586,21 +589,20 @@ import WebKit
             }
             throw CheckFailure(description: description)
         }
-        try expect(web.isHidden && label.isHidden)
+        try expect(web.isHidden)
         try await wait("No initial measurement at the preferred height") {
             !web.isLoading && surface.measuredContentSize?.height == 108
         }
-        try expect(web.isHidden && label.isHidden)
+        try expect(web.isHidden)
         // A width change overtakes the first height offer before the row can adopt it.
         window.setContentSize(CGSize(width: 440, height: 108))
         try await wait("No measurement at the new width") { surface.measuredContentSize?.height == 32 }
-        try expect(web.isHidden && label.isHidden)
+        try expect(web.isHidden)
         window.setContentSize(CGSize(width: 440, height: 48)) // Host applies its floor.
         try await wait("Fitted widget did not reveal") { !web.isHidden }
-        try expect(label.isHidden)
         window.setContentSize(bounds.size)
         try await wait("No live measurement after reveal") { surface.measuredContentSize?.height == 108 }
-        try expect(!web.isHidden && label.isHidden)
+        try expect(!web.isHidden)
     }
 
     func publishedGridMeasuresAtAvailableWidth() async throws {
@@ -654,16 +656,36 @@ import WebKit
         try await fixture.waitForSize { $0.width == 4096 }
     }
 
-    func failedWidgetsRetainPlainTextSummary() async throws {
+    func legacyRenderErrorClearsVisibleContent() async throws {
         let widget = VisualWidget(title: "Example", summary: "Change < 2% & stable.", html: "<p>Rendering</p>", css: "",
-                                  javascript: "throw new Error('test fixture')", preferredHeight: 180)
+            javascript: "document.documentElement.dataset.attempted = 'yes'; throw new Error('test fixture')", preferredHeight: 180)
         let fixture = try await WidgetFixture(widget)
-        let fallback = try await fixture.string("document.body.innerText.trim()")
-        try expect(fallback == widget.summary)
-        // Exercise the terminal failure callback without killing a WebKit process.
-        fixture.surface.webViewWebContentProcessDidTerminate(fixture.webView)
-        try expect(fixture.webView.superview == nil)
-        try expect(fixture.surface.subviews.contains { ($0 as? NSTextField)?.stringValue == widget.summary && !$0.isHidden })
+        try await fixture.waitFor("document.documentElement.dataset.attempted === 'yes' && document.body.innerText.trim() === ''")
+        try expect(fixture.surface.accessibilityHelp() == widget.summary)
+    }
+
+    func dormantAndFailedSurfacesStayBlank() throws {
+        _ = NSApplication.shared
+        let widget = VisualWidget.document(name: "chart.html", source: "<p>Chart</p>", title: "Trend", summary: "Rising", preferredHeight: 180)
+        let surface = VisualWidgetSurface(widget: widget, initiallyActive: false)
+        surface.frame.size = CGSize(width: 360, height: 180)
+        func expectBlank() throws {
+            try expect(!surface.subviews.contains { $0 is WKWebView || $0 is NSTextField })
+            try expect(surface.measuredContentSize == nil)
+            try expect(surface.accessibilityLabel() == widget.title && surface.accessibilityHelp() == widget.summary)
+        }
+        try expectBlank()
+
+        var failures = 0, sizeChanges = 0
+        surface.onRenderFailure = { failures += 1 }
+        surface.onContentSizeChange = { _ in sizeChanges += 1 }
+        surface.setExecutionActive(true)
+        guard let web = surface.subviews.compactMap({ $0 as? WKWebView }).first else { throw CheckFailure(description: "Missing renderer") }
+        // Fail before navigation can measure anything, without killing a WebKit process.
+        surface.webViewWebContentProcessDidTerminate(web)
+        surface.setExecutionActive(true)
+        try expect(failures == 1 && sizeChanges == 0)
+        try expectBlank()
     }
 }
 

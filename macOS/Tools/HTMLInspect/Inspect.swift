@@ -43,7 +43,9 @@ private struct Unavailable: Error {}
           addEventListener('unhandledrejection', e => { if (e.isTrusted) ++errors }, true);
           addEventListener('securitypolicyviolation', e => { if (e.isTrusted) ++csp }, true);
           globalThis.inspectFacts = isSVG => {
-            // SVG must be the successfully decoded inert image, not its broken-image alt text.
+            // A successful HTML publication replaces the bootstrap document. A chart need not contain text.
+            if (!isSVG && document.querySelector('script[data-exec-bootstrap]')) return null;
+            // SVG must be the successfully decoded inert image.
             if (isSVG && !(document.images.length === 1 && document.images[0].complete && document.images[0].naturalWidth > 0)) return null;
             const text = document.body?.innerText ?? '';
             const root = document.scrollingElement ?? document.documentElement;
@@ -80,10 +82,9 @@ private struct Unavailable: Error {}
         // Never order front, activate or load a file URL.
         let window = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
         let isSVG = name.hasSuffix(".svg")
-        let fallback = UUID().uuidString // Identify the bootstrap fallback; never return it as a preview.
         let widget = isSVG
-            ? VisualWidget.svg(name: name, source: source, title: name, summary: fallback, preferredHeight: height)
-            : VisualWidget.document(name: name, source: source, title: name, summary: fallback, preferredHeight: height)
+            ? VisualWidget.svg(name: name, source: source, title: name, summary: "", preferredHeight: height)
+            : VisualWidget.document(name: name, source: source, title: name, summary: "", preferredHeight: height)
         window.appearance = NSAppearance(named: .aqua)
         let surface = VisualWidgetSurface(widget: widget)
         surface.frame = bounds
@@ -103,7 +104,7 @@ private struct Unavailable: Error {}
                 // Sample after load, not a claim that animations/async JS have finished.
                 try await Task.sleep(for: .milliseconds(150))
                 let facts = try await view.evaluateJavaScript("globalThis.inspectFacts(\(isSVG))", in: frame, contentWorld: world)
-                guard let facts = facts as? [String: Any], facts["text"] as? String != fallback,
+                guard let facts = facts as? [String: Any],
                       facts["viewportWidth"] as? Int == width, facts["viewportHeight"] as? Int == height,
                       let image = try await surface.inspectionSnapshot(of: view) else { throw Unavailable() }
                 var packet = try JSONSerialization.data(withJSONObject: facts)

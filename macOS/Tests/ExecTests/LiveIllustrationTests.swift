@@ -41,10 +41,10 @@ import WebKit
     }
 
     private func expectCold(_ slot: Slot) async throws {
-        // Give deferred attachment/layout a turn. A native summary (or no surface yet)
-        // is fine; neither an attached WebKit page nor a prior DOM measurement is.
+        // Attachment can be deferred, but the cold slot must stay blank throughout layout.
         for _ in 0..<6 {
-            try expect(find(WKWebView.self, in: slot) == nil && find(VisualWidgetSurface.self, in: slot)?.measuredContentSize == nil)
+            try expect(find(NSTextField.self, in: slot) == nil && find(WKWebView.self, in: slot) == nil)
+            try expect(find(VisualWidgetSurface.self, in: slot)?.measuredContentSize == nil)
             try await Task.sleep(for: .milliseconds(50))
         }
     }
