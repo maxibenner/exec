@@ -6,6 +6,27 @@
         <description>Stable updates for Exec on macOS.</description>
         <language>en</language>
         <item>
+            <title>0.1.22</title>
+            <pubDate>Thu, 03 Dec 2026 23:34:08 +0100</pubDate>
+            <link>https://github.com/maxibenner/exec</link>
+            <sparkle:version>25</sparkle:version>
+            <sparkle:shortVersionString>0.1.22</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[Features
+- Interactive inline HTML illustrations
+- Collapgsible tool history
+- Compact pasted text
+
+Fixes
+- Notification clicks now open the right session
+- Primary buttons and links now use the system access color
+- Fixed an issue that would prevent users from adding new providers while sessions were acitve
+- Various minor fixes and improvements
+]]></description>
+            <enclosure url="https://github.com/maxibenner/exec/releases/download/v0.1.22/Exec-0.1.22-macOS-arm64.zip" length="15767259" type="application/octet-stream" sparkle:edSignature="esr3zLszVPj/FDfIR5iH/8AtPznuSDDMxpQUvThuIABgxWD7HkQa++cxlqCi+mdOwXzOzzRoNu2WcezcnXecAQ=="/>
+        </item>
+        <item>
             <title>0.1.21</title>
             <pubDate>Mon, 30 Nov 2026 21:27:10 +0100</pubDate>
             <link>https://github.com/maxibenner/exec</link>
