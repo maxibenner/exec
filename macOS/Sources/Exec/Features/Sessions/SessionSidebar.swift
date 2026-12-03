@@ -18,6 +18,7 @@ private struct SidebarSessionGroup: Identifiable {
 }
 
 struct SessionSidebar: View {
+    @Environment(\.self) private var environment
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var store: ChatLibrary
     let open: (UUID) -> Void
@@ -45,6 +46,10 @@ struct SessionSidebar: View {
         let sessions = groups
         let rootIDs = sessions.map(\.id)
         let shortcutIDs = rootIDs.prefix(9)
+        // The native drag image is drawn offscreen. Resolve both label styles in
+        // the sidebar's appearance before AppKit snapshots the row.
+        let titleColor = Color(Color.primary.resolve(in: environment))
+        let detailColor = Color(Color.secondary.resolve(in: environment))
         // The library paints grey selection; native table selection stays empty.
         List {
             ForEach(sessions) { group in
@@ -88,6 +93,7 @@ struct SessionSidebar: View {
                                 rename: { beginRenaming(session) }, delete: { delete(session) })
                         }
                 }
+                .foregroundStyle(titleColor, detailColor)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
                 .modifier(SidebarAnimatedHeight(animation: rowAnimation))
