@@ -83,40 +83,62 @@ import XCTest
         capture("native-markdown-blocks-last-column", app: app)
     }
 
-    func testReplyDisclosesAndCollapsesItsToolRun() {
+    func testShellRowExpandsIndependentlyAndRestoresWithinItsConversation() {
         let app = launch(["--transcript-tools", "--transcript-tool-reply"])
         let table = app.tables["native-transcript"]
-        let pill = table.buttons["Ran 3 tools"]
-        XCTAssertTrue(pill.waitForExistence(timeout: 5))
-        XCTAssertEqual(pill.value as? String, "Collapsed")
-        let first = table.cells["transcript-tool:result-first"]
-        XCTAssertFalse(first.exists)
-        pill.tap()
-        XCTAssertTrue(first.waitForExistence(timeout: 5))
-        XCTAssertEqual(pill.value as? String, "Expanded")
+        let shell = table.cells["transcript-tool:result-first"]
+        let disclosure = shell.buttons.firstMatch
+        let read = table.cells["transcript-tool:result-second"]
         let reply = table.cells["transcript-message-reply"]
-        XCTAssertLessThan(pill.frame.midY, first.frame.midY)
-        XCTAssertLessThan(first.frame.midY, reply.frame.midY)
-        first.buttons.firstMatch.tap()
-        let output = first.staticTexts["Isolated first output"]
+        let group = table.buttons["Ran 2 tools"]
+        let failure = table.cells["transcript-tool:result-inspect"]
+        let single = table.cells["transcript-tool:result-active"]
+        XCTAssertTrue(group.waitForExistence(timeout: 5))
+        XCTAssertEqual(group.value as? String, "Collapsed")
+        XCTAssertFalse(shell.exists)
+        XCTAssertTrue(failure.exists)
+        XCTAssertTrue(single.exists)
+        XCTAssertTrue(single.buttons.firstMatch.label.contains("Print active"))
+        XCTAssertFalse(single.buttons.firstMatch.label.contains("printf"))
+        XCTAssertLessThan(group.frame.midY, failure.frame.midY)
+        XCTAssertLessThan(failure.frame.midY, single.frame.midY)
+        XCTAssertLessThan(single.frame.midY, reply.frame.midY)
+        XCTAssertFalse(table.buttons["Ran 1 tool"].exists)
+        group.tap()
+        XCTAssertTrue(shell.waitForExistence(timeout: 5))
+        XCTAssertLessThan(shell.frame.midY, read.frame.midY)
+        XCTAssertFalse(table.cells["transcript-tool:result-quiet"].exists)
+        XCTAssertEqual(disclosure.value as? String, "Collapsed")
+        XCTAssertTrue(disclosure.label.contains("Run shell command"))
+        XCTAssertFalse(disclosure.label.contains("pwd"))
+        let command = shell.staticTexts["pwd\nprintf 'first'"]
+        let output = shell.staticTexts["Isolated first output"]
+        XCTAssertFalse(command.exists)
+        XCTAssertFalse(output.exists)
+        disclosure.tap()
         XCTAssertTrue(output.waitForExistence(timeout: 5))
+        XCTAssertTrue(command.exists)
+        XCTAssertEqual(disclosure.value as? String, "Expanded")
+        XCTAssertEqual(read.buttons.firstMatch.value as? String, "Collapsed")
 
-        // The two resident sessions have identical fixture row IDs. Only the
-        // one in which the user opened the trace should restore it that way.
+        // The two sessions share fixture row IDs but not disclosure state.
         app.navigationBars.buttons.firstMatch.tap()
         app.buttons["session-fixture-2"].tap()
-        XCTAssertTrue(pill.waitForExistence(timeout: 5))
-        XCTAssertEqual(pill.value as? String, "Collapsed")
+        XCTAssertTrue(group.waitForExistence(timeout: 5))
+        XCTAssertEqual(group.value as? String, "Collapsed")
+        XCTAssertFalse(shell.exists)
         app.navigationBars.buttons.firstMatch.tap()
         app.buttons["session-fixture-1"].tap()
         XCTAssertTrue(output.waitForExistence(timeout: 5))
-        pill.tap()
-        wait(NSPredicate(format: "exists == false"), on: first)
-        XCTAssertEqual(pill.value as? String, "Collapsed")
+        group.tap()
+        wait(NSPredicate(format: "exists == false"), on: shell)
+        XCTAssertEqual(group.value as? String, "Collapsed")
+        XCTAssertTrue(failure.exists)
+        XCTAssertTrue(single.exists)
         XCTAssertTrue(reply.exists)
     }
 
-    func testLiveToolsStayOutOfTranscript() {
+    func testLiveToolOnlyTailUsesTheIndicatorUntilAVisibleBoundary() {
         let app = launch(["--transcript-tools"])
         let table = app.tables["native-transcript"]
         XCTAssertTrue(table.cells["transcript-message-tool-question"].waitForExistence(timeout: 5))

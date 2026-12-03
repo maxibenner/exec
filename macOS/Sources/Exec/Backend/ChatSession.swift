@@ -124,16 +124,17 @@ import CryptoKit
     }
     var isWorking: Bool { busy }
     private(set) var showsThinkingIndicator = false
-    var toolActivityLabel: String? { snapshot?.toolActivityLabel }
+    var toolActivityLabel: String? { showsThinkingIndicator ? snapshot?.toolActivityLabel : nil }
     private var thinkingOperationID: UUID?
     private var thinkingDelayTask: Task<Void, Never>?
 
     /// Track each idle gap even while this session's transcript is unmounted.
     /// A different operation is a fresh gap, even without an intervening terminal snapshot.
     private func updateThinkingIndicator() {
+        let executing = snapshot?.hasExecutingTool == true
         let operationID = !commandsClosed && !deletedRemotely && !isStopping && !isRestoringSession &&
-            !isCompacting && snapshot?.showsThinkingIndicator == true ? snapshot?.operation?.id : nil
-        if let operationID, snapshot?.activeToolCallID != nil {
+            (executing || !isCompacting) && snapshot?.showsThinkingIndicator == true ? snapshot?.operation?.id : nil
+        if let operationID, executing {
             thinkingDelayTask?.cancel()
             thinkingDelayTask = nil
             thinkingOperationID = operationID

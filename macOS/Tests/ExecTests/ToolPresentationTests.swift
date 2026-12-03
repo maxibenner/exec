@@ -6,7 +6,7 @@ import SwiftUI
         ToolResult(call: ToolCall(id: name, name: name, arguments: arguments), text: output)
     }
 
-    func descriptiveShellTitlesPreserveCommandAndResults() throws {
+    func shellHeadersPreserveCommandAndResults() throws {
         let call = ToolCall(id: "shell", name: "shell", arguments: #"{"command":"swift test","description":"Run the Swift tests"}"#)
         let result = ToolResult(call: call, text: "Exit code: 1\nTest failed")
         let display = ToolPresentation(call: call, result: result)
@@ -14,7 +14,8 @@ import SwiftUI
         try expect(display.inputs == [.init(title: "Command", text: "swift test")])
         for metadata in ["", #", "description": "  ""#, #", "description": null"#, #", "description": 42"#] {
             let legacy = ToolCall(id: "legacy", name: "shell", arguments: "{\"command\":\"swift test\"\(metadata)}")
-            try expect(ToolPresentation(call: legacy).summary == "swift test")
+            let display = ToolPresentation(call: legacy)
+            try expect(display.summary == "Run shell command" && display.inputs == [.init(title: "Command", text: "swift test")])
         }
         let read = ToolCall(id: "read", name: "read_file", arguments: #"{"path":"README.md","description":"Ignored"}"#)
         try expect(ToolPresentation(call: read).summary == "README.md")
@@ -27,7 +28,7 @@ import SwiftUI
         let command = "printf 'hello'\nprintf 'world'"
         let arguments = String(decoding: try JSONEncoder().encode(["command": command]), as: UTF8.self)
         let shell = ToolPresentation(result("shell", arguments, "Exit code: 2\nhello\nworld\n"))
-        try expect(shell.summary == command && shell.singleLineSummary == "printf 'hello' ↵ printf 'world'")
+        try expect(shell.singleLineSummary == "Run shell command")
         try expect(shell.detail == nil && shell.inputs == [.init(title: "Command", text: command)])
         try expect(shell.output == "Exit code: 2\nhello\nworld\n")
         let empty = ToolPresentation(result("shell", arguments, "Exit code: 0\n"))
@@ -85,7 +86,7 @@ import SwiftUI
             "Tool error: Cannot run command."
         ] {
             let presentation = ToolPresentation(result("shell", #"{"command":"some command"}"#, text))
-            try expect(presentation.summary == "some command" && presentation.detail == nil)
+            try expect(presentation.summary == "Run shell command" && presentation.detail == nil)
             try expect(presentation.output == text && presentation.outputTitle == "Result")
         }
         let denied = ToolPresentation(result("edit_file", #"{"path":"file","expected_revision":"new","old_text":"","new_text":"new"}"#,
@@ -100,7 +101,8 @@ import SwiftUI
             } else {
                 try expect(malformed.inputs == [.init(title: "Arguments", text: "{broken")])
             }
-            try expect(malformed.summary == nil && malformed.output == "Tool error: invalid arguments")
+            try expect(malformed.summary == (name == "shell" ? "Run shell command" : nil))
+            try expect(malformed.output == "Tool error: invalid arguments")
         }
         let unknown = ToolPresentation(result("unknown_tool", #"{"custom":true}"#, "Exact result\n"))
         try expect(unknown.title == "unknown_tool" && unknown.output == "Exact result\n")

@@ -146,8 +146,9 @@ struct NativeTranscript: UIViewControllerRepresentable {
                     let cell = table.dequeueReusableCell(withIdentifier: "tool", for: path)
                     cell.accessibilityIdentifier = "transcript-\(id)"
                     cell.contentConfiguration = UIHostingConfiguration {
-                        MobileToolRunPill(count: count, expanded: open) { disclose(!open) }
-                    }.margins(.horizontal, TranscriptMessageStyle.rowInset).margins(.vertical, 0)
+                        ToolRunDisclosure(count: count, expanded: open) { disclose(!open) }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }.margins(.horizontal, TranscriptMessageStyle.rowInset).margins(.vertical, 4)
                     return cell
                 case let .tool(call, result, open, first, last):
                     let cell = table.dequeueReusableCell(withIdentifier: "tool", for: path)
@@ -155,7 +156,8 @@ struct NativeTranscript: UIViewControllerRepresentable {
                     cell.contentConfiguration = UIHostingConfiguration {
                         MobileToolCard(call: call, result: result, expanded: Binding(get: { open }, set: disclose),
                                        first: first, last: last)
-                    }.margins(.horizontal, TranscriptMessageStyle.rowInset).margins(.vertical, 0)
+                    }.margins(.horizontal, TranscriptMessageStyle.rowInset)
+                        .margins(.top, first ? 4 : 0).margins(.bottom, last ? 4 : 0)
                     return cell
                 }
             }
@@ -170,9 +172,14 @@ struct NativeTranscript: UIViewControllerRepresentable {
         func update(conversationID: String?, snapshot: RemoteJSON, sendPin: TranscriptSendPin? = nil,
                     showsThinkingIndicator: Bool,
                     viewState: TranscriptViewState?, table: TranscriptTableView) {
-            pendingUpdate = Update(conversationID: conversationID, snapshot: snapshot, sendPin: sendPin,
-                                   showsThinkingIndicator: showsThinkingIndicator,
-                                   viewState: viewState)
+            let update = Update(conversationID: conversationID, snapshot: snapshot, sendPin: sendPin,
+                                showsThinkingIndicator: showsThinkingIndicator, viewState: viewState)
+            pendingUpdate = update
+            // Rows may wait for a diff or a follow animation. Live activity on an
+            // already-mounted conversation must not wait (or survive cancellation).
+            if attached, self.conversationID == conversationID, presentation?.generation == viewState?.generation {
+                table.setThinkingIndicator(showsThinkingIndicator, label: update.activityLabel)
+            }
             scheduleUpdate(table)
         }
         private func scheduleUpdate(_ table: TranscriptTableView) {
@@ -191,7 +198,6 @@ struct NativeTranscript: UIViewControllerRepresentable {
             pendingUpdate = nil
             let changedConversation = conversationID != update.conversationID || presentation?.generation != update.viewState?.generation
             let initial = changedConversation || currentUpdate == nil
-            let label = update.activityLabel
             let nextExpanded = initial ? (update.viewState?.expanded ?? []) : expanded
             let projected = RemoteTranscriptRow.project(update.snapshot, expanded: nextExpanded)
             let next = Dictionary(uniqueKeysWithValues: projected.map { ($0.id, $0) })
@@ -199,11 +205,9 @@ struct NativeTranscript: UIViewControllerRepresentable {
             let previousRatios = initial ? (update.viewState?.imageAspectRatios ?? [:]) : imageAspectRatios
             let changedImages = Set(previousRatios.keys).union(nextRatios.keys).filter { previousRatios[$0] != nextRatios[$0] }
             let validSnapshot = update.snapshot["id"].string == update.conversationID && update.conversationID != nil
-            guard changedConversation || currentUpdate?.activityLabel != label || currentUpdate?.showsThinkingIndicator != update.showsThinkingIndicator
-                    || next != items || !changedImages.isEmpty
+            guard initial || next != items || !changedImages.isEmpty
                     || (validSnapshot && (!hasSnapshot || update.sendPin != nil)) else {
-                // A collapsed run's count can stay constant while its result changes.
-                // Always expand from the most recent snapshot, not the last rendered one.
+                // A quiet result can update history without changing any visible rows.
                 currentUpdate = update
                 return
             }
@@ -217,7 +221,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
             let opening = changedConversation || !table.hasPresentedContent
             currentUpdate = update
             table.beginContentUpdate()
-            table.setThinkingIndicator(update.showsThinkingIndicator, label: label)
+            if initial { table.setThinkingIndicator(update.showsThinkingIndicator, label: update.activityLabel) }
             let rows = projected
             // Opening restores the viewport, even if an unhandled receipt was
             // coalesced into the initial snapshot. Don't carry it forward.
@@ -355,28 +359,6 @@ struct NativeTranscript: UIViewControllerRepresentable {
     }
 }
 
-private struct MobileToolRunPill: View {
-    let count: Int
-    let expanded: Bool
-    let toggle: () -> Void
-
-    var body: some View {
-        Button(action: toggle) {
-            HStack(spacing: 6) {
-                Text(count == 1 ? "Ran 1 tool" : "Ran \(count) tools")
-                Image(systemName: expanded ? "chevron.up" : "chevron.down").accessibilityHidden(true)
-            }
-            .font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
-            .padding(.horizontal, 12).padding(.vertical, 6)
-            .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
-            .frame(minHeight: 44).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityValue(expanded ? "Expanded" : "Collapsed")
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
 private struct MobileToolCard: View {
     let call: RemoteJSON
     let result: RemoteJSON
@@ -406,6 +388,9 @@ private struct MobileToolCard: View {
                     section("Diff", text: diff)
                 } else if presentation.showsOutput {
                     section(presentation.outputTitle, text: presentation.output)
+                } else if let outcome = result["outcome"].string, outcome != "completed", outcome != "running" {
+                    // A quiet tool can still have a denial or interruption to inspect.
+                    section("Result", text: presentation.detail ?? outcome)
                 }
             }.padding(.horizontal, 12).padding(.bottom, 12)
         }
@@ -466,7 +451,7 @@ private struct MobileToolCard: View {
     private var readerContentSize = CGSize.zero
     private var readerViewportSize = CGSize.zero
     private var readerInsets = UIEdgeInsets.zero
-    private var thinkingView: UIView?
+    private var thinkingView: (UIView & UIContentView)?
     private var thinkingHeight: CGFloat { thinkingView.map { $0.frame.maxY + 8 } ?? 0 }
     private var lastReaderOffset: CGFloat = 0
     private var reduceMotion: Bool {
@@ -609,19 +594,27 @@ private struct MobileToolCard: View {
     private var thinkingLabel: String?
     func setThinkingIndicator(_ visible: Bool, label: String? = nil) {
         guard visible != (thinkingView != nil) || label != thinkingLabel else { return }
+        guard visible else {
+            thinkingLabel = nil
+            thinkingView?.removeFromSuperview()
+            thinkingView = nil
+            scheduleAlignment()
+            return
+        }
         thinkingLabel = label
-        thinkingView?.removeFromSuperview()
-        if visible {
-            // Explicit sRGB iMessage blue, never a semantic/system accent.
-            let blue = AppColors.nativeBlue
-            let view = UIHostingConfiguration {
-                HStack(spacing: 6) {
-                    MobileWorkingIndicator(tintColor: blue).frame(width: 28, height: 16)
-                        .accessibilityHidden(true) // The visible status text is the single spoken label.
-                    Text(verbatim: label ?? "Reasoning").font(.body).foregroundStyle(.secondary).lineLimit(1)
-                    Spacer(minLength: 0)
-                }
-            }.margins(.all, 0).makeContentView()
+        let configuration = UIHostingConfiguration {
+            HStack(spacing: 6) {
+                MobileWorkingIndicator(tintColor: AppColors.nativeBlue).frame(width: 28, height: 16)
+                    .accessibilityHidden(true) // The visible status text is the single spoken label.
+                Text(verbatim: label ?? "Reasoning").font(.body).foregroundStyle(.secondary).lineLimit(1)
+                Spacer(minLength: 0)
+            }
+        }.margins(.all, 0)
+        if let view = thinkingView {
+            view.layer.removeAnimation(forKey: "thinkingEntrance")
+            view.configuration = configuration
+        } else {
+            let view = configuration.makeContentView()
             view.frame = CGRect(x: 16, y: 10, width: max(28, bounds.width - 32), height: max(16, ceil(view.intrinsicContentSize.height)))
             view.autoresizingMask = [.flexibleWidth]
             view.accessibilityIdentifier = "transcript-thinking"
@@ -629,13 +622,13 @@ private struct MobileToolCard: View {
             footer.addSubview(view)
             thinkingView = view
             tableFooterView = footer
-            if !reduceMotion {
-                view.alpha = 0
-                UIView.animate(withDuration: 0.4) { view.alpha = 1 }
+            if label == nil, !reduceMotion {
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = 0
+                fade.toValue = 1
+                fade.duration = 0.4
+                view.layer.add(fade, forKey: "thinkingEntrance")
             }
-        } else {
-            thinkingView?.removeFromSuperview()
-            thinkingView = nil
         }
         scheduleAlignment()
     }

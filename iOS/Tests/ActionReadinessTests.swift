@@ -972,6 +972,37 @@ actor ActionBufferClock {
         ]))
     }
 
+    func testEnteredToolCanPrecedeApprovalReplyButNeverOverridesLocalStop() async throws {
+        let transport = ActionReadinessTransport(), store = try makeStore(transport)
+        await ready(store, transport, snapshot: snapshot(operation: "op", state: "awaiting_approval", approval: true))
+        let approval = "/v1/conversations/session/approvals", cancel = "/v1/conversations/session/cancel"
+        let target = try XCTUnwrap(RemoteStore.ApprovalTarget(snapshot: store.displaySnapshot))
+        await transport.hold("POST", approval)
+        let approving = Task { await store.approve(target, approved: true) }; defer { approving.cancel() }
+        try await until { await transport.waiting("POST", approval) }
+        XCTAssertFalse(store.thinking.visible.contains("session"))
+        // No tool rows or argument payloads. The host can report actual entry
+        // before this client's mutation lock is released.
+        for (name, title) in [("list_files", "Listing files"), ("inspect_file", "Inspecting file")] {
+            await transport.setSnapshot(.object(["id": .string("session"), "messages": .array([]),
+                "operation": .object(["id": .string("op"), "state": .string("running")]),
+                "activeToolCallID": .string("call-" + name), "activeToolName": .string(name)]))
+            await store.poll()
+            XCTAssertTrue(store.thinking.visible.contains("session"))
+            XCTAssertEqual(RemoteTranscriptRow.toolActivityLabel(in: store.displaySnapshot), title)
+        }
+        await transport.release("POST", approval)
+        await approving.value
+        await transport.hold("POST", cancel)
+        let stopping = Task { await store.stop() }; defer { stopping.cancel() }
+        try await until { await transport.waiting("POST", cancel) }
+        await store.poll() // A still-running snapshot races local cancellation.
+        XCTAssertFalse(store.thinking.visible.contains("session"))
+        await transport.release("POST", cancel)
+        await stopping.value
+        XCTAssertFalse(store.thinking.visible.contains("session"))
+    }
+
     func testApprovalLockAndCancellingOperationPreventSteering() async throws {
         let transport = ActionReadinessTransport(), store = try makeStore(transport)
         await ready(store, transport, snapshot: snapshot(operation: "operation", state: "awaiting_approval", approval: true))

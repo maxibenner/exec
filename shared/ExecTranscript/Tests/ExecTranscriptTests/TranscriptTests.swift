@@ -14,13 +14,20 @@ final class TranscriptTests: XCTestCase {
         XCTAssertEqual(links(blocks), [URL(string: "https://example.com")!])
         XCTAssertFalse(MarkdownDocument.allowsLink(URL(string: "javascript:alert(1)")!))
     }
-    func testToolPresentationRetainsCommandsResultsAndFailureState() {
-        let arguments = #"{"command":"printf hello","description":"Say hello"}"#
-        let shell = ToolPresentation(name: "shell", arguments: arguments, result: .init(text: "Tool error: interrupted", outcome: "failed"))
-        XCTAssertEqual(shell.summary, "Say hello")
-        XCTAssertEqual(shell.inputs, [.init(title: "Command", text: "printf hello")])
-        XCTAssertEqual(shell.output, "Tool error: interrupted")
-        XCTAssertEqual(shell.outputTitle, "Result")
+    func testToolPresentationRetainsCommandsResultsAndFailureState() throws {
+        // A valid 32 KiB multiline command occupies more than 32 KiB in JSON.
+        let command = String(repeating: "pwd\n", count: 8192)
+        let cases: [(String?, String)] = [("  Say hello  ", "Say hello"), (" \n\t ", "Run shell command"), (nil, "Run shell command")]
+        for (description, header) in cases {
+            var fields = ["command": command]
+            fields["description"] = description
+            let arguments = String(decoding: try JSONEncoder().encode(fields), as: UTF8.self)
+            let shell = ToolPresentation(name: "shell", arguments: arguments, result: .init(text: "Tool error: interrupted", outcome: "failed"))
+            XCTAssertEqual(shell.singleLineSummary, header)
+            XCTAssertEqual(shell.inputs, [.init(title: "Command", text: command)])
+            XCTAssertEqual(shell.output, "Tool error: interrupted")
+            XCTAssertEqual(shell.outputTitle, "Result")
+        }
         let read = ToolPresentation(name: "read_file", arguments: #"{"path":"file.swift"}"#, result: .init(text: "Revision: test\n12: first\n13: last\n"))
         XCTAssertEqual(read.detail, "Lines 12–13")
         let unknown = ToolPresentation(name: "new_tool", arguments: "{invalid", result: .init(text: "Exact output", outcome: "denied"))

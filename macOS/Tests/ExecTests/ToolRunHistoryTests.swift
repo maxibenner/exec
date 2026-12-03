@@ -2,53 +2,47 @@ import AppKit
 
 @MainActor struct ToolRunHistoryTests {
     func projectsHistory() throws {
-        let read = ToolCall(id: "read", name: "read_file", arguments: "{}")
-        let show = ToolCall(id: "show", name: "show_file", arguments: "{}")
-        let unused = ToolCall(id: "not-entered", name: "shell", arguments: "{}")
-        let user = Message(role: .user, text: "Draw a chart")
-        let plan = Message(role: .assistant, text: "I'll check.", toolCalls: [read, unused])
+        func call(_ id: String, _ name: String) -> ToolCall { .init(id: id, name: name, arguments: "{}") }
+        func result(_ call: ToolCall, _ outcome: String = "completed") -> Message {
+            .init(role: .tool, text: "", toolResult: .init(call: call, text: "Result", outcome: outcome))
+        }
+        let read = call("read", "read_file"), search = call("search", "search_text"), list = call("list", "list_files")
+        let show = call("show", "show_file"), inspect = call("inspect", "inspect_file")
+        let plan = Message(role: .assistant, text: "", toolCalls: [read, list, search, inspect, show, call("unentered", "shell")])
         let pending = Message(role: .tool, text: "", pendingTool: .init(call: read))
-        let result = Message(role: .tool, text: "", toolResult: .init(call: read, text: "Read output", outcome: "completed"))
-        let showPlan = Message(role: .assistant, text: "  ", toolCalls: [show])
+        let readResult = result(read), searchResult = result(search)
+        var history = [plan, pending, readResult, result(list), searchResult, result(inspect)]
+        func rows(active: Bool = false, open: Set<UUID> = []) -> [TranscriptItem] {
+            TranscriptItem.project(history, turnActive: active, expandedRuns: open)
+        }
+        try expect(rows(active: true).isEmpty)
         var publication = ToolResult(call: show, text: "Published", outcome: "completed")
         publication.shownImage = .init(title: "Chart", summary: "Published", preferredHeight: 320, attachment: nil)
         let artifact = Message(role: .tool, text: "Published", toolResult: publication)
-        let blank = Message(role: .assistant, text: "\n", status: .streaming)
-        var history = [user, plan, pending, result, showPlan, artifact, blank]
-        func rows(active: Bool, open: Set<UUID> = []) -> [TranscriptItem] {
-            TranscriptItem.project(history, turnActive: active, expandedRuns: open)
+        history.append(artifact)
+        let collapsed = rows(active: true)
+        guard collapsed.count == 2, case .run(let id, 2, false) = collapsed[0], collapsed[1] == .message(artifact) else {
+            throw CheckFailure(description: "Only the read and search should count before the publication")
         }
-        // No premature pill during the blank inference gap (even without a visible footer).
-        try expect(rows(active: true) == [.message(user), .message(plan), .message(artifact)])
-        let terminal = rows(active: false)
-        guard terminal.last == .message(artifact), case .run(let id, 2, false) = terminal.dropLast().last else {
-            throw CheckFailure(description: "A tool-only terminal turn needs one collapsed two-call trace before its chart")
+        let open = rows(open: [id])
+        guard open.count == 4, case .card(_, read, readResult, true, false) = open[1],
+              case .card(_, search, searchResult, false, true) = open[2] else {
+            throw CheckFailure(description: "Each read and search needs its own expandable card")
         }
-        let reply = Message(role: .assistant, text: "Here's the chart.", status: .streaming)
-        history.append(reply)
-        let first = rows(active: true, open: [id])
-        try expect(first.count == 7 && Set(first.map(\.id)).count == 7)
-        try expect(first.prefix(3) == [.message(user), .message(plan), .run(id: id, count: 2, expanded: true)])
-        guard case .card(_, read, result, first: true, last: false) = first[3],
-              case .card(_, show, artifact, first: false, last: true) = first[4] else {
-            throw CheckFailure(description: "Expected each original call and its settled result, in order")
+        history.removeAll { $0.id == pending.id }
+        try expect(rows(open: [id]) == open)
+        history = [plan, readResult, result(list)]
+        let single = rows()
+        guard single.count == 1, case .card(_, read, readResult, true, true) = single[0] else {
+            throw CheckFailure(description: "A single visible action needs no wrapper")
         }
-        try expect(first.suffix(2) == [.message(artifact), .message(reply)])
-        history.removeAll { $0.id == pending.id } // Cold history doesn't contain the temporary pending row.
-        try expect(rows(active: false, open: [id]) == first)
-        history.removeAll { $0.id == result.id || $0.id == plan.id } // Older page not loaded yet.
-        try expect(rows(active: false, open: [id]).contains(.run(id: id, count: 1, expanded: true)))
-
-        let nextPlan = Message(role: .assistant, text: "", toolCalls: [read])
-        let next = Message(role: .tool, text: "", toolResult: .init(call: read, text: "Error", outcome: "failed"))
-        history += [nextPlan, next]
-        try expect(rows(active: true).last == .message(reply))
-        history.append(Message(role: .user, text: "Next turn"))
-        let ended = rows(active: true)
-        guard case .run(let nextID, 1, false) = ended[ended.count - 2] else {
-            throw CheckFailure(description: "A new user turn must seal a tool-only run")
+        history = [plan, result(list), result(inspect)]
+        try expect(rows().isEmpty)
+        let failedInspection = result(inspect, "failed")
+        history.append(failedInspection)
+        guard case .card(_, inspect, failedInspection, true, true) = rows(active: true).first else {
+            throw CheckFailure(description: "Quiet tools must still surface a failure")
         }
-        try expect(nextID != id && ended.last == .message(history.last!))
     }
 
     func expandsInPlace() async throws {

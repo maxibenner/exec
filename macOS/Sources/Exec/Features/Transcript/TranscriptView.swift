@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import Observation
+import ExecTranscript
 
 /// Only data survives a conversation switch. No hidden scroll views or row hosts.
 @MainActor @Observable final class TranscriptState {
@@ -273,6 +274,7 @@ private struct VirtualTranscript: NSViewRepresentable {
         self.showsThinkingIndicator = showsThinkingIndicator
         if self.activityLabel != activityLabel {
             self.activityLabel = activityLabel
+            thinkingFooter?.layer?.removeAnimation(forKey: "thinkingEntrance")
             thinkingFooter?.rootView = ThinkingFooter(label: activityLabel)
         }
         self.bottomInset = max(0, bottomInset)
@@ -335,15 +337,15 @@ private struct VirtualTranscript: NSViewRepresentable {
         }
         if thinkingFooter == nil {
             let footer = NSHostingView(rootView: ThinkingFooter(label: activityLabel))
-            let shouldFade = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-            footer.alphaValue = shouldFade ? 0 : 1
             thinkingFooter = footer
             content.addSubview(footer)
-            if shouldFade {
-                NSAnimationContext.runAnimationGroup { context in
-                    context.duration = 0.4
-                    footer.animator().alphaValue = 1
-                }
+            if activityLabel == nil, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                footer.wantsLayer = true
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = 0
+                fade.toValue = 1
+                fade.duration = 0.4
+                footer.layer?.add(fade, forKey: "thinkingEntrance")
             }
         }
         // Use the same committed geometry as the message rows.
@@ -814,9 +816,9 @@ private struct VirtualTranscript: NSViewRepresentable {
         } while missingVisibleRows || (changed && ((pinBottom && !isElastic) || passes < 3))
         if changed { scheduleRefresh() }
         if !cursorExclusionsInWindow.isEmpty { scheduleCursorExclusionRefresh() }
-        // Hold the snapshot and native scroll extent during bounce, not the gap
-        // between a newly measured row and its already-visible footer.
-        updateThinkingFooter(visible: isElastic ? thinkingFooter != nil : showsThinkingIndicator)
+        // During bounce, keep the committed row geometry and native scroll
+        // extent, but don't freeze live activity (including approval or Stop).
+        updateThinkingFooter(visible: showsThinkingIndicator)
         guard !isElastic else { return }
         // Ordinary navigation clamps to the natural bottom. A newly sent turn
         // keeps its padded top anchor even while the response area is empty.
@@ -899,7 +901,7 @@ private struct TranscriptRow: View {
             case .message(let message):
                 MessageView(message: message, state: state).equatable()
             case .run(let id, let count, let expanded):
-                ToolRunPill(count: count, expanded: expanded) { state.scrollView?.toggleToolRun(id) }
+                ToolRunDisclosure(count: count, expanded: expanded) { state.scrollView?.toggleToolRun(id) }
             case .card(let id, let call, let message, let first, let last):
                 ToolHistoryCard(call: call, message: message, state: state, cardID: id,
                                 roundsTop: first, roundsBottom: last)

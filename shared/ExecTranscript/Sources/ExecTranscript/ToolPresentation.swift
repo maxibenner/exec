@@ -45,7 +45,6 @@ public struct ToolPresentation: Sendable {
             var scope: String?
             var source: String?
             var query: String?
-            var command: String?
             var url: String?
             var prompt: String?
             var task: String?
@@ -80,8 +79,12 @@ public struct ToolPresentation: Sendable {
                           Field(title: "Wake prompt", text: wait.wake_prompt)]
             }
         case "shell":
-            if let command = arguments?.command {
-                summary = Self.shellDescription(rawArguments) ?? command
+            // An escaped 32 KiB command plus its metadata can exceed the usual argument limit.
+            let fields = rawArguments.utf8.count <= 200 * 1024
+                ? (try? JSONSerialization.jsonObject(with: Data(rawArguments.utf8))) as? [String: Any] : nil
+            let description = (fields?["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            summary = description.flatMap { $0.isEmpty ? nil : $0 } ?? metadata.label
+            if let command = fields?["command"] as? String {
                 inputs = [Field(title: "Command", text: command)]
             }
             outputTitle = "Output"
@@ -129,14 +132,14 @@ public struct ToolPresentation: Sendable {
             output = ""
             outputTitle = nil
             showsOutput = false
-            return
+            allowsRawArguments = false
         case "inspect_file", "show_file":
             allowsRawArguments = false
             summary = arguments?.path
             outputTitle = nil
             // Diagnostics may quote page text. Only model context receives the sample and pixels.
-            if name == "inspect_file", let result, result.outcome == "completed" {
-                output = "File inspected privately."
+            if name == "inspect_file", let result {
+                output = result.outcome == "completed" ? "File inspected privately." : "No preview was published."
             }
         case "write_html", "read_html", "inspect_html", "show_html":
             // Drafts can carry an entire document. Decode only display fields;
@@ -204,13 +207,6 @@ public struct ToolPresentation: Sendable {
             .replacingOccurrences(of: "\n", with: " ↵ ")
             .replacingOccurrences(of: "\r", with: " ↵ ")
             .replacingOccurrences(of: "\t", with: " ⇥ ")
-    }
-    private static func shellDescription(_ arguments: String) -> String? {
-        struct Description: Decodable { let description: String? }
-        guard arguments.utf8.count <= 32_768,
-              let value = try? JSONDecoder().decode(Description.self, from: Data(arguments.utf8)),
-              let text = value.description?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
-        return text
     }
     private static func screenshotSummary(_ arguments: String) -> String? {
         struct Capture: Decodable { let target: String; let window_id: UInt32 }

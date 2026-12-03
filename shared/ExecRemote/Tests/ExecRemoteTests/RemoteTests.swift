@@ -22,7 +22,7 @@ final class RemoteTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(pending.map(\.message), [assistant])
         let result: RemoteJSON = .object(["id":.string("result"), "role":.string("tool"), "callID":.string("entered"), "text":.string("Exit code: 0"), "outcome":.string("completed")])
         let finished = RemoteTranscriptRow.project(.object(["messages":.array([assistant, result])]))
-        XCTAssertEqual(finished.map(\.content), [.message(assistant), .toolRun(count: 1, expanded: false)])
+        XCTAssertEqual(finished.map(\.content), [.message(assistant), .tool(call: assistant["calls"].array[0], result: result, expanded: false)])
         let idle = RemoteTranscriptRow.project(.object(["messages":.array([assistant])]))
         XCTAssertEqual(idle.count, 1)
     }

@@ -2,57 +2,101 @@ import XCTest
 @testable import ExecRemote
 
 final class TranscriptProjectionTests: XCTestCase {
-    private func plan(_ id: String, tool: String = "read_file", text: String = "") -> RemoteJSON {
+    private func plan(_ id: String, tool: String, text: String = "", arguments: RemoteJSON = .object([:])) -> RemoteJSON {
         .object(["id": .string("plan-\(id)"), "role": .string("assistant"), "text": .string(text),
-                 "calls": .array([.object(["id": .string(id), "name": .string(tool)])])])
+                 "calls": .array([.object(["id": .string(id), "name": .string(tool), "arguments": arguments])])])
     }
 
-    private func result(_ id: String, type: String = "") -> RemoteJSON {
+    private func result(_ id: String, outcome: String = "completed", details: RemoteJSON = .null) -> RemoteJSON {
         .object(["id": .string("result-\(id)"), "role": .string("tool"), "callID": .string(id),
-                 "outcome": .string("completed"), "text": .string("Result"), "details": .object(["type": .string(type)])])
+                 "outcome": .string(outcome), "text": .string("Summary"), "details": details])
     }
 
-    func testReplySealsOnlyThePrecedingRunAndKeepsThePublicationInlineOnce() {
-        let earlier = [plan("a", text: "I'll check."), result("a")]
-        let suffix = [plan("b", tool: "show_file", text: " \n"), result("b", type: "html"),
-                      plan("c", text: "Here's the chart."), result("c")]
-        func rows(_ messages: [RemoteJSON], expanded: Set<String> = []) -> [RemoteTranscriptRow] {
-            RemoteTranscriptRow.project(.object(["messages": .array(messages), "operation": .object(["state": .string("running")])]), expanded: expanded)
+    private func rows(_ messages: [RemoteJSON], state: String = "completed", expanded: Set<String> = []) -> [RemoteTranscriptRow] {
+        RemoteTranscriptRow.project(.object(["messages": .array(messages), "operation": .object(["state": .string(state)])]), expanded: expanded)
+    }
+
+    func testGroupCountsOnlyVisibleActionsAndExpandsEachInResultOrder() {
+        let names = ["read_file", "search_text", "shell", "edit_file", "fetch_content", "web_search", "delegate", "custom_tool"]
+        let pairs = names.map { [plan($0, tool: $0), result($0)] }
+        let quiet = [plan("quiet", tool: "list_files"), result("quiet")]
+        let messages = pairs[0] + quiet + pairs.dropFirst().flatMap { $0 }
+        let ids = names.map { "tool:result-\($0)" }
+        let group = "tool-run:result-custom_tool"
+        XCTAssertEqual(rows(messages).map(\.content), [.toolRun(count: names.count, expanded: false)])
+        // Prepending older actions preserves both the group's and the children's IDs.
+        XCTAssertEqual(rows(pairs.suffix(2).flatMap { $0 }).map(\.id), [group])
+        let projected = rows(messages, expanded: [group, ids[2]])
+        XCTAssertEqual(projected.map(\.id), [group] + ids)
+        for (index, row) in projected.dropFirst().enumerated() {
+            XCTAssertEqual(row.content, .tool(call: pairs[index][0]["calls"].array[0], result: pairs[index][1],
+                expanded: index == 2, first: index == 0, last: index == ids.count - 1))
         }
-        let pill = "tool-run:result-b"
-        XCTAssertEqual(rows(suffix, expanded: [pill]).map(\.id), [pill, "tool:result-b", "result-b", "plan-c"])
-        let history = earlier + suffix
-        XCTAssertEqual(rows(history).map(\.id), ["plan-a", pill, "result-b", "plan-c"])
-        let expanded = rows(history, expanded: [pill])
-        XCTAssertEqual(expanded.map(\.id), ["plan-a", pill, "tool:result-a", "tool:result-b", "result-b", "plan-c"])
-        XCTAssertEqual(expanded[1].content, .toolRun(count: 2, expanded: true))
-        let user: RemoteJSON = .object(["role": .string("user"), "id": .string("next-user")])
-        XCTAssertEqual(rows(history + [user]).suffix(3).map(\.id), ["plan-c", "tool-run:result-c", "next-user"])
     }
 
-    func testTrailingRunWaitsThroughLiveGapsButSurvivesTerminalNoTextTurns() {
+    func testSingleVisibleActionHasNoCountAndLiveTailWaitsForBoundary() {
         let compact = "compaction:summary"
-        let messages = [plan("read"), result("read"), plan(compact, tool: "compact"), result(compact), plan("unused", text: " \t")]
-        for state in ["running", "awaiting_approval", "cancelling", "completed", "failed", "interrupted"] {
-            let rows = RemoteTranscriptRow.project(.object(["messages": .array(messages), "operation": .object(["state": .string(state)])]))
-            switch state {
-            case "running", "awaiting_approval", "cancelling": XCTAssertTrue(rows.isEmpty, state)
-            default: XCTAssertEqual(rows.map(\.content), [.toolRun(count: 1, expanded: false)], state)
+        let read = plan("read", tool: "read_file")
+        let messages = [read, result("read"), plan(compact, tool: "compact"), result(compact), plan("proposed", tool: "shell", text: " \t")]
+        for state in ["running", "awaiting_approval", "cancelling"] {
+            XCTAssertTrue(rows(messages, state: state).isEmpty, state)
+        }
+        let card = RemoteTranscriptRow.Content.tool(call: read["calls"].array[0], result: result("read"), expanded: false)
+        for state in ["completed", "failed", "interrupted"] {
+            XCTAssertEqual(rows(messages, state: state).map(\.content), [card], state)
+        }
+        let user: RemoteJSON = .object(["id": .string("next"), "role": .string("user")])
+        XCTAssertEqual(rows(messages + [user], state: "running").map(\.content), [card, .message(user)])
+    }
+
+    func testQuietSuccessesDoNotHideFailuresOrPublishPrivateDetails() {
+        let quiet = ["list_files", "inspect_file", "create_illustration", "wait"]
+        for name in quiet + ["show_file", "generate_image", "take_screenshot", "shell"] {
+            let assistant = plan("c", tool: name)
+            if quiet.contains(name) {
+                XCTAssertTrue(rows([assistant, result("c", details: .object(["type": .string("html"), "source": .string("private")]))]).isEmpty, name)
+            }
+            for outcome in ["failed", "denied", "interrupted", "not_executed"] {
+                let terminal = result("c", outcome: outcome)
+                let preceding = [plan("a", tool: "shell"), result("a"), plan("b", tool: "read_file"), result("b")]
+                let projected = rows(preceding + [assistant, terminal], state: "running", expanded: ["tool:result-c"])
+                XCTAssertEqual(projected.map(\.content), [.toolRun(count: 2, expanded: false),
+                    .tool(call: assistant["calls"].array[0], result: terminal, expanded: true)], "\(name): \(outcome)")
             }
         }
+        // A page starting at a failure gains its call metadata on prepend, not a second row.
+        let failure = result("c", outcome: "failed")
+        XCTAssertEqual(rows([failure]).map(\.id), rows([plan("c", tool: "list_files"), failure]).map(\.id))
     }
 
-    func testPublicationFallbackRequiresCompletedExplicitCall() {
-        for (name, kind, visible) in [("show_file", "html", true), ("create_illustration", "html", false),
-                                      ("generate_image", "image", true), ("inspect_file", "file_inspection", false)] {
-            let call: RemoteJSON = .object(["id": .string("c"), "name": .string(name)])
-            let assistant: RemoteJSON = .object(["role": .string("assistant"), "id": .string("a"), "calls": .array([call])])
-            for outcome in ["completed", "running", "failed"] {
-                let result: RemoteJSON = .object(["role": .string("tool"), "id": .string("r"), "callID": .string("c"),
-                    "outcome": .string(outcome), "text": .string("Summary"), "details": .object(["type": .string(kind), "origin": .string("generated")])])
-                let snapshot: RemoteJSON = .object(["messages": .array([assistant, result]), "activeToolCallID": .string("c")])
-                XCTAssertEqual(RemoteTranscriptRow.activeCall(in: snapshot), call)
-                XCTAssertEqual(RemoteTranscriptRow.project(snapshot).map(\.id), visible && outcome == "completed" ? ["r"] : [])
+    func testPublicationsStayAtTheirResultPositionOnceWithoutAnActionRow() {
+        for (name, kind, expected) in [("show_file", "html", "Title\nSummary"), ("show_file", "svg", "Title\nSummary"),
+                                        ("show_file", "shown_image", "Title\nSummary"), ("show_html", "html", "Title\nSummary"),
+                                        ("show_visual", "visual", "Title\nSummary"), ("generate_image", "image", "Generated image: Diagram")] {
+            let assistant = plan("output", tool: name, arguments: .object(["title": .string("Title")]))
+            let details: RemoteJSON = .object(["type": .string(kind), "image": .object(["name": .string("Diagram")]),
+                                               "origin": .string("generated"), "source": .string("private source")])
+            XCTAssertTrue(rows([assistant, result("output", outcome: "running", details: details)]).isEmpty, name)
+            let output = result("output", details: details)
+            let messages = [plan("a", tool: "read_file", text: "Checking."), result("a"), assistant, output, output,
+                            plan("b", tool: "search_text"), result("b")]
+            let projected = rows(messages, expanded: ["tool:result-output", "tool:result-a"])
+            XCTAssertEqual(projected.map(\.id), ["plan-a", "tool:result-a", "result-output", "tool:result-b"], name)
+            XCTAssertEqual(rows(messages, state: "running").map(\.id), ["plan-a", "tool:result-a", "result-output"], name)
+            XCTAssertEqual(projected.first { $0.id == "result-output" }?.message["text"].string, expected, name)
+        }
+    }
+
+    func testScreenshotWindowEnumerationIsAnActionButCapturesHaveALabeledFallback() {
+        for target in ["list_windows", "desktop", "window"] {
+            let assistant = plan("capture", tool: "take_screenshot", arguments: .object(["target": .string(target)]))
+            let output = result("capture", details: .object(["type": .string(target == "list_windows" ? "windows" : "image"), "origin": .string("screenshot")]))
+            let projected = rows([assistant, output], expanded: ["tool:result-capture"])
+            if target == "list_windows" {
+                XCTAssertEqual(projected.map(\.content), [.tool(call: assistant["calls"].array[0], result: output, expanded: true)])
+            } else {
+                XCTAssertEqual(projected.map(\.id), ["result-capture"])
+                XCTAssertEqual(projected.first?.message["text"].string, "Screenshot — preview unavailable")
             }
         }
     }

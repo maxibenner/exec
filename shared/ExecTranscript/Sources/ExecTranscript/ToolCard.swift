@@ -1,6 +1,8 @@
 import SwiftUI
 
 public enum ToolCardAppearance {
+    public static let cornerRadius: CGFloat = 8
+
     public static var fill: some ShapeStyle {
         #if os(macOS)
         Color(nsColor: nativeHeaderFill)
@@ -26,6 +28,38 @@ public enum ToolCardAppearance {
         #else
         Color(uiColor: .separator)
         #endif
+    }
+}
+
+/// Compact run control, using the same surface and outline as the cards it reveals.
+public struct ToolRunDisclosure: View {
+    let count: Int
+    let expanded: Bool
+    let toggle: () -> Void
+
+    public init(count: Int, expanded: Bool, toggle: @escaping () -> Void) {
+        self.count = count; self.expanded = expanded; self.toggle = toggle
+    }
+
+    public var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ToolCardAppearance.cornerRadius)
+        Button(action: toggle) {
+            HStack(spacing: 6) {
+                Text("Ran \(count) tools")
+                Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                    .imageScale(.small).accessibilityHidden(true)
+            }
+            .font(.callout)
+            .padding(.horizontal, 10).padding(.vertical, 4)
+            .background(shape.fill(ToolCardAppearance.fill))
+            .overlay { shape.strokeBorder(ToolCardAppearance.outline).allowsHitTesting(false) }
+            #if os(iOS)
+            .frame(minHeight: 44)
+            #endif
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(expanded ? "Expanded" : "Collapsed")
     }
 }
 
@@ -91,10 +125,10 @@ public struct ToolCard<Content: View>: View {
 
     private func shape(roundsBottom: Bool) -> UnevenRoundedRectangle {
         UnevenRoundedRectangle(
-            topLeadingRadius: roundsTop ? 8 : 0,
-            bottomLeadingRadius: roundsBottom ? 8 : 0,
-            bottomTrailingRadius: roundsBottom ? 8 : 0,
-            topTrailingRadius: roundsTop ? 8 : 0)
+            topLeadingRadius: roundsTop ? ToolCardAppearance.cornerRadius : 0,
+            bottomLeadingRadius: roundsBottom ? ToolCardAppearance.cornerRadius : 0,
+            bottomTrailingRadius: roundsBottom ? ToolCardAppearance.cornerRadius : 0,
+            topTrailingRadius: roundsTop ? ToolCardAppearance.cornerRadius : 0)
     }
 }
 

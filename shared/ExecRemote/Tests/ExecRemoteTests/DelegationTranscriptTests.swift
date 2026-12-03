@@ -42,12 +42,12 @@ final class DelegationTranscriptTests: XCTestCase {
             let message = result([0, 1], outcome: outcome)
             sync = try sync.refreshed(page([message], offset: 1, total: 2, reset: false, active: outcome == "running"))
             XCTAssertEqual(sync.snapshot["messages"].array, [assistant, message])
-            let rows = RemoteTranscriptRow.project(sync.snapshot, expanded: ["tool-run:stable-result"])
+            let rows = RemoteTranscriptRow.project(sync.snapshot, expanded: ["tool:stable-result"])
             if outcome == "running" {
                 XCTAssertTrue(rows.isEmpty)
             } else {
-                XCTAssertEqual(rows.map(\.content), [.toolRun(count: 1, expanded: true),
-                    .tool(call: assistant["calls"].array[0], result: message, expanded: false, first: true, last: true)])
+                XCTAssertEqual(rows.map(\.id), ["tool:stable-result"])
+                XCTAssertEqual(rows.map(\.content), [.tool(call: assistant["calls"].array[0], result: message, expanded: true)])
             }
             XCTAssertTrue(sync.refreshPath("/sync").contains("?after=stable-result&prefix="))
         }

@@ -46,6 +46,31 @@ import ExecTranscript
         // Flush diffable, SwiftUI measurement and the 0.2s follow animator.
         for _ in 0..<12 { table.layoutIfNeeded(); try await Task.sleep(for: .milliseconds(50)) }
     }
+    func testLiveFooterUpdatesBeforeCoalescedRowsAndKeepsItsHost() async throws {
+        let (window, table, coordinator) = mount()
+        defer { coordinator.detach(table); window.isHidden = true }
+        func publish(_ tool: String?, visible: Bool) {
+            let snapshot: RemoteJSON = .object(["id": .string("fixture"), "messages": .array([]),
+                "operation": .object(["id": .string("op"), "state": .string("running")]),
+                "activeToolCallID": .optional(tool), "activeToolName": .optional(tool)])
+            coordinator.update(conversationID: "fixture", snapshot: snapshot, showsThinkingIndicator: visible,
+                               viewState: TranscriptViewState(generation: 0), table: table)
+        }
+        func footer() -> UIView? {
+            table.tableFooterView?.subviews.first { $0.accessibilityIdentifier == "transcript-thinking" }
+        }
+        publish(nil, visible: false)
+        try await settle(table)
+        // No yields between these updates. Row coalescing must not swallow a
+        // footer entrance, restart it on a handoff, or postpone a local Stop.
+        publish("list_files", visible: true)
+        let list = try XCTUnwrap(footer())
+        publish("inspect_file", visible: true)
+        XCTAssertTrue(footer() === list)
+        publish("inspect_file", visible: false)
+        XCTAssertNil(footer())
+    }
+
     func testManagedMarkdownPlaceholdersWrapAndRemeasureWhenDimensionsArrive() async throws {
         let (window, table, coordinator) = mount()
         defer { coordinator.detach(table); window.isHidden = true }
@@ -231,6 +256,7 @@ import ExecTranscript
         defer { coordinator.detach(table); window.isHidden = true }
         update(coordinator, table)
         try await settle(table)
+        XCTAssertNotNil(table.rowTop?("tool-run:result-second"))
         XCTAssertNil(table.rowTop?(toolID))
         try await settle(table)
         table.beginReaderScroll()

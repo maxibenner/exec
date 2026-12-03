@@ -57,6 +57,9 @@ extension RelayClient: RemoteTransport {}
     private var sending: [String: UUID] = [:]
     private var acceptedOperations: [String: String] = [:]
     let thinking: ThinkingIndicatorLifecycle
+    // A local Stop hides activity before its acknowledgement. Other writes
+    // (notably an approval whose reply is in flight) are not a Stop.
+    private var pendingStops: [String: String] = [:]
     private var cancellingOperations: [String: String] = [:]
     private var uncertainSends: Set<String> = []
     private var conversationConnections: [String: Int] = [:]
@@ -294,7 +297,10 @@ extension RelayClient: RemoteTransport {}
     }
     private func updateThinking(_ value: RemoteJSON) {
         let id = value["id"].string ?? ""
-        thinking.update(value, suppressed: !connected || cancellingOperations[id] != nil || mutations.contains(.conversation(id)))
+        let stopPending = pendingStops[id].map { $0 == value["operation"]["id"].string } ?? false
+        let mutatingBeforeEntry = mutations.contains(.conversation(id)) && value["activeToolCallID"].string?.isEmpty != false
+        thinking.update(value, suppressed: !connected || stopPending || cancellingOperations[id] != nil ||
+                        deletions.pendingIDs.contains(id) || mutatingBeforeEntry)
     }
     var active: Bool { RemoteMessageSubmission.isActive(snapshot) || currentOperationID != nil }
     private var currentOperationID: String? {
@@ -725,6 +731,7 @@ extension RelayClient: RemoteTransport {}
         settings = RemoteSettingsDraft()
         recentConversations = RecentConversationCache()
         syncStates = [:]; readTickets = [:]; loadingEarlier = [:]; loadingConversations = []
+        pendingStops = [:]
         conversationConnections = [:]; acceptedOperations = [:]; cancellingOperations = [:]; uncertainSends = []
         models = []; library = .null; hasLoadedLibrary = false
         optimisticMessages = [:]
@@ -1484,10 +1491,12 @@ extension RelayClient: RemoteTransport {}
     func stop() async {
         guard canStop, let id = selected, let operation = currentOperationID else { return }
         if pendingMessage?.conversationID == id { cancelPendingMessage() }
+        pendingStops[id] = operation
         thinking.remove(id)
         await mutate("POST", "/v1/conversations/\(id)/cancel", .object(["operationID": .string(operation)])) { _ in
             self.cancellingOperations[id] = operation
         }
+        if pendingStops[id] == operation { pendingStops.removeValue(forKey: id) }
         if let value = syncStates[id]?.snapshot { updateThinking(value) }
     }
     func approve(_ target: ApprovalTarget, approved: Bool) async {

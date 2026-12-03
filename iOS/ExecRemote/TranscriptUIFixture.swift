@@ -33,7 +33,9 @@ import ExecRemote
         let generatingArguments = tools && id == "fixture-2" && !replying
         var messages = tools ? toolMessages(generatingArguments: generatingArguments) : markdown ? markdownMessages : scrollMessages(id)
         if replying {
-            messages += [.object(["id": .string("result-active"), "role": .string("tool"), "callID": .string("active"),
+            messages += [.object(["id": .string("result-inspect"), "role": .string("tool"), "callID": .string("inspect"),
+                                  "outcome": .string("failed"), "text": .string("The file could not be inspected.")]),
+                         .object(["id": .string("result-active"), "role": .string("tool"), "callID": .string("active"),
                                   "outcome": .string("completed"), "text": .string("Isolated final output")]),
                          .object(["id": .string("reply"), "role": .string("assistant"), "text": .string("Here is the result."),
                                   "status": .string("streaming")])]
@@ -111,18 +113,23 @@ import ExecRemote
                          "text": .string(answer), "status": .string("completed")])]
     }
     private static func toolMessages(generatingArguments: Bool) -> [RemoteJSON] {
-        let calls: [RemoteJSON] = ["first", "second", "active"].map { id in
+        func shell(_ id: String, command: String, description: String) -> RemoteJSON {
             .object(["id": .string(id), "name": .string("shell"),
-                     "arguments": .object(["command": .string("printf '\(id)'"), "description": .string("Print \(id)")])])
+                     "arguments": .object(["command": .string(command), "description": .string(description)])])
         }
+        let calls: [RemoteJSON] = [shell("first", command: "pwd\nprintf 'first'", description: "  "),
+            .object(["id": .string("quiet"), "name": .string("list_files"), "arguments": .object(["path": .string(".")])]),
+            .object(["id": .string("second"), "name": .string("read_file"), "arguments": .object(["path": .string("Notes.txt")])]),
+            .object(["id": .string("inspect"), "name": .string("inspect_file"), "arguments": .object(["path": .string("Missing.svg")])]),
+            shell("active", command: "printf 'active'", description: "Print active")]
         let messages: [RemoteJSON] = [
-            .object(["id": .string("tool-question"), "role": .string("user"), "text": .string("Check joined tools")]),
+            .object(["id": .string("tool-question"), "role": .string("user"), "text": .string("Check the workspace")]),
             .object(["id": .string("tool-calls"), "role": .string("assistant"), "calls": .array(calls),
                      "status": .string(generatingArguments ? "streaming" : "completed"),
                      "text": .string(generatingArguments ? "I'll check the workspace." : "")])
         ]
         if generatingArguments { return messages }
-        return messages + ["first", "second"].map { id in
+        return messages + ["first", "quiet", "second"].map { id in
             .object(["id": .string("result-\(id)"), "role": .string("tool"), "callID": .string(id),
                      "outcome": .string("completed"), "text": .string("Isolated \(id) output")])
         }

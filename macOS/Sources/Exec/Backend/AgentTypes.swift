@@ -241,17 +241,19 @@ struct AgentSnapshot: Decodable, Sendable, Equatable {
 extension AgentSnapshot {
     var completedTurnID: UUID? { storageError == nil ? operation?.completedTurnID : nil }
 
+    var hasExecutingTool: Bool { activeToolCallID?.isEmpty == false }
+
     var showsThinkingIndicator: Bool {
         guard operation?.state == "running", approval == nil else { return false }
         // Arguments can stream after visible prose, before a tool has actually started.
-        if activeToolCallID != nil || generatingToolArguments == true { return true }
+        if hasExecutingTool || generatingToolArguments == true { return true }
         // Otherwise visible streaming text stays output, however long it is silent.
         return !messages.contains { $0.role == "assistant" && $0.status == "streaming" && Message.hasNonWhitespaceText($0.text) }
     }
 
     var toolActivityLabel: String? {
         guard operation?.state == "running", approval == nil else { return nil }
-        guard let id = activeToolCallID else {
+        guard let id = activeToolCallID, !id.isEmpty else {
             return ToolActivity.argumentGenerationLabel(generatingToolArguments: generatingToolArguments == true,
                                                         generatingIllustration: generatingIllustration == true)
         }

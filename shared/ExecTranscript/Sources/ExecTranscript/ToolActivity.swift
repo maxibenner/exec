@@ -27,6 +27,7 @@ public enum ToolActivity {
         case "inspect_file", "inspect_html": return "Inspecting file"
         case "show_file", "show_html", "show_visual": return "Showing file"
         case "delegate": return "Working with sub-agents"
+        case "compact": return "Compacting history"
         case "wait": return "Waiting"
         default: return "Using a tool"
         }

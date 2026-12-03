@@ -1,28 +1,6 @@
 import SwiftUI
 import ExecTranscript
 
-struct ToolRunPill: View {
-    let count: Int
-    let expanded: Bool
-    let toggle: () -> Void
-
-    var body: some View {
-        Button(action: toggle) {
-            HStack(spacing: 6) {
-                Text(count == 1 ? "Ran 1 tool" : "Ran \(count) tools")
-                Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                    .imageScale(.small).accessibilityHidden(true)
-            }
-            .font(.callout)
-            .padding(.horizontal, 10).padding(.vertical, 4)
-            .background(.quaternary, in: Capsule())
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityValue(expanded ? "Expanded" : "Collapsed")
-    }
-}
-
 /// The same disclosure and selectable detail surfaces as individual tool rows.
 /// Inline media belongs solely to the original, typed publication row.
 struct ToolHistoryCard: View {
@@ -106,6 +84,8 @@ struct ToolHistoryCard: View {
                         DiffView(source: presentation.output, isFileRead: true)
                     } else if result != nil, presentation.showsOutput {
                         ToolTextSection(title: presentation.outputTitle, text: presentation.output, emptyText: "No output")
+                    } else if let detail = presentation.detail {
+                        ToolTextSection(title: "Result", text: detail)
                     }
                 }
             }

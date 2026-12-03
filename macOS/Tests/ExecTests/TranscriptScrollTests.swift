@@ -249,9 +249,14 @@ import SwiftUI
         try expect(footer.minY == row.frame.minY + ceil(row.fittingSize.height) + TranscriptLayout.spacing)
         try expect(clip.bounds.minY == bottom + 8 && document.bounds.height == height)
 
-        // Commit new content and the footer together, not while elastic geometry is held.
+        // Live activity may stop or start during bounce without moving the
+        // reader or prematurely committing new transcript rows.
         update([first, second], thinking: false)
-        try expect(view.thinkingIndicatorFrame == footer && state.layout.ids.last == first.id)
+        try expect(view.thinkingIndicatorFrame == nil && state.layout.ids.last == first.id)
+        view.update(messages: history + [first, second], jumpRequest: 0, bottomInset: 120,
+                    showsThinkingIndicator: true, activityLabel: "Inspecting file")
+        try expect(view.thinkingIndicatorFrame?.minY == footer.minY && document.bounds.height == height)
+        update([first, second], thinking: false)
         // AppKit can round the edge to a device pixel. That must not strand pending layout.
         let edgeOffset = 1 / window.backingScaleFactor
         clip.overflow = edgeOffset

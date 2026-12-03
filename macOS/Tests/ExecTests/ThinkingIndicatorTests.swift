@@ -187,6 +187,18 @@ import AppKit
         }
         try apply(.null)
         try expect(!store.showsThinkingIndicator && store.toolActivityLabel == nil)
+        // A proposed name (even with an empty ID) must not bypass the delay.
+        fields["activeToolName"] = .string("inspect_file")
+        try apply(.string(""))
+        try expect(!store.showsThinkingIndicator && store.toolActivityLabel == nil)
+        // Header-only entry and handoff: neither call has a tool row or a
+        // loaded argument dictionary. Don't wait out the pending reasoning gap.
+        fields["activeToolName"] = .string("list_files")
+        try apply(.string("list"))
+        try expect(store.showsThinkingIndicator && store.toolActivityLabel == "Listing files")
+        fields["activeToolName"] = .string("inspect_file")
+        try apply(.string("inspect"))
+        try expect(store.showsThinkingIndicator && store.toolActivityLabel == "Inspecting file")
         try apply(.string("active"))
         try expect(store.showsThinkingIndicator && store.toolActivityLabel == "Check active")
         try apply(.null)

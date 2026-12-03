@@ -252,7 +252,7 @@ import Foundation
             ("Window placement round-trips without toolbar height drift", { try MainWindowGeometryTests().roundTripsWithoutChromeDrift() }),
             ("Window placement adapts to changed and missing displays", { try MainWindowGeometryTests().adaptsToDisplayChanges() }),
             ("Window placement ignores invalid preferences", { try MainWindowGeometryTests().rejectsInvalidPreferences() }),
-            ("Shell descriptions preserve the underlying command", { try ToolPresentationTests().descriptiveShellTitlesPreserveCommandAndResults() }),
+            ("Shell headers keep commands in expanded details", { try ToolPresentationTests().shellHeadersPreserveCommandAndResults() }),
             ("Tool summaries describe inputs and preserve results", { try ToolPresentationTests().describesInputsAndPreservesResults() }),
             ("Tool presentation preserves failures and unknown arguments", { try ToolPresentationTests().handlesFailuresAndUnknownArgumentsHonestly() }),
             ("Image generation shows only prompt inputs with unchanged headers", { try ImageGenerationPresentationTests().showsOnlyPromptInputsWithoutChangingTheHeader() }),

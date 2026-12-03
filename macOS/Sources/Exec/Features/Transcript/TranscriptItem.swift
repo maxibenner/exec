@@ -1,4 +1,5 @@
 import CryptoKit
+import ExecTranscript
 import Foundation
 
 /// Display rows only. A tool's pending/result message and its standalone publication
@@ -31,39 +32,48 @@ enum TranscriptItem: Equatable {
         var rows: [Self] = []
         var owners: [String: UUID] = [:]
         var calls: [(owner: UUID, call: ToolCall, message: Message)] = []
-        var indices: [String: Int] = [:]
-        var runStart = 0
+        func card(_ entry: (owner: UUID, call: ToolCall, message: Message), first: Bool = true, last: Bool = true) -> Self {
+            .card(id: traceID("card", owner: entry.owner, call: entry.call.id), call: entry.call,
+                  message: entry.message, first: first, last: last)
+        }
         func flush() {
-            // Backfilling an older page can prepend calls to an already-open run.
             guard let last = calls.last else { return }
-            let id = traceID("run", owner: last.owner, call: last.call.id)
-            let expanded = expandedRuns.contains(id)
-            var trace: [Self] = [.run(id: id, count: calls.count, expanded: expanded)]
-            if expanded {
-                for (i, entry) in calls.enumerated() {
-                    trace.append(.card(id: traceID("card", owner: entry.owner, call: entry.call.id),
-                                       call: entry.call, message: entry.message, first: i == 0, last: i == calls.count - 1))
-                }
+            defer { calls.removeAll(keepingCapacity: true) }
+            if calls.count > 1 {
+                // Backfilling older calls must not reset an open group's disclosure.
+                let id = traceID("run", owner: last.owner, call: last.call.id)
+                let expanded = expandedRuns.contains(id)
+                rows.append(.run(id: id, count: calls.count, expanded: expanded))
+                guard expanded else { return }
             }
-            // Publications appear immediately; once the run ends, its history introduces them.
-            rows.insert(contentsOf: trace, at: runStart)
-            calls.removeAll(keepingCapacity: true)
-            indices.removeAll(keepingCapacity: true)
+            for (i, entry) in calls.enumerated() {
+                rows.append(card(entry, first: i == 0, last: i == calls.count - 1))
+            }
         }
         for message in messages {
             if message.role == .tool, message.compaction == nil,
                let call = message.toolResult?.call ?? message.pendingTool?.call,
                !(call.name == "compact" && call.id.hasPrefix("compaction:")) {
-                if calls.isEmpty { runStart = rows.endIndex }
-                // Plans alone do not prove a call was entered. A pending card and its
-                // result refer to the same entry, in the order the calls were entered.
-                if let index = indices[call.id] {
-                    if message.toolResult != nil { calls[index].message = message }
-                } else {
-                    indices[call.id] = calls.count
-                    calls.append((owners[call.id] ?? message.id, call, message))
+                // Pending calls belong to the live indicator or approval surface, not history rows.
+                guard let result = message.toolResult else { continue }
+                let entry = (owners[call.id] ?? message.id, call, message)
+                if ["failed", "denied", "interrupted", "not_executed"].contains(result.outcome) {
+                    flush()
+                    rows.append(card(entry))
+                    continue
                 }
-                if message.isVisibleInTranscript { rows.append(.message(message)) }
+                switch ToolDisplayMetadata(name: call.name).transcriptStyle {
+                case .activityOnly: continue
+                case .action: calls.append(entry)
+                case .publication:
+                    if message.isVisibleInTranscript {
+                        flush()
+                        rows.append(.message(message))
+                    } else if result.outcome == "completed" {
+                        // Window lists and older results with no typed artifact remain inspectable.
+                        calls.append(entry)
+                    }
+                }
             } else {
                 if message.isVisibleInTranscript {
                     flush()
