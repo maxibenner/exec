@@ -959,7 +959,9 @@ private struct TranscriptRow: View {
             case .message(let message):
                 MessageView(message: message, state: state).equatable()
             case .run(let id, let count, let expanded):
+                // The outer transition alone leaves a recycled disclosure blank on first display.
                 ToolRunDisclosure(count: count, expanded: expanded) { state.scrollView?.toggleToolRun(id) }
+                    .id(id).transition(.identity)
             case .card(let id, let call, let message, let first, let last):
                 ToolHistoryCard(call: call, message: message, state: state, cardID: id,
                                 roundsTop: first, roundsBottom: last)

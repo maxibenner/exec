@@ -1,4 +1,4 @@
-import AppKit
+import SwiftUI
 
 @MainActor struct ToolRunHistoryTests {
     func projectsHistory() throws {
@@ -62,6 +62,72 @@ import AppKit
                   case .run(let nextID, 1, false) = split[4], nextID != id else {
                 throw CheckFailure(description: "Visible output must separate runs even when a call ID is reused")
             }
+        }
+    }
+
+    func recycledBadgeDrawsOnFirstDisplay() async throws {
+        _ = NSApplication.shared
+        let state = TranscriptState()
+        state.followsLatest = false
+        let earlier = (1...8).map { ToolCall(id: "earlier-\($0)", name: "shell", arguments: "{}") }
+        let call = ToolCall(id: "next", name: "shell", arguments: "{}")
+        func result(_ call: ToolCall, id: UUID = UUID()) -> Message {
+            Message(id: id, role: .tool, text: "OK", toolResult: .init(call: call, text: "OK", outcome: "completed"))
+        }
+        let plan = Message(role: .assistant, text: "One more check.", toolCalls: [call])
+        let history = [Message(role: .assistant, text: "", toolCalls: earlier)] + earlier.map { result($0) } + [plan]
+        let pending = Message(role: .tool, text: "", status: .streaming, pendingTool: .init(call: call))
+        let done = result(call, id: pending.id)
+        let items = TranscriptItem.project(history + [done], expandedRuns: [])
+        guard case .run(let oldID, 8, false)? = items.first, case .run(let newID, 1, false)? = items.last else {
+            throw CheckFailure(description: "Expected separate eight-tool and one-tool badges")
+        }
+
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 700, height: 420),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: .aqua)
+        let root = NSHostingView(rootView: TranscriptView(messages: [], state: state))
+        window.contentView = root
+        defer { window.contentView = nil }
+        func show(_ tail: Message, activity: String? = nil) {
+            root.rootView = TranscriptView(messages: history + [tail], state: state,
+                                           showsThinkingIndicator: true, activityLabel: activity)
+            root.layoutSubtreeIfNeeded()
+            window.display()
+        }
+        show(Message(role: .assistant, text: "Temporary row"))
+        guard let scroll = state.scrollView, let doc = scroll.documentView else { throw CheckFailure(description: "No transcript") }
+        let mounted = doc.subviews
+        show(pending, activity: "Running shell")
+        try expect(state.layout.ids == [oldID, plan.id])
+        guard let recycled = mounted.first(where: { $0.superview == nil }), let before = scroll.thinkingIndicatorFrame else {
+            throw CheckFailure(description: "Expected a detached row and an activity footer")
+        }
+        let origin = scroll.contentView.bounds.origin
+        // Let SwiftUI process the detached host's empty root. Do not yield again before sampling.
+        try await Task.sleep(for: .milliseconds(80))
+        show(done)
+        let layout = state.layout
+        try expect(layout.ids == [oldID, plan.id, newID] && scroll.contentView.bounds.origin == origin)
+        func frame(_ index: Int) -> CGRect {
+            CGRect(x: (doc.bounds.width - layout.width) / 2, y: layout.offsets[index] + scroll.topInset,
+                   width: layout.width, height: layout.heights[index])
+        }
+        let badge = frame(2)
+        try expect(recycled.superview === doc && recycled.frame == badge)
+        try expect(badge.minY == before.minY && scroll.thinkingIndicatorFrame?.minY == badge.maxY + TranscriptLayout.spacing)
+        for (row, label) in [(frame(0), "Ran 8 tools"), (badge, "Ran 1 tool")] {
+            try expect(doc.visibleRect.contains(row))
+            // Crop the words only: neither the outline nor the chevron counts as a painted label.
+            let crop = CGRect(x: row.minX + 11, y: row.midY - 5, width: 46, height: 10)
+            guard let bitmap = doc.bitmapImageRepForCachingDisplay(in: crop) else { throw CheckFailure(description: "No badge bitmap") }
+            doc.effectiveAppearance.performAsCurrentDrawingAppearance { doc.cacheDisplay(in: crop, to: bitmap) }
+            var ink = 0
+            for y in 0..<bitmap.pixelsHigh { for x in 0..<bitmap.pixelsWide {
+                if let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB), c.alphaComponent > 0.55,
+                   max(c.redComponent, c.greenComponent, c.blueComponent) < 0.4 { ink += 1 }
+            } }
+            guard ink >= 8 else { throw CheckFailure(description: "\(label) painted only \(ink) glyph pixels on first display") }
         }
     }
 
