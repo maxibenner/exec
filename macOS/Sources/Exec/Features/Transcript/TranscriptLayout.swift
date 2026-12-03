@@ -17,6 +17,18 @@ struct TranscriptLayout {
     private var measured: [UUID: CGFloat] = [:]
     private var indices: [UUID: Int] = [:]
     private var gaps: [CGFloat] = []
+    // A second set of offsets only for transcripts with verified sources. For
+    // read authorization, *every* such row always occupies its published hint:
+    // fitting one dashboard must not move its neighbour's read footprint either.
+    private(set) var readHeights: [UUID: CGFloat] = [:]
+    private var readOffsets: [CGFloat] = []
+    private(set) var readTotalHeight: CGFloat = 40
+
+    func readOffset(for id: UUID) -> CGFloat? {
+        guard !readOffsets.isEmpty, let index = indices[id] else { return nil }
+        return readOffsets[index]
+    }
+
     static let spacing: CGFloat = 24
 
     /// Synchronize identities only when conversation data changes, not on every
@@ -27,7 +39,12 @@ struct TranscriptLayout {
 
     mutating func update(items: [TranscriptItem], width: CGFloat) {
         let ids = items.map(\.id), gaps = items.map(\.spacingAfter)
-        guard self.ids != ids || self.gaps != gaps else {
+        let hints = items.reduce(into: [UUID: CGFloat]()) { hints, item in
+            if let widget = item.visibleMessage?.toolResult?.visual, widget.publicationID == item.id, !widget.liveSources.isEmpty {
+                hints[item.id] = CGFloat(widget.preferredHeight)
+            }
+        }
+        guard self.ids != ids || self.gaps != gaps || readHeights != hints else {
             resize(to: width)
             return
         }
@@ -39,6 +56,7 @@ struct TranscriptLayout {
         self.width = width
         self.ids = ids
         self.gaps = gaps
+        readHeights = hints
         indices = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($0.element, $0.offset) })
         measured = measured.filter { indices[$0.key] != nil }
         rebuildOffsets()
@@ -112,6 +130,13 @@ struct TranscriptLayout {
             return y
         }
         totalHeight = ids.isEmpty ? 40 : y - (gaps.last ?? 0) + 32
+        var adjustment: CGFloat = 0
+        readOffsets = readHeights.isEmpty ? [] : offsets.indices.map { index in
+            let start = offsets[index] + adjustment
+            if let hint = readHeights[ids[index]] { adjustment += hint - heights[index] }
+            return start
+        }
+        readTotalHeight = totalHeight + adjustment
     }
 
     private static func estimate(_ message: Message, width: CGFloat) -> CGFloat {

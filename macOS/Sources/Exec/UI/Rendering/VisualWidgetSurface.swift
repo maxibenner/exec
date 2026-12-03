@@ -336,7 +336,6 @@ import WebKit
         configuration.userContentController.addUserScript(WKUserScript(source: Self.measurementScript(intrinsicWidth: rowFit == nil),
             injectionTime: .atDocumentEnd, forMainFrameOnly: false, in: Self.layoutWorld))
         let view = LocalWidgetWebView(frame: bounds, configuration: configuration)
-        view.liveViewport = !liveSources.isEmpty
         view.autoresizingMask = [.width, .height]
         view.navigationDelegate = self
         view.uiDelegate = self
@@ -561,15 +560,7 @@ extension VisualWidgetSurface: WKNavigationDelegate, WKUIDelegate {
 
 /// Don't expose WebKit's open/download/share menu, or files from native drops or paste.
 @MainActor private final class LocalWidgetWebView: WKWebView {
-    var liveViewport = false
     override func scrollWheel(with event: NSEvent) {
-        // Explicit live publications have a stable viewport. Let WebKit scroll
-        // overflowing content; ordinary auto-fitting publications stay inline.
-        if liveViewport, let surface = superview as? VisualWidgetSurface,
-           let height = surface.measuredContentSize?.height, height > bounds.height + 1 {
-            super.scrollWheel(with: event)
-            return
-        }
         // Forward the original event, including trackpad phase and momentum.
         if let scrollView = superview?.enclosingScrollView {
             scrollView.scrollWheel(with: event)

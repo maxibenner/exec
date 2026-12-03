@@ -3,26 +3,50 @@ import SwiftUI
 import WebKit
 
 @MainActor struct VisualWheelTests {
-    func routesInlineEvents() async throws {
+    func routesInlineEvents(verifiedLive: Bool = false) async throws {
         let source = """
-            <!doctype html><style>button { display:block; width:100%; height:40000px }</style>
+            <!doctype html><style>button { display:block; width:100%; height:\(verifiedLive ? 96 : 40_000)px }</style>
             <button onclick="if (event.isTrusted) parent.postMessage('clicked', '*')">Inspect</button>
             <script>
+              addEventListener('exec-source', ({detail}) => {
+                if (detail.name === 'legend' && detail.value === 'Map legend') document.querySelector('button').style.height = '40000px';
+              });
               addEventListener('scroll', () => parent.postMessage(scrollY, '*'));
               addEventListener('message', e => { if (e.source === parent && e.data === 'probe-scroll') scrollTo(0, 64) });
             </script>
             """
-        let widget = VisualWidget.document(name: "wheel.html", source: source, title: "Wheel", summary: "Tall HTML", preferredHeight: 300)
-        var result = ToolResult(call: ToolCall(id: "wheel", name: "show_file", arguments: "{}"), text: widget.summary)
-        result.visual = widget
-        result.outcome = "completed"
-        let message = Message(role: .tool, text: result.text, toolResult: result)
-        let state = TranscriptState()
+        let fixture: SidebarCreationFixture? = verifiedLive ? try await SidebarCreationFixture() : nil
+        defer { fixture?.close() }
+        let state: TranscriptState, message: Message
+        if let fixture {
+            state = fixture.windows.presentation(for: fixture.library.current)
+            message = LiveIllustrationTests.publication(source: source, sources: [
+                .init(name: "legend", kind: .text, source: "legend.txt", refresh: false)
+            ]).1
+            let id = try fixture.roots[0].decoded(AgentSnapshot.self).id
+            try await fixture.transport.responses.reply(AgentAPI.path(id, "/illustration-source"), .object(["value": .string("Map legend")]))
+        } else {
+            state = TranscriptState()
+            let widget = VisualWidget.document(name: "wheel.html", source: source, title: "Wheel", summary: "Tall HTML", preferredHeight: 300)
+            var result = ToolResult(call: ToolCall(id: "wheel", name: "show_file", arguments: "{}"), text: widget.summary)
+            result.visual = widget
+            result.outcome = "completed"
+            message = Message(role: .tool, text: result.text, toolResult: result)
+        }
+        let reads = verifiedLive ? try LiveIllustrationTests.SourceProbe(holding: "legend", state: state) : nil
+        defer { reads?.close() }
         let host = NSHostingView(rootView: TranscriptView(messages: [message], state: state))
-        // A borderless fixture accepts the click without a separate desktop activation click.
-        let window = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 640, height: 480), styleMask: .borderless, backing: .buffered, defer: false)
+        // A live guest needs a real key session window. Keep the borderless offline click control.
+        let window = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 640, height: 480), styleMask: verifiedLive ? [.titled] : .borderless,
+                              backing: .buffered, defer: false)
+        window.tabbingMode = .disallowed
+        fixture?.windows.mainWindow = window
         window.contentView = host
-        window.orderFront(nil)
+        if verifiedLive {
+            window.center()
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        } else { window.orderFront(nil) }
         defer { window.orderOut(nil); window.contentView = nil }
 
         func wait(_ message: String, until ready: () async throws -> Bool) async throws {
@@ -31,17 +55,30 @@ import WebKit
                 if try await ready() { return }
                 try await Task.sleep(for: .milliseconds(20))
             }
-            throw CheckFailure(description: message)
+            throw CheckFailure(description: "\(message) (app active: \(NSApp.isActive), window key: \(window.isKeyWindow))")
         }
         func surface(in view: NSView) -> VisualWidgetSurface? {
             (view as? VisualWidgetSurface) ?? view.subviews.lazy.compactMap { surface(in: $0) }.first
         }
-        try await wait("Capped show_file row did not load") {
-            guard let inline = surface(in: host) else { return false }
-            return inline.measuredContentSize?.height == 32_768 && inline.bounds.height == 32_768
+        func fittedGuest(at height: CGFloat) -> WKWebView? {
+            guard let transcript = state.scrollView, let inline = surface(in: transcript),
+                  let web = inline.subviews.compactMap({ $0 as? WKWebView }).first, !web.isHiddenOrHasHiddenAncestor, !web.isLoading,
+                  inline.measuredContentSize?.height == height, inline.bounds.height == height else { return nil }
+            return web
         }
-        guard let transcript = state.scrollView, let inline = surface(in: transcript),
-              let web = inline.subviews.compactMap({ $0 as? WKWebView }).first else { throw CheckFailure(description: "Missing inline WebKit") }
+        var originalGuest: WKWebView?
+        if let reads {
+            // Deliver the synthetic data only after the short chart is on screen. Fitting it
+            // to the cap must keep that document, not load another copy at the cached height.
+            try await wait("Short map did not display before source delivery") {
+                originalGuest = fittedGuest(at: 96)
+                return reads.waiting && originalGuest != nil
+            }
+            reads.finish()
+        }
+        try await wait("Capped show_file row did not display its fitted guest") { fittedGuest(at: 32_768) != nil }
+        guard let transcript = state.scrollView, let web = fittedGuest(at: 32_768) else { throw CheckFailure(description: "Missing fitted inline WebKit") }
+        if let originalGuest { try expect(web === originalGuest) }
         // Start pinned at the bottom, with both scrollers able to move upwards.
         try await wait("Capped row did not pin the transcript") {
             state.followsLatest && transcript.contentView.bounds.minY > 0 &&
