@@ -1,14 +1,4 @@
 import SwiftUI
-import UniformTypeIdentifiers
-
-// Extend the row tint into the native gutters without moving the text.
-private struct SidebarRowHighlight: View {
-    static let gutter: CGFloat = 16
-
-    var body: some View {
-        RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.08))
-    }
-}
 
 private struct SidebarSessionGroup: Identifiable {
     let session: SessionSummary
@@ -33,34 +23,9 @@ struct SessionSidebar: View {
     let open: (UUID) -> Void
     let delete: (SessionSummary) -> Void
     @State private var renamePrompt = SessionRenamePrompt()
-    @State private var sessionDrag = SidebarSessionDrag()
-    @State private var landing: Landing?
-
-    // A second no-op drop on the same row starts a fresh fade.
-    private struct Landing: Equatable {
-        let id: UUID
-        let token = UUID()
-    }
-
-    private func acceptMove(_ id: UUID, _ offsets: IndexSet, _ destination: Int) {
-        guard store.canReorderSessions, let source = offsets.first else { return }
-        if !reduceMotion && store.sidebarSelectionID != id {
-            landing = Landing(id: id)
-        }
-        // Adjacent insertion slots are both no-ops in the visible root order.
-        // Don't move past hidden children or detached sessions in that case.
-        if destination != source && destination != source + 1 {
-            store.moveSidebarSessions(from: offsets, to: destination)
-        }
-    }
-
-    private func accessibilityMove(_ id: UUID, down: Bool, in order: [UUID]) {
-        guard store.sidebarSessions.map(\.id) == order, let source = order.firstIndex(of: id),
-              order.indices.contains(source + (down ? 1 : -1)) else { return }
-        acceptMove(id, IndexSet(integer: source), down ? source + 2 : source - 1)
-    }
-
     private var rowAnimation: Animation? { reduceMotion ? nil : .easeInOut(duration: 0.25) }
+    // Match the native macOS 27 sidebar selection while retaining app-owned selection.
+    private let selectionShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
     private var groups: [SidebarSessionGroup] { SidebarSessionGroup.snapshot(store) }
 
     private func activate(_ id: UUID) {
@@ -84,31 +49,23 @@ struct SessionSidebar: View {
         List {
             ForEach(sessions) { group in
                 let session = group.session
-                let shortcut = shortcutIDs.firstIndex(of: session.id).map { $0 + 1 }
                 VStack(alignment: .leading, spacing: 0) {
                     SessionRow(session: session, store: store,
                                rename: { beginRenaming(session) }, delete: { delete(session) })
                         .onTapGesture { activate(session.id) }
                         .accessibilityAction { activate(session.id) }
                         .accessibilityAddTraits(store.sidebarSelectionID == session.id ? [.isSelected] : [])
-                        .accessibilityActions {
-                            if store.canReorderSessions && session.id != rootIDs.first {
-                                Button("Move Up") { accessibilityMove(session.id, down: false, in: rootIDs) }
-                            }
-                            if store.canReorderSessions && session.id != rootIDs.last {
-                                Button("Move Down") { accessibilityMove(session.id, down: true, in: rootIDs) }
-                            }
-                        }
                     SidebarChildRows(children: group.children, animation: rowAnimation) { child in
                         SessionChildRowContent(child: child, store: store)
                             // Include the native row gutters in the background, then
                             // cancel that padding so the connector/text do not move.
-                            .padding(.horizontal, SidebarRowHighlight.gutter)
+                            .padding(.horizontal, 16)
                             .contentShape(Rectangle())
                             .background {
-                                SidebarRowHighlight().opacity(store.sidebarSelectionID == child.id ? 1 : 0)
+                                selectionShape
+                                    .fill(store.sidebarSelectionID == child.id ? Color.primary.opacity(0.08) : Color.clear)
                             }
-                            .padding(.horizontal, -SidebarRowHighlight.gutter)
+                            .padding(.horizontal, -16)
                             .onTapGesture { activate(child.id) }
                             .accessibilityAction { activate(child.id) }
                             .accessibilityAction(named: "Delete Sub-agent") {
@@ -121,7 +78,8 @@ struct SessionSidebar: View {
                                 ])
                             }
                     }
-                    SessionRowMetadata(session: session, shortcut: shortcut)
+                    SessionRowMetadata(session: session, shortcut: shortcutIDs.firstIndex(of: session.id).map { $0 + 1 })
+                        .padding(.top, 3).padding(.bottom, 5)
                         .contentShape(Rectangle())
                         .onTapGesture { activate(session.id) }
                         .accessibilityAction { activate(session.id) }
@@ -132,68 +90,28 @@ struct SessionSidebar: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
-                .modifier(SidebarFamilyDragSource(group: group, shortcut: shortcut, store: store) {
-                    sessionDrag.provider(for: session.id, in: rootIDs)
-                })
                 .modifier(SidebarAnimatedHeight(animation: rowAnimation))
                 // Inset the rows, not the scroll view, so its edge effect spans the sidebar.
                 .padding(.horizontal, SidebarLayoutMetrics.edgeInset)
                 .listRowBackground(
-                    SidebarRowHighlight()
-                        .opacity(store.sidebarSelectionID == session.id || landing?.id == session.id ? 1 : 0)
-                        .animation(landing == nil && !reduceMotion ? .easeOut(duration: 0.18) : nil, value: landing)
+                    selectionShape
+                        .fill(store.sidebarSelectionID == session.id
+                              ? Color.primary.opacity(0.08) : Color.clear)
                         .padding(.horizontal, SidebarLayoutMetrics.edgeInset)
                 )
+                .moveDisabled(!store.canReorderSessions)
             }
-            .onInsert(of: store.canReorderSessions ? [SidebarSessionDrag.contentType] : []) { destination, providers in
-                sessionDrag.receive(providers, at: destination, currentOrder: { store.sidebarSessions.map(\.id) },
-                                    move: acceptMove)
+            .onMove { offsets, destination in
+                guard rootIDs == store.sidebarSessions.map(\.id) else { return }
+                store.moveSidebarSessions(from: offsets, to: destination)
             }
         }
         .listStyle(.sidebar)
         // Use the same List transaction for a drop and an external catalog change.
         // A matching persistence echo does not change the IDs or animate again.
         .animation(rowAnimation, value: rootIDs)
-        .task(id: landing) {
-            guard let pulse = landing else { return }
-            // Commit one highlighted frame before fading. A later drop or a
-            // disappearing sidebar cancels this delay instead of clearing a new pulse.
-            do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
-            if landing == pulse { landing = nil }
-        }
         .focusable(false)
         .background(WindowReference { renamePrompt.window = $0 })
-    }
-}
-
-/// The lift is a rendering of the family, not a second interactive sidebar row.
-private struct SidebarFamilyDragSource: ViewModifier {
-    let group: SidebarSessionGroup
-    let shortcut: Int?
-    let store: ChatLibrary
-    let provider: () -> NSItemProvider
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var contentWidth: CGFloat?
-
-    func body(content: Content) -> some View {
-        // Keep the content's identity across navigation and drop persistence. Swapping
-        // branches here would remount the family (including its animated child rows).
-        content.onDrag { store.canReorderSessions ? provider() : NSItemProvider() } preview: {
-            VStack(alignment: .leading, spacing: 0) {
-                SessionRowTitle(session: group.session, store: store)
-                ForEach(group.children) {
-                    SessionChildRowContent(child: $0, store: store)
-                }
-                SessionRowMetadata(session: group.session, shortcut: shortcut)
-            }
-            // Match live wrapping before extending the tint into the row gutters.
-            .frame(width: contentWidth, alignment: .leading)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, SidebarRowHighlight.gutter)
-            .background(SidebarRowHighlight())
-            .environment(\.colorScheme, colorScheme)
-        }
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { contentWidth = $0 }
     }
 }
 
@@ -340,7 +258,6 @@ private struct SessionRowMetadata: View {
             }
         }
         .font(.caption2).foregroundStyle(.secondary)
-        .padding(.top, 3).padding(.bottom, 5)
     }
 }
 
@@ -409,25 +326,10 @@ private struct ParentSessionContextMenu: View {
 struct SessionRow: View {
     let session: SessionSummary
     let store: ChatLibrary
-    let rename: () -> Void
-    let delete: () -> Void
-
-    var body: some View {
-        SessionRowTitle(session: session, store: store)
-            .contentShape(Rectangle())
-            .overlay {
-                ParentSessionContextMenu(session: session, store: store, rename: rename, delete: delete)
-            }
-            .accessibilityAction(named: "Rename Conversation") { if store.canRenameSession(session.id) { rename() } }
-            .accessibilityAction(named: "Delete Session") { if store.canDeleteSession(session.id) { delete() } }
-    }
-}
-
-private struct SessionRowTitle: View {
-    let session: SessionSummary
-    let store: ChatLibrary
     private var needsApproval: Bool { store.needsApproval(session.id) }
     private var needsAttention: Bool { store.needsAttention(session.id) }
+    let rename: () -> Void
+    let delete: () -> Void
 
     @ViewBuilder private var status: some View {
         if needsApproval {
@@ -457,5 +359,11 @@ private struct SessionRowTitle: View {
         }
         .padding(.top, 5)
         .padding(.bottom, 4)
+        .contentShape(Rectangle())
+        .overlay {
+            ParentSessionContextMenu(session: session, store: store, rename: rename, delete: delete)
+        }
+        .accessibilityAction(named: "Rename Conversation") { if store.canRenameSession(session.id) { rename() } }
+        .accessibilityAction(named: "Delete Session") { if store.canDeleteSession(session.id) { delete() } }
     }
 }

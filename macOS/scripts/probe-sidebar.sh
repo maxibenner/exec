@@ -25,32 +25,29 @@ require_once() {
 }
 for hook in '@Environment(\.accessibilityReduceMotion) private var reduceMotion' \
     'accessibilityAddTraits(store.sidebarSelectionID == session.id' \
-    'SessionChildRowContent(child: child, store: store)' \
-    'SessionRowMetadata(session: session, shortcut: shortcut)' \
+    '.frame(height: 22, alignment: .center)' \
+    '.padding(.top, 3).padding(.bottom, 5)' \
     '.modifier(SidebarAnimatedHeight(animation: rowAnimation))' \
-    'let rootIDs = sessions.map(\.id)' \
-    'move: acceptMove)'; do
+    '.onMove { offsets, destination in'; do
     require_once "$hook" "$sidebar"
 done
-# Mark live child/footer call sites, not the shared views used by the drag preview.
 # Group marker must measure allocated layout height, outside the height modifier;
 # the inner fixed-size content can keep moving after the native row has snapped.
 sed \
   -e 's/@Environment(\\.accessibilityReduceMotion) private var reduceMotion/private var reduceMotion: Bool { SidebarAnimationProbe.reduceMotion }/' \
   -e '/accessibilityAddTraits(store.sidebarSelectionID == session.id/a\
                         .background(SidebarProbeMarker(id: session.id, role: "parent"))' \
-  -e '/SessionChildRowContent(child: child, store: store)/a\
-                            .background(SidebarProbeMarker(id: child.id, role: "child"))' \
-  -e '/SessionRowMetadata(session: session, shortcut: shortcut)/a\
+  -e '/frame(height: 22, alignment: .center)/a\
+                        .background(SidebarProbeMarker(id: child.id, role: "child"))' \
+  -e '/padding(.top, 3).padding(.bottom, 5)/a\
                         .background(SidebarProbeMarker(id: session.id, role: "footer"))' \
   -e '/modifier(SidebarAnimatedHeight/a\
                 .background(SidebarProbeMarker(id: session.id, role: "group"))' \
-  -e '/let rootIDs = sessions.map(\\\.id)/a\
-        let probeMove = SidebarProbeMove.capture(acceptMove, order: rootIDs)' \
-  -e 's/move: acceptMove)/move: probeMove)/' \
+  -e '/[.]onMove { offsets, destination in/,/^            }$/ {
+    s/[.]onMove {/.onMove(perform: SidebarProbeMove.capture {/
+    s/^            }$/            })/
+  }' \
   "$sidebar" > .build/ProbeSessionSidebar.swift
-require_once 'SidebarProbeMove.capture(acceptMove, order: rootIDs)' .build/ProbeSessionSidebar.swift
-require_once 'move: probeMove)' .build/ProbeSessionSidebar.swift
 for role in parent child footer group; do
     require_once "role: \"$role\"" .build/ProbeSessionSidebar.swift
 done

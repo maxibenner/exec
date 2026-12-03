@@ -247,14 +247,13 @@ struct SidebarProbeMarker: NSViewRepresentable {
     }
 }
 
-/// Exercise the accepted move synchronously, after provider validation and
-/// without simulating AppKit pointer tracking or rendering a drag preview.
+/// Capture the real List callback in the generated copy. Calling it exercises
+/// drop reconciliation, not AppKit's pointer tracking or drag preview.
 @MainActor enum SidebarProbeMove {
-    typealias Move = @MainActor (UUID, IndexSet, Int) -> Void
-    private static var drop: (order: [UUID], move: Move)?
+    private static var drop: ((IndexSet, Int) -> Void)?
 
-    static func capture(_ action: @escaping Move, order: [UUID]) -> Move {
-        drop = (order, action)
+    static func capture(_ action: @escaping (IndexSet, Int) -> Void) -> (IndexSet, Int) -> Void {
+        drop = action
         return action
     }
 
@@ -262,12 +261,7 @@ struct SidebarProbeMarker: NSViewRepresentable {
         if CommandLine.arguments.contains("--native-list-control") {
             library.moveSidebarSessions(from: offsets, to: destination)
         } else if let drop {
-            guard drop.order == library.sidebarSessions.map(\.id), offsets.count == 1,
-                  let source = offsets.first, drop.order.indices.contains(source),
-                  (0...drop.order.count).contains(destination) else {
-                throw ExecError("Probe drop does not match the rendered root order")
-            }
-            drop.move(drop.order[source], offsets, destination)
+            drop(offsets, destination)
         } else {
             throw ExecError("The sidebar did not register its drop callback")
         }
