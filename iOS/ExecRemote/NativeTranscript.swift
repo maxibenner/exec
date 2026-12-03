@@ -199,7 +199,8 @@ struct NativeTranscript: UIViewControllerRepresentable {
             let changedConversation = conversationID != update.conversationID || presentation?.generation != update.viewState?.generation
             let initial = changedConversation || currentUpdate == nil
             let nextExpanded = initial ? (update.viewState?.expanded ?? []) : expanded
-            let projected = RemoteTranscriptRow.project(update.snapshot, expanded: nextExpanded)
+            let previousRuns = (initial ? update.viewState : presentation)?.toolRunIDs ?? []
+            let projected = RemoteTranscriptRow.project(update.snapshot, expanded: nextExpanded, preservingRunIDs: previousRuns)
             let next = Dictionary(uniqueKeysWithValues: projected.map { ($0.id, $0) })
             let nextRatios = TranscriptMarkdownImages.aspectRatios(in: update.snapshot)
             let previousRatios = initial ? (update.viewState?.imageAspectRatios ?? [:]) : imageAspectRatios
@@ -260,6 +261,12 @@ struct NativeTranscript: UIViewControllerRepresentable {
                 previousIDs.contains($0.id) && ($0 != items[$0.id] || changedImageRows.contains($0.id))
             }.map(\.id)
             items = next
+            if validSnapshot {
+                presentation?.toolRunIDs = Set(projected.compactMap { row in
+                    if case .toolRun = row.content { return row.id }
+                    return nil
+                })
+            }
             expanded = validSnapshot ? nextExpanded.intersection(next.keys) : nextExpanded
             imageAspectRatios = nextRatios
             measuredHeights = measuredHeights.filter { next[$0.key] != nil }

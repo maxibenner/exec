@@ -14,19 +14,25 @@ final class TranscriptScrollTests: XCTestCase {
         RemoteTranscriptRow.project(snapshot(messages, pending: pending))
     }
 
-    func testHiddenToolTransitionsKeepProseRowIdentity() {
+    func testGrowingLiveBadgeKeepsReadingIntentAndRowIdentity() {
         let calls: RemoteJSON = .object(["id": .string("calls"), "role": .string("assistant"), "calls": .array([
             .object(["id": .string("a"), "name": .string("shell")]),
             .object(["id": .string("b"), "name": .string("shell")])])])
         let result: RemoteJSON = .object(["id": .string("result"), "role": .string("tool"), "callID": .string("a"),
                                           "outcome": .string("completed"), "text": .string("Done")])
         let before = RemoteTranscriptRow.project(snapshot([message("user"), calls, result], active: "b"))
-        XCTAssertEqual(before.map(\.id), ["user"])
+        XCTAssertEqual(before.map(\.id), ["user", "tool-run:result"])
+        XCTAssertEqual(before.last?.content, .toolRun(count: 1, expanded: false))
+        var state = TranscriptScrollState()
+        state.restoreRows(before)
+        state.readerScrolled(towardLatest: false, atBottom: false)
         let terminal: RemoteJSON = .object(["id": .string("result-b"), "role": .string("tool"), "callID": .string("b"),
                                             "outcome": .string("completed"), "text": .string("Finished")])
         let after = RemoteTranscriptRow.project(snapshot([message("user"), calls, result, terminal, message("answer", "assistant")]))
-        XCTAssertEqual(after.map(\.id), ["user", "tool-run:result-b", "answer"])
+        XCTAssertEqual(after.map(\.id), before.map(\.id) + ["answer"])
         XCTAssertEqual(after[1].content, .toolRun(count: 2, expanded: false))
+        XCTAssertFalse(state.update(rows: after))
+        XCTAssertEqual(state.intent, .reading)
     }
 
     func testInitialAndPrependedHistoryAreNotNewSends() {

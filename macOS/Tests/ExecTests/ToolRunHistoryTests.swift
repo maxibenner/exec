@@ -8,51 +8,60 @@ import AppKit
         }
         let read = call("read", "read_file"), search = call("search", "search_text"), list = call("list", "list_files")
         let show = call("show", "show_file"), inspect = call("inspect", "inspect_file")
-        let plan = Message(role: .assistant, text: "", toolCalls: [read, list, search, inspect, show, call("unentered", "shell")])
-        let pending = Message(role: .tool, text: "", pendingTool: .init(call: read))
+        let plan = Message(role: .assistant, text: "", toolCalls: [list, read, inspect, search, show, call("unentered", "shell")])
+        let pending = Message(role: .tool, text: "", pendingTool: .init(call: read, isAwaitingApproval: true))
         let readResult = result(read), searchResult = result(search)
-        var history = [plan, pending, readResult, result(list), searchResult, result(inspect)]
-        func rows(active: Bool = false, open: Set<UUID> = []) -> [TranscriptItem] {
-            TranscriptItem.project(history, turnActive: active, expandedRuns: open)
+        var history = [plan, result(list), pending]
+        func rows(open: Set<UUID> = []) -> [TranscriptItem] {
+            TranscriptItem.project(history, expandedRuns: open)
         }
-        try expect(rows(active: true).isEmpty)
+        try expect(rows().isEmpty)
+        history[2] = result(read, "running")
+        try expect(rows().isEmpty)
+        history[2] = readResult
+        history[2].status = .streaming // The executor still owns the call during cleanup.
+        try expect(rows().isEmpty)
+        history[2] = readResult
+        let single = rows()
+        guard single.count == 1, case .run(let id, 1, false) = single[0] else {
+            throw CheckFailure(description: "The first finalized action should start a collapsed badge")
+        }
+        let singleOpen = rows(open: [id])
+        guard singleOpen.count == 2, case .card(let readID, read, readResult, true, true) = singleOpen[1] else {
+            throw CheckFailure(description: "Opening the single-action badge should reveal the read card")
+        }
+        history += [result(inspect), Message(role: .tool, text: "", pendingTool: .init(call: search))]
+        try expect(rows(open: [id]) == singleOpen)
+        history[history.count - 1] = searchResult
+        let open = rows(open: [id])
+        guard open.count == 3, open[0] == .run(id: id, count: 2, expanded: true),
+              open[1] == .card(id: readID, call: read, message: readResult, first: true, last: false),
+              case .card(_, search, searchResult, false, true) = open[2] else {
+            throw CheckFailure(description: "The open disclosure should grow in place as results arrive")
+        }
+        for outcome in ["interrupted", "failed", "denied", "not_executed"] {
+            let unsuccessful = result(inspect, outcome)
+            history = [plan, result(list), readResult, unsuccessful, searchResult]
+            let issues = rows(open: [id])
+            guard issues.count == 4, issues[0] == .run(id: id, count: 3, expanded: true),
+                  case .card(_, inspect, unsuccessful, false, false) = issues[2] else {
+                throw CheckFailure(description: "An unsuccessful call should join the existing badge: \(outcome)")
+            }
+        }
+        history = [plan, readResult, result(show)] // No typed publication: keep its result inspectable.
+        try expect(rows() == [.run(id: id, count: 2, expanded: false)])
         var publication = ToolResult(call: show, text: "Published", outcome: "completed")
         publication.shownImage = .init(title: "Chart", summary: "Published", preferredHeight: 320, attachment: nil)
         let artifact = Message(role: .tool, text: "Published", toolResult: publication)
-        history.append(artifact)
-        let collapsed = rows(active: true)
-        guard collapsed.count == 2, case .run(let id, 2, false) = collapsed[0], collapsed[1] == .message(artifact) else {
-            throw CheckFailure(description: "Only the read and search should count before the publication")
-        }
-        let open = rows(open: [id])
-        guard open.count == 4, case .card(_, read, readResult, true, false) = open[1],
-              case .card(_, search, searchResult, false, true) = open[2] else {
-            throw CheckFailure(description: "Each read and search needs its own expandable card")
-        }
-        history.removeAll { $0.id == pending.id }
-        try expect(rows(open: [id]) == open)
-        history = [plan, readResult, result(list)]
-        let single = rows()
-        guard single.count == 1, case .run(let singleID, 1, false) = single[0] else {
-            throw CheckFailure(description: "A single visible action should start behind a collapsed badge")
-        }
-        let singleOpen = rows(open: [singleID])
-        guard singleOpen.count == 2, singleOpen[0] == .run(id: singleID, count: 1, expanded: true),
-              case .card(_, read, readResult, true, true) = singleOpen[1] else {
-            throw CheckFailure(description: "Opening the single-action badge should reveal the read card")
-        }
-        history = [plan, result(list), result(inspect)]
-        try expect(rows().isEmpty)
-        for outcome in ["interrupted", "failed", "denied", "not_executed"] {
-            let unsuccessful = result(inspect, outcome)
-            history = [plan, readResult, result(list), unsuccessful, searchResult, artifact]
-            let closed = rows(active: true)
-            guard closed.count == 2, case .run(let group, 3, false) = closed[0], closed[1] == .message(artifact),
-                  case .card(_, inspect, unsuccessful, false, false) = rows(open: [group])[2] else {
-                throw CheckFailure(description: "Only visible actions and the unsuccessful call belong in the badge: \(outcome)")
+        for boundary in [artifact, Message(role: .assistant, text: "Answer"), Message(role: .user, text: "Next"),
+                         Message(role: .assistant, text: "", compaction: .automatic)] {
+            let nextPlan = Message(role: .assistant, text: "", toolCalls: [read])
+            history = [plan, readResult, result(inspect), searchResult, boundary, nextPlan, result(read)]
+            let split = rows(open: [id])
+            guard split.count == 5, Array(split.prefix(3)) == open, split[3] == .message(boundary),
+                  case .run(let nextID, 1, false) = split[4], nextID != id else {
+                throw CheckFailure(description: "Visible output must separate runs even when a call ID is reused")
             }
-            history.removeLast() // A failure remains inspectable even before the next visible boundary.
-            try expect(rows(active: true) == [.run(id: group, count: 3, expanded: false)])
         }
     }
 
@@ -65,17 +74,19 @@ import AppKit
         let state = TranscriptState()
         let calls = (0..<80).map { ToolCall(id: "call-\($0)", name: "shell", arguments: #"{"command":"pwd"}"#) }
         let plan = Message(role: .assistant, text: "", toolCalls: calls)
-        let reply = Message(role: .assistant, text: "Done.")
-        let history = (0..<40).map { Message(role: .user, text: "Turn \($0)") } + [plan] + calls.map {
+        let reply = Message(role: .assistant, text: "All tools finished.\n\nDone.")
+        let results = calls.map {
             Message(role: .tool, text: "", toolResult: .init(call: $0, text: "Output", outcome: "completed"))
-        } + [reply]
-        func mount() -> TranscriptScrollView {
+        }
+        var history = (0..<40).map { Message(role: .user, text: "Turn \($0)") } + [plan, results[0]]
+        func mount(thinking: Bool) -> TranscriptScrollView {
             let view = TranscriptScrollView(state: state)
             window.contentView = view
-            view.update(messages: history, jumpRequest: 0)
+            view.update(messages: history, jumpRequest: 0, showsThinkingIndicator: thinking,
+                        activityLabel: thinking ? "Running shell" : nil)
             return view
         }
-        var view = mount()
+        var view = mount(thinking: true)
         defer { view.detach(); window.orderOut(nil); window.contentView = nil }
         func clickHeader(_ index: Int) async throws {
             view.layoutSubtreeIfNeeded()
@@ -92,20 +103,34 @@ import AppKit
             try await Task.sleep(for: .milliseconds(50))
             view.layoutSubtreeIfNeeded()
         }
-        let collapsed = state.layout.ids, pillIndex = collapsed.count - 2
+        let collapsed = state.layout.ids, pillIndex = collapsed.count - 1
         let anchor = state.layout.anchor(at: view.contentView.bounds.minY)
         try await clickHeader(pillIndex)
+        let first = state.layout.ids
+        try expect(first.count == collapsed.count + 1)
+        func expectFooterBelowCards() throws {
+            let bottom = view.topInset + state.layout.offsets.last! + state.layout.heights.last!
+            try expect(view.thinkingIndicatorFrame?.minY == bottom + TranscriptLayout.spacing)
+        }
+        try expectFooterBelowCards() // Activity while the next shell call is running.
+        history.append(contentsOf: results.dropFirst())
+        view.update(messages: history, jumpRequest: 0, showsThinkingIndicator: true)
+        let active = state.layout.ids
+        try expect(active.starts(with: first) && active.count == collapsed.count + calls.count)
+        try expectFooterBelowCards() // Reasoning after the last result.
+        history.append(reply)
+        view.update(messages: history, jumpRequest: 0)
         let expanded = state.layout.ids
-        try expect(expanded.count == collapsed.count + calls.count && expanded.last == reply.id)
+        try expect(expanded == active + [reply.id] && view.thinkingIndicatorFrame == nil)
         try expect(!state.followsLatest && state.layout.anchor(at: view.contentView.bounds.minY) == anchor)
         try expect(view.mountedRowCount < calls.count / 2)
         let card = pillIndex + 1, headerHeight = state.layout.heights[card]
         try await clickHeader(card)
         try expect(state.expanded[expanded[card]] == true && state.layout.heights[card] > headerHeight)
         view.detach()
-        view = mount()
+        view = mount(thinking: false)
         try expect(state.layout.ids == expanded && state.layout.heights[card] > headerHeight)
         try await clickHeader(pillIndex)
-        try expect(state.layout.ids == collapsed && state.layout.anchor(at: view.contentView.bounds.minY) == anchor)
+        try expect(state.layout.ids == collapsed + [reply.id] && state.layout.anchor(at: view.contentView.bounds.minY) == anchor)
     }
 }

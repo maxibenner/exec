@@ -65,6 +65,7 @@ struct TranscriptViewState {
     var scrollState = TranscriptScrollState()
     var anchor: TranscriptViewportAnchor?
     var expanded: Set<String> = []
+    var toolRunIDs: Set<String> = []
     var rowHeights: [String: CGFloat] = [:]
     var imageAspectRatios: [UUID: CGFloat] = [:]
     var layoutWidth: CGFloat = 0

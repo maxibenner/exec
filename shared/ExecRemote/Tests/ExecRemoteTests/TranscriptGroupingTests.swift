@@ -22,34 +22,56 @@ final class TranscriptProjectionTests: XCTestCase {
         let quiet = [plan("quiet", tool: "list_files"), result("quiet")]
         let messages = pairs[0] + quiet + pairs.dropFirst().flatMap { $0 }
         let ids = names.map { "tool:result-\($0)" }
+        let suffix = rows(pairs[names.count - 1])
         let group = "tool-run:result-custom_tool"
+        XCTAssertEqual(suffix.map(\.id), [group])
         XCTAssertEqual(rows(messages).map(\.content), [.toolRun(count: names.count, expanded: false)])
-        // Prepending older actions preserves both the group's and the children's IDs.
-        XCTAssertEqual(rows(pairs.suffix(1).flatMap { $0 }).map(\.id), [group])
-        let projected = rows(messages, expanded: [group, ids[2]])
+        // Prepending older actions keeps the mounted disclosure and its open card.
+        let projected = RemoteTranscriptRow.project(.object(["messages": .array(messages)]),
+            expanded: [group, ids.last!], preservingRunIDs: Set(suffix.map(\.id)))
         XCTAssertEqual(projected.map(\.id), [group] + ids)
         for (index, row) in projected.dropFirst().enumerated() {
             XCTAssertEqual(row.content, .tool(call: pairs[index][0]["calls"].array[0], result: pairs[index][1],
-                expanded: index == 2, first: index == 0, last: index == ids.count - 1))
+                expanded: index == ids.count - 1, first: index == 0, last: index == ids.count - 1))
         }
     }
 
-    func testSingleVisibleActionGetsADisclosureAndLiveTailWaitsForBoundary() {
+    func testLiveBadgeCountsOnlyFinalizedActionsAndKeepsOpenCardsAsItGrows() {
         let compact = "compaction:summary"
         let read = plan("read", tool: "read_file")
-        let messages = [read, result("read"), plan(compact, tool: "compact"), result(compact), plan("proposed", tool: "shell", text: " \t")]
-        for state in ["running", "awaiting_approval", "cancelling"] {
-            XCTAssertTrue(rows(messages, state: state).isEmpty, state)
-        }
+        let proposed = plan("next", tool: "delegate", text: " \t")
+        let prefix = [read, result("read"), plan(compact, tool: "compact"), result(compact), proposed]
+        let progress = result("next", outcome: "running")
         let badge = RemoteTranscriptRow.Content.toolRun(count: 1, expanded: false)
-        for state in ["completed", "failed", "interrupted"] {
-            XCTAssertEqual(rows(messages, state: state).map(\.content), [badge], state)
+        XCTAssertTrue(rows([read], state: "running").isEmpty)
+        for state in ["running", "awaiting_approval", "cancelling", "completed", "failed", "interrupted"] {
+            XCTAssertEqual(rows(prefix + [progress], state: state).map(\.content), [badge], state)
         }
-        XCTAssertEqual(rows(messages, expanded: ["tool-run:result-read"]).map(\.content), [
-            .toolRun(count: 1, expanded: true), .tool(call: read["calls"].array[0], result: result("read"), expanded: false)
-        ])
-        let user: RemoteJSON = .object(["id": .string("next"), "role": .string("user")])
-        XCTAssertEqual(rows(messages + [user], state: "running").map(\.content), [badge, .message(user)])
+        let group = "tool-run:result-read", selected: Set<String> = [group, "tool:result-read"]
+        let before = rows(prefix + [progress], state: "running", expanded: selected)
+        XCTAssertEqual(before.map(\.content), [.toolRun(count: 1, expanded: true),
+            .tool(call: read["calls"].array[0], result: result("read"), expanded: true)])
+        let terminal = result("next", outcome: "failed")
+        let after = rows(prefix + [terminal], state: "running", expanded: selected)
+        XCTAssertEqual(after.map(\.id), before.map(\.id) + ["tool:result-next"])
+        XCTAssertEqual(after.map(\.content), [.toolRun(count: 2, expanded: true),
+            .tool(call: read["calls"].array[0], result: result("read"), expanded: true, last: false),
+            .tool(call: proposed["calls"].array[0], result: terminal, expanded: false, first: false)])
+    }
+
+    func testUserTextAndImageOnlyRepliesSeparateLiveRuns() {
+        let boundaries: [RemoteJSON] = [
+            .object(["id": .string("next"), "role": .string("user")]),
+            .object(["id": .string("reply"), "role": .string("assistant"), "text": .string("Checking again.")]),
+            .object(["id": .string("image"), "role": .string("assistant"), "images": .array([.object([:])])])
+        ]
+        for boundary in boundaries {
+            let messages = [plan("a", tool: "shell"), result("a"), boundary, plan("b", tool: "shell"), result("b")]
+            let projected = rows(messages, state: "running")
+            XCTAssertEqual(projected.map(\.id), ["tool-run:result-a", boundary["id"].string!, "tool-run:result-b"])
+            XCTAssertEqual(projected.map(\.content), [.toolRun(count: 1, expanded: false), .message(boundary),
+                                                       .toolRun(count: 1, expanded: false)])
+        }
     }
 
     func testUnsuccessfulResultsStayInTheRunAndKeepTheirDetails() throws {
@@ -63,9 +85,10 @@ final class TranscriptProjectionTests: XCTestCase {
                 let terminal = result("c", outcome: outcome)
                 let preceding = [plan("a", tool: "shell"), result("a"), plan("b", tool: "read_file"), result("b")]
                 let following = [plan("d", tool: "shell"), result("d")]
-                let issue = [assistant, terminal], group = "tool-run:result-c"
+                let issue = [assistant, terminal]
                 for messages in [preceding + issue, issue + preceding, preceding + issue + following] {
                     let ids = messages.compactMap { $0["role"].string == "tool" ? $0["id"].string : nil }
+                    let group = "tool-run:\(try XCTUnwrap(ids.first))"
                     let collapsed = rows(messages, state: "running")
                     XCTAssertEqual(collapsed.map(\.id), [group])
                     XCTAssertEqual(collapsed.map(\.content), [.toolRun(count: ids.count, expanded: false)])
@@ -96,7 +119,7 @@ final class TranscriptProjectionTests: XCTestCase {
                             plan("b", tool: "search_text"), result("b")]
             let projected = rows(messages, expanded: ["tool:result-output", "tool-run:result-a"])
             XCTAssertEqual(projected.map(\.id), ["plan-a", "tool-run:result-a", "tool:result-a", "result-output", "tool-run:result-b"], name)
-            XCTAssertEqual(rows(messages, state: "running").map(\.id), ["plan-a", "tool-run:result-a", "result-output"], name)
+            XCTAssertEqual(rows(messages, state: "running").map(\.id), ["plan-a", "tool-run:result-a", "result-output", "tool-run:result-b"], name)
             XCTAssertEqual(projected.first { $0.id == "result-output" }?.message["text"].string, expected, name)
         }
     }

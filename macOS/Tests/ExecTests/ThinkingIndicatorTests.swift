@@ -251,25 +251,25 @@ import AppKit
         result.edit = .init(path: "Example.swift", diff: "@@ -1 +1 @@\n-let value = 1\n+let value = 2")
         let edit = Message(role: .tool, text: result.text, toolResult: result)
         func update(_ messages: [Message], thinking: Bool) {
-            view.update(messages: messages, jumpRequest: 0, bottomInset: 140, turnActive: true, showsThinkingIndicator: thinking)
+            view.update(messages: messages, jumpRequest: 0, bottomInset: 140, showsThinkingIndicator: thinking)
             view.layoutSubtreeIfNeeded()
         }
         update([edit], thinking: true)
-        guard let footer = view.thinkingIndicatorFrame else {
-            throw CheckFailure(description: "Missing footer after edit")
+        guard state.layout.ids.count == 1, let traceID = state.layout.ids.first, let footer = view.thinkingIndicatorFrame else {
+            throw CheckFailure(description: "Expected the edit disclosure and reasoning footer")
         }
+        try expect(footer.minY == view.topInset + state.layout.offsets[0] + state.layout.heights[0] + TranscriptLayout.spacing)
         var blank = Message(role: .assistant, text: " ")
         var next = Message(role: .assistant, text: "\n\n    ", status: .streaming)
         update([edit, blank, next], thinking: true)
-        try expect(state.layout.ids.isEmpty)
-        try expect(view.thinkingIndicatorFrame == footer) // No gap or scroll needed after the edit.
+        try expect(state.layout.ids == [traceID])
+        try expect(view.thinkingIndicatorFrame == footer)
 
         // Those first four spaces become code indentation once text arrives.
         // An internal hard break, paragraph break, and nested code indent must also survive.
         next.text += "let value = 1\n\nFirst line.  \nSecond line.\n\n```swift\n    let nested = 2\n```"
         update([edit, blank, next], thinking: false)
-        try expect(state.layout.ids.count == 2 && state.layout.ids.last == next.id && view.thinkingIndicatorFrame == nil)
-        let traceID = state.layout.ids[0]
+        try expect(state.layout.ids == [traceID, next.id] && view.thinkingIndicatorFrame == nil)
         func text(in view: NSView) -> LinkedText.TextView? {
             (view as? LinkedText.TextView) ?? view.subviews.lazy.compactMap { text(in: $0) }.first
         }
