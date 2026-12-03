@@ -567,6 +567,78 @@ import WebKit
         try expect(updates.count == 3)
     }
 
+    // The survey and satellite rows deliberately have the same nonempty, colored base.
+    // Neither a successful layout at the final viewport nor nonblank pixels prove tile readiness.
+    private func surveyMap(height: Int = 200, overlay: String = "", sources: [VisualWidget.LiveSource] = []) -> VisualWidget {
+        .document(name: "survey.html", source: """
+            <!doctype html><style>
+            body {position:relative} svg,img {display:block;width:100%;height:\(height)px}
+            img {position:absolute;inset:0} img:not([src]) {display:none}
+            </style><svg viewBox="0 0 100 50" preserveAspectRatio="none">
+            <rect width="100" height="50" fill="navy"/><path id="land" d="M0 0H60L40 50H0Z" fill="teal"/></svg>
+            \(overlay)
+            """, title: "Survey", summary: "Survey coast", preferredHeight: 200, publicationID: UUID(), liveSources: sources)
+    }
+
+    func initialSatellitePaint(unavailable: Bool) async throws {
+        let tile = VisualWidget.LiveSource(name: "tile", kind: .image, source: "tile.png", refresh: false)
+        // Fit immediately on success; deliberately leave the height offer unapplied in the
+        // unavailable case so that only the one-second geometry escape hatch could expose it.
+        let widget = surveyMap(height: unavailable ? 144 : 200, overlay: """
+            <img data-exec-source="tile" alt=""><script>
+              addEventListener('exec-source', ({detail}) => {
+                if (detail.name === 'tile' && detail.value === null) document.body.dataset.tile = 'unavailable';
+              });
+            </script>
+            """, sources: [tile])
+        let row = try await WidgetFixture(widget, rowFit: .init())
+        // Start the hold after navigation and the real base map, not at window creation.
+        try await row.waitFor("document.readyState === 'complete' && document.querySelector('#land')?.getBoundingClientRect().width > 0 && !document.images[0].hasAttribute('src')")
+        try await row.expectHiddenPastFitWatchdog()
+        row.surface.deliverLiveSource(tile, value: unavailable ? nil : pixel)
+        try await row.expectFirstPaint(unavailable ? "document.body.dataset.tile === 'unavailable' && !document.images[0].hasAttribute('src')" :
+            "document.images[0].complete && document.images[0].naturalWidth === 1 && document.images[0].naturalHeight === 1")
+    }
+
+    func resumedSatelliteMapWaitsForLayer() async throws {
+        let tile = VisualWidget.LiveSource(name: "tile", kind: .image, source: "tile.png", refresh: false)
+        let layer = VisualWidget.LiveSource(name: "layer", kind: .script, source: "layer.js", refresh: false)
+        let widget = surveyMap(overlay: "<img style='display:none' data-exec-source='tile' alt=''>", sources: [tile, layer])
+        let row = try await WidgetFixture(widget, rowFit: .init(), beforeNavigation: { $0.deliverLiveSource(tile, value: nil) })
+        try await row.expectFirstPaint("!!document.querySelector('#land') && !document.images[0].hasAttribute('src')")
+
+        let old = row.webView
+        row.surface.setExecutionActive(false)
+        try expect(old.superview == nil)
+        row.surface.deliverLiveSource(tile, value: pixel)
+        try await row.resume()
+        try expect(row.webView !== old)
+        // Both the previous fit and an actual loaded tile are available, but this map
+        // only paints the satellite layer via its source-backed drawing library.
+        try await row.waitFor("document.images[0]?.complete && document.images[0].naturalWidth === 1 && !document.querySelector('canvas')")
+        try await row.expectHiddenPastFitWatchdog()
+        row.surface.deliverLiveSource(layer, value: """
+            const tile = document.images[0];
+            tile.decode().then(() => {
+              const canvas = document.createElement('canvas'); canvas.width = canvas.height = 1;
+              canvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%';
+              canvas.getContext('2d').drawImage(tile, 0, 0); document.body.append(canvas);
+            });
+            """)
+        try await row.expectFirstPaint("document.querySelector('canvas')?.getBoundingClientRect().width > 0")
+        let rgba = try await row.snapshotSamples()
+        try expect(rgba[4..<8].elementsEqual([10, 20, 30, 255])) // Satellite pixel, not the underlying SVG.
+    }
+
+    func baseMapDoesNotWaitForOrdinaryLiveData() async throws {
+        let text = VisualWidget.LiveSource(name: "note", kind: .text, source: "note.txt", refresh: true)
+        let stream = VisualWidget.LiveSource(name: "feed", kind: .stream, source: "https://example.org/station", refresh: false)
+        for inputs in [[], [stream], [text]] {
+            let row = try await WidgetFixture(surveyMap(sources: inputs), rowFit: .init())
+            try await row.expectFirstPaint("document.querySelector('#land')?.getBoundingClientRect().width > 0")
+        }
+    }
+
     func fittedRowRevealsAtMeasuredHeight() async throws {
         _ = NSApplication.shared
         let widget = VisualWidget.document(name: "responsive.html", source: """
@@ -701,24 +773,34 @@ import WebKit
 
     let window: NSWindow
     let surface: VisualWidgetSurface
-    let webView: WKWebView
-    private let frame: WKFrameInfo
-    private let world = WKContentWorld.world(name: "VisualWidgetTest")
+    private(set) var webView: WKWebView
+    private var frame: WKFrameInfo
+    private static let world = WKContentWorld.world(name: "VisualWidgetTest")
 
-    init(_ widget: VisualWidget, simulateMissingLockdown: Bool = false,
+    init(_ widget: VisualWidget, rowFit: VisualWidgetSurface.RowFit? = nil, simulateMissingLockdown: Bool = false,
          beforeNavigation: (VisualWidgetSurface) -> Void = { _ in },
          accentColor: @escaping @MainActor () -> NSColor = { .controlAccentColor }) async throws {
         _ = NSApplication.shared
         let bounds = NSRect(x: 0, y: 0, width: 360, height: 200)
         window = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
         window.appearance = NSAppearance(named: .aqua)
-        surface = VisualWidgetSurface(widget: widget, accentColor: accentColor)
+        surface = VisualWidgetSurface(widget: widget, rowFit: rowFit, accentColor: accentColor)
         surface.frame = bounds
         window.contentView = surface
+        (webView, frame) = try await Self.loadedGuest(in: surface, waitForReveal: rowFit == nil,
+            simulateMissingLockdown: simulateMissingLockdown, beforeNavigation: beforeNavigation)
+    }
+
+    func resume() async throws {
+        surface.setExecutionActive(true)
+        (webView, frame) = try await Self.loadedGuest(in: surface, waitForReveal: false)
+    }
+
+    private static func loadedGuest(in surface: VisualWidgetSurface, waitForReveal: Bool, simulateMissingLockdown: Bool = false,
+                                    beforeNavigation: (VisualWidgetSurface) -> Void = { _ in }) async throws -> (WKWebView, WKFrameInfo) {
         guard let view = surface.subviews.compactMap({ $0 as? WKWebView }).first else {
             throw CheckFailure(description: "No widget web view")
         }
-        webView = view
         let probe = FrameProbe()
         let controller = view.configuration.userContentController
         let testWorld = world
@@ -734,11 +816,28 @@ import WebKit
         defer { controller.removeScriptMessageHandler(forName: "frame", contentWorld: testWorld) }
         beforeNavigation(surface)
         for _ in 0..<500 {
-            if let loaded = probe.frame, !view.isLoading, !view.isHidden { frame = loaded; return }
+            if let loaded = probe.frame, !view.isLoading, !waitForReveal || !view.isHidden { return (view, loaded) }
             if view.superview == nil { break }
             try await Task.sleep(for: .milliseconds(20))
         }
         throw CheckFailure(description: "Isolated widget frame did not finish loading")
+    }
+
+    func expectHiddenPastFitWatchdog() async throws {
+        let deadline = ContinuousClock.now + .milliseconds(1250)
+        repeat {
+            guard webView.superview === surface, webView.isHidden else {
+                throw CheckFailure(description: "Base map exposed while the satellite layer was pending")
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        } while ContinuousClock.now < deadline
+        try expect(webView.isHidden)
+    }
+
+    func expectFirstPaint(_ ready: String) async throws {
+        try await SessionLifecycleTests.wait("map row to reveal") { !self.webView.isHidden && self.webView.window === self.window }
+        // Inspect at first observed visibility; don't give the guest another wait to catch up.
+        guard try await bool(ready) else { throw CheckFailure(description: "Guest revealed before: \(ready)") }
     }
 
     // Sample the center of each horizontal third in premultiplied sRGB RGBA.
@@ -759,10 +858,10 @@ import WebKit
     }
 
     func string(_ expression: String) async throws -> String {
-        try await webView.evaluateJavaScript(expression, in: frame, contentWorld: world) as? String ?? ""
+        try await webView.evaluateJavaScript(expression, in: frame, contentWorld: Self.world) as? String ?? ""
     }
     func bool(_ expression: String) async throws -> Bool {
-        try await webView.evaluateJavaScript(expression, in: frame, contentWorld: world) as? Bool == true
+        try await webView.evaluateJavaScript(expression, in: frame, contentWorld: Self.world) as? Bool == true
     }
     func waitForSize(_ matches: (CGSize) -> Bool) async throws {
         for _ in 0..<150 {

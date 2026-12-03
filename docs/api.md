@@ -719,6 +719,8 @@ The backend verifies the publication and current **Show File** permission. HTTPS
 
 **Presentation lifecycle.** A verified publication with sources runs only while its row is exposed in the focused macOS transcript session and window, with the app active. Reads also require its **native read footprint** to be exposed. For that check the transcript uses the reader’s scroll anchor or bottom pin, counting every source-backed row at its published `preferred_height`, not its measured DOM height. A library can enlarge a chart for display, but cannot enlarge its read footprint or shift the footprint of a neighbouring publication. A visible chart can therefore keep displaying the last value while polling and streaming are stopped.
 
+For HTML with declared image sources, each new guest stays blank while its initial images are pending. It reveals the illustration after those results arrive and the page has had a chance to draw them, or lets the page show its own fallback if an image is unavailable. Later refreshes update the visible illustration in place. Text and stream sources do not hold up the first paint.
+
 When the row is offscreen or loses focus, the viewer cancels reads, closes the feed and discards the guest page without synthesizing source errors. When the same mounted slot becomes visible again, it rebuilds the page and replays the last native value for each source, including loaded libraries without refetching them. JavaScript-local state resets; a recycled row is a new mount and can load its sources anew when eligible.
 
 ## Wait tool
