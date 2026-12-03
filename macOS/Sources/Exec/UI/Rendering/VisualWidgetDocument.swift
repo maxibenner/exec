@@ -101,6 +101,38 @@ import WebKit
         window.dispatchEvent(new CustomEvent('exec-source', {detail}));
         """
 
+    // A one-shot fence in the layout world, after synchronous event listeners
+    // (including library listeners) had a chance to choose their own image.
+    static let settleFirstPaint = """
+        \(requireOfflineGuest)
+        const values = new Set(pixels);
+        // A canvas/CSS consumer need not leave an <img> in the tree. Join the
+        // load of these local bytes, not a guest URL. Let load handlers draw
+        // before requesting a decode: a concurrent decode on another Image
+        // sharing the raster can interfere with WebKit canvas drawImage().
+        await Promise.all(Array.from(values, value => new Promise(done => {
+          const probe = new Image();
+          probe.onload = probe.onerror = () => setTimeout(done, 0);
+          probe.src = value;
+        })));
+        const targets = Array.from(document.images).filter(img => img.loading !== 'lazy' &&
+          values.has(img.currentSrc || img.src));
+        await Promise.allSettled(targets.map(img => img.decode()));
+        // rAF precedes paint, and can be suspended in a hidden window. Yield
+        // through the rendering turn if visible, just the next task otherwise.
+        await new Promise(resolve => {
+          function finish() {
+            document.removeEventListener('visibilitychange', finish);
+            setTimeout(resolve, 0);
+          }
+          if (document.hidden) finish();
+          else {
+            document.addEventListener('visibilitychange', finish, {once:true});
+            requestAnimationFrame(finish);
+          }
+        });
+        """
+
     static let deliverLibrary = """
         \(requireOfflineGuest)
         let available = false;

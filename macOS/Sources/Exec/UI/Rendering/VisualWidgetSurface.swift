@@ -34,8 +34,11 @@ import WebKit
     private var streamDeliveryPending = false
     // Per guest: data and unavailable notices can be updated; a library insertion
     // cannot be retried, even if its acknowledgement is lost.
-    private enum Delivery { case sent, inserting, installed }
+    private enum Delivery { case sent, inserting, installed, insertionFailed }
     private var deliveries: [String: Delivery] = [:]
+    private enum FirstPaint { case waitingForInputs, decoding, ready }
+    private var firstPaint = FirstPaint.ready
+    private var allowUnfittedReveal = false
 
     private static func validLibrary(_ code: String, pin: String?) -> Bool {
         guard code.utf8.count <= 1024 * 1024, !code.utf8.contains(0),
@@ -125,11 +128,40 @@ import WebKit
             deliveries[name] = .inserting
             webView.callAsyncJavaScript(VisualWidgetDocument.deliverLibrary,
                 arguments: ["name": name, "code": code], in: frame, in: .page) { [weak self, weak webView] result in
-                    guard let self, let webView, webView === self.webView,
-                          case .success(let inserted as Bool) = result, inserted else { return }
-                    deliveries[name] = .installed
+                    guard let self, let webView, webView === self.webView else { return }
+                    if case .success(let inserted as Bool) = result, inserted {
+                        deliveries[name] = .installed
+                    } else {
+                        deliveries[name] = .insertionFailed
+                    }
                     flushLiveSourcesIfReady()
                 }
+        }
+        prepareFirstPaint(in: webView, frame: frame)
+    }
+
+    private func prepareFirstPaint(in view: WKWebView, frame: WKFrameInfo) {
+        guard firstPaint == .waitingForInputs else { return }
+        let images = liveSources.filter { $0.kind == .image }
+        guard images.allSatisfy({ deliveries[$0.name] == .sent }) else { return }
+        let pixels = images.compactMap { latest[$0.name]?.value }
+        if !pixels.isEmpty {
+            // A library listener may draw an already-delivered image. Only the
+            // installable prefix can run; a failed prerequisite blocks its suffix.
+            for library in liveSources where library.kind == .script {
+                let state = deliveries[library.name]
+                if state == .sent || state == .insertionFailed { break }
+                guard state == .installed else { return }
+            }
+        }
+        // Enqueued after the synchronous source/library dispatches in this frame.
+        // Take one snapshot of the inputs; periodic updates never restart the wait.
+        firstPaint = .decoding
+        view.callAsyncJavaScript(VisualWidgetDocument.settleFirstPaint, arguments: ["pixels": pixels],
+                                 in: frame, in: Self.layoutWorld) { [weak self, weak view] _ in
+            guard let self, let view, view === self.webView else { return }
+            firstPaint = .ready // A failed decode/IPC must also reveal the authored fallback.
+            revealIfReady()
         }
     }
 
@@ -215,8 +247,8 @@ import WebKit
     }
 
     private func revealIfReady() {
-        guard navigationFinished, phase == .sealed, let view = webView, view.isHidden else { return }
-        if let rowFit {
+        guard navigationFinished, phase == .sealed, firstPaint == .ready, let view = webView, view.isHidden else { return }
+        if let rowFit, !allowUnfittedReveal {
             guard let sample = lastSample, isCurrent(sample.viewport),
                   abs(bounds.height - max(rowFit.minimumHeight, sample.offered)) <= 1 else { return }
         }
@@ -307,6 +339,8 @@ import WebKit
 
     private func mountRenderer() {
         phase = .installingRules
+        firstPaint = rowFit != nil && liveSources.contains { $0.kind == .image } ? .waitingForInputs : .ready
+        allowUnfittedReveal = false
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         configuration.defaultWebpagePreferences.isLockdownModeEnabled = true
@@ -500,13 +534,13 @@ extension VisualWidgetSurface: WKNavigationDelegate, WKUIDelegate {
         flushLiveSourcesIfReady()
         revealIfReady()
         guard webView.isHidden else { return }
-        // A loaded document must remain usable even if it supplies no valid
-        // geometry or its slot never adopts the offer. This isn't the normal
-        // reveal path and doesn't relax validation of size messages.
+        // A missing fit confirmation must not strand an otherwise ready guest.
+        // This only relaxes geometry, never the initial image requirement.
         rendererTask = Task { [weak self, weak webView] in
             try? await Task.sleep(for: .seconds(1))
             guard !Task.isCancelled, let self, let webView, webView === self.webView else { return }
-            webView.isHidden = false
+            allowUnfittedReveal = true
+            revealIfReady() // Waive geometry only, not a pending image delivery.
         }
     }
 
