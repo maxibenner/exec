@@ -366,6 +366,7 @@ struct AgentSnapshot: Decodable, Sendable, Equatable {
     let approval: AgentApproval?
     let activeToolCallID: String?
     let activeToolName: String?
+    let responseGap: Bool?
     let generatingToolArguments: Bool?
     let generatingIllustration: Bool?
     let storageError: String?
@@ -379,8 +380,8 @@ extension AgentSnapshot {
 
     var showsThinkingIndicator: Bool {
         guard operation?.state == "running", approval == nil else { return false }
-        // Arguments can stream after visible prose, before a tool has actually started.
-        if hasExecutingTool || generatingToolArguments == true { return true }
+        // A provider can finish commentary or start drafting a tool while the paragraph is still marked streaming.
+        if hasExecutingTool || responseGap == true || generatingToolArguments == true { return true }
         // Otherwise visible streaming text stays output, however long it is silent.
         return !messages.contains { $0.role == "assistant" && $0.status == "streaming" && Message.hasNonWhitespaceText($0.text) }
     }

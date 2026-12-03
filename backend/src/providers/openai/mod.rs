@@ -252,6 +252,8 @@ fn body(request: &ProviderRequest, state: &Context) -> Result<Value> {
 #[derive(Default)]
 struct Decoder {
     items: BTreeMap<usize, Value>,
+    text_bytes: usize,
+    activity: Option<ResponseActivity>,
 }
 impl Decoder {
     fn argument_activity(&self, delta: &Value) -> ToolArgumentActivity {
@@ -267,21 +269,72 @@ impl Decoder {
         ToolArgumentActivity::for_name(item.and_then(|item| item["name"].as_str()))
     }
 
-    fn decode(&mut self, event: &Value) -> Result<Option<(Vec<Value>, Option<TokenUsage>)>> {
-        match event["type"].as_str() {
-            Some("response.output_item.added" | "response.output_item.done") => {
+    fn decode(&mut self, event: &Value) -> Result<Option<ResponseEvent>> {
+        let activity = match event["type"].as_str() {
+            Some("response.output_text.delta" | "response.refusal.delta") => {
+                let delta = event["delta"].as_str().ok_or_else(invalid)?;
+                self.text_bytes += delta.len();
+                if self.text_bytes > 4 * 1024 * 1024 {
+                    return Err(invalid());
+                }
+                if !delta.trim().is_empty() {
+                    self.activity = None;
+                }
+                return Ok(Some(ResponseEvent::Text(delta.into())));
+            }
+            Some("response.function_call_arguments.delta")
+                if event["delta"].as_str().is_some_and(|s| !s.is_empty()) =>
+            {
+                Some(ResponseActivity::ToolArguments(
+                    self.argument_activity(event),
+                ))
+            }
+            Some(transition @ ("response.output_item.added" | "response.output_item.done")) => {
                 let index = event["output_index"]
                     .as_u64()
                     .filter(|n| *n < 256)
                     .ok_or_else(invalid)? as usize;
-                let item = event["item"].as_object().ok_or_else(invalid)?;
+                let item = &event["item"];
+                let fields = item.as_object().ok_or_else(invalid)?;
+                let tracked = self.items.entry(index).or_insert_with(|| json!({}));
+                let matching_item = ["id", "type"].into_iter().all(|key| {
+                    tracked
+                        .get(key)
+                        .zip(fields.get(key))
+                        .is_none_or(|(stored, incoming)| stored == incoming)
+                });
                 // Keep phase and other opaque fields when later events omit them.
-                self.items
-                    .entry(index)
-                    .or_insert_with(|| json!({}))
+                tracked
                     .as_object_mut()
                     .ok_or_else(invalid)?
-                    .extend(item.clone());
+                    .extend(fields.clone());
+                match (transition, item["type"].as_str()) {
+                    // Don't attribute a hint to a different item in the indexed slot.
+                    _ if !matching_item
+                        || event["item_id"]
+                            .as_str()
+                            .is_some_and(|id| tracked["id"] != id) =>
+                    {
+                        None
+                    }
+                    ("response.output_item.added", Some("function_call")) => {
+                        Some(ResponseActivity::ToolArguments(
+                            ToolArgumentActivity::for_name(item["name"].as_str()),
+                        ))
+                    }
+                    ("response.output_item.added", Some("reasoning")) => {
+                        Some(ResponseActivity::Gap)
+                    }
+                    ("response.output_item.done", _)
+                        if tracked["type"] == "message"
+                            && tracked["role"] == "assistant"
+                            && tracked["phase"] == "commentary"
+                            && item.get("status").is_none_or(|s| s == "completed") =>
+                    {
+                        Some(ResponseActivity::Gap)
+                    }
+                    _ => None,
+                }
             }
             Some("response.completed" | "response.done") => {
                 let response = &event["response"];
@@ -347,7 +400,7 @@ impl Decoder {
                 } else {
                     None
                 };
-                return Ok(Some((output, usage)));
+                return Ok(Some(ResponseEvent::Completed(output, usage)));
             }
             Some("response.incomplete") => {
                 return Err(Error::Provider(Failure::IncompleteResponse));
@@ -355,10 +408,14 @@ impl Decoder {
             Some("response.failed" | "error") => {
                 return Err(Error::Provider(Failure::FailedResponse));
             }
-            _ => {}
-        }
+            _ => None,
+        };
         if serde_json::to_vec(&self.items)?.len() > 4 * 1024 * 1024 {
             return Err(invalid());
+        }
+        if let Some(activity) = activity.filter(|a| Some(*a) != self.activity) {
+            self.activity = Some(activity);
+            return Ok(Some(ResponseEvent::Activity(activity)));
         }
         Ok(None)
     }
@@ -524,33 +581,21 @@ impl OpenAIProvider {
                 if response.content_type.as_deref().is_some_and(|s| s.split(';').next().is_none_or(|t| !t.trim().eq_ignore_ascii_case("text/event-stream"))){return Err(Error::Provider(Failure::UnexpectedContentType));}Ok(response.body)
             };
             let bytes=tokio::select!{biased;_=cancel.cancelled()=>Err(Error::Cancelled),r=tokio::time::timeout(Duration::from_secs(120),work)=>r.unwrap_or(Err(Error::Provider(Failure::Timeout)))}?;
-            let mut source=super::response_stream::read_sse_bounded(bytes,5*1024*1024,Failure::MalformedResponse);let mut decoder=Decoder::default();let deadline=tokio::time::sleep(Duration::from_secs(600));tokio::pin!(deadline);let mut text_bytes=0; let mut streaming_arguments=None;
+            let mut source=super::response_stream::read_sse_bounded(bytes,5*1024*1024,Failure::MalformedResponse);let mut decoder=Decoder::default();let deadline=tokio::time::sleep(Duration::from_secs(600));tokio::pin!(deadline);
             loop {let next=tokio::select!{biased;_=cancel.cancelled()=>Err(Error::Cancelled),_=&mut deadline=>Err(Error::Provider(Failure::Timeout)),r=source.next()=>Ok(r)}?;let Some(next)=next else {Err(Error::Provider(Failure::StreamEnded))?;unreachable!()};let event:Value=serde_json::from_str(&next?).map_err(|_|Error::Provider(Failure::MalformedResponse))?;
-                match event["type"].as_str() {
-                    Some("response.output_text.delta" | "response.refusal.delta") => {
-                        let delta = event["delta"].as_str().ok_or_else(invalid)?;
-                        text_bytes += delta.len();
-                        if text_bytes > 4*1024*1024 { Err(invalid())?; }
-                        if !delta.trim().is_empty() { streaming_arguments = None; }
-                        yield ResponseEvent::Text(delta.into());
-                    }
-                    Some("response.function_call_arguments.delta") if event["delta"].as_str().is_some_and(|s| !s.is_empty()) => {
-                        let activity = decoder.argument_activity(&event);
-                        if streaming_arguments != Some(activity) {
-                            streaming_arguments = Some(activity);
-                            yield ResponseEvent::ToolArgumentActivity(activity);
-                        }
-                    }
-                    _ => {}
+                if let Some(decoded) = decoder.decode(&event)? {
+                    let completed = matches!(decoded, ResponseEvent::Completed(..));
+                    yield decoded;
+                    if completed { break; }
                 }
-                if let Some((output,usage))=decoder.decode(&event)? {yield ResponseEvent::Completed(output,usage);break;}
             }
         })
     }
 }
+#[derive(Debug, PartialEq)]
 enum ResponseEvent {
     Text(String),
-    ToolArgumentActivity(ToolArgumentActivity),
+    Activity(ResponseActivity),
     Completed(Vec<Value>, Option<TokenUsage>),
 }
 #[async_trait]
@@ -792,7 +837,8 @@ impl ChatProvider for OpenAIProvider {
             let session=authentication.credentials(request.cancel.clone()).await?;let mut state=restore(request.provider_state.clone(),&session)?;
             let body=body(&request,&state)?;let mut source=Self::response(transport,session,body,request.cancel.clone());
             while let Some(event)=source.next().await {match event? {ResponseEvent::Text(delta)=>yield ProviderEvent::Text(delta),
-                ResponseEvent::ToolArgumentActivity(activity) => yield ProviderEvent::ToolArgumentActivity(activity),
+                ResponseEvent::Activity(ResponseActivity::Gap) => yield ProviderEvent::ResponseGap,
+                ResponseEvent::Activity(ResponseActivity::ToolArguments(kind)) => yield ProviderEvent::ToolArgumentActivity(kind),
                 ResponseEvent::Completed(output,usage)=>{
                 let needs_continuation=needs_continuation(&output);
                 let calls=calls(&output)?;let final_text=text(&output);if final_text.is_empty()&&calls.is_empty(){Err(Error::Provider(Failure::EmptyResponse))?;}
@@ -1002,6 +1048,47 @@ mod tests {
     }
 
     #[test]
+    fn function_start_requires_a_valid_slot_and_never_labels_from_arguments() {
+        let mut decoder = Decoder::default();
+        let mut added = json!({"type":"response.output_item.added","output_index":256,
+            "item":{"id":"other","type":"function_call","name":"change","arguments":"create_illustration"}});
+        assert!(decoder.decode(&added).is_err());
+        added["output_index"] = json!(0);
+        assert_eq!(
+            decoder.decode(&added).unwrap(),
+            Some(ResponseEvent::Activity(ResponseActivity::ToolArguments(
+                ToolArgumentActivity::Generic
+            )))
+        );
+    }
+
+    #[test]
+    fn gap_never_uses_final_prose_or_commentary_from_another_item() {
+        let added = json!({"type":"response.output_item.added","output_index":0,
+            "item":{"id":"a","type":"message","role":"assistant","phase":"commentary"}});
+        for (index, item) in [
+            (
+                0,
+                json!({"id":"a","type":"message","role":"assistant","phase":"final_answer"}),
+            ),
+            (
+                0,
+                json!({"id":"a","type":"message","role":"user","phase":"commentary"}),
+            ),
+            (0, json!({"id":"b","type":"message","role":"assistant"})),
+            (
+                1,
+                json!({"id":"a","type":"message","role":"assistant","channel":"commentary"}),
+            ),
+        ] {
+            let mut decoder = Decoder::default();
+            assert_eq!(decoder.decode(&added).unwrap(), None);
+            let done = json!({"type":"response.output_item.done","output_index":index,"item":item});
+            assert_eq!(decoder.decode(&done).unwrap(), None);
+        }
+    }
+
+    #[test]
     fn availability_uses_trusted_roles_and_survives_opaque_replay_and_compaction() {
         let messages = vec![
             ContextMessage::User {
@@ -1101,12 +1188,14 @@ mod tests {
     fn completed_items_survive_omitted_terminal_output() {
         let mut d = Decoder::default();
         d.decode(&json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"c","name":"shell","arguments":"{\"description\":null}"}})).unwrap();
-        let (output, _) = d
+        let Some(ResponseEvent::Completed(output, _)) = d
             .decode(
                 &json!({"type":"response.completed","response":{"status":"completed","output":[]}}),
             )
             .unwrap()
-            .unwrap();
+        else {
+            panic!("expected terminal output")
+        };
         assert!(calls(&output).unwrap()[0].arguments.is_empty());
     }
     #[test]

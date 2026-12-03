@@ -258,6 +258,144 @@ async fn current_catalog_models_preserve_metadata_routing_and_reasoning_efforts(
 }
 
 #[tokio::test]
+async fn held_responses_stream_signals_activity_between_visible_text_and_argument_bytes() {
+    use exec_agent::{files::FileStore, tools::create_illustration_tool};
+    use tokio::sync::{mpsc, oneshot};
+
+    let root = support::directory();
+    let (send, mut receive) = mpsc::unbounded_channel::<(Value, oneshot::Sender<()>)>();
+    let held = Mutex::new(Some(HttpResponse {
+        status: 200,
+        content_type: Some("text/event-stream".into()),
+        body: Box::pin(async_stream::stream! {
+            while let Some((event, consumed)) = receive.recv().await {
+                yield Ok(format!("data: {event}\n\n").into());
+                // The runner applied this event and is polling for the next chunk.
+                consumed.send(()).unwrap();
+            }
+        }),
+    }));
+    let transport = Fake::new(move |request| {
+        let reply = match request.endpoint {
+            Endpoint::Models => {
+                response(json!({"models":[{"slug":"test","context_window":100000}]}))
+            }
+            Endpoint::Responses => held.lock().unwrap().take().expect("unexpected retry"),
+            _ => panic!("unexpected request"),
+        };
+        async move { Ok(reply) }
+    });
+    let auth = Authentication::open(
+        root.path().join("unused.json"),
+        Some(json!(session(false)).to_string()),
+        transport.clone(),
+    )
+    .await
+    .unwrap();
+    let files = FileStore::open(root.path().join("files")).await.unwrap();
+    let mut options = support::options(
+        Arc::new(OpenAIProvider::new(auth, transport)),
+        vec![create_illustration_tool(files)],
+    );
+    options.model = "test".into();
+    let chat = Conversation::new(options, None).unwrap();
+    let run = chat.submit("Illustrate".into()).unwrap();
+    let snapshot_after = async |event: Value| {
+        let (ack, consumed) = oneshot::channel();
+        send.send((event, ack)).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), consumed)
+            .await
+            .unwrap()
+            .unwrap();
+        let snapshot = chat.subscribe().0;
+        assert!(snapshot.active_tool_call_id.is_none() && snapshot.active_tool_name.is_none());
+        assert!(snapshot.approval.is_none() && snapshot.resources.is_empty());
+        assert!(
+            matches!(snapshot.messages.as_slice(), [Message::User { .. }, Message::Assistant { calls, status: MessageStatus::Streaming, .. }] if calls.is_empty())
+        );
+        snapshot
+    };
+    let added = |index, item: Value| json!({"type":"response.output_item.added","output_index":index,"item":item});
+    let done = |index, item: Value| json!({"type":"response.output_item.done","output_index":index,"item":item});
+    let text_delta = |text| json!({"type":"response.output_text.delta","delta":text});
+    snapshot_after(added(0, json!({"id":"message","type":"message","role":"assistant","phase":"commentary","status":"in_progress"}))).await;
+    let prose = snapshot_after(text_delta("First paragraph.")).await;
+    assert!(!prose.generating_tool_arguments);
+    let wire = serde_json::to_value(&prose).unwrap();
+    assert!(wire.get("responseGap").is_none());
+    assert!(
+        !serde_json::from_value::<ConversationSnapshot>(wire)
+            .unwrap()
+            .response_gap
+    );
+
+    let (_, mut updates) = chat.subscribe();
+    let gap = snapshot_after(done(
+        0,
+        json!({"id":"message","type":"message","role":"assistant","status":"completed"}),
+    ))
+    .await;
+    assert_eq!(gap.messages.last().unwrap().text(), "First paragraph.");
+    assert!(gap.response_gap && !gap.generating_tool_arguments && !gap.generating_illustration);
+    assert!(
+        matches!(updates.try_recv().as_deref(), Ok(ServiceEvent::Runtime { snapshot: Some(s), .. }) if s.response_gap)
+    );
+    assert_eq!(serde_json::to_value(&gap).unwrap()["responseGap"], true);
+
+    let call = json!({"type":"function_call","id":"draft","call_id":"not-executing","name":"create_illustration","arguments":""});
+    let drafting = snapshot_after(added(1, call.clone())).await;
+    assert!(
+        !drafting.response_gap
+            && drafting.generating_tool_arguments
+            && drafting.generating_illustration
+    );
+    assert_eq!(drafting.messages, gap.messages);
+    assert!(
+        matches!(updates.try_recv().as_deref(), Ok(ServiceEvent::Runtime { snapshot: Some(s), .. }) if s.generating_illustration)
+    );
+    // The first argument byte doesn't re-publish the same phase. Even a complete
+    // function item is not executable without a successful response envelope.
+    snapshot_after(json!({"type":"response.function_call_arguments.delta","output_index":1,"item_id":"draft","delta":"{"})).await;
+    let mut complete_call = call;
+    complete_call["arguments"] = json!("{\"html\":\"private argument\"}");
+    assert_eq!(snapshot_after(done(1, complete_call)).await, drafting);
+    assert!(matches!(
+        updates.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+
+    let resumed = snapshot_after(text_delta(" More text.")).await;
+    assert!(
+        !resumed.response_gap
+            && !resumed.generating_tool_arguments
+            && !resumed.generating_illustration
+    );
+    let reasoning = snapshot_after(added(2, json!({"type":"reasoning","id":"private-item","summary":[{"type":"summary_text","text":"private-reasoning"}]}))).await;
+    assert!(reasoning.response_gap && !reasoning.generating_tool_arguments);
+    assert_eq!(reasoning.messages, resumed.messages);
+    assert!(snapshot_after(text_delta("\n")).await.response_gap);
+    let resumed = snapshot_after(text_delta("Ready.")).await;
+    assert!(!resumed.response_gap);
+    assert_eq!(
+        resumed.messages.last().unwrap().text(),
+        "First paragraph. More text.\nReady."
+    );
+    let last = snapshot_after(done(
+        3,
+        phased_message("next", json!("commentary"), "Ready."),
+    ))
+    .await;
+    assert!(last.response_gap);
+    assert!(chat.cancel(&run.operation_id));
+    assert!(!chat.snapshot().response_gap);
+    assert_eq!(
+        support::complete(run).await.state,
+        OperationState::Interrupted
+    );
+    assert!(support::outcomes(&chat).is_empty());
+}
+
+#[tokio::test]
 async fn steering_commentary_continues_through_tools_to_final_and_replays_phase() {
     let root = support::directory();
     let path = root.path().join("credentials.json");

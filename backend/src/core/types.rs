@@ -317,11 +317,19 @@ impl ToolArgumentActivity {
         }
     }
 }
+/// Transient, mutually exclusive display hints. Never part of the conversation record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResponseActivity {
+    Gap,
+    ToolArguments(ToolArgumentActivity),
+}
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProviderEvent {
     Text(String),
     TextSnapshot(String),
-    /// A nonempty argument fragment was observed. Carries no call identity or data;
+    /// A structured transition to non-visible response work; not inferred from silence or prose.
+    ResponseGap,
+    /// A tool call is being drafted. Carries no call identity or data;
     /// it is neither a staged call nor authorization to execute one.
     ToolArgumentActivity(ToolArgumentActivity),
     ToolCall(ToolCall),
@@ -860,8 +868,12 @@ impl ConversationSummary {
         self,
         messages: Vec<Message>,
         approval: Option<Approval>,
-        argument_activity: Option<ToolArgumentActivity>,
+        response_activity: Option<ResponseActivity>,
     ) -> ConversationSnapshot {
+        let argument_activity = match response_activity {
+            Some(ResponseActivity::ToolArguments(kind)) => Some(kind),
+            _ => None,
+        };
         ConversationSnapshot {
             id: self.id,
             configuration: self.configuration,
@@ -880,6 +892,7 @@ impl ConversationSummary {
             storage_error: self.storage_error,
             messages,
             approval,
+            response_gap: response_activity == Some(ResponseActivity::Gap),
             generating_tool_arguments: argument_activity.is_some(),
             generating_illustration: argument_activity == Some(ToolArgumentActivity::Illustration),
         }
@@ -905,7 +918,10 @@ pub struct ConversationSnapshot {
     pub messages: Vec<Message>,
     pub operation: Option<Operation>,
     pub approval: Option<Approval>,
-    /// A live response is streaming tool arguments, not executing a tool.
+    /// The provider explicitly signaled non-visible work between response items.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub response_gap: bool,
+    /// A live response is drafting a tool call, not executing a tool.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub generating_tool_arguments: bool,
     /// A subset of argument generation: the response is authoring an offered illustration.

@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 fn progress() -> Script {
     response(vec![
         ProviderEvent::Text("Progress".into()),
+        ProviderEvent::ResponseGap,
         ProviderEvent::Continue,
     ])
 }
@@ -67,6 +68,7 @@ async fn cancellation_after_nonfinal_checkpoint_sends_no_next_request() {
     tokio::time::timeout(std::time::Duration::from_secs(5), entered.cancelled())
         .await
         .unwrap();
+    assert!(!conversation.snapshot().response_gap); // Cleared with the completed response.
     assert!(conversation.cancel(&run.operation_id));
     release.cancel();
     assert_eq!(complete(run).await.state, OperationState::Interrupted);
@@ -206,9 +208,18 @@ async fn argument_activity_ends_on_visible_text_or_cancellation_without_publishi
 
 #[tokio::test]
 async fn cancellation_at_retry_checkpoint_sends_no_second_request() {
+    for hint in [
+        ProviderEvent::ResponseGap,
+        ProviderEvent::ToolArgumentActivity(ToolArgumentActivity::Generic),
+    ] {
+        cancel_at_retry_checkpoint(hint).await;
+    }
+}
+
+async fn cancel_at_retry_checkpoint(hint: ProviderEvent) {
     let provider = FakeProvider::new(vec![response(vec![
         ProviderEvent::Text("Partial".into()),
-        ProviderEvent::ToolArgumentActivity(ToolArgumentActivity::Generic),
+        hint,
     ])]);
     let entered = CancellationToken::new();
     let release = CancellationToken::new();
@@ -237,7 +248,8 @@ async fn cancellation_at_retry_checkpoint_sends_no_second_request() {
     tokio::time::timeout(std::time::Duration::from_secs(5), entered.cancelled())
         .await
         .unwrap();
-    assert!(!conversation.snapshot().generating_tool_arguments); // Retry starts with no speculative state.
+    let retry = conversation.snapshot();
+    assert!(!retry.response_gap && !retry.generating_tool_arguments);
     assert!(conversation.cancel(&run.operation_id));
     release.cancel();
     let operation = complete(run).await;

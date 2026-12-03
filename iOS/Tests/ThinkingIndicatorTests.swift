@@ -49,7 +49,7 @@ private actor ThinkingClock {
         XCTAssertTrue(lifecycle.visible.isEmpty)
     }
 
-    func testVisibleParagraphNeedsArgumentSignalAndOnlyExecutionSkipsDelay() async {
+    func testVisibleParagraphNeedsActivitySignalAndOnlyExecutionSkipsDelay() async {
         let clock = ThinkingClock(), lifecycle = ThinkingIndicatorLifecycle(sleep: { await clock.sleep($0) })
         let call: RemoteJSON = .object(["id": .string("call"), "name": .string("create_illustration")])
         let paragraph: RemoteJSON = .object(["id": .string("reply"), "role": .string("assistant"), "status": .string("streaming"),
@@ -68,13 +68,17 @@ private actor ThinkingClock {
         XCTAssertEqual(RemoteTranscriptRow.toolActivityLabel(in: snapshot(messages: [paragraph], fields: outsidePage)), "Showing file")
 
         lifecycle.update(paused)
-        lifecycle.update(illustration)
+        let gap = snapshot(messages: [paragraph], fields: ["responseGap": .bool(true)])
+        XCTAssertNil(RemoteTranscriptRow.toolActivityLabel(in: gap))
+        lifecycle.update(gap)
         await settle { await clock.delays.count == 1 }
         let delays = await clock.delays
         XCTAssertEqual(delays, [0.5])
         XCTAssertTrue(lifecycle.visible.isEmpty)
         await clock.release()
         await settle { lifecycle.visible == ["one"] }
+        lifecycle.update(illustration)
+        XCTAssertEqual(lifecycle.visible, ["one"], "Drafting must not restart a visible reasoning gap")
         lifecycle.update(executing)
         XCTAssertEqual(lifecycle.visible, ["one"])
         lifecycle.update(snapshot(messages: [paragraph], fields: ["generatingToolArguments": .bool(false)]))
