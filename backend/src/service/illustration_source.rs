@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     Error, Result, check_cancel,
-    content_fetch::{FETCH_DEADLINE, SOURCE_IMAGE_LIMIT, SOURCE_TEXT_LIMIT},
+    content_fetch::{FETCH_DEADLINE, SOURCE_IMAGE_LIMIT, SOURCE_SCRIPT_LIMIT, SOURCE_TEXT_LIMIT},
     core::{
         IllustrationSource, IllustrationSourceKind, MAX_HTML_BYTES, Message, MessageStatus,
         ToolDetails, ToolOutcome, illustration_sources, valid_html_name,
@@ -158,7 +158,7 @@ pub(super) async fn read_response(
                 }
             };
             check_cancel(&worker)?;
-            let value = source_value(kind, &mime, bytes)?;
+            let value = source_value(&source, &mime, bytes)?;
             check_cancel(&worker)?;
             #[derive(Serialize)]
             struct Payload {
@@ -183,10 +183,23 @@ pub(super) async fn read_response(
 }
 
 // Network types are allowlisted from the response Content-Type; workspace files
-// use the separate suffix allowlist below. Text is inert JSON string data, not
-// page extraction, markup, or executable code.
-fn source_value(kind: IllustrationSourceKind, mime: &str, bytes: Vec<u8>) -> Result<String> {
-    Ok(match kind {
+// use the separate suffix allowlist below. Both paths verify the same raw bytes.
+fn source_value(source: &IllustrationSource, mime: &str, bytes: Vec<u8>) -> Result<String> {
+    Ok(match source.kind {
+        IllustrationSourceKind::Script => {
+            if source
+                .sha256
+                .as_ref()
+                .is_some_and(|pin| *pin != crate::tools::revision(&bytes))
+            {
+                return Err(unavailable());
+            }
+            let script = String::from_utf8(bytes).map_err(|_| unavailable())?;
+            if script.contains('\0') || script.trim_start_matches('\u{feff}').trim().is_empty() {
+                return Err(unavailable());
+            }
+            script
+        }
         IllustrationSourceKind::Text => {
             let text = String::from_utf8(bytes).map_err(|_| unavailable())?;
             if text
@@ -213,6 +226,7 @@ fn source_value(kind: IllustrationSourceKind, mime: &str, bytes: Vec<u8>) -> Res
 fn local_type(path: &Path, kind: IllustrationSourceKind) -> Option<(&'static str, usize)> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     Some(match (kind, extension.as_str()) {
+        (IllustrationSourceKind::Script, "js") => ("text/javascript", SOURCE_SCRIPT_LIMIT),
         (IllustrationSourceKind::Text, "txt") => ("text/plain", SOURCE_TEXT_LIMIT),
         (IllustrationSourceKind::Text, "csv") => ("text/csv", SOURCE_TEXT_LIMIT),
         (IllustrationSourceKind::Text, "json") => ("application/json", SOURCE_TEXT_LIMIT),

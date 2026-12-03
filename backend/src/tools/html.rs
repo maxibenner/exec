@@ -104,10 +104,13 @@ pub async fn authorized_html_snapshot(
 // Shared by the author (who installs the listener) and the publisher (who declares its inputs).
 const LIVE_SOURCE_HELP: &str = concat!(
     "For live HTML, declare up to four fixed, named sources at show_file. Saving or publishing does not read them. ",
-    "When the user opts in, the native macOS viewer refreshes them about every 30 seconds while visible. ",
+    "When the user opts in, the native macOS viewer refreshes text and images about every 30 seconds while visible. ",
     "Listen with window.addEventListener('exec-source', ({detail:{name,kind,value}})=>{ /* update the view */ }); ",
-    "Text (plain text, CSV or JSON) arrives as a UTF-8 string and images (PNG or JPEG) as image data URLs. On failure the event has value:null. ",
-    "Include a useful static fallback for offline viewing and inspect_file. Live publications use preferred_height as the viewport. No raw fetch or writes. Use only public HTTPS URLs (no redirects; requires fetch_content), or safe workspace-relative files (requires workspace read_file). Never put secrets or private data in URLs."
+    "Text (plain text, CSV or JSON) arrives as a UTF-8 string and images (PNG or JPEG) as image data URLs. On failure the event has value:null. For images you can also use <img data-exec-source=\"name\">. ",
+    "For a clickable inline preview of a local text source named notes, you can use <details><summary>Preview notes</summary><pre data-exec-source=\"notes\"></pre></details>. The approved text is displayed literally. ",
+    "For each script source, declare one browser-ready classic (UMD/IIFE) bundle, at most 1 MiB of nonblank UTF-8 without NUL. Use a workspace .js file or an exact public HTTPS URL serving text/javascript or application/javascript. Prefer versioned URLs and supply a trusted sha256 digest when available; never fabricate a pin. ",
+    "The viewer installs scripts once per approval in manifest order. Listen on window for 'exec-library' with detail:{name,available}; it reports availability after insertion, not that the expected global exists. Verify that global before use. ",
+    "Include a useful static fallback for offline viewing and inspect_file. Live publications use preferred_height as the viewport. No raw fetch, imports, workers or writes. Use only public HTTPS URLs (no redirects, proxies or credentials; requires fetch_content), or safe workspace-relative files (requires workspace read_file). Never put secrets or private data in URLs."
 );
 
 struct CreateIllustration(Arc<FileStore>);
@@ -205,8 +208,9 @@ impl Tool for ShowFile {
             "description":"Optional for .html only. Omitted, null or [] means no live sources.",
             "items":schema(json!({
                 "name":{"type":"string","pattern":"^[A-Za-z][A-Za-z0-9_-]{0,31}$","description":"Unique source name within this publication."},
-                "kind":{"type":"string","enum":["text","image"]},
-                "source":{"type":"string","minLength":1,"maxLength":2048,"description":"At most 2048 UTF-8 bytes. Public https:// URL without credentials or fragment, or workspace-relative file using ASCII letters, digits, dots, underscores or hyphens; no hidden components, symlinks, trailing dots or device names."}
+                "kind":{"type":"string","enum":["text","image","script"],"description":"For script, provide one browser-ready classic (UMD/IIFE) bundle; workspace scripts require a .js suffix."},
+                "source":{"type":"string","minLength":1,"maxLength":2048,"description":"At most 2048 UTF-8 bytes. Public https:// URL without credentials or fragment, or workspace-relative file using ASCII letters, digits, dots, underscores or hyphens; no hidden components, symlinks, trailing dots or device names."},
+                "sha256":{"type":"string","pattern":"^[0-9a-f]{64}$","description":"Optional for script only: trusted SHA-256 of the exact source bytes. Omit or use null if unknown or not a script; never fabricate a pin."}
             }), &["name", "kind", "source"])
         });
         ToolDefinition {
@@ -326,6 +330,12 @@ mod tests {
                 "show_file",
                 "opts in",
                 "exec-source",
+                "<img data-exec-source=\"name\">",
+                "UMD/IIFE",
+                "once per approval in manifest order",
+                "exec-library",
+                "detail:{name,available}",
+                "never fabricate a pin",
                 "30 seconds",
                 "value:null",
                 "fallback",
@@ -348,7 +358,11 @@ mod tests {
         );
         assert_eq!(
             manifest["items"]["properties"]["kind"]["enum"],
-            json!(["text", "image"])
+            json!(["text", "image", "script"])
+        );
+        assert_eq!(
+            manifest["items"]["properties"]["sha256"]["pattern"],
+            "^[0-9a-f]{64}$"
         );
         assert_eq!(
             def.parameters["required"],

@@ -99,6 +99,7 @@ pub use crate::core::FetchedContent;
 use crate::core::IllustrationSourceKind;
 pub(crate) const SOURCE_TEXT_LIMIT: usize = 128 * 1024;
 pub(crate) const SOURCE_IMAGE_LIMIT: usize = 2 * 1024 * 1024;
+pub(crate) const SOURCE_SCRIPT_LIMIT: usize = 1024 * 1024;
 #[async_trait]
 pub trait Resolver: Send + Sync {
     async fn resolve(&self, host: &str) -> Result<Vec<SocketAddr>>;
@@ -148,6 +149,7 @@ pub enum FetchKind {
     Image,
     DeclaredText,
     DeclaredImage,
+    DeclaredScript,
 }
 impl FetchKind {
     fn accept(self) -> &'static str {
@@ -155,6 +157,7 @@ impl FetchKind {
             Self::Page => "text/html, text/plain, text/markdown, application/json;q=0.8",
             Self::Image | Self::DeclaredImage => "image/png, image/jpeg",
             Self::DeclaredText => "application/json, text/csv, text/plain",
+            Self::DeclaredScript => "text/javascript, application/javascript",
         }
     }
     fn body_limit(self) -> usize {
@@ -163,6 +166,7 @@ impl FetchKind {
             Self::Image => crate::core::MAX_IMAGE_BYTES,
             Self::DeclaredText => SOURCE_TEXT_LIMIT,
             Self::DeclaredImage => SOURCE_IMAGE_LIMIT,
+            Self::DeclaredScript => SOURCE_SCRIPT_LIMIT,
         }
     }
     fn accepts(self, mime: &str) -> bool {
@@ -178,6 +182,7 @@ impl FetchKind {
             }
             Self::Image | Self::DeclaredImage => ["image/png", "image/jpeg"].contains(&mime),
             Self::DeclaredText => ["application/json", "text/csv", "text/plain"].contains(&mime),
+            Self::DeclaredScript => matches!(mime, "text/javascript" | "application/javascript"),
         }
     }
 }
@@ -347,6 +352,7 @@ impl ContentFetcher {
         let kind = match kind {
             IllustrationSourceKind::Text => FetchKind::DeclaredText,
             IllustrationSourceKind::Image => FetchKind::DeclaredImage,
+            IllustrationSourceKind::Script => FetchKind::DeclaredScript,
         };
         let download = self.download(url, kind, cancel).await?;
         Ok((download.mime, download.bytes))
@@ -376,9 +382,7 @@ impl ContentFetcher {
                 .get_for(&url, &addresses, kind, cancel.clone())
                 .await?;
             if [301, 302, 303, 307, 308].contains(&response.status) {
-                if redirects == 3
-                    || matches!(kind, FetchKind::DeclaredText | FetchKind::DeclaredImage)
-                {
+                if redirects == 3 || !matches!(kind, FetchKind::Page | FetchKind::Image) {
                     return Err(failure());
                 }
                 let mut target = url

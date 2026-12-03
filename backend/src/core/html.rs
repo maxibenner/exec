@@ -31,6 +31,7 @@ pub(crate) fn valid_session_file_revision(revision: &str) -> bool {
 pub(crate) enum IllustrationSourceKind {
     Text,
     Image,
+    Script,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +39,7 @@ pub(crate) struct IllustrationSource {
     pub name: String,
     pub kind: IllustrationSourceKind,
     pub source: String,
+    pub sha256: Option<String>,
 }
 
 /// The manifest lives only on the publishing call. Parsing never contacts a host
@@ -71,10 +73,14 @@ pub(crate) fn parse_illustration_sources(
     }
     let mut sources = Vec::with_capacity(items.len());
     for item in items {
-        let invalid = || Error::Invalid("A source must have exactly name, kind and source.");
+        let invalid =
+            || Error::Invalid("A source must have name, kind, source and optionally sha256.");
         let fields = item
             .as_object()
-            .filter(|o| o.len() == 3)
+            .filter(|o| {
+                o.keys()
+                    .all(|k| matches!(k.as_str(), "name" | "kind" | "source" | "sha256"))
+            })
             .ok_or_else(invalid)?;
         let field = |key| {
             fields
@@ -97,7 +103,8 @@ pub(crate) fn parse_illustration_sources(
         let kind = match field("kind")? {
             "text" => IllustrationSourceKind::Text,
             "image" => IllustrationSourceKind::Image,
-            _ => return Err(Error::Invalid("Source kind must be text or image.")),
+            "script" => IllustrationSourceKind::Script,
+            _ => return Err(Error::Invalid("Source kind must be text, image or script.")),
         };
         let source = field("source")?;
         if !valid_illustration_source(source) {
@@ -105,10 +112,30 @@ pub(crate) fn parse_illustration_sources(
                 "Use a public HTTPS URL without credentials or fragment, or a safe relative workspace file.",
             ));
         }
+        if kind == IllustrationSourceKind::Script
+            && !source.starts_with("https://")
+            && !source.ends_with(".js")
+        {
+            return Err(Error::Invalid("Workspace scripts must be .js files."));
+        }
+        let sha256 = match fields.get("sha256") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(pin))
+                if kind == IllustrationSourceKind::Script && valid_session_file_revision(pin) =>
+            {
+                Some(pin.clone())
+            }
+            _ => {
+                return Err(Error::Invalid(
+                    "Only scripts may specify a sha256 pin of 64 lowercase hex digits.",
+                ));
+            }
+        };
         sources.push(IllustrationSource {
             name: name.into(),
             kind,
             source: source.into(),
+            sha256,
         });
     }
     Ok(sources)
@@ -271,12 +298,14 @@ mod tests {
                 IllustrationSource {
                     name: "Plot_2-dark".into(),
                     kind: IllustrationSourceKind::Image,
-                    source: "https://example.org/a.png?size=2".into()
+                    source: "https://example.org/a.png?size=2".into(),
+                    sha256: None,
                 },
                 IllustrationSource {
                     name: "prices".into(),
                     kind: IllustrationSourceKind::Text,
-                    source: "data/market.v2.json".into()
+                    source: "data/market.v2.json".into(),
+                    sha256: None,
                 },
             ]
         );
@@ -319,6 +348,47 @@ mod tests {
             let mut item = data.clone();
             item[key] = bad;
             assert!(parse(json!([item])).is_err(), "{item}");
+        }
+    }
+
+    #[test]
+    fn script_locations_and_pins_are_validated_without_reading_sources() {
+        let parse =
+            |entry| illustration_sources(&source_call("show_file", "plot.html", json!([entry])));
+        let mut item = json!({"name":"chart","kind":"script","source":"vendor/chart.v2.js"});
+        assert_eq!(parse(item.clone()).unwrap()[0].sha256, None);
+        for path in [
+            "vendor/chart.mjs",
+            "vendor/chart.js.txt",
+            "../chart.js",
+            "https://user@example.com/lib",
+            "https://example.com/lib#fragment",
+        ] {
+            item["source"] = json!(path);
+            assert!(parse(item.clone()).is_err(), "{path}");
+        }
+        item["source"] = json!("https://example.org/bundle?v=2");
+        let pin = "ab12".repeat(16);
+        item["sha256"] = json!(pin);
+        assert_eq!(parse(item.clone()).unwrap()[0].sha256.as_ref(), Some(&pin));
+        for invalid in [
+            json!(false),
+            json!(123),
+            json!(""),
+            json!("f".repeat(63)),
+            json!("f".repeat(65)),
+            json!("A".repeat(64)),
+            json!("g".repeat(64)),
+        ] {
+            item["sha256"] = invalid;
+            assert!(parse(item.clone()).is_err(), "{item}");
+        }
+        for kind in ["script", "image", "text"] {
+            item["kind"] = json!(kind);
+            item["sha256"] = Value::Null; // Strict providers fill every optional field.
+            assert_eq!(parse(item.clone()).unwrap()[0].sha256, None);
+            item["sha256"] = json!(pin);
+            assert_eq!(parse(item.clone()).is_ok(), kind == "script");
         }
     }
 
@@ -582,8 +652,11 @@ mod tests {
         let publisher = create_show_file_tool(store.clone(), images);
         let show = |revision: &str| {
             publisher.prepare(
-                // A fixed source need not exist (or be read) to publish the offline snapshot.
-                json!({"path":first.name,"revision":revision,"title":"Plot","summary":"Updated", "sources":[{"name":"series","kind":"text","source":"future.json"}]})
+                // No viewer opt-in yet: even an absent script must not prevent publication.
+                json!({"path":first.name,"revision":revision,"title":"Plot","summary":"Updated", "sources":[
+                    {"name":"series","kind":"text","source":"future.json"},
+                    {"name":"chart","kind":"script","source":"missing.js"}
+                ]})
                     .as_object()
                     .unwrap()
                     .clone(),

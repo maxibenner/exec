@@ -185,7 +185,7 @@ async fn value(r: Response<Body>) -> Value {
 
 #[tokio::test]
 async fn only_local_bearer_and_exact_message_key_pair_can_trigger_io() {
-    let mut f = Fixture::new(json!([entry("x", "text", URL)]), false, false).await;
+    let mut f = Fixture::new(json!([entry("x", "script", URL)]), false, false).await;
     for (remove_local, remove_auth, browser, expected) in [
         (true, false, false, 403),
         (false, true, false, 401),
@@ -346,6 +346,89 @@ async fn exact_public_get_no_redirects_private_dns_active_media_or_oversized_dow
             .all(|s| s == "example.com")
     );
     assert_eq!(f.conversation.record(), before);
+}
+
+#[tokio::test]
+async fn remote_scripts_require_javascript_mime_bounded_utf8_and_exact_pinned_bytes() {
+    // No .js suffix needed on HTTPS. Do not normalize BOM, line endings or non-ASCII text.
+    let raw = "\u{feff}window.chart = 'café';\r\n";
+    let mut pinned = entry("chart", "script", URL);
+    pinned["sha256"] = json!(crate::tools::revision(raw.as_bytes()));
+    let f = Fixture::new(json!([pinned, entry("free", "script", URL)]), false, false).await;
+    assert!(f.public.resolved.lock().unwrap().is_empty());
+    for mime in ["text/javascript", "APPLICATION/JAVASCRIPT; charset=utf-8"] {
+        f.queue(response(200, mime, None, raw.as_bytes().into()));
+        assert_eq!(value(f.get("chart").await).await, json!({"value":raw}));
+    }
+    f.queue(response(
+        200,
+        "text/javascript",
+        None,
+        raw.replace("\r\n", "\n").into_bytes(),
+    ));
+    assert_eq!(f.get("chart").await.status(), 400);
+    for mime in [
+        "text/plain",
+        "text/html",
+        "application/x-javascript",
+        "application/octet-stream",
+        "",
+    ] {
+        f.queue(response(200, mime, None, raw.as_bytes().into()));
+        assert_eq!(f.get("free").await.status(), 502, "{mime}");
+    }
+    for bytes in [vec![], b" \t\r\n".to_vec(), vec![255], b"ok\0bad".to_vec()] {
+        f.queue(response(200, "text/javascript", None, bytes));
+        assert_eq!(f.get("free").await.status(), 400);
+    }
+    let limit = "x".repeat(1024 * 1024);
+    f.queue(response(
+        200,
+        "text/javascript",
+        None,
+        limit.as_bytes().into(),
+    ));
+    assert_eq!(value(f.get("free").await).await, json!({"value":limit}));
+    let mut over = response(200, "text/javascript", None, vec![]);
+    over.body = Box::pin(stream::iter([
+        Ok(limit.into_bytes().into()),
+        Ok(vec![b'x'].into()),
+    ]));
+    f.queue(over);
+    assert_eq!(f.get("free").await.status(), 502);
+    f.queue(response(302, "text/javascript", Some("/other.js"), vec![]));
+    assert_eq!(f.get("free").await.status(), 502);
+    assert!(f.public.requested.lock().unwrap().iter().all(|u| u == URL));
+}
+
+#[tokio::test]
+async fn workspace_scripts_use_the_same_pin_and_safe_bounded_reader() {
+    let raw = b"window.chart = {};\n";
+    let mut pinned = entry("chart", "script", "vendor/chart.js");
+    pinned["sha256"] = json!(crate::tools::revision(raw));
+    let f = Fixture::new(
+        json!([pinned, entry("free", "script", "vendor/chart.js")]),
+        true,
+        true,
+    )
+    .await;
+    let vendor = f.temp.path().join("vendor");
+    fs::create_dir(&vendor).unwrap();
+    let path = vendor.join("chart.js");
+    fs::write(&path, raw).unwrap();
+    assert_eq!(
+        value(f.get("chart").await).await,
+        json!({"value":"window.chart = {};\n"})
+    );
+    fs::write(&path, b"window.chart = 2;").unwrap();
+    assert_eq!(f.get("chart").await.status(), 400);
+    fs::write(&path, vec![b'x'; SOURCE_SCRIPT_LIMIT + 1]).unwrap();
+    assert_eq!(f.get("free").await.status(), 400);
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("chart.js"), raw).unwrap();
+    fs::remove_dir_all(&vendor).unwrap();
+    symlink(outside.path(), &vendor).unwrap();
+    assert_eq!(f.get("chart").await.status(), 400);
 }
 
 #[tokio::test]
