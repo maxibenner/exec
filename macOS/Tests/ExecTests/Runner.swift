@@ -21,6 +21,7 @@ import Foundation
         }
         Task { @MainActor in
             let allChecks: [(String, @MainActor () async throws -> Void)] = [
+                ("Live illustration native row attachment and persistent stop", { try await LiveIllustrationTests().nativeRowAttachmentAndPersistentStop() }),
                 ("Live illustration overscan and detach cancel reads", { try await LiveIllustrationTests().mountedOverscanAndDetachCancelReads() }),
                 ("Show file routes native wheel and click events", { try await VisualWheelTests().routesInlineEvents() }),
                 ("Fork native event routing control", {
@@ -185,8 +186,8 @@ import Foundation
             ("Delegation preserves hidden results through cleanup", { try DelegationProgressTests().preservesResultsThroughCleanupFailureAndDisclosureChanges() }),
             ("Delegation sync replaces results without replaying work", { try await DelegationProgressTests().syncReplacesPartialAndFinalResultsWithoutReplayingWork() }),
             ("Live illustration manifests bind to verified HTML results", { try VisualResultTests().liveSourcesRequireVerifiedHTMLPublication() }),
-            ("Live illustration consent, cadence and retry", { try await LiveIllustrationTests().consentCadenceAndExplicitRetry() }),
-            ("Live illustration library consent and revocation restore the offline view", { try await LiveIllustrationTests().libraryConsentAndRevocation() }),
+            ("Live illustration mixed sources attach automatically and respect backend denials", { try await LiveIllustrationTests().mixedSourcesAttachAutomaticallyAndRespectDenials() }),
+            ("Live illustration library retry and revocation restore the offline view", { try await LiveIllustrationTests().remoteLibraryRetryAndRevocation() }),
             ("Live illustration libraries and assets run only in the sealed guest", { try await VisualWidgetSurfaceTests().approvedLibrariesAndAssetsStayInGuest() }),
             ("Live illustration sources push only declared data to the sealed guest", { try await VisualWidgetSurfaceTests().liveSourcesPushOnlyDeclaredDataToSealedGuest() }),
             ("Live illustration inline pixels require a verified image declaration", { try await VisualWidgetSurfaceTests().inlinePixelsRequireVerifiedImageDeclaration() }),

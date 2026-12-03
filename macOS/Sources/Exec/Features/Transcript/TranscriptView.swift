@@ -12,6 +12,9 @@ import ExecTranscript
     private(set) var preview: ChatMediaPreview?
     var imagePreview: ChatImagePreview? { preview?.content }
     @ObservationIgnored var readIllustrationSource: LiveIllustration.Reader?
+    // A user stop belongs to the publication, not its recyclable renderer.
+    // Pending reads and loaded libraries belong to the renderer.
+    @ObservationIgnored private var pausedPublications: Set<UUID> = []
     @ObservationIgnored private let visualRows = NSMapTable<NSUUID, TranscriptVisual>.strongToWeakObjects()
     // Session-local geometry survives row recycling and switching away. Eviction
     // only costs a cold measurement, not the live owner of a mounted WebKit view.
@@ -36,7 +39,16 @@ import ExecTranscript
         if let existing = visualRows.object(forKey: key), existing.widget == widget { return existing }
         let fit = visualFits.object(forKey: key) ?? VisualWidgetSurface.RowFit()
         visualFits.setObject(fit, forKey: key)
-        let visual = TranscriptVisual(widget: widget, fit: fit)
+        let publication = widget.publicationID
+        let visual = TranscriptVisual(widget: widget, fit: fit, startsPaused: publication.map(pausedPublications.contains) ?? false) { [weak self] paused in
+            guard let self, let publication else { return }
+            if paused { pausedPublications.insert(publication) } else { pausedPublications.remove(publication) }
+        }
+        visual.readerForSlot = { [weak self, weak visual] slot in
+            guard let self, visualRows.object(forKey: key) === visual,
+                  let scrollView, scrollView.owns(slot, inRow: messageID) else { return nil }
+            return readIllustrationSource
+        }
         visual.inlineFitDidChange = { [weak self, weak visual] in
             guard let self, visualRows.object(forKey: key) === visual else { return }
             scrollView?.invalidateVisualHeight(for: messageID)
@@ -427,6 +439,11 @@ private struct VirtualTranscript: NSViewRepresentable {
         if target == nil { state.sentMessageID = nil }
         requestedScroll = true
         refresh()
+    }
+
+    fileprivate func owns(_ slot: TranscriptVisualMount.Slot, inRow id: UUID) -> Bool {
+        guard !detached, slot.enclosingScrollView === self, let row = rows[id] else { return false }
+        return slot.isDescendant(of: row)
     }
 
     func rowID(containing view: NSView) -> UUID? {

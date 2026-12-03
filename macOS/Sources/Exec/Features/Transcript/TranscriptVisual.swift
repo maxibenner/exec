@@ -65,34 +65,70 @@ struct IllustrationWidthFit: Equatable {
 
     private struct WeakSlot { weak var view: TranscriptVisualMount.Slot? }
     @ObservationIgnored private var slots: [WeakSlot] = []
+    @ObservationIgnored var readerForSlot: (TranscriptVisualMount.Slot) -> LiveIllustration.Reader? = { _ in nil }
+    @ObservationIgnored private var attachedReader = false
+    @ObservationIgnored private var attachmentScheduled = false
 
-    init(widget: VisualWidget, fit: VisualWidgetSurface.RowFit, liveInterval: Duration = LiveIllustration.defaultInterval) {
+    init(widget: VisualWidget, fit: VisualWidgetSurface.RowFit, liveInterval: Duration = LiveIllustration.defaultInterval,
+         startsPaused: Bool = false, onPauseChanged: @escaping (Bool) -> Void = { _ in }) {
         self.fit = fit
         self.widget = widget
-        let live = LiveIllustration(widget: widget, interval: liveInterval)
+        let live = LiveIllustration(widget: widget, interval: liveInterval, startsPaused: startsPaused, onPauseChanged: onPauseChanged)
         self.live = live
         let preferred = CGFloat(widget.preferredHeight)
         widthFit = .init(height: live == nil ? (fit.height ?? preferred) : preferred, minimumHeight: fit.minimumHeight)
-        live?.isVisible = { [weak self] in self?.slots.last?.view?.permitsLiveReads == true }
+        live?.isVisible = { [weak self] in
+            guard let self, let slot = slots.last?.view else { return false }
+            return slot.permitsLiveReads && readerForSlot(slot) != nil
+        }
         live?.deliver = { [weak self] source, value in self?.surface?.deliverLiveSource(source, value: value) }
         live?.resetSurface = { [weak self] in self?.resetSurface() }
     }
 
     fileprivate func attach(_ slot: TranscriptVisualMount.Slot) {
+        let replacing = !slots.isEmpty
         slots.append(WeakSlot(view: slot))
+        if replacing { detachReader() }
         placeSurface()
+        visibilityChanged(for: slot)
     }
 
     fileprivate func detach(_ slot: TranscriptVisualMount.Slot) {
         let wasCurrent = slots.last?.view === slot
-        slots.removeAll { $0.view === slot }
-        if wasCurrent, live?.hasLibraries == true { live?.stop() }
+        slots.removeAll { $0.view === slot || $0.view == nil }
+        guard wasCurrent else { return }
+        detachReader()
         placeSurface()
+        if let next = slots.last?.view { visibilityChanged(for: next) }
     }
 
-    fileprivate func windowChanged(for slot: TranscriptVisualMount.Slot) {
-        if slot.window == nil, slots.last?.view === slot { live?.stop() }
-        else { live?.visibilityChanged() }
+    private func detachReader() {
+        attachedReader = false
+        live?.detach()
+    }
+
+    fileprivate func visibilityChanged(for slot: TranscriptVisualMount.Slot) {
+        guard let live, slots.last?.view === slot else { return }
+        if slot.window == nil || (attachedReader && readerForSlot(slot) == nil) {
+            detachReader()
+            return
+        }
+        // Cancel immediately when scrolled out, even if a noncooperative read
+        // returns after we scroll back. Do not spend another library attempt.
+        live.visibilityChanged()
+        guard !attachedReader, !attachmentScheduled, readerForSlot(slot) != nil else { return }
+        // AppKit/SwiftUI can probe several frames synchronously. Take the reader
+        // only after layout settles, for the actual published row. The reader
+        // checks its current exposure before each request and delivery.
+        attachmentScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            attachmentScheduled = false
+            guard let current = slots.last?.view, current.window != nil,
+                  let reader = readerForSlot(current) else { return }
+            attachedReader = true
+            live.attach(reader)
+        }
     }
 
     private func resetSurface() {
@@ -108,7 +144,6 @@ struct IllustrationWidthFit: Equatable {
         // Either host can be dismantled first. Keep the newest surviving slot.
         slots.removeAll { $0.view == nil }
         guard let slot = slots.last?.view else {
-            live?.stop()
             surface?.removeFromSuperview()
             return
         }
@@ -117,7 +152,6 @@ struct IllustrationWidthFit: Equatable {
         guard surface.superview !== slot else { return }
         surface.frame = slot.bounds
         slot.addSubview(surface)
-        windowChanged(for: slot)
     }
 }
 
@@ -199,12 +233,14 @@ struct TranscriptVisualMount: NSViewRepresentable {
             super.viewDidMoveToWindow()
             guard let visual, visual.live != nil else { return }
             observeVisibility()
-            visual.windowChanged(for: self)
+            visibilityChanged()
         }
 
+        override func layout() { super.layout(); visibilityChanged() }
         override func viewDidHide() { super.viewDidHide(); visibilityChanged() }
+        override func viewDidUnhide() { super.viewDidUnhide(); visibilityChanged() }
         override func updateTrackingAreas() { super.updateTrackingAreas(); visibilityChanged() }
         func refreshCursorExclusions() { visibilityChanged() }
-        @objc private func visibilityChanged() { visual?.live?.visibilityChanged() }
+        @objc private func visibilityChanged() { visual?.visibilityChanged(for: self) }
     }
 }

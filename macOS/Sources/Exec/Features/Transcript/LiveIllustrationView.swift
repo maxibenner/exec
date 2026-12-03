@@ -1,19 +1,18 @@
 import SwiftUI
 
-/// Approval and refresh work belong to one mounted, verified publication. The
-/// guest gets values, never this reader, a source locator, or a refresh action.
+/// The visible native row drives this reader; the guest only receives declared
+/// values. A manual pause outlives recycling via its owning transcript state.
 @MainActor @Observable final class LiveIllustration {
     typealias Reader = @MainActor (_ publicationID: UUID, _ name: String) async throws -> String
 
     let sources: [VisualWidget.LiveSource]
     private let publicationID: UUID
     private let interval: Duration
-    var reviewing = false
+    private let onPauseChanged: (Bool) -> Void
+    private(set) var paused: Bool
     private(set) var failed: Set<String> = []
     private(set) var unavailable = false
-    private var reader: Reader?
-    var enabled: Bool { reader != nil }
-    var hasLibraries: Bool { sources.contains { $0.kind == .script } }
+    @ObservationIgnored private var reader: Reader?
 
     @ObservationIgnored var isVisible: () -> Bool = { false }
     @ObservationIgnored var deliver: (VisualWidget.LiveSource, String?) -> Void = { _, _ in }
@@ -26,24 +25,32 @@ import SwiftUI
 
     static let defaultInterval: Duration = .seconds(30)
 
-    init?(widget: VisualWidget, interval: Duration = LiveIllustration.defaultInterval) {
+    init?(widget: VisualWidget, interval: Duration = LiveIllustration.defaultInterval,
+          startsPaused: Bool = false, onPauseChanged: @escaping (Bool) -> Void = { _ in }) {
         let sources = VisualWidgetDocument.liveSources(for: widget)
         guard let id = widget.publicationID, !sources.isEmpty else { return nil }
         publicationID = id
         self.sources = sources
         self.interval = interval
+        self.paused = startsPaused
+        self.onPauseChanged = onPauseChanged
     }
 
-    func allow(_ read: @escaping Reader) {
-        guard reviewing, !enabled, !unavailable else { return }
-        reviewing = false
+    func attach(_ read: @escaping Reader) {
+        guard !unavailable, reader == nil else { return }
         reader = read
-        // A scroll, resize, guest event, or completed read cannot advance this clock.
+        startClockIfNeeded()
+    }
+
+    private func startClockIfNeeded() {
+        guard reader != nil, !paused, !unavailable, clock == nil else { return }
+        // Once started, layout and visibility notifications cannot advance this clock.
         clock = Task { [weak self, sources, interval] in
-            // Allow closes a native popover. In a narrow window it may still
-            // cover the entire illustration for the dismissal animation.
-            if self?.isVisible() == false {
-                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            // AppKit may finish ordering an existing window onscreen without
+            // another row layout or bounds notification. While awaiting its
+            // first exposure, only sample geometry; never start a hidden read.
+            while !Task.isCancelled, let visible = self?.isVisible(), !visible {
+                do { try await Task.sleep(for: min(interval, .seconds(1))) } catch { return }
             }
             while !Task.isCancelled, self != nil {
                 self?.refresh(sources)
@@ -53,7 +60,7 @@ import SwiftUI
     }
 
     func retryFailed() {
-        guard isVisible() else { return }
+        guard reader != nil, !paused, !unavailable, isVisible() else { return }
         let retry = sources.filter { failed.contains($0.name) }
         attemptedLibraries.subtract(failed)
         failed.removeAll()
@@ -61,7 +68,7 @@ import SwiftUI
     }
 
     private func refresh(_ batch: [VisualWidget.LiveSource]) {
-        guard let reader, isVisible() else { return }
+        guard let reader, !paused, !unavailable, isVisible() else { return }
         // The helper has two read slots. Serialize within each lane so that four
         // declared sources do not race for those slots and local file contents
         // or read latency cannot determine the timing of the remote requests.
@@ -110,46 +117,57 @@ import SwiftUI
 
     func rendererFailed() {
         unavailable = true
-        stop()
+        reader = nil
+        endRun(resetGuest: false) // The renderer itself discards the failed WebView.
+    }
+
+    func detach() {
+        reader = nil
+        endRun(resetGuest: true)
     }
 
     func stop() {
-        guard enabled || reviewing else { return }
+        guard !paused, !unavailable else { return }
+        paused = true
+        onPauseChanged(true)
+        endRun(resetGuest: true)
+    }
+
+    func resume() {
+        guard paused, !unavailable else { return }
+        paused = false
+        onPauseChanged(false)
+        startClockIfNeeded()
+    }
+
+    private func endRun(resetGuest: Bool) {
+        guard clock != nil else { return }
         clock?.cancel()
         clock = nil
         cancelReads()
-        let wasEnabled = enabled
-        reader = nil
-        reviewing = false
         failed.removeAll()
         attemptedLibraries.removeAll()
-        guard wasEnabled else { return }
-        if hasLibraries {
-            // Null cannot revoke code, listeners or DOM changes. Revoke the
-            // whole guest, even if a library was still queued for delivery.
-            resetSurface()
-        } else {
-            for source in sources { deliver(source, nil) }
-        }
+        // Both external libraries and inline page code can retain delivered data.
+        // A null event alone can't restore the document to its offline state.
+        if resetGuest { resetSurface() }
     }
 }
 
 struct LiveIllustrationView: View {
-    @Bindable var live: LiveIllustration
-    let read: LiveIllustration.Reader
+    let live: LiveIllustration
+    @State private var showsSources = false
 
     var body: some View {
         HStack {
-            if live.enabled {
-                Button(live.hasLibraries ? "Stop and reset illustration" : "Stop live data") { live.stop() }
-                if !live.failed.isEmpty {
-                    Button("Retry failed sources (\(live.failed.count))") { live.retryFailed() }
-                }
-            } else {
-                Button(live.hasLibraries ? "Enable libraries…" : "Enable live data…") { live.reviewing = true }
-                    .disabled(live.unavailable)
-                    .popover(isPresented: $live.reviewing) { review }
+            Button(live.paused ? "Resume sources" : "Stop and reset illustration") {
+                if live.paused { live.resume() } else { live.stop() }
             }
+            .disabled(live.unavailable)
+            if !live.failed.isEmpty {
+                Button("Retry failed sources (\(live.failed.count))") { live.retryFailed() }
+            }
+            Button("Sources…") { showsSources = true }
+                .popover(isPresented: $showsSources) { sourceList }
         }
         .controlSize(.small)
     }
@@ -160,21 +178,11 @@ struct LiveIllustrationView: View {
             .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
     }
 
-    private var review: some View {
+    private var sourceList: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if live.hasLibraries {
-                Text("Run libraries in this illustration?").font(.headline)
-                Text("Exec reads each executable library once. A library can read or change the illustration and see any data you approve below. It cannot access the network or files directly. HTTPS reads contact the listed servers.")
-                    .fixedSize(horizontal: false, vertical: true)
-                if live.sources.contains(where: { $0.kind != .script }) {
-                    Text("Data sources refresh about every 30 seconds while the illustration is visible.")
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            } else {
-                Text("Allow live data for this illustration?").font(.headline)
-                Text("Exec will read the sources below and share their values with this illustration, now and about every 30 seconds while it is visible. HTTPS reads contact the listed remote servers. You can stop at any time.")
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            Text("Illustration sources").font(.headline)
+            Text("These sources load while the illustration is visible. HTTPS requests contact the listed servers. Workspace files are shared with the illustration, including any libraries it runs.")
+                .fixedSize(horizontal: false, vertical: true)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     ForEach(live.sources, id: \.name) { source in
@@ -196,11 +204,6 @@ struct LiveIllustrationView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(height: 180)
-            HStack {
-                Spacer()
-                Button("Cancel") { live.reviewing = false }.keyboardShortcut(.cancelAction)
-                Button("Allow") { live.allow(read) }
-            }
         }
         .padding(16).frame(width: 380)
     }

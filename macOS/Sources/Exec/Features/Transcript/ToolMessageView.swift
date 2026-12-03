@@ -31,10 +31,7 @@ struct ToolMessageView: View {
         let mount = TranscriptVisualMount(visual: visual).frame(maxWidth: .infinity)
         if let live = visual.live, state.readIllustrationSource != nil {
             VStack(alignment: .leading, spacing: 4) {
-                LiveIllustrationView(live: live) { [weak state] publicationID, name in
-                    guard let read = state?.readIllustrationSource else { throw CancellationError() }
-                    return try await read(publicationID, name)
-                }
+                LiveIllustrationView(live: live)
                 mount
             }
         } else {

@@ -103,14 +103,17 @@ pub async fn authorized_html_snapshot(
 
 // Shared by the author (who installs the listener) and the publisher (who declares its inputs).
 const LIVE_SOURCE_HELP: &str = concat!(
-    "For live HTML, declare up to four fixed, named sources at show_file. Saving or publishing does not read them. ",
-    "When the user opts in, the native macOS viewer refreshes text and images about every 30 seconds while visible. ",
-    "Listen with window.addEventListener('exec-source', ({detail:{name,kind,value}})=>{ /* update the view */ }); ",
+    "For live HTML, declare up to four fixed, named sources at show_file. Authoring and publishing do not read them; inspect_file and remote clients stay offline. ",
+    "Only while a verified publication is visible in the native macOS transcript (not merely mounted offscreen), the viewer automatically reads all declared sources whose permissions are enabled. Public HTTPS URLs require Fetch Content (fetch_content); safe workspace-relative files require workspace tools and Read File (read_file). Neither requires separate review or approval. ",
+    "All code in the illustration, including remote libraries, can read delivered local data and display sensitive workspace contents without prompting. Declare only files suitable for that use. The page has no direct file, network or host access. ",
+    "Viewing or reopening can contact the listed servers. Each request discloses the requested URL, client IP and timing. Never put secrets or private data in a URL: the server receives the path and query even when the model wrote them. ",
+    "Text and images refresh about every 30 seconds while visible. Listen with window.addEventListener('exec-source', ({detail:{name,kind,value}})=>{ /* update the view */ }); ",
     "Text (plain text, CSV or JSON) arrives as a UTF-8 string and images (PNG or JPEG) as image data URLs. On failure the event has value:null. For images you can also use <img data-exec-source=\"name\">. ",
-    "For a clickable inline preview of a local text source named notes, you can use <details><summary>Preview notes</summary><pre data-exec-source=\"notes\"></pre></details>. The approved text is displayed literally. ",
-    "For each script source, declare one browser-ready classic (UMD/IIFE) bundle, at most 1 MiB of nonblank UTF-8 without NUL. Use a workspace .js file or an exact public HTTPS URL serving text/javascript or application/javascript. Prefer versioned URLs and supply a trusted sha256 digest when available; never fabricate a pin. ",
-    "The viewer installs scripts once per approval in manifest order. Listen on window for 'exec-library' with detail:{name,available}; it reports availability after insertion, not that the expected global exists. Verify that global before use. ",
-    "Include a useful static fallback for offline viewing and inspect_file. Live publications use preferred_height as the viewport. No raw fetch, imports, workers or writes. Use only public HTTPS URLs (no redirects, proxies or credentials; requires fetch_content), or safe workspace-relative files (requires workspace read_file). Never put secrets or private data in URLs."
+    "For a clickable inline preview of a local text source named notes, use <details><summary>Preview notes</summary><pre data-exec-source=\"notes\"></pre></details>. The text is displayed literally; collapsing the preview does not prevent the read. ",
+    "For each script source, declare one browser-ready classic (UMD/IIFE) bundle, at most 1 MiB of nonblank UTF-8 without NUL. Use a workspace .js file or an exact public HTTPS URL serving text/javascript or application/javascript. Unpinned libraries can change even at versioned URLs. An optional trusted sha256 digest pins the exact bytes, not their safety; never fabricate a pin. ",
+    "The viewer installs eligible scripts once in manifest order. Listen on window for 'exec-library' with detail:{name,available}; it reports availability after insertion, not that the expected global exists. Verify that global before use. ",
+    "Failed reads require explicit retry. Stop pauses future reads for this publication in the current transcript; resetting discards loaded scripts. Disable the corresponding permissions before viewing to block future reads. Neither Stop nor revocation can undo prior requests or disclosures. ",
+    "Include a useful static fallback and use preferred_height for the live viewport. No raw fetch, imports, workers or writes; HTTPS reads use no redirects, proxies or credentials."
 );
 
 struct CreateIllustration(Arc<FileStore>);
@@ -327,12 +330,25 @@ mod tests {
         assert!(def.parameters["properties"].get("sources").is_none());
         for description in [&def.description, &publisher.description] {
             for hint in [
-                "show_file",
-                "opts in",
+                "up to four fixed, named sources at show_file",
+                "verified publication is visible in the native macOS transcript",
+                "automatically reads all declared sources whose permissions are enabled",
+                "HTTPS URLs require Fetch Content (fetch_content)",
+                "workspace-relative files require workspace tools and Read File (read_file)",
+                "Neither requires separate review or approval",
+                "inspect_file and remote clients stay offline",
+                "All code in the illustration, including remote libraries, can read delivered local data",
+                "display sensitive workspace contents without prompting",
+                "no direct file, network or host access",
+                "requested URL, client IP and timing",
+                "server receives the path and query even when the model wrote them",
+                "Neither Stop nor revocation can undo prior requests or disclosures",
+                "optional trusted sha256 digest pins the exact bytes, not their safety",
+                "explicit retry",
                 "exec-source",
                 "<img data-exec-source=\"name\">",
                 "UMD/IIFE",
-                "once per approval in manifest order",
+                "eligible scripts once in manifest order",
                 "exec-library",
                 "detail:{name,available}",
                 "never fabricate a pin",
