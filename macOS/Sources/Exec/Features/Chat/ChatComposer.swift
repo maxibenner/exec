@@ -247,18 +247,19 @@ struct ChatComposer: View {
             }
             let autoLabel = store.autoApproveTools ? "Auto on" : "Auto off"
             footerButton(autoLabel, label: autoLabel, enabled: canApprove, action: toggleAutoMode)
+                .buttonStyle(ComposerButtonStyle())
                 .foregroundStyle(store.autoApproveTools ? AppColors.systemAccent : Color.secondary)
                 .layoutPriority(1)
             Spacer(minLength: 8)
             contextUsage
         }
+        .buttonStyle(.plain)
         .font(.caption).foregroundStyle(.secondary)
         .lineLimit(1)
     }
 
     private func footerButton(_ title: String, label: String, enabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) { Text(title).contentShape(Rectangle()) }
-            .buttonStyle(.plain)
             .focusEffectDisabled()
             .focusable(false)
             .disabled(!enabled)
@@ -459,7 +460,7 @@ private struct PaletteRowBounds: PreferenceKey {
     }
 }
 
-/// The palette's shared selection is the only visual interaction state.
+/// Auto and the palette rows show state through their label or selection, not a press tint.
 private struct ComposerButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View { configuration.label }
 }
