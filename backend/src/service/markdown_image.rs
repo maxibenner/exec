@@ -89,6 +89,7 @@ pub(super) struct MarkdownImages {
     pub(super) workspace_tools: bool,
     pub(super) fetcher: ContentFetcher,
     slots: Arc<Semaphore>,
+    pub(super) stream_slots: Arc<Semaphore>,
 }
 
 impl MarkdownImages {
@@ -97,6 +98,7 @@ impl MarkdownImages {
             workspace_tools,
             fetcher: ContentFetcher::default(),
             slots: Arc::new(Semaphore::new(2)),
+            stream_slots: Arc::new(Semaphore::new(2)),
         }
     }
 

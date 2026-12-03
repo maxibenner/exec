@@ -104,15 +104,16 @@ pub async fn authorized_html_snapshot(
 // Shared by the author (who installs the listener) and the publisher (who declares its inputs).
 const LIVE_SOURCE_HELP: &str = concat!(
     "For live HTML, declare up to four fixed, named sources at show_file. Authoring and publishing do not read them; inspect_file and remote clients stay offline. ",
-    "Only while a verified publication is visible in the native macOS transcript (not merely mounted offscreen), the viewer automatically reads all declared sources whose permissions are enabled. Public HTTPS URLs require Fetch Content (fetch_content); safe workspace-relative files require workspace tools and Read File (read_file). Neither requires separate review or approval. ",
+    "The native macOS viewer automatically reads permitted sources only while the verified publication is in the viewport of the focused session and window and the app is active. Public HTTPS URLs require Fetch Content (fetch_content); safe workspace-relative files require workspace tools and Read File (read_file). Neither requires separate review or approval. ",
     "All code in the illustration, including remote libraries, can read delivered local data and display sensitive workspace contents without prompting. Declare only files suitable for that use. The page has no direct file, network or host access. ",
     "Viewing or reopening can contact the listed servers. Each request discloses the requested URL, client IP and timing. Never put secrets or private data in a URL: the server receives the path and query even when the model wrote them. ",
-    "Text and images refresh about every 30 seconds while visible. Listen with window.addEventListener('exec-source', ({detail:{name,kind,value}})=>{ /* update the view */ }); ",
+    "Set refresh:false for static text, images and all libraries: they load once per renderer. Use refresh:true only for text or images that actually change; the viewer reads them initially and about every 30 seconds while active, without a persistent stream. Listen with window.addEventListener('exec-source', ({detail:{name,kind,value}})=>{ /* update the view */ }); ",
+    "For a live dashboard you may instead declare at most one stream: a fixed public HTTPS URL serving text/event-stream. Set refresh:false and omit sha256. Each complete SSE data message supplies a string on exec-source; never open an EventSource or socket in the page. EOF, limits or errors end that stream for this visibility period. ",
     "Text (plain text, CSV or JSON) arrives as a UTF-8 string and images (PNG or JPEG) as image data URLs. On failure the event has value:null. For images you can also use <img data-exec-source=\"name\">. ",
     "For a clickable inline preview of a local text source named notes, use <details><summary>Preview notes</summary><pre data-exec-source=\"notes\"></pre></details>. The text is displayed literally; collapsing the preview does not prevent the read. ",
     "For each script source, declare one browser-ready classic (UMD/IIFE) bundle, at most 1 MiB of nonblank UTF-8 without NUL. Use a workspace .js file or an exact public HTTPS URL serving text/javascript or application/javascript. Unpinned libraries can change even at versioned URLs. An optional trusted sha256 digest pins the exact bytes, not their safety; never fabricate a pin. ",
-    "The viewer installs eligible scripts once in manifest order. Listen on window for 'exec-library' with detail:{name,available}; it reports availability after insertion, not that the expected global exists. Verify that global before use. ",
-    "Failed reads require explicit retry. Stop pauses future reads for this publication in the current transcript; resetting discards loaded scripts. Disable the corresponding permissions before viewing to block future reads. Neither Stop nor revocation can undo prior requests or disclosures. ",
+    "Listen on window for 'exec-library' with detail:{name,available}; it reports availability after insertion, not that the expected global exists. Verify that global before use. ",
+    "When the publication becomes inactive the viewer cancels pending reads; it resumes automatically when active again. A failed source is not retried in the same visibility period. There are no host source buttons. Disable the corresponding permissions before viewing to block future reads; revocation cannot undo prior requests or disclosures. ",
     "Include a useful static fallback and use preferred_height for the live viewport. No raw fetch, imports, workers or writes; HTTPS reads use no redirects, proxies or credentials."
 );
 
@@ -211,10 +212,11 @@ impl Tool for ShowFile {
             "description":"Optional for .html only. Omitted, null or [] means no live sources.",
             "items":schema(json!({
                 "name":{"type":"string","pattern":"^[A-Za-z][A-Za-z0-9_-]{0,31}$","description":"Unique source name within this publication."},
-                "kind":{"type":"string","enum":["text","image","script"],"description":"For script, provide one browser-ready classic (UMD/IIFE) bundle; workspace scripts require a .js suffix."},
+                "kind":{"type":"string","enum":["text","image","script","stream"],"description":"At most one stream per publication; it requires a public HTTPS text/event-stream endpoint. For script, provide one browser-ready classic (UMD/IIFE) bundle; workspace scripts require a .js suffix."},
                 "source":{"type":"string","minLength":1,"maxLength":2048,"description":"At most 2048 UTF-8 bytes. Public https:// URL without credentials or fragment, or workspace-relative file using ASCII letters, digits, dots, underscores or hyphens; no hidden components, symlinks, trailing dots or device names."},
+                "refresh":{"type":"boolean","default":false,"description":"Use false for static text, images, scripts and streams; true only for live text or images that need periodic reads."},
                 "sha256":{"type":"string","pattern":"^[0-9a-f]{64}$","description":"Optional for script only: trusted SHA-256 of the exact source bytes. Omit or use null if unknown or not a script; never fabricate a pin."}
-            }), &["name", "kind", "source"])
+            }), &["name", "kind", "source", "refresh"])
         });
         ToolDefinition {
             name: "show_file".into(),
@@ -245,6 +247,15 @@ impl Tool for ShowFile {
             ],
         )?;
         parse_illustration_sources("show_file", &args)?;
+        if let Some(items) = args.get("sources").and_then(|v| v.as_array())
+            && items
+                .iter()
+                .any(|s| s.get("refresh").and_then(|v| v.as_bool()).is_none())
+        {
+            return Err(failure(
+                "Set refresh to false for an asset or stream, or true for periodically changing text or images.",
+            ));
+        }
         // Strict providers encode omitted optional fields as null.
         if args
             .get("preferred_height")
@@ -331,8 +342,8 @@ mod tests {
         for description in [&def.description, &publisher.description] {
             for hint in [
                 "up to four fixed, named sources at show_file",
-                "verified publication is visible in the native macOS transcript",
-                "automatically reads all declared sources whose permissions are enabled",
+                "in the viewport of the focused session and window and the app is active",
+                "resumes automatically",
                 "HTTPS URLs require Fetch Content (fetch_content)",
                 "workspace-relative files require workspace tools and Read File (read_file)",
                 "Neither requires separate review or approval",
@@ -342,13 +353,16 @@ mod tests {
                 "no direct file, network or host access",
                 "requested URL, client IP and timing",
                 "server receives the path and query even when the model wrote them",
-                "Neither Stop nor revocation can undo prior requests or disclosures",
+                "refresh:false",
+                "at most one stream",
+                "text/event-stream",
+                "never open an EventSource",
+                "EOF, limits or errors",
                 "optional trusted sha256 digest pins the exact bytes, not their safety",
-                "explicit retry",
+                "not retried in the same visibility period",
                 "exec-source",
                 "<img data-exec-source=\"name\">",
                 "UMD/IIFE",
-                "eligible scripts once in manifest order",
                 "exec-library",
                 "detail:{name,available}",
                 "never fabricate a pin",
@@ -370,11 +384,15 @@ mod tests {
         assert_eq!(manifest["items"]["additionalProperties"], false);
         assert_eq!(
             manifest["items"]["required"],
-            json!(["name", "kind", "source"])
+            json!(["name", "kind", "source", "refresh"])
+        );
+        assert_eq!(
+            manifest["items"]["properties"]["refresh"]["type"],
+            "boolean"
         );
         assert_eq!(
             manifest["items"]["properties"]["kind"]["enum"],
-            json!(["text", "image", "script"])
+            json!(["text", "image", "script", "stream"])
         );
         assert_eq!(
             manifest["items"]["properties"]["sha256"]["pattern"],

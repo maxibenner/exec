@@ -91,6 +91,7 @@ struct Fixture {
     host: Arc<Host>,
     public: Arc<PublicFixture>,
     publication: String,
+    endpoint: &'static str,
 }
 impl Fixture {
     async fn new(sources: Value, host_workspace: bool, reader_workspace: bool) -> Self {
@@ -143,6 +144,7 @@ impl Fixture {
             host,
             public,
             publication,
+            endpoint: "illustration-source",
         }
     }
     fn input(&self, name: &str) -> Value {
@@ -152,8 +154,8 @@ impl Fixture {
         Request::builder()
             .method("POST")
             .uri(format!(
-                "/v1/conversations/{}/illustration-source",
-                self.conversation.id
+                "/v1/conversations/{}/{}",
+                self.conversation.id, self.endpoint
             ))
             .header("Content-Type", "application/json")
             .header("Authorization", format!("Bearer {TOKEN}"))
@@ -185,7 +187,16 @@ async fn value(r: Response<Body>) -> Value {
 
 #[tokio::test]
 async fn only_local_bearer_and_exact_message_key_pair_can_trigger_io() {
-    let mut f = Fixture::new(json!([entry("x", "script", URL)]), false, false).await;
+    for (kind, endpoint) in [
+        ("script", "illustration-source"),
+        ("stream", "illustration-stream"),
+    ] {
+        let mut f = Fixture::new(json!([entry("x", kind, URL)]), false, false).await;
+        f.endpoint = endpoint;
+        assert_access_boundary(f).await;
+    }
+}
+async fn assert_access_boundary(mut f: Fixture) {
     for (remove_local, remove_auth, browser, expected) in [
         (true, false, false, 403),
         (false, true, false, 401),
@@ -235,7 +246,7 @@ async fn only_local_bearer_and_exact_message_key_pair_can_trigger_io() {
     options.tools = f.host.options.tools.clone();
     let other = f.host.options.manager.create(options).await.unwrap();
     let mut request = f.request(f.input("x"));
-    *request.uri_mut() = format!("/v1/conversations/{}/illustration-source", other.id)
+    *request.uri_mut() = format!("/v1/conversations/{}/{}", other.id, f.endpoint)
         .parse()
         .unwrap();
     assert_eq!(
@@ -520,3 +531,5 @@ async fn stalled_read_cancels_times_out_and_shares_markdown_capacity() {
     assert!(f.host.markdown_images.admit().is_ok());
     drop(markdown_permit);
 }
+
+mod live_stream;

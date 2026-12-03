@@ -1,5 +1,5 @@
 //! Direct public page and image fetching, separate from provider transports and credentials.
-use crate::{Error, Result, check_cancel, providers::response_stream::ByteStream};
+use crate::{Error, Result, check_cancel, sse::ByteStream};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use reqwest::Url;
@@ -97,6 +97,8 @@ pub fn public_url(text: &str) -> Result<Url> {
 }
 pub use crate::core::FetchedContent;
 use crate::core::IllustrationSourceKind;
+pub(crate) const STREAM_BYTE_LIMIT: usize = 2 * 1024 * 1024;
+pub(crate) const STREAM_DEADLINE: Duration = Duration::from_secs(300);
 pub(crate) const SOURCE_TEXT_LIMIT: usize = 128 * 1024;
 pub(crate) const SOURCE_IMAGE_LIMIT: usize = 2 * 1024 * 1024;
 pub(crate) const SOURCE_SCRIPT_LIMIT: usize = 1024 * 1024;
@@ -150,6 +152,7 @@ pub enum FetchKind {
     DeclaredText,
     DeclaredImage,
     DeclaredScript,
+    DeclaredStream,
 }
 impl FetchKind {
     fn accept(self) -> &'static str {
@@ -157,6 +160,7 @@ impl FetchKind {
             Self::Page => "text/html, text/plain, text/markdown, application/json;q=0.8",
             Self::Image | Self::DeclaredImage => "image/png, image/jpeg",
             Self::DeclaredText => "application/json, text/csv, text/plain",
+            Self::DeclaredStream => "text/event-stream",
             Self::DeclaredScript => "text/javascript, application/javascript",
         }
     }
@@ -167,6 +171,7 @@ impl FetchKind {
             Self::DeclaredText => SOURCE_TEXT_LIMIT,
             Self::DeclaredImage => SOURCE_IMAGE_LIMIT,
             Self::DeclaredScript => SOURCE_SCRIPT_LIMIT,
+            Self::DeclaredStream => STREAM_BYTE_LIMIT,
         }
     }
     fn accepts(self, mime: &str) -> bool {
@@ -182,6 +187,7 @@ impl FetchKind {
             }
             Self::Image | Self::DeclaredImage => ["image/png", "image/jpeg"].contains(&mime),
             Self::DeclaredText => ["application/json", "text/csv", "text/plain"].contains(&mime),
+            Self::DeclaredStream => mime == "text/event-stream",
             Self::DeclaredScript => matches!(mime, "text/javascript" | "application/javascript"),
         }
     }
@@ -231,7 +237,11 @@ impl PageTransport for PublicPageTransport {
             .referer(false)
             .no_proxy()
             .pool_max_idle_per_host(0)
-            .timeout(Duration::from_secs(20))
+            .timeout(if matches!(kind, FetchKind::DeclaredStream) {
+                STREAM_DEADLINE
+            } else {
+                Duration::from_secs(20)
+            })
             .resolve_to_addrs(url.host_str().ok_or_else(failure)?, addresses)
             .build()
             .map_err(|_| failure())?;
@@ -350,6 +360,7 @@ impl ContentFetcher {
         cancel: &CancellationToken,
     ) -> Result<(String, Vec<u8>)> {
         let kind = match kind {
+            IllustrationSourceKind::Stream => return Err(failure()),
             IllustrationSourceKind::Text => FetchKind::DeclaredText,
             IllustrationSourceKind::Image => FetchKind::DeclaredImage,
             IllustrationSourceKind::Script => FetchKind::DeclaredScript,
@@ -363,6 +374,33 @@ impl ContentFetcher {
         kind: FetchKind,
         cancel: &CancellationToken,
     ) -> Result<Download> {
+        let (url, mime, mut body) = self.open(text, kind, cancel).await?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = body.next().await {
+            check_cancel(cancel)?;
+            let chunk = chunk?;
+            if chunk.len() > kind.body_limit() - bytes.len() {
+                return Err(failure());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        check_cancel(cancel)?;
+        Ok(Download { url, mime, bytes })
+    }
+    /// Return the verified response body without buffering or following redirects.
+    pub(crate) async fn open_declared_stream(
+        &self,
+        url: &str,
+        cancel: &CancellationToken,
+    ) -> Result<ByteStream> {
+        Ok(self.open(url, FetchKind::DeclaredStream, cancel).await?.2)
+    }
+    async fn open(
+        &self,
+        text: &str,
+        kind: FetchKind,
+        cancel: &CancellationToken,
+    ) -> Result<(Url, String, ByteStream)> {
         let mut url = public_url(text)?;
         for redirects in 0..=3 {
             check_cancel(cancel)?;
@@ -398,7 +436,9 @@ impl ContentFetcher {
                 url = public_url(target.as_str())?;
                 continue;
             }
-            if !(200..300).contains(&response.status) {
+            if !(200..300).contains(&response.status)
+                || (matches!(kind, FetchKind::DeclaredStream) && response.status != 200)
+            {
                 return Err(failure());
             }
             let mime = response
@@ -411,18 +451,7 @@ impl ContentFetcher {
             if !kind.accepts(&mime) {
                 return Err(failure());
             }
-            let mut bytes = Vec::new();
-            let mut body = response.body;
-            while let Some(chunk) = body.next().await {
-                check_cancel(cancel)?;
-                let chunk = chunk?;
-                if chunk.len() > kind.body_limit() - bytes.len() {
-                    return Err(failure());
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            check_cancel(cancel)?;
-            return Ok(Download { url, mime, bytes });
+            return Ok((url, mime, response.body));
         }
         Err(failure())
     }

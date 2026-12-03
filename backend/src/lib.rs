@@ -12,6 +12,7 @@ pub mod server_config;
 pub mod service;
 mod service_auth;
 pub mod shell_logs;
+mod sse;
 pub mod storage;
 pub mod tools;
 mod workspace_instructions;

@@ -22,6 +22,13 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
+mod live;
+
+#[derive(Serialize)]
+struct Payload {
+    value: String,
+}
+
 fn published_source(
     messages: &[Message],
     publication: &str,
@@ -96,6 +103,7 @@ pub(super) async fn read_response(
     id: &str,
     request: Request<Body>,
     cancel: &CancellationToken,
+    streaming: bool,
 ) -> ApiResult<Response<Body>> {
     if request.extensions().get::<LoopbackPeer>().is_none() || !host.options.access.has_api_token()
     {
@@ -106,9 +114,16 @@ pub(super) async fn read_response(
     }
     identifier(id)?;
     let reads = &host.markdown_images;
-    let permit = reads
-        .admit()
-        .map_err(|_| ApiError::rejected(503, "Read capacity is full."))?;
+    let permit = if streaming {
+        reads
+            .stream_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::Busy)
+    } else {
+        reads.admit()
+    }
+    .map_err(|_| ApiError::rejected(503, "Read capacity is full."))?;
     // A named-fields struct alone also accepts positional arrays in serde_json.
     #[derive(Deserialize)]
     #[serde(untagged, deny_unknown_fields)]
@@ -122,12 +137,14 @@ pub(super) async fn read_response(
     let Input::Fields { publication, name } = body_with_limit(request, cancel, 4096).await?;
     identifier(&publication)?;
     let missing = || ApiError::rejected(404, "Illustration source unavailable.");
-    let (source, workspace) = host
-        .options
-        .manager
-        .get(id)?
+    let conversation = host.options.manager.get(id)?;
+    let (source, workspace, epoch) = conversation
         .authorize_illustration_read(|messages| published_source(messages, &publication, &name))
+        .filter(|(s, _, _)| (s.kind == IllustrationSourceKind::Stream) == streaming)
         .ok_or_else(missing)?;
+    if streaming {
+        return live::response(host, conversation, &source.source, cancel, epoch, permit).await;
+    }
 
     let token = cancel.child_token();
     let _stop_worker = token.clone().drop_guard();
@@ -160,10 +177,6 @@ pub(super) async fn read_response(
             check_cancel(&worker)?;
             let value = source_value(&source, &mime, bytes)?;
             check_cancel(&worker)?;
-            #[derive(Serialize)]
-            struct Payload {
-                value: String,
-            }
             Ok(serde_json::to_vec(&Payload { value })?)
         })
         .await
@@ -186,6 +199,7 @@ pub(super) async fn read_response(
 // use the separate suffix allowlist below. Both paths verify the same raw bytes.
 fn source_value(source: &IllustrationSource, mime: &str, bytes: Vec<u8>) -> Result<String> {
     Ok(match source.kind {
+        IllustrationSourceKind::Stream => return Err(unavailable()),
         IllustrationSourceKind::Script => {
             if source
                 .sha256

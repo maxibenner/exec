@@ -64,6 +64,7 @@ struct Pending {
     decision: oneshot::Sender<bool>,
 }
 struct State {
+    illustration_epoch: CancellationToken,
     record: ConversationRecord,
     active: Option<Active>,
     pending: Option<Pending>,
@@ -120,6 +121,9 @@ impl Drop for StateGuard<'_> {
     }
 }
 impl State {
+    fn revoke_illustration_streams(&mut self) {
+        std::mem::replace(&mut self.illustration_epoch, CancellationToken::new()).cancel();
+    }
     fn snapshot(&self, provider: &dyn ChatProvider) -> ConversationSnapshot {
         #[cfg(test)]
         self.full_snapshots.set(self.full_snapshots.get() + 1);
@@ -205,6 +209,7 @@ impl IdleReservation {
         if state.active.is_some() {
             return Err(Error::Busy);
         }
+        state.revoke_illustration_streams();
         state.disposed = true;
         state.updating = false;
         self.1 = false;
@@ -291,6 +296,7 @@ impl Conversation {
         let conversation = Arc::new(Self {
             id: record.id.clone(),
             state: Mutex::new(State {
+                illustration_epoch: CancellationToken::new(),
                 record,
                 active: None,
                 pending: None,
@@ -344,16 +350,41 @@ impl Conversation {
     pub(crate) fn authorize_illustration_read(
         &self,
         lookup: impl FnOnce(&[Message]) -> Option<IllustrationSource>,
-    ) -> Option<(IllustrationSource, String)> {
+    ) -> Option<(IllustrationSource, String, CancellationToken)> {
         let state = self.state();
-        if state.disposed || state.updating || state.storage_error.is_some() {
+        if state.updating {
             return None;
         }
+        let source = lookup(&state.record.messages)?;
+        let reader = if source.source.starts_with("https://") {
+            "fetch_content"
+        } else {
+            "read_file"
+        };
+        self.illustration_read_allowed(&state, reader).then(|| {
+            (
+                source,
+                state.record.workspace.clone(),
+                state.illustration_epoch.clone(),
+            )
+        })
+    }
+    /// A long-lived read rechecks current policy without scanning/cloning history for each frame.
+    pub(crate) fn illustration_stream_allowed(&self) -> bool {
+        self.illustration_read_allowed(&self.state(), "fetch_content")
+    }
+    fn illustration_read_allowed(&self, state: &State, reader: &str) -> bool {
+        if state.disposed || state.storage_error.is_some() {
+            return false;
+        }
         let record = &state.record;
+        let Some(config) = &record.configuration else {
+            return false;
+        };
         let context = ToolContext::idle(
             self.id.clone(),
             record.model.clone(),
-            record.configuration.as_ref()?.settings.search_model.clone(),
+            config.settings.search_model.clone(),
             record.workspace.clone(),
             None,
         );
@@ -363,16 +394,7 @@ impl Conversation {
                     tool.available(&context) && (name != "read_file" || tool.supports_workspace())
                 })
         };
-        if !enabled("show_file") {
-            return None;
-        }
-        let source = lookup(&record.messages)?;
-        let reader = if source.source.starts_with("https://") {
-            "fetch_content"
-        } else {
-            "read_file"
-        };
-        enabled(reader).then_some((source, context.workspace))
+        enabled("show_file") && enabled(reader)
     }
     /// Read and validate a cursor under one lock, cloning only the requested page.
     pub fn sync(&self, cursor: SyncCursor<'_>) -> Result<ConversationSync> {
@@ -589,6 +611,7 @@ impl Conversation {
         if s.active.is_some() || s.updating {
             return Err(Error::Busy);
         }
+        s.revoke_illustration_streams();
         s.disposed = true;
         Ok(())
     }
@@ -881,6 +904,16 @@ impl Conversation {
             let mut record = s.record.clone();
             mutate(&mut record)?;
             record.validate()?;
+            // Revoke leases granted against old history or authority, even when
+            // clear/disable/re-enable completes between two upstream events.
+            if reserved
+                || record.messages.len() < s.record.messages.len()
+                || ["show_file", "fetch_content"].iter().any(|name| {
+                    s.record.metadata.tool_enabled(name) && !record.metadata.tool_enabled(name)
+                })
+            {
+                s.revoke_illustration_streams();
+            }
             if reserved {
                 // Transfer the root reservation to this mutation; release it under
                 // the publication lock so snapshots reflect the final idle state.

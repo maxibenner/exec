@@ -32,6 +32,7 @@ pub(crate) enum IllustrationSourceKind {
     Text,
     Image,
     Script,
+    Stream,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +41,7 @@ pub(crate) struct IllustrationSource {
     pub kind: IllustrationSourceKind,
     pub source: String,
     pub sha256: Option<String>,
+    pub refresh: bool,
 }
 
 /// The manifest lives only on the publishing call. Parsing never contacts a host
@@ -73,13 +75,20 @@ pub(crate) fn parse_illustration_sources(
     }
     let mut sources = Vec::with_capacity(items.len());
     for item in items {
-        let invalid =
-            || Error::Invalid("A source must have name, kind, source and optionally sha256.");
+        let invalid = || {
+            Error::Invalid(
+                "A source must have name, kind and source; sha256 and refresh are also accepted.",
+            )
+        };
         let fields = item
             .as_object()
             .filter(|o| {
-                o.keys()
-                    .all(|k| matches!(k.as_str(), "name" | "kind" | "source" | "sha256"))
+                o.keys().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "name" | "kind" | "source" | "sha256" | "refresh"
+                    )
+                })
             })
             .ok_or_else(invalid)?;
         let field = |key| {
@@ -104,12 +113,27 @@ pub(crate) fn parse_illustration_sources(
             "text" => IllustrationSourceKind::Text,
             "image" => IllustrationSourceKind::Image,
             "script" => IllustrationSourceKind::Script,
-            _ => return Err(Error::Invalid("Source kind must be text, image or script.")),
+            "stream" => IllustrationSourceKind::Stream,
+            _ => {
+                return Err(Error::Invalid(
+                    "Source kind must be text, image, script or stream.",
+                ));
+            }
         };
         let source = field("source")?;
         if !valid_illustration_source(source) {
             return Err(Error::Invalid(
                 "Use a public HTTPS URL without credentials or fragment, or a safe relative workspace file.",
+            ));
+        }
+        if kind == IllustrationSourceKind::Stream
+            && (!source.starts_with("https://")
+                || sources
+                    .iter()
+                    .any(|s| s.kind == IllustrationSourceKind::Stream))
+        {
+            return Err(Error::Invalid(
+                "Declare at most one stream, at a fixed public HTTPS URL.",
             ));
         }
         if kind == IllustrationSourceKind::Script
@@ -131,11 +155,25 @@ pub(crate) fn parse_illustration_sources(
                 ));
             }
         };
+        let can_poll = matches!(
+            kind,
+            IllustrationSourceKind::Text | IllustrationSourceKind::Image
+        );
+        let refresh = match fields.get("refresh") {
+            // Older manifests polled all text and images, but never libraries.
+            None | Some(serde_json::Value::Null) => can_poll,
+            Some(serde_json::Value::Bool(true)) if !can_poll => {
+                return Err(Error::Invalid("Only text and image sources can refresh."));
+            }
+            Some(serde_json::Value::Bool(value)) => *value,
+            _ => return Err(Error::Invalid("Source refresh must be a boolean.")),
+        };
         sources.push(IllustrationSource {
             name: name.into(),
             kind,
             source: source.into(),
             sha256,
+            refresh,
         });
     }
     Ok(sources)
@@ -300,12 +338,14 @@ mod tests {
                     kind: IllustrationSourceKind::Image,
                     source: "https://example.org/a.png?size=2".into(),
                     sha256: None,
+                    refresh: true,
                 },
                 IllustrationSource {
                     name: "prices".into(),
                     kind: IllustrationSourceKind::Text,
                     source: "data/market.v2.json".into(),
                     sha256: None,
+                    refresh: true,
                 },
             ]
         );
@@ -352,6 +392,30 @@ mod tests {
     }
 
     #[test]
+    fn source_refresh_accepts_booleans_and_preserves_legacy_cadence() {
+        let cadence = |item: &Value| {
+            illustration_sources(&source_call("show_file", "plot.html", json!([item])))
+                .map(|sources| sources[0].refresh)
+        };
+        for kind in ["text", "image", "script", "stream"] {
+            let can_poll = matches!(kind, "text" | "image");
+            let mut item =
+                json!({"name":"input", "kind":kind, "source":"https://example.org/input"});
+            assert_eq!(cadence(&item).unwrap(), can_poll);
+            item["refresh"] = Value::Null;
+            assert_eq!(cadence(&item).unwrap(), can_poll);
+            item["refresh"] = json!(false);
+            assert!(!cadence(&item).unwrap());
+            item["refresh"] = json!(true);
+            assert_eq!(cadence(&item).ok(), can_poll.then_some(true));
+            for invalid in [json!("false"), json!(1)] {
+                item["refresh"] = invalid;
+                assert!(cadence(&item).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn script_locations_and_pins_are_validated_without_reading_sources() {
         let parse =
             |entry| illustration_sources(&source_call("show_file", "plot.html", json!([entry])));
@@ -383,12 +447,31 @@ mod tests {
             item["sha256"] = invalid;
             assert!(parse(item.clone()).is_err(), "{item}");
         }
-        for kind in ["script", "image", "text"] {
+        for kind in ["script", "image", "text", "stream"] {
             item["kind"] = json!(kind);
             item["sha256"] = Value::Null; // Strict providers fill every optional field.
             assert_eq!(parse(item.clone()).unwrap()[0].sha256, None);
             item["sha256"] = json!(pin);
             assert_eq!(parse(item.clone()).is_ok(), kind == "script");
+        }
+    }
+
+    #[test]
+    fn stream_requires_one_fixed_public_endpoint() {
+        let parse = |v| illustration_sources(&source_call("show_file", "plot.html", v));
+        let mut item = json!({"name":"feed","kind":"stream","source":"https://example.org/events"});
+        let mut second = item.clone();
+        second["name"] = json!("other");
+        assert!(parse(json!([item, second])).is_err());
+        for path in [
+            "events.txt",
+            "http://example.org/",
+            "https://example.org/#a",
+            "https://user@example.org/",
+            "https://127.0.0.1/",
+        ] {
+            item["source"] = json!(path);
+            assert!(parse(json!([item])).is_err(), "{path}");
         }
     }
 
@@ -652,10 +735,10 @@ mod tests {
         let publisher = create_show_file_tool(store.clone(), images);
         let show = |revision: &str| {
             publisher.prepare(
-                // No viewer opt-in yet: even an absent script must not prevent publication.
+                // Publishing only records the manifest; even an absent script is valid here.
                 json!({"path":first.name,"revision":revision,"title":"Plot","summary":"Updated", "sources":[
-                    {"name":"series","kind":"text","source":"future.json"},
-                    {"name":"chart","kind":"script","source":"missing.js"}
+                    {"name":"series","kind":"text","source":"future.json","refresh":true},
+                    {"name":"chart","kind":"script","source":"missing.js","refresh":false}
                 ]})
                     .as_object()
                     .unwrap()

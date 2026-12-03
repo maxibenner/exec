@@ -248,7 +248,6 @@ async fn serve_connection(
         let host = handler_host.clone();
         let handlers = host.handlers.clone();
         let cancel = host.stop.child_token();
-        let changes_stream = request.method() == "GET" && request.uri().path() == "/v1/changes";
         async move {
             // Cancel discovery when the caller disconnects, but let accepted
             // catalog mutations finish instead of dropping a durable write.
@@ -259,7 +258,11 @@ async fn serve_connection(
                 .unwrap_or_else(|_| json_response(500, json!({"error":"Service request failed."})));
             // A streaming request lives until its body is dropped, not merely
             // until its response headers have been produced.
-            let response = if changes_stream {
+            let response = if response
+                .headers()
+                .get("content-type")
+                .is_some_and(|t| t == "application/x-ndjson")
+            {
                 hold_response_cancel(response, guard)
             } else {
                 response
@@ -706,7 +709,7 @@ async fn handle(
     }
     // Acquire inside the tracked handler, after authorization and before body
     // allocation or effects. Disconnects cannot release an accepted write's slot.
-    // These local read-only POSTs share a dedicated I/O and decoding budget.
+    // Local read-only POSTs have their own bounded admission budgets.
     let read_action = request
         .uri()
         .path()
@@ -715,8 +718,10 @@ async fn handle(
         .filter(|_| request.method() == "POST")
         .map(|(_, action)| action);
     let _mutation_permit = if request.method() == "GET"
-        || matches!(read_action, Some("markdown-image" | "illustration-source"))
-    {
+        || matches!(
+            read_action,
+            Some("markdown-image" | "illustration-source" | "illustration-stream")
+        ) {
         None
     } else {
         Some(host.mutations.clone().try_acquire_owned().map_err(|_| {
@@ -1124,8 +1129,16 @@ async fn handle(
         return Err(ApiError::rejected(404, "Route not found."));
     };
     let parts: Vec<_> = tail.split('/').collect();
-    if read_action == Some("illustration-source") {
-        return illustration_source::read_response(&host, parts[0], request, &request_cancel).await;
+    if let Some(action @ ("illustration-source" | "illustration-stream")) = read_action {
+        let streaming = action == "illustration-stream";
+        return illustration_source::read_response(
+            &host,
+            parts[0],
+            request,
+            &request_cancel,
+            streaming,
+        )
+        .await;
     }
     if read_action == Some("markdown-image") {
         return markdown_image::read_response(&host, parts[0], request, &request_cancel).await;
