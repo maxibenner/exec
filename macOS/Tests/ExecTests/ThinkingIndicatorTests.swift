@@ -143,11 +143,21 @@ import AppKit
         fields["generatingIllustration"] = .bool(true)
         try apply()
         try expect(!store.showsThinkingIndicator && store.toolActivityLabel == nil)
-        fields["generatingToolArguments"] = .bool(true)
+        let prose = store.messages
+        // The paragraph is still marked streaming. Only a provider phase change starts this gap.
+        fields["generatingIllustration"] = nil
+        fields["responseGap"] = .bool(true)
         try apply()
-        try expect(!store.showsThinkingIndicator) // Drafting uses the ordinary reasoning delay.
-        try await SessionLifecycleTests.wait("illustration drafting") { store.showsThinkingIndicator }
-        try expect(store.toolActivityLabel == "Creating illustration")
+        try expect(!store.showsThinkingIndicator)
+        try await SessionLifecycleTests.wait("reasoning after commentary") { store.showsThinkingIndicator }
+        try expect(store.toolActivityLabel == nil && store.messages == prose)
+
+        // The function item starts before its argument bytes (or an executable call) arrive.
+        fields["responseGap"] = nil
+        fields["generatingToolArguments"] = .bool(true)
+        fields["generatingIllustration"] = .bool(true)
+        try apply()
+        try expect(store.showsThinkingIndicator && store.toolActivityLabel == "Creating illustration" && store.messages == prose)
         fields["activeToolCallID"] = .string("show")
         fields["activeToolName"] = .string("show_file") // Entered call outside the loaded page wins.
         try apply()

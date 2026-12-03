@@ -21,8 +21,9 @@ import ExecRemote
     static func operation(in snapshot: RemoteJSON) -> String? {
         guard snapshot["operation"]["state"].string == "running", snapshot["approval"] == .null,
               let operationID = snapshot["operation"]["id"].string else { return nil }
-        // A paused paragraph or a proposed call is not evidence that arguments are being written.
-        if snapshot["generatingToolArguments"].bool || snapshot["activeToolCallID"].string?.isEmpty == false { return operationID }
+        // Only a reported phase can override visible streaming prose, not elapsed time or a proposed tool name.
+        if snapshot["responseGap"].bool || snapshot["generatingToolArguments"].bool ||
+            snapshot["activeToolCallID"].string?.isEmpty == false { return operationID }
         let hasStreamingText = snapshot["messages"].array.contains {
             $0["role"].string == "assistant" && $0["status"].string == "streaming" &&
                 !($0["text"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
