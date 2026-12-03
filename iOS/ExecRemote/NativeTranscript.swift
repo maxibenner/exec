@@ -936,7 +936,13 @@ struct QueuedMessageBubbles: View {
     let cancel: (String) -> Void
 
     var body: some View {
-        bubbles.fixedSize(horizontal: false, vertical: true)
+        // Size the column once. The text view then measures at the actual bubble
+        // width, rather than taking 85% again when SwiftUI places it inside the frame.
+        bubbles.containerRelativeFrame(.horizontal) { width, _ in
+            TranscriptMessageStyle.outgoingWidth(in: TranscriptMessageStyle.contentWidth(in: width))
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .trailing)
     }
 
     private struct Row: Identifiable {
@@ -944,7 +950,6 @@ struct QueuedMessageBubbles: View {
         let message: RemoteJSON
     }
 
-    @Environment(\.colorScheme) private var colorScheme
     private static let cancelHitSize: CGFloat = 44
 
     private var bubbles: some View {
@@ -953,7 +958,7 @@ struct QueuedMessageBubbles: View {
             ForEach(rows) { row in
                 let shape = RoundedRectangle(cornerRadius: 10)
                 QueuedMessageText(message: row.message, rowID: row.id, cancelWidth: Self.cancelHitSize)
-                    .frame(minHeight: Self.cancelHitSize, alignment: .top)
+                    .frame(minHeight: Self.cancelHitSize, alignment: .leading)
                     .background {
                         shape.fill(Color(uiColor: .systemBackground))
                             .overlay { shape.fill(ToolCardAppearance.fill) }
@@ -962,36 +967,32 @@ struct QueuedMessageBubbles: View {
                     .overlay(alignment: .topTrailing) {
                         cancelButton(for: row.id, isEnabled: canCancel(row.id))
                     }
-                    .frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
     }
 
     private func cancelButton(for rowID: String, isEnabled: Bool) -> some View {
         Button(role: .destructive) { cancel(rowID) } label: {
-            Circle()
-                .fill(colorScheme == .dark ? .white.opacity(0.20) : .black.opacity(0.42))
-                .frame(width: 13, height: 13)
-                .overlay {
-                    Path { path in
-                        path.move(to: .zero)
-                        path.addLine(to: CGPoint(x: 5, y: 5))
-                        path.move(to: CGPoint(x: 5, y: 0))
-                        path.addLine(to: CGPoint(x: 0, y: 5))
-                    }
-                    .stroke(.white, style: StrokeStyle(lineWidth: 1, lineCap: .round))
-                    .frame(width: 5, height: 5)
-                }
-                .padding(6)
-                .frame(width: Self.cancelHitSize, height: Self.cancelHitSize, alignment: .topTrailing)
+            Image(systemName: "xmark")
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(Color(uiColor: .systemBackground))
+                .frame(width: 28, height: 28)
+                .background(Color(uiColor: .label).opacity(isEnabled ? 0.8 : 0.6), in: Circle())
+                .frame(width: Self.cancelHitSize, height: Self.cancelHitSize)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(QueueCancelStyle())
         .disabled(!isEnabled)
-        .opacity(isEnabled ? 1 : 0.5)
-        .animation(!isEnabled ? .easeIn(duration: 0.12).delay(0.18) : nil, value: isEnabled)
         .accessibilityLabel("Cancel Queued Message")
         .accessibilityIdentifier("cancel-queued-message-\(rowID)")
+    }
+
+    // Dim only the disk when unavailable. The default disabled treatment would
+    // dim the already-muted disk *and* its glyph a second time.
+    private struct QueueCancelStyle: ButtonStyle {
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label.opacity(configuration.isPressed ? 0.75 : 1)
+        }
     }
 }
 
@@ -1019,13 +1020,12 @@ private struct QueuedMessageText: UIViewRepresentable {
         }
         if view.textContainerInset != insets { view.textContainerInset = insets }
         let pastes = MessagePasteRun.resolve(message["pasteRanges"], in: message["text"].string ?? "")
-        view.update(source: TranscriptMessageStyle.plainText(message), pastes: pastes, color: .label)
+        view.update(source: TranscriptMessageStyle.plainText(message), pastes: pastes, surface: .neutral)
         view.accessibilityIdentifier = "queued-message-\(rowID)"
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: MessagePasteTextView, context: Context) -> CGSize? {
-        guard let contentWidth = proposal.width, contentWidth.isFinite else { return nil }
-        let width = TranscriptMessageStyle.outgoingWidth(in: contentWidth)
+        guard let width = proposal.width, width.isFinite else { return nil }
         let height = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
         return CGSize(width: width, height: height)
     }
@@ -1109,7 +1109,7 @@ private struct QueuedMessageText: UIViewRepresentable {
         if markdown {
             markdownBody.update(blocks, source: sourceText, width: renderedWidth, imageAspectRatios: imageAspectRatios)
         } else {
-            text.update(source: sourceText, pastes: pasteRuns, color: isUser ? .white : .label)
+            text.update(source: sourceText, pastes: pasteRuns, surface: isUser ? .sent : .neutral)
         }
     }
 }

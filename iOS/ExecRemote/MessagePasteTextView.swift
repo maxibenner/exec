@@ -36,6 +36,16 @@ struct MessagePasteRun: Equatable {
     }
 }
 
+/// The surrounding text and the inline badge are drawn on different surfaces.
+/// In particular a translucent system fill disappears against the sent bubble's blue.
+enum MessageTextSurface {
+    case sent, neutral
+
+    var textColor: UIColor { self == .sent ? .white : .label }
+    var badgeFill: UIColor { self == .sent ? .white : .systemGray4 }
+    var badgeInk: UIColor { self == .sent ? UIColor(red: 0.02, green: 0.18, blue: 0.38, alpha: 1) : .label }
+}
+
 /// One selectable TextKit character, with the original paste stored separately from its badge image.
 final class MessagePasteBadge: NSTextAttachment {
     let source: String
@@ -44,17 +54,17 @@ final class MessagePasteBadge: NSTextAttachment {
     private let fill: UIColor
     private static let padding: CGFloat = 7
 
-    @MainActor init(source: String, bodyFont: UIFont, color: UIColor, traits: UITraitCollection) {
+    @MainActor init(source: String, bodyFont: UIFont, surface: MessageTextSurface, traits: UITraitCollection) {
         self.source = source
         let count = source.count
         title = "\(count) pasted \(count == 1 ? "character" : "characters")"
         let style = NSMutableParagraphStyle()
         style.lineBreakMode = .byTruncatingTail
         label = NSAttributedString(string: title, attributes: [
-            .font: UIFont.preferredFont(forTextStyle: .caption1, compatibleWith: traits),
-            .foregroundColor: color.resolvedColor(with: traits), .paragraphStyle: style
+            .font: UIFontMetrics(forTextStyle: .footnote).scaledFont(for: .systemFont(ofSize: 13, weight: .semibold), compatibleWith: traits),
+            .foregroundColor: surface.badgeInk.resolvedColor(with: traits), .paragraphStyle: style
         ])
-        fill = UIColor.secondarySystemFill.resolvedColor(with: traits)
+        fill = surface.badgeFill.resolvedColor(with: traits)
         super.init(data: nil, ofType: nil)
         let size = label.size()
         let descent = floor(-bodyFont.descender)
@@ -107,13 +117,13 @@ final class MessagePasteBadge: NSTextAttachment {
 final class MessagePasteTextView: UITextView, UITextViewDelegate {
     private var source: String?
     private var pastes: [MessagePasteRun] = []
-    private var color: UIColor = .label
+    private var surface: MessageTextSurface = .neutral
 
-    func update(source: String, pastes: [MessagePasteRun], color: UIColor) {
-        guard self.source?.utf8.elementsEqual(source.utf8) != true || self.pastes != pastes || self.color != color else { return }
+    func update(source: String, pastes: [MessagePasteRun], surface: MessageTextSurface) {
+        guard self.source?.utf8.elementsEqual(source.utf8) != true || self.pastes != pastes || self.surface != surface else { return }
         self.source = source
         self.pastes = pastes
-        self.color = color
+        self.surface = surface
         render()
     }
 
@@ -137,11 +147,11 @@ final class MessagePasteTextView: UITextView, UITextViewDelegate {
         guard let source else { return }
         let selection = preservingSelection ? selectedRange : NSRange(location: 0, length: 0)
         let body = UIFont.preferredFont(forTextStyle: TranscriptMessageStyle.fontStyle, compatibleWith: traitCollection)
-        let result = NSMutableAttributedString(string: source, attributes: [.font: body, .foregroundColor: color])
+        let result = NSMutableAttributedString(string: source, attributes: [.font: body, .foregroundColor: surface.textColor])
         for paste in pastes.reversed() {
-            let badge = MessagePasteBadge(source: paste.text, bodyFont: body, color: color, traits: traitCollection)
+            let badge = MessagePasteBadge(source: paste.text, bodyFont: body, surface: surface, traits: traitCollection)
             let run = NSMutableAttributedString(attachment: badge)
-            run.addAttributes([.font: body, .foregroundColor: color], range: NSRange(location: 0, length: run.length))
+            run.addAttributes([.font: body, .foregroundColor: surface.textColor], range: NSRange(location: 0, length: run.length))
             result.replaceCharacters(in: paste.range, with: run)
         }
         attributedText = result
