@@ -2,6 +2,24 @@ import AppKit
 import CryptoKit
 import WebKit
 
+// WebKit has no public per-view switches for these transports. Use its feature
+// preferences when available; the document independently checks the actual realm.
+@MainActor @objc private protocol WebKitFeatureControl {
+    @objc(_setEnabled:forFeature:) func setFeatureEnabled(_ enabled: Bool, for feature: NSObject)
+}
+
+@MainActor private func disableIllustrationTransports(in preferences: WKPreferences) {
+    let list = NSSelectorFromString("_features")
+    guard WKPreferences.responds(to: list),
+          preferences.responds(to: #selector(WebKitFeatureControl.setFeatureEnabled(_:for:))),
+          let features = WKPreferences.perform(list)?.takeUnretainedValue() as? [NSObject] else { return }
+    for feature in features where feature.responds(to: NSSelectorFromString("key")) {
+        guard let key = feature.value(forKey: "key") as? String,
+              key == "PeerConnectionEnabled" || key == "WebTransportEnabled" else { continue }
+        (preferences as AnyObject).setFeatureEnabled(false, for: feature)
+    }
+}
+
 /// Owns the native slot and its geometry. Reparenting alone preserves the guest;
 /// an explicit execution pause retires it, so no hidden document keeps running.
 @MainActor final class VisualWidgetSurface: NSView {
@@ -343,7 +361,8 @@ import WebKit
         allowUnfittedReveal = false
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
-        configuration.defaultWebpagePreferences.isLockdownModeEnabled = true
+        // Inherit the system's Lockdown setting rather than disabling JIT for every illustration.
+        disableIllustrationTransports(in: configuration.preferences)
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.preferences.isFraudulentWebsiteWarningEnabled = false // No reputation lookups.
         configuration.preferences.isElementFullscreenEnabled = false

@@ -54,7 +54,7 @@ import WebKit
               const root = document.documentElement;
               root.dataset.themed = CSS.supports('color', getComputedStyle(root).getPropertyValue('--exec-label'));
               root.dataset.first = [document.readyState, document.body === null, self.origin,
-                typeof RTCPeerConnection, typeof window.webkit?.messageHandlers?.contentSize].join('/');
+                typeof RTCPeerConnection, typeof webkitRTCPeerConnection, typeof WebTransport, typeof window.webkit?.messageHandlers?.contentSize].join('/');
               document.addEventListener('securitypolicyviolation', e => root.dataset.denied = e.effectiveDirective);
               fetch('data:text/plain,blocked').catch(() => {});
               document.addEventListener('DOMContentLoaded', () => document.querySelector('button').textContent += ' ready');
@@ -65,9 +65,11 @@ import WebKit
             """
         let widget = VisualWidget.document(name: "study.html", source: source, title: "Study", summary: "Summary", preferredHeight: 220)
         let fixture = try await WidgetFixture(widget)
+        // Preserve the user’s system policy; enabling JIT here must not expose direct transports.
+        try expect(fixture.webView.configuration.defaultWebpagePreferences.isLockdownModeEnabled == WKWebpagePreferences().isLockdownModeEnabled)
         try await fixture.waitFor("document.querySelector('button')?.textContent === 'Go parsed ready loaded'")
         let identity = try await fixture.string("[document.compatMode, document.documentElement.lang, document.head.id, document.title, document.documentElement.dataset.first].join('/')")
-        try expect(identity == "CSS1Compat/fr/authored/Étude/loading/true/null/undefined/undefined")
+        try expect(identity == "CSS1Compat/fr/authored/Étude/loading/true/null/undefined/undefined/undefined/undefined")
         try await fixture.waitFor("document.documentElement.dataset.themed === 'true'")
         try await fixture.waitFor("document.documentElement.dataset.denied === 'connect-src'")
         try await fixture.waitForSize { $0 == CGSize(width: 128, height: 60) }
@@ -91,7 +93,7 @@ import WebKit
         try await plain.waitFor(hostStyle)
         try await fixture.waitFor(hostStyle)
 
-        let unsafe = try await WidgetFixture(widget, simulateMissingLockdown: true)
+        let unsafe = try await WidgetFixture(widget, simulateExposedTransport: true)
         try await unsafe.waitFor("""
             document.readyState === 'complete' && document.body.innerText.trim() === '' && !document.querySelector('#authored,button')
             """)
@@ -238,9 +240,9 @@ import WebKit
             """)
         try expect(fixture.webView.url == VisualWidgetDocument.shell)
 
-        // Neither an unverified document nor a lockdown fallback may install even local bytes.
-        for missingLockdown in [false, true] {
-            let offline = try await WidgetFixture(widget(missingLockdown ? UUID() : nil), simulateMissingLockdown: missingLockdown,
+        // Neither an unverified document nor an unsafe realm may install even local bytes.
+        for exposedTransport in [false, true] {
+            let offline = try await WidgetFixture(widget(exposedTransport ? UUID() : nil), simulateExposedTransport: exposedTransport,
                                                    beforeNavigation: { $0.deliverLiveSource(base, value: baseCode) })
             // Give even a blank guest real geometry so the size observer identifies its frame for delivery.
             _ = try await offline.bool("document.body.style.minHeight = '64px'; true")
@@ -777,7 +779,7 @@ import WebKit
     private var frame: WKFrameInfo
     private static let world = WKContentWorld.world(name: "VisualWidgetTest")
 
-    init(_ widget: VisualWidget, rowFit: VisualWidgetSurface.RowFit? = nil, simulateMissingLockdown: Bool = false,
+    init(_ widget: VisualWidget, rowFit: VisualWidgetSurface.RowFit? = nil, simulateExposedTransport: Bool = false,
          beforeNavigation: (VisualWidgetSurface) -> Void = { _ in },
          accentColor: @escaping @MainActor () -> NSColor = { .controlAccentColor }) async throws {
         _ = NSApplication.shared
@@ -788,7 +790,7 @@ import WebKit
         surface.frame = bounds
         window.contentView = surface
         (webView, frame) = try await Self.loadedGuest(in: surface, waitForReveal: rowFit == nil,
-            simulateMissingLockdown: simulateMissingLockdown, beforeNavigation: beforeNavigation)
+            simulateExposedTransport: simulateExposedTransport, beforeNavigation: beforeNavigation)
     }
 
     func resume() async throws {
@@ -796,7 +798,7 @@ import WebKit
         (webView, frame) = try await Self.loadedGuest(in: surface, waitForReveal: false)
     }
 
-    private static func loadedGuest(in surface: VisualWidgetSurface, waitForReveal: Bool, simulateMissingLockdown: Bool = false,
+    private static func loadedGuest(in surface: VisualWidgetSurface, waitForReveal: Bool, simulateExposedTransport: Bool = false,
                                     beforeNavigation: (VisualWidgetSurface) -> Void = { _ in }) async throws -> (WKWebView, WKFrameInfo) {
         guard let view = surface.subviews.compactMap({ $0 as? WKWebView }).first else {
             throw CheckFailure(description: "No widget web view")
@@ -804,7 +806,7 @@ import WebKit
         let probe = FrameProbe()
         let controller = view.configuration.userContentController
         let testWorld = world
-        if simulateMissingLockdown {
+        if simulateExposedTransport {
             // Marker only, not a transport: the guard checks API presence and
             // must leave even authored head markup unparsed when it fails.
             controller.addUserScript(WKUserScript(source: "if (self !== top) self.WebTransport = null",

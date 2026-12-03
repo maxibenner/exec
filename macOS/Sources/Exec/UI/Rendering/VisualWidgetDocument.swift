@@ -78,7 +78,7 @@ import WebKit
     }
 
     // A measurement can also identify the empty bootstrap. Apply the bootstrap's
-    // offline-realm check to deliveries too; a failed lockdown check stays inert.
+    // offline-realm check to deliveries too; a guest exposing a direct network transport stays inert.
     private static let requireOfflineGuest = """
         if (self === top || parent !== top || self.origin !== 'null') return;
         if ('RTCPeerConnection' in self || 'webkitRTCPeerConnection' in self || 'WebTransport' in self) return;
