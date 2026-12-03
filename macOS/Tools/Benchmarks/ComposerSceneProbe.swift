@@ -45,7 +45,7 @@ import Observation
     private var posted: [TimeInterval: Int] = [:]
     private var received: [TimeInterval: Int] = [:]
     private var foreign = 0
-    private var misrouted = 0
+    private var wrongWindow = 0
     private var monitor: Any?
     private var clickNumber = 0
 
@@ -54,7 +54,9 @@ import Observation
             // AppKit round-trips timestamps through integer nanoseconds.
             if let stamp = posted.keys.first(where: { abs($0 - event.timestamp) < 0.00000001 }) {
                 received[stamp, default: 0] += 1
-                if event.windowNumber != posted[stamp] || event.window !== NSApp.keyWindow { misrouted += 1 }
+                // A local monitor runs *before* AppKit dispatch. Check the event's
+                // address here; the responder, selection and draft prove its route.
+                if event.windowNumber != posted[stamp] { wrongWindow += 1 }
             } else { foreign += 1 }
             return event
         }
@@ -92,8 +94,8 @@ import Observation
     }
     func checkDelivery() throws {
         let bad = posted.keys.filter { received[$0] != 1 }.count
-        guard bad == 0, foreign == 0, misrouted == 0 else {
-            throw CheckFailure(description: "Event delivery: missing/duplicate=\(bad), foreign=\(foreign), misrouted=\(misrouted) (text redacted)")
+        guard bad == 0, foreign == 0, wrongWindow == 0 else {
+            throw CheckFailure(description: "Event delivery: missing/duplicate=\(bad), foreign=\(foreign), wrongWindow=\(wrongWindow) (text redacted)")
         }
     }
     var delivered: Int { received.values.reduce(0, +) }
@@ -180,16 +182,23 @@ import Observation
             let fork = try input.editor(window)
             try expect(library.current !== source && library.current.messages.count == 24 && !library.navigating && library.error == nil)
             try expect(windows.presentation(for: library.current).composerEditingState !== sourceState)
+            let keyBeforeTyping = NSApp.isActive && window.isKeyWindow
             let caret = window.firstResponder === fork.editor && fork.editor.shouldDrawInsertionPoint
             let editable = fork.editor.isEditable, selectable = fork.editor.isSelectable
             input.key(window, "a", 0); try await settle()
             let automatic = library.current.draft == "a" && fork.editor.string == "a"
+            // Start before the 'a'. Only a click delivered past it should make
+            // the next key append "b" rather than insert it at the beginning.
+            input.key(window, "\u{f702}", 123); try await settle()
+            let beforeClick = fork.editor.selectedRange()
             try input.click(window); try await settle()
             input.key(window, "b", 11); try await settle()
-            let clicked = library.current.draft == "ab" && fork.editor.string == "ab"
-            print("INPUT fork=\(iteration) caret=\(caret) editable=\(editable) selectable=\(selectable) automatic=\(automatic) clicked=\(clicked)")
+            let clicked = beforeClick == NSRange(location: 0, length: 0) && library.current.draft == "ab" && fork.editor.string == "ab"
+            let keyAfterClick = NSApp.isActive && window.isKeyWindow
+            print("INPUT fork=\(iteration) keyBeforeTyping=\(keyBeforeTyping) keyAfterClick=\(keyAfterClick) caret=\(caret) editable=\(editable) selectable=\(selectable) automatic=\(automatic) clicked=\(clicked)")
             try input.checkDelivery()
-            try expect(caret && editable && selectable && automatic && clicked && NSApp.isActive && window.isKeyWindow)
+            try expect(keyBeforeTyping && keyAfterClick && caret && editable && selectable && automatic && clicked)
+            phase = "fork \(iteration)/selection"
             input.key(window, "\u{f702}", 123, flags: .shift)
             input.key(window, "\u{f702}", 123, flags: .shift)
             try await settle()

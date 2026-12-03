@@ -20,6 +20,8 @@ open dist/Exec.app
 
 The test script builds this checkout's Rust helper, then compiles and runs the Swift checks. Both scripts use `macOS/.build/backend/` for Rust release artifacts; Swift artifacts stay under `macOS/.build/`. The distributable app is assembled in `macOS/dist/`. Do not commit build output.
 
+Run the macOS UI checks on an unlocked, idle desktop. The test script launches a temporary foreground app through LaunchServices so native keyboard and mouse events have a key window. Do not click or switch apps during those checks. The sidebar probe uses release optimization and still fails if sampling gaps prevent it from verifying a fade.
+
 The app bundles `Contents/MacOS/exec-agent`, built with the committed Cargo lockfile. It does not fall back to an installed helper. SwiftPM discovers nested source folders automatically; the test and transcript benchmark scripts likewise enumerate sources recursively.
 
 The build signs `Contents/Helpers/HTMLInspect.app` before compiling its digest into `exec-agent`. Rebuild rather than independently re-signing that helper. A bare Cargo build supports session files, publication, and inspection of owned PNG/JPEG images, but cannot render HTML/SVG for private inspection. See [the helper’s sandbox and offline checks](../macOS/Tools/HTMLInspect/README.md).

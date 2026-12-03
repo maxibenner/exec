@@ -218,10 +218,12 @@ struct ComposerEventTests {
             try check(window.deliveredDowns == before + 1, "Drag did not deliver exactly one mouseDown")
         }
 
-        func type(_ character: String, keyCode: UInt16) async throws {
-            try await requireActiveWindow()
+        func type(_ character: String, keyCode: UInt16, inPicker: Bool = false,
+                  flags: NSEvent.ModifierFlags = []) async throws {
+            if inPicker { try requireOpenPicker() }
+            else { try await requireActiveWindow() }
             for type in [NSEvent.EventType.keyDown, .keyUp] {
-                let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [],
+                let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags,
                     timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
                     context: nil, characters: character, charactersIgnoringModifiers: character,
                     isARepeat: false, keyCode: keyCode)!
@@ -251,6 +253,17 @@ struct ComposerEventTests {
             func width(_ text: String) -> CGFloat { text.size(withAttributes: [.font: font]).width }
             let offset = preceding.reduce(0) { $0 + width($1) + 6 }
             try await click(NSPoint(x: frames.editor.minX + offset + width(title) / 2, y: frames.rowY))
+        }
+
+        private func requireOpenPicker() throws {
+            let view = try editor()
+            try check(NSApp.isActive && window.isKeyWindow && paletteView != nil && window.firstResponder === view.editor,
+                      "Expected an open picker in the active editor window (mounted=\(paletteView != nil))", view: view)
+        }
+
+        func openFooterPicker(_ title: String, after preceding: [String] = []) async throws {
+            try await clickFooter(title, after: preceding)
+            try requireOpenPicker()
         }
 
         private var paletteView: ComposerPalettePointer.TrackingView? {
@@ -395,7 +408,7 @@ struct ComposerEventTests {
         try await h.transport.reply(path, .object(snapshot))
         try await h.settle()
         try h.check(panel.modelPickerPrompt == "Choose model" && !panel.canSend, "Unconfigured chat should ask for a model")
-        try await h.clickFooter("Choose model")
+        try await h.openFooterPicker("Choose model")
         try h.check(h.paletteOptionIDs == [model.id] && panel.current.selectedModel == "exec-unconfigured/" && panel.draft == draft,
                     "Clicking Choose model should open the model picker without changing the model or draft")
         try await h.click(h.palettePoint(model.id))
@@ -408,7 +421,7 @@ struct ComposerEventTests {
 
     func footerPickersAndSlashCommandsShareMouseAndKeyboardSelection() async throws {
         let efforts = [ChatEffort(id: "low", name: "Low"), ChatEffort(id: "medium", name: "Medium"),
-                       ChatEffort(id: "high", name: "High")]
+                       ChatEffort(id: "high", name: "High"), ChatEffort(id: "max", name: "Max")]
         let models = (1...8).map { ChatModel(id: "deepseek/test-\($0)", name: "Model \($0)", efforts: efforts, defaultEffort: "medium") }
             + [ChatModel(id: "deepseek/test", name: "Active model", efforts: efforts, defaultEffort: "medium")]
         let h = try Harness(models: models, operation: "running")
@@ -445,45 +458,50 @@ struct ComposerEventTests {
         try h.check(h.footerBounds == footerBounds, "The system-arrow region must not change when Auto turns off")
 
         // Open from a genuinely unfocused editor and press Return on the active model, which starts offscreen.
-        try await h.clickFooter("Active model")
-        try h.check(h.paletteOptionIDs == Set(models.map(\.id)), "Live model choices should only include the catalog models")
-        try await h.type("\r", keyCode: 36)
-        try h.check(panel.selectedModel == "deepseek/test" && panel.draft == draft && h.model.focused,
+        try await h.openFooterPicker("Active model")
+        let modelIDs = h.paletteOptionIDs
+        try h.check(modelIDs == Set(models.map(\.id)), "Expected only catalog models, got \(modelIDs.sorted())")
+        try await h.type("\r", keyCode: 36, inPicker: true)
+        try h.check(h.paletteFrame == nil && panel.selectedModel == "deepseek/test" && panel.draft == draft && h.model.focused,
                     "The picker must start on the active model and preserve the draft")
-        try await h.clickFooter("Active model")
+        try await h.openFooterPicker("Active model")
         try await h.click(NSPoint(x: 4, y: h.palettePoint("deepseek/test").y))
         try h.check(h.paletteFrame == nil && panel.selectedModel == "deepseek/test" && panel.draft == draft && h.model.focused,
                     "Clicking outside should close the palette without selecting an option or blurring the editor")
-        try await h.clickFooter("Active model")
+        try await h.openFooterPicker("Active model")
         try await h.click(h.palettePoint("deepseek/test-8"))
         try h.check(h.paletteFrame == nil && panel.selectedModel == "deepseek/test-8" && panel.draft == draft,
                     "A mouse click must select the scrolled option, close the palette, and preserve the draft")
 
-        try await h.clickFooter("Medium", after: ["Model 8"])
+        try await h.openFooterPicker("Medium", after: ["Model 8"])
         try h.check(h.paletteOptionIDs == Set(efforts.map(\.id)), "Live reasoning choices must not expose a generic Default")
-        try await h.type("\r", keyCode: 36)
-        try h.check(panel.selectedEffort == "medium" && panel.draft == draft,
+        try await h.type("\r", keyCode: 36, inPicker: true)
+        try h.check(h.paletteFrame == nil && panel.selectedEffort == "medium" && panel.draft == draft,
                     "The model's concrete default should be highlighted when there is no override")
 
-        try await h.clickFooter("Medium", after: ["Model 8"])
-        let high = try h.palettePoint("high")
-        try await h.movePointer(to: high)
-        try await h.movePointer(to: NSPoint(x: 4, y: high.y))
-        try await h.type(String(UnicodeScalar(NSUpArrowFunctionKey)!), keyCode: 126)
-        try await h.type("\r", keyCode: 36)
-        try h.check(panel.selectedEffort == "medium" && panel.draft == draft,
-                    "Up should resume from the last hovered row even after the pointer leaves")
+        // Up from Max selects High, distinct from the initial selection (Medium),
+        // hover alone (Max), and Up without the hover (Low).
+        try await h.openFooterPicker("Medium", after: ["Model 8"])
+        let maxRow = try h.palettePoint("max")
+        try await h.movePointer(to: maxRow)
+        try await h.movePointer(to: NSPoint(x: 4, y: maxRow.y))
+        try await h.type(String(UnicodeScalar(NSUpArrowFunctionKey)!), keyCode: 126,
+                         inPicker: true, flags: [.function, .numericPad])
+        try h.check(panel.draft == draft, "Navigating picker rows must not edit the draft")
+        try await h.type("\r", keyCode: 36, inPicker: true)
+        try h.check(h.paletteFrame == nil && panel.selectedEffort == "high" && panel.draft == draft,
+                    "Up should resume from the last hovered row even after the pointer leaves; got \(panel.selectedEffort ?? "nil")")
 
         panel.draft = "/reasoning"
         try await h.settle()
-        try await h.type("\r", keyCode: 36)
-        try h.check(panel.selectedEffort == "medium" && panel.draft.isEmpty,
+        try await h.type("\r", keyCode: 36, inPicker: true)
+        try h.check(panel.selectedEffort == "high" && panel.draft.isEmpty,
                     "A typed command should start on the active effort and consume the command")
 
         panel.draft = "/reasoning"
         try await h.settle()
         try await h.click(h.palettePoint("medium"))
-        try h.check(h.paletteFrame == nil && panel.draft.isEmpty,
+        try h.check(h.paletteFrame == nil && panel.selectedEffort == "medium" && panel.draft.isEmpty,
                     "A slash-menu option should remain clickable with pointer tracking active")
 
         guard let transcript = h.presentation.scrollView,
@@ -516,7 +534,7 @@ struct ComposerEventTests {
             try h.check(h.paletteFrame == menu && h.model.focused && h.window.firstResponder === responder && panel.draft == unmatched,
                         "Blank menu space must not click through, dismiss, or change the draft")
         }
-        try await h.type("\u{1B}", keyCode: 53)
+        try await h.type("\u{1B}", keyCode: 53, inPicker: true)
         try h.check(h.paletteFrame == nil && transcript.cursorExclusionsInWindow == [compact],
                     "Closing the menu by keyboard should restore the transcript's cursor region without a mouse move")
     }

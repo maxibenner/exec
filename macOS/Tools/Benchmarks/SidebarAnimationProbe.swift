@@ -535,20 +535,26 @@ private struct ProbeWindow: View {
             try await toggleSidebar(host, visible: false)
             try await toggleSidebar(host, visible: true)
         }
+        // Timer coalescing can stretch the 10ms poll to ~100ms, too sparse to
+        // measure a 250ms fade. Request precision only for this probe phase;
+        // the detector still judges the actual timestamps, not the request.
+        let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+                                                             reason: "Sample sidebar animation frames")
+        defer { ProcessInfo.processInfo.endActivity(activity) }
         let start = ProcessInfo.processInfo.systemUptime
         var samples = [sample(host, start: start)]
         var finished = false
         let task = Task { defer { finished = true }; try await change() }
         // Continue sampling long bursts instead of silently missing their tail.
         while samples.count < 66 || !finished {
-            try await Task.sleep(for: .milliseconds(10))
+            try await Task.sleep(for: .milliseconds(10), tolerance: .zero)
             samples.append(sample(host, start: start))
         }
         try await task.value
         // Keep sampling through settlement; a deliberate 150ms gap would pollute
         // the workload's maximum sampling-gap metric and hide late transitions.
         for _ in 0..<15 {
-            try await Task.sleep(for: .milliseconds(10))
+            try await Task.sleep(for: .milliseconds(10), tolerance: .zero)
             samples.append(sample(host, start: start))
         }
         let phase = Phase(name: name, samples: samples, startedAt: start)
@@ -723,10 +729,6 @@ private struct ProbeWindow: View {
                 requireMovement(key, \.y)
                 if key.hasPrefix("group:") { requireMovement(key, \.height) }
             }
-            for key in initial.symmetricDifference(final) where key.hasPrefix("child:") || key.hasPrefix("group:") {
-                let opacity = values(key, \.opacity).filter { $0 > 0.02 && $0 < 0.98 }
-                if distinct(opacity) < 3 { failures.append("\(phase.name): \(key.prefix(6)) appeared/disappeared without fading") }
-            }
             // Child-only changes must leave the parent's title anchored, not
             // recenter it inside a row that already jumped to its final height.
             if phase.name.hasPrefix("children-"), phase.name != "children-swap" {
@@ -764,8 +766,19 @@ private struct ProbeWindow: View {
                       let y = b.markers[key]?.opacity else { return false }
                 return abs(y - x) > 0.6
             }
-            if gapped { issues.append("\(key): fade continuity undersampled\(jumped ? " (post-stall opacity jump)" : "")") }
-            else if jumped { issues.append("\(key): sampled opacity jumped by >0.6 within 60ms") }
+            if gapped {
+                // A missing interval can also hide intermediate alphas. Fail the
+                // gate once for missing evidence, not again for a purported snap.
+                issues.append("\(key): fade continuity undersampled\(jumped ? " (post-stall opacity jump)" : "")")
+                continue
+            }
+            if jumped { issues.append("\(key): sampled opacity jumped by >0.6 within 60ms") }
+            let appearedOrDisappeared = (phase.samples.first?.markers[key] == nil) != (phase.samples.last?.markers[key] == nil)
+            if appearedOrDisappeared {
+                let partial = phase.samples.compactMap { $0.markers[key]?.opacity }.filter { $0 > 0.02 && $0 < 0.98 }
+                let levels = Set(partial.map { Int(($0 * 100).rounded()) }).count
+                if levels < 3 { issues.append("\(key): appeared/disappeared with \(levels) distinct intermediate opacities; need 3") }
+            }
         }
         return issues
     }
@@ -819,14 +832,14 @@ private struct ProbeWindow: View {
         let issues = failures(in: Report(operatingSystem: report.operatingSystem, reduceMotion: false,
                                         simpleDetail: report.simpleDetail, phases: phases))
         guard issues.contains(where: { $0.contains("snapped instead of moving") }),
-              issues.contains(where: { $0.contains("appeared/disappeared without fading") }) else {
+              issues.contains(where: { $0.contains("appeared/disappeared with 0 distinct intermediate opacities") }) else {
             throw ExecError("Animation checks accepted instantaneous movement or visibility")
         }
         print("PASS negative controls: instantaneous reordering and appearance were rejected")
-        func fixture(_ opacity: [Double], gap: Bool = false, duplicate: Bool = false) -> Phase {
+        func fixture(_ opacity: [Double?], gap: Bool = false, duplicate: Bool = false) -> Phase {
             Phase(name: "continuity-control", samples: opacity.enumerated().map { index, value in
                 Sample(time: Double(index) * 0.01 + (gap && index >= 3 ? 0.1 : 0),
-                       markers: ["group:control": Geometry(x: 0, y: 0, width: 200, height: 40, opacity: value)],
+                       markers: value.map { ["group:control": Geometry(x: 0, y: 0, width: 200, height: 40, opacity: $0)] } ?? [:],
                        animations: ["opacity"], rows: 1, selection: -1, table: "control", focus: "control",
                        duplicateMarkers: duplicate && index == 3 ? ["group:control"] : [])
             })
@@ -834,7 +847,11 @@ private struct ProbeWindow: View {
         // Correct endpoints and at least three intermediate alphas do not excuse
         // one discontinuity. A sampling stall or duplicate marker is inconclusive.
         let smooth = (0...10).map { Double($0) / 10 }
-        guard opacityContinuityFailures(fixture(smooth)).isEmpty,
+        let removal = fixture([1, 1, 0.986, 0.234, nil], gap: true)
+        guard opacityContinuityFailures(removal) == ["group:control: fade continuity undersampled"],
+              opacityContinuityFailures(fixture([1, 0.75, 0.25, nil])).contains(where: { $0.contains("2 distinct intermediate opacities") }),
+              opacityContinuityFailures(fixture([1, 0.75, 0.5, 0.25, nil])).isEmpty,
+              opacityContinuityFailures(fixture(smooth)).isEmpty,
               opacityContinuityFailures(fixture([0, 0.1, 0.2, 0.9, 0.95, 1])).contains(where: { $0.contains("opacity jumped") }),
               opacityContinuityFailures(fixture(smooth, gap: true)).contains(where: { $0.contains("undersampled") }),
               opacityContinuityFailures(fixture(smooth, duplicate: true)).contains(where: { $0.contains("ambiguous") }) else {
