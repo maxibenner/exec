@@ -7,12 +7,14 @@ import WebKit
     // An observable, non-idempotent install: replaying the library grows the plot again.
     private let plotScript = "(() => { const p = document.querySelector('main'); p.style.height = (p.offsetHeight + 100) + 'px'; })()"
 
-    private func publication() -> (VisualWidget, Message) {
+    static func publication(source: String = "<!doctype html><style>body{margin:0}</style><main style='height:790px'>Fixture</main>",
+                            sources: [VisualWidget.LiveSource] = [
+                                .init(name: "plot", kind: .script, source: "data/plot.js", refresh: false),
+                                .init(name: "weather", kind: .text, source: "https://example.com/weather.txt", refresh: false)
+                            ]) -> (VisualWidget, Message) {
         let id = UUID()
-        let widget = VisualWidget.document(name: "fixture.html", source: "<!doctype html><style>body{margin:0}</style><main style='height:790px'>Fixture</main>",
-            title: "Fixture", summary: "Static fallback", preferredHeight: 180, publicationID: id, liveSources: [
-                .init(name: "plot", kind: .script, source: "data/plot.js", refresh: false),
-                .init(name: "weather", kind: .text, source: "https://example.com/weather.txt", refresh: false)])
+        let widget = VisualWidget.document(name: "fixture.html", source: source, title: "Fixture", summary: "Static fallback",
+            preferredHeight: 180, publicationID: id, liveSources: sources)
         var result = ToolResult(call: ToolCall(id: "visual", name: "show_file", arguments: "{}"), text: widget.summary)
         result.visual = widget
         result.outcome = "completed"
@@ -56,14 +58,14 @@ import WebKit
 
     // Wrap the actual session reader and forward every delivery to WebKit. A held
     // completion can fail or return stale data even after the row is visible again.
-    @MainActor private final class SourceProbe {
+    @MainActor final class SourceProbe {
         private(set) var calls: [String: Int] = [:], deliveries: [String: [String?]] = [:]
         private(set) var cancelled: [Bool] = []
         private var pending: CheckedContinuation<Bool, Never>?
         private var closed = false
         var waiting: Bool { pending != nil }
 
-        init(holding held: String, state: TranscriptState, live: LiveIllustration) throws {
+        init(holding held: String, state: TranscriptState, live: LiveIllustration? = nil) throws {
             guard let broker = state.readIllustrationSource else { throw CheckFailure(description: "Missing session broker") }
             state.readIllustrationSource = { [self] publication, name in
                 calls[name, default: 0] += 1
@@ -75,6 +77,7 @@ import WebKit
                 if fail { throw CancellationError() }
                 return Task.isCancelled ? "stale" : value
             }
+            guard let live else { return }
             let deliver = live.deliver
             live.deliver = { [self] source, value in
                 deliveries[source.name, default: []].append(value)
@@ -136,6 +139,65 @@ import WebKit
         try await SessionLifecycleTests.wait("published chart to render again in the selected window", until: chartIsVisible)
     }
 
+    func delayedMapFitsAcrossWidthAndRemount() async throws {
+        let fixture = try await SidebarCreationFixture()
+        defer { fixture.close() }
+        let state = fixture.windows.presentation(for: fixture.library.current), main = window()
+        fixture.windows.mainWindow = main
+        let scroll = TranscriptScrollView(state: state)
+        scroll.frame = main.contentLayoutRect
+        main.contentView = scroll
+        main.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        defer { scroll.detach(); main.contentView = nil; main.close() }
+
+        // The real source reader delivers the map data after the short fallback is already painted.
+        let (_, row) = Self.publication(source: """
+            <!doctype html><style>main {height:96px} svg {display:block;width:100%;height:auto}</style>
+            <main>Map pending</main><script>
+              addEventListener('exec-source', ({detail}) => {
+                if (detail.name === 'map' && detail.value === 'ready') document.querySelector('main').outerHTML =
+                  '<svg viewBox="0 0 200 100"><rect width="200" height="100" fill="teal"/></svg>';
+              });
+            </script>
+            """, sources: [.init(name: "map", kind: .text, source: "map.txt", refresh: false)])
+        let id = try fixture.roots[0].decoded(AgentSnapshot.self).id
+        try await fixture.transport.responses.reply(AgentAPI.path(id, "/illustration-source"), .object(["value": .string("ready")]))
+        let reads = try SourceProbe(holding: "map", state: state)
+        defer { reads.close() }
+        let caption = Message(role: .assistant, text: "Text following the map.")
+
+        func waitForFit(mapReady: Bool, wide: Bool) async throws {
+            try await SessionLifecycleTests.wait("\(mapReady ? "map" : "fallback") and following text to fit at \(wide ? "wide" : "narrow") width") {
+                scroll.layoutSubtreeIfNeeded()
+                guard let doc = scroll.documentView, let slot = find(Slot.self, in: doc), scroll.rowID(containing: slot) == row.id,
+                      let guest = find(WKWebView.self, in: slot), guest.window === main, !guest.isHiddenOrHasHiddenAncestor,
+                      let text = doc.subviews.first(where: { scroll.rowID(containing: $0) == caption.id }) else { return false }
+                let rect = guest.convert(guest.bounds, to: doc)
+                let expected = mapReady ? ceil(rect.width / 2) : 96
+                return (rect.width > 450) == wide && abs(rect.height - expected) <= 1 &&
+                    abs(text.frame.minY - rect.maxY - TranscriptLayout.spacing) <= 1
+            }
+        }
+        func deliverMap(wide: Bool) async throws {
+            try await waitForFit(mapReady: false, wide: wide)
+            try await SessionLifecycleTests.wait("eligible mount requested the map") { reads.waiting }
+            reads.finish()
+            try await waitForFit(mapReady: true, wide: wide)
+        }
+
+        scroll.update(messages: [row, caption], jumpRequest: 0)
+        try await deliverMap(wide: true)
+        main.setContentSize(.init(width: 440, height: 360))
+        try await waitForFit(mapReady: true, wide: false)
+        scroll.update(messages: [caption], jumpRequest: 0)
+        try await SessionLifecycleTests.wait("map row actually dismantled") { find(Slot.self, in: scroll) == nil }
+        // A fit cached at the narrow width cannot stand in for the remounted, newly delivered map.
+        main.setContentSize(.init(width: 580, height: 360))
+        scroll.update(messages: [row, caption], jumpRequest: 0)
+        try await deliverMap(wide: true)
+    }
+
     func nativeFocusAndViewport() async throws {
         // Temporary workspace/preferences, in-memory service (including illustration-source).
         let fixture = try await SidebarCreationFixture()
@@ -155,7 +217,7 @@ import WebKit
         main.makeKeyAndOrderFront(nil)
         try await SessionLifecycleTests.wait("main key") { NSApp.keyWindow === main }
 
-        let (widget, row) = publication(), scroll = TranscriptScrollView(state: state)
+        let (widget, row) = Self.publication(), scroll = TranscriptScrollView(state: state)
         scroll.frame = detached.contentLayoutRect
         detached.contentView = scroll
         defer { scroll.detach(); detached.contentView = nil }
@@ -242,7 +304,7 @@ import WebKit
         scroll.frame = main.contentLayoutRect
         main.contentView = scroll
         defer { scroll.detach(); main.contentView = nil; main.close() }
-        let (widget, row) = publication(), other = Message(role: .user, text: "Not the publication")
+        let (widget, row) = Self.publication(), other = Message(role: .user, text: "Not the publication")
         let visual = state.visual(for: row.id, widget: widget)
         guard let live = visual.live else { throw CheckFailure(description: "Missing live owner") }
         try await fixture.transport.responses.reply(AgentAPI.path(id, "/illustration-source"), .object(["value": .string("fresh")]))
@@ -279,7 +341,9 @@ import WebKit
             throw CheckFailure(description: "Missing publication host or WebKit guest")
         }
         // No native source controls, caption, or gap: the mount fills the entire row.
-        try expect(slot.convert(slot.bounds, to: host) == host.bounds && host.bounds.height == CGFloat(widget.preferredHeight))
+        try await SessionLifecycleTests.wait("live publication fills its row at measured content height") {
+            slot.convert(slot.bounds, to: host) == host.bounds && host.bounds.height == 790
+        }
         let sheet = window()
         main.beginSheet(sheet, completionHandler: nil)
         defer { if main.attachedSheet === sheet { main.endSheet(sheet) }; sheet.close() }

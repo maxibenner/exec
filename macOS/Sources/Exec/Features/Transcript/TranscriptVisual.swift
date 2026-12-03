@@ -48,18 +48,15 @@ struct IllustrationWidthFit: Equatable {
     @ObservationIgnored private var surface: VisualWidgetSurface?
 
     private func makeSurface() -> VisualWidgetSurface {
-        // A live guest must not move itself into/out of the viewport by changing
-        // its DOM height after seeing private data. Only offline rows auto-fit.
-        let surface = VisualWidgetSurface(widget: widget, rowFit: live == nil ? fit : nil, initiallyActive: !gatesExecution)
+        let surface = VisualWidgetSurface(widget: widget, rowFit: fit, initiallyActive: !gatesExecution)
         surface.autoresizingMask = [.width, .height]
         if let live {
             surface.onRenderFailure = { [weak live] in live?.rendererFailed() }
-        } else {
-            surface.onContentSizeChange = { [weak self] size in
-                guard let self else { return }
-                widthFit.record(size)
-                inlineFitDidChange?()
-            }
+        }
+        surface.onContentSizeChange = { [weak self] size in
+            guard let self else { return }
+            widthFit.record(size)
+            inlineFitDidChange?()
         }
         return surface
     }
@@ -78,10 +75,12 @@ struct IllustrationWidthFit: Equatable {
         self.live = live
         gatesExecution = live != nil || (sessionManaged && widget.authoredDocument?.format != .svg)
         let preferred = CGFloat(widget.preferredHeight)
-        widthFit = .init(height: live == nil ? (fit.height ?? preferred) : preferred, minimumHeight: fit.minimumHeight)
+        widthFit = .init(height: fit.height ?? preferred, minimumHeight: fit.minimumHeight)
         live?.isVisible = { [weak self] in
-            guard let self, let slot = slots.last?.view else { return false }
-            return slot.permitsLiveReads && readerForSlot(slot) != nil
+            guard let self, let slot = slots.last?.view, readerForSlot(slot) != nil,
+                  let id = widget.publicationID, let transcript = slot.enclosingScrollView as? TranscriptScrollView,
+                  let footprint = transcript.sourceReadFootprint(for: id, in: slot) else { return false }
+            return slot.isExposed(in: footprint)
         }
         live?.deliver = { [weak self] source, value in self?.surface?.deliverLiveSource(source, value: value) }
         live?.resetSurface = { [weak self] in self?.resetSurface() }
@@ -116,8 +115,9 @@ struct IllustrationWidthFit: Equatable {
 
     fileprivate func visibilityChanged(for slot: TranscriptVisualMount.Slot) {
         guard gatesExecution, slots.last?.view === slot else { return }
-        let eligible = slot.permitsLiveReads && readerForSlot(slot) != nil
-        surface?.setExecutionActive(eligible)
+        // A visible extension may display cached inputs without earning another
+        // broker read. A truly offscreen or unfocused guest still stops entirely.
+        surface?.setExecutionActive(slot.isExposed() && readerForSlot(slot) != nil)
         guard let live else { return }
         if slot.window == nil || (attachedReader && readerForSlot(slot) == nil) {
             detachReader()
@@ -144,6 +144,7 @@ struct IllustrationWidthFit: Equatable {
         // Drop the only owned reference to the old guest, not just its last
         // delivered values. A late failure from it can't revoke the new guest.
         surface?.onRenderFailure = nil
+        surface?.onContentSizeChange = nil
         surface?.removeFromSuperview()
         surface = nil
         if slots.last?.view != nil { placeSurface() }
@@ -191,7 +192,7 @@ struct TranscriptVisualMount: NSViewRepresentable {
         private var exposureCheck: Task<Void, Never>?
         private var losingFocus = false
 
-        fileprivate var permitsLiveReads: Bool {
+        fileprivate func isExposed(in footprint: CGRect? = nil) -> Bool {
             guard !losingFocus, let window, NSApp.isActive, window.isKeyWindow, NSApp.keyWindow === window,
                   window.isVisible, !window.isMiniaturized, window.alphaValue > 0, window.occlusionState.contains(.visible),
                   !isHiddenOrHasHiddenAncestor, window.attachedSheet == nil,
@@ -201,21 +202,25 @@ struct TranscriptVisualMount: NSViewRepresentable {
             // Being mounted (including overscan) is not evidence that any part
             // of the illustration itself is exposed below the titlebar/composer.
             let clip = transcript.contentView
-            let exposed = bounds.intersection(visibleRect).intersection(convert(window.contentLayoutRect, from: nil))
-                .intersection(convert(clip.bounds, from: clip))
-            guard !exposed.isEmpty else { return false }
+            let viewport = convert(window.contentLayoutRect, from: nil).intersection(convert(clip.visibleRect, from: clip))
+            let actual = bounds.intersection(visibleRect).intersection(viewport)
+            guard !actual.isEmpty else { return false }
             var ancestor: NSView? = self
             while let view = ancestor {
                 guard view.alphaValue > 0 else { return false }
                 ancestor = view.superview
             }
             let panels = window.childWindows?.filter(\.isVisible).map(\.frame) ?? []
-            return uncoveredCursorRects(in: exposed).contains { rect in
-                let onScreen = window.convertToScreen(convert(rect, to: nil))
-                return CursorRegions.uncovered(in: onScreen, excluding: panels).contains { piece in
-                    NSScreen.screens.contains { $0.frame.intersects(piece) }
+            func uncovered(_ area: CGRect) -> Bool {
+                guard !area.isEmpty else { return false }
+                return uncoveredCursorRects(in: area).contains { rect in
+                    let onScreen = window.convertToScreen(convert(rect, to: nil))
+                    return CursorRegions.uncovered(in: onScreen, excluding: panels).contains { piece in
+                        NSScreen.screens.contains { $0.frame.intersects(piece) }
+                    }
                 }
             }
+            return uncovered(actual) && (footprint.map { uncovered($0.intersection(viewport)) } ?? true)
         }
 
         func bind(_ visual: TranscriptVisual) {

@@ -24,6 +24,8 @@ import Foundation
                 ("Live illustration focused session and viewport control execution", { try await LiveIllustrationTests().nativeFocusAndViewport() }),
                 ("Live illustration only runs in the selected owned row", { try await LiveIllustrationTests().nativeRowOwnership() }),
                 ("Published HTML illustration remounts after conversation selection", { try await LiveIllustrationTests().publishedHTMLRemountsAfterSessionSelection() }),
+                ("Live illustration fits a delayed map across width changes and remount", { try await LiveIllustrationTests().delayedMapFitsAcrossWidthAndRemount() }),
+                ("Live illustration forwards the capped map's wheel to the transcript", { try await VisualWheelTests().routesInlineEvents(verifiedLive: true) }),
                 ("Show file routes native wheel and click events", { try await VisualWheelTests().routesInlineEvents() }),
                 ("Fork native event routing control", {
                     try await ForkComposerRoutingTests().postedKeysFollowTheKeyWindow()
@@ -285,6 +287,7 @@ import Foundation
             ("Formatted transcript resize retains hosts and measures each row once", { try await TranscriptTests().resizingFormattedRowsKeepsHostsAndMeasuresOnce() }),
             ("Near-bottom scrolling does not snap to the edge", { try TranscriptTests().preservesNearBottomScrolling() }),
             ("Virtual transcript geometry and scroll anchors", { try TranscriptTests().geometryPreservesAnchors() }),
+            ("Fitted illustrations preserve native read geometry", { try TranscriptTests().fittedIllustrationsPreserveNativeReadGeometry() }),
             ("Tool run history pairs results and preserves publication rows", { try ToolRunHistoryTests().projectsHistory() }),
             ("Tool run history disclosure survives recycling without scrolling", { try await ToolRunHistoryTests().expandsInPlace() }),
             ("Virtual transcript mounts only viewport rows", { try await TranscriptTests().mountsBoundedRowsAndRestoresPosition() }),

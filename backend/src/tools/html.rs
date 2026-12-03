@@ -114,7 +114,7 @@ const LIVE_SOURCE_HELP: &str = concat!(
     "For each script source, declare one browser-ready classic (UMD/IIFE) bundle, at most 1 MiB of nonblank UTF-8 without NUL. Use a workspace .js file or an exact public HTTPS URL serving text/javascript or application/javascript. Unpinned libraries can change even at versioned URLs. An optional trusted sha256 digest pins the exact bytes, not their safety; never fabricate a pin. ",
     "Listen on window for 'exec-library' with detail:{name,available}; it reports availability after insertion, not that the expected global exists. Verify that global before use. ",
     "When the publication becomes inactive the viewer cancels pending reads; it resumes automatically when active again. A failed source is not retried in the same visibility period. There are no host source buttons. Disable the corresponding permissions before viewing to block future reads; revocation cannot undo prior requests or disclosures. ",
-    "Include a useful static fallback and use preferred_height for the live viewport. No raw fetch, imports, workers or writes; HTTPS reads use no redirects, proxies or credentials."
+    "Include a useful static fallback. preferred_height is an initial estimate; live HTML fits its content in the transcript up to 32,768 points. Growing the page does not expand its authorized read footprint. No raw fetch, imports, workers or writes; HTTPS reads use no redirects, proxies or credentials."
 );
 
 struct CreateIllustration(Arc<FileStore>);

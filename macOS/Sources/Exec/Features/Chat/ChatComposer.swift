@@ -258,7 +258,7 @@ struct ChatComposer: View {
 
     private func footerButton(_ title: String, label: String, enabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) { Text(title).contentShape(Rectangle()) }
-            .buttonStyle(ComposerButtonStyle())
+            .buttonStyle(.plain)
             .focusEffectDisabled()
             .focusable(false)
             .disabled(!enabled)

@@ -24,10 +24,15 @@ struct SessionSidebar: View {
     let open: (UUID) -> Void
     let delete: (SessionSummary) -> Void
     @State private var renamePrompt = SessionRenamePrompt()
+    @State private var pressedID: UUID?
     private var rowAnimation: Animation? { reduceMotion ? nil : .easeInOut(duration: 0.25) }
     // Match the native macOS 27 sidebar selection while retaining app-owned selection.
     private let selectionShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
     private var groups: [SidebarSessionGroup] { SidebarSessionGroup.snapshot(store) }
+
+    private func pressFeedback(_ id: UUID) -> SidebarPressFeedback {
+        SidebarPressFeedback(id: id, enabled: store.canNavigate, pressedID: $pressedID)
+    }
 
     private func activate(_ id: UUID) {
         guard store.canNavigate else { return }
@@ -57,6 +62,7 @@ struct SessionSidebar: View {
                 VStack(alignment: .leading, spacing: 0) {
                     SessionRow(session: session, store: store,
                                rename: { beginRenaming(session) }, delete: { delete(session) })
+                        .modifier(pressFeedback(session.id))
                         .onTapGesture { activate(session.id) }
                         .accessibilityAction { activate(session.id) }
                         .accessibilityAddTraits(store.sidebarSelectionID == session.id ? [.isSelected] : [])
@@ -66,6 +72,7 @@ struct SessionSidebar: View {
                             // cancel that padding so the connector/text do not move.
                             .padding(.horizontal, 16)
                             .contentShape(Rectangle())
+                            .modifier(pressFeedback(child.id))
                             .background {
                                 selectionShape
                                     .fill(store.sidebarSelectionID == child.id ? Color.primary.opacity(0.08) : Color.clear)
@@ -86,6 +93,7 @@ struct SessionSidebar: View {
                     SessionRowMetadata(session: session, shortcut: shortcutIDs.firstIndex(of: session.id).map { $0 + 1 })
                         .padding(.top, 3).padding(.bottom, 5)
                         .contentShape(Rectangle())
+                        .modifier(pressFeedback(session.id))
                         .onTapGesture { activate(session.id) }
                         .accessibilityAction { activate(session.id) }
                         .overlay {
@@ -118,6 +126,24 @@ struct SessionSidebar: View {
         .animation(rowAnimation, value: rootIDs)
         .focusable(false)
         .background(WindowReference { renamePrompt.window = $0 })
+    }
+}
+
+/// A row-wide Button consumes the mouse tracking List needs for native reordering.
+/// Observe the press without replacing the tap or changing the selection background.
+private struct SidebarPressFeedback: ViewModifier {
+    let id: UUID
+    let enabled: Bool
+    @Binding var pressedID: UUID?
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(pressedID == id && enabled ? 0.75 : 1) // Matches a pressed .plain button.
+            .onLongPressGesture(minimumDuration: .infinity, perform: {}, onPressingChanged: { pressing in
+                if pressing && enabled { pressedID = id }
+                else if pressedID == id { pressedID = nil }
+            })
+            .onDisappear { if pressedID == id { pressedID = nil } }
     }
 }
 
