@@ -7,7 +7,7 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
     public let id: String
     public enum Content: Equatable, Sendable {
         case message(RemoteJSON)
-        case toolRun(count: Int, expanded: Bool)
+        case toolRun(count: Int, expanded: Bool, includesIssues: Bool = false)
         case tool(call: RemoteJSON, result: RemoteJSON, expanded: Bool, first: Bool = true, last: Bool = true)
     }
 
@@ -40,7 +40,7 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
     public static func project(_ snapshot: RemoteJSON, expanded: Set<String> = []) -> [Self] {
         var rows: [Self] = []
         var calls: [String: RemoteJSON] = [:]
-        typealias Action = (id: String, call: RemoteJSON, result: RemoteJSON)
+        typealias Action = (id: String, call: RemoteJSON, result: RemoteJSON, hasIssue: Bool)
         var actions: [Action] = []
         var seen: Set<String> = []
 
@@ -52,9 +52,11 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
         func finishRun() {
             guard let last = actions.last else { return }
             defer { actions.removeAll(keepingCapacity: true) }
-            // Prepending older actions must not change an open group's identity.
-            let id = "tool-run:\(last.id)", open = expanded.contains(id)
-            rows.append(Self(id: id, content: .toolRun(count: actions.count, expanded: open)))
+            // Keep a live issue's badge stable as successful results arrive or
+            // older actions are prepended with history.
+            let issue = actions.last(where: { $0.hasIssue })
+            let id = "tool-run:\((issue ?? last).id)", open = expanded.contains(id)
+            rows.append(Self(id: id, content: .toolRun(count: actions.count, expanded: open, includesIssues: issue != nil)))
             guard open else { return }
             for (index, action) in actions.enumerated() {
                 appendCard(action, first: index == 0, last: index == actions.count - 1)
@@ -82,10 +84,8 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
                 let call = calls.removeValue(forKey: callID)
                 switch message["outcome"].string {
                 case "failed", "denied", "interrupted", "not_executed":
-                    // Even activity-only failures (or a failure at a page boundary)
-                    // must be inspectable without opening a group.
-                    finishRun()
-                    appendCard((id, call ?? .null, message))
+                    // Retain issues from quiet tools and at history page boundaries.
+                    actions.append((id, call ?? .null, message, true))
                     continue
                 default: break
                 }
@@ -99,7 +99,7 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
                 }
                 switch style {
                 case .activityOnly: continue
-                case .action: actions.append((id, call, message))
+                case .action: actions.append((id, call, message, false))
                 case .publication:
                     guard message["outcome"].string == "completed" else { continue }
                     finishRun()
@@ -117,7 +117,7 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
         case nil: live = snapshot["activeToolCallID"].string?.isEmpty == false || snapshot["approval"] != .null || snapshot["generatingToolArguments"].bool
         default: live = false
         }
-        if !live { finishRun() }
+        if !live || actions.contains(where: { $0.hasIssue }) { finishRun() }
         return rows
     }
 

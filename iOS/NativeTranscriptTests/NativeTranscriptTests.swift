@@ -71,6 +71,22 @@ import ExecTranscript
         XCTAssertNil(footer())
     }
 
+    func testThinkingFooterReservesTenPercentOfViewportWidth() async throws {
+        let (window, table, coordinator) = mount()
+        defer { coordinator.detach(table); window.isHidden = true }
+        let label = String(repeating: "A long tool description ", count: 10)
+        table.setThinkingIndicator(true, label: label)
+        try await settle(table)
+        let footer = try XCTUnwrap(table.tableFooterView?.subviews.first { $0.accessibilityIdentifier == "transcript-thinking" })
+        XCTAssertEqual(footer.frame.maxX, table.bounds.width * 0.9, accuracy: 0.5)
+        let height = footer.frame.height
+        table.frame.size.width = 280
+        try await settle(table)
+        XCTAssertEqual(table.bounds.width, 280, accuracy: 0.5)
+        XCTAssertEqual(footer.frame.maxX, table.bounds.width * 0.9, accuracy: 0.5)
+        XCTAssertEqual(footer.frame.height, height, accuracy: 0.5, "A long status must remain on one line")
+    }
+
     func testManagedMarkdownPlaceholdersWrapAndRemeasureWhenDimensionsArrive() async throws {
         let (window, table, coordinator) = mount()
         defer { coordinator.detach(table); window.isHidden = true }

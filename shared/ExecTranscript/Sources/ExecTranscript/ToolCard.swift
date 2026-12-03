@@ -35,10 +35,11 @@ public enum ToolCardAppearance {
 public struct ToolRunDisclosure: View {
     let count: Int
     let expanded: Bool
+    let includesIssues: Bool
     let toggle: () -> Void
 
-    public init(count: Int, expanded: Bool, toggle: @escaping () -> Void) {
-        self.count = count; self.expanded = expanded; self.toggle = toggle
+    public init(count: Int, expanded: Bool, includesIssues: Bool = false, toggle: @escaping () -> Void) {
+        self.count = count; self.expanded = expanded; self.includesIssues = includesIssues; self.toggle = toggle
     }
 
     public var body: some View {
@@ -46,6 +47,11 @@ public struct ToolRunDisclosure: View {
         Button(action: toggle) {
             HStack(spacing: 6) {
                 Text(count == 1 ? "Ran 1 tool" : "Ran \(count) tools")
+                if includesIssues {
+                    Image(systemName: "exclamationmark.triangle")
+                        .imageScale(.small).foregroundStyle(.secondary)
+                        .accessibilityLabel("Includes unsuccessful tools")
+                }
                 Image(systemName: expanded ? "chevron.up" : "chevron.down")
                     .imageScale(.small).accessibilityHidden(true)
             }

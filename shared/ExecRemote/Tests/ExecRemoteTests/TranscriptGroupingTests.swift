@@ -52,7 +52,7 @@ final class TranscriptProjectionTests: XCTestCase {
         XCTAssertEqual(rows(messages + [user], state: "running").map(\.content), [badge, .message(user)])
     }
 
-    func testQuietSuccessesDoNotHideFailuresOrPublishPrivateDetails() {
+    func testUnsuccessfulResultsStayInTheRunAndKeepTheirDetails() throws {
         let quiet = ["list_files", "inspect_file", "create_illustration", "wait"]
         for name in quiet + ["show_file", "generate_image", "take_screenshot", "shell"] {
             let assistant = plan("c", tool: name)
@@ -62,9 +62,20 @@ final class TranscriptProjectionTests: XCTestCase {
             for outcome in ["failed", "denied", "interrupted", "not_executed"] {
                 let terminal = result("c", outcome: outcome)
                 let preceding = [plan("a", tool: "shell"), result("a"), plan("b", tool: "read_file"), result("b")]
-                let projected = rows(preceding + [assistant, terminal], state: "running", expanded: ["tool:result-c"])
-                XCTAssertEqual(projected.map(\.content), [.toolRun(count: 2, expanded: false),
-                    .tool(call: assistant["calls"].array[0], result: terminal, expanded: true)], "\(name): \(outcome)")
+                let following = [plan("d", tool: "shell"), result("d")]
+                let issue = [assistant, terminal], group = "tool-run:result-c"
+                for messages in [preceding + issue, issue + preceding, preceding + issue + following] {
+                    let ids = messages.compactMap { $0["role"].string == "tool" ? $0["id"].string : nil }
+                    let collapsed = rows(messages, state: "running")
+                    XCTAssertEqual(collapsed.map(\.id), [group])
+                    XCTAssertEqual(collapsed.map(\.content), [.toolRun(count: ids.count, expanded: false, includesIssues: true)])
+                    let open = rows(messages, expanded: [group, "tool:result-c"])
+                    XCTAssertEqual(open.map(\.id), [group] + ids.map { "tool:\($0)" })
+                    let index = try XCTUnwrap(ids.firstIndex(of: "result-c"))
+                    XCTAssertEqual(open.dropFirst().first { $0.id == "tool:result-c" }?.content,
+                        .tool(call: assistant["calls"].array[0], result: terminal, expanded: true,
+                              first: index == 0, last: index == ids.count - 1), "\(name): \(outcome)")
+                }
             }
         }
         // A page starting at a failure gains its call metadata on prepend, not a second row.

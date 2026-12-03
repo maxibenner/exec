@@ -142,13 +142,14 @@ struct NativeTranscript: UIViewControllerRepresentable {
                     cell.configure(message, width: TranscriptMessageStyle.contentWidth(in: table.bounds.width),
                                    imageAspectRatios: self.imageAspectRatios)
                     return cell
-                case let .toolRun(count, open):
+                case let .toolRun(count, open, includesIssues):
                     let cell = table.dequeueReusableCell(withIdentifier: "tool", for: path)
                     cell.accessibilityIdentifier = "transcript-\(id)"
                     cell.contentConfiguration = UIHostingConfiguration {
-                        ToolRunDisclosure(count: count, expanded: open) { disclose(!open) }
+                        ToolRunDisclosure(count: count, expanded: open, includesIssues: includesIssues) { disclose(!open) }
                             .frame(maxWidth: .infinity, alignment: .leading)
-                    }.margins(.horizontal, TranscriptMessageStyle.rowInset).margins(.vertical, 4)
+                    }.margins(.horizontal, TranscriptMessageStyle.rowInset)
+                        .margins(.top, 4).margins(.bottom, open ? 0 : 4).minSize(height: 0)
                     return cell
                 case let .tool(call, result, open, first, last):
                     let cell = table.dequeueReusableCell(withIdentifier: "tool", for: path)
@@ -157,7 +158,8 @@ struct NativeTranscript: UIViewControllerRepresentable {
                         MobileToolCard(call: call, result: result, expanded: Binding(get: { open }, set: disclose),
                                        first: first, last: last)
                     }.margins(.horizontal, TranscriptMessageStyle.rowInset)
-                        .margins(.top, first ? 4 : 0).margins(.bottom, last ? 4 : 0)
+                        // Do not let the hosting cell's default minimum leave space between cards.
+                        .margins(.top, first ? 4 : 0).margins(.bottom, last ? 4 : 0).minSize(height: 0)
                     return cell
                 }
             }
@@ -592,6 +594,9 @@ private struct MobileToolCard: View {
         restoringReadingAnchor = readingAnchor != nil
     }
     private var thinkingLabel: String?
+    private var thinkingWidth: CGFloat {
+        max(0, bounds.width * 0.9 - TranscriptMessageStyle.rowInset)
+    }
     func setThinkingIndicator(_ visible: Bool, label: String? = nil) {
         guard visible != (thinkingView != nil) || label != thinkingLabel else { return }
         guard visible else {
@@ -606,17 +611,19 @@ private struct MobileToolCard: View {
             HStack(spacing: 6) {
                 MobileWorkingIndicator(tintColor: AppColors.nativeBlue).frame(width: 28, height: 16)
                     .accessibilityHidden(true) // The visible status text is the single spoken label.
-                Text(verbatim: label ?? "Reasoning").font(.body).foregroundStyle(.secondary).lineLimit(1)
-                Spacer(minLength: 0)
+                Text(verbatim: label ?? "Reasoning").font(.body).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-        }.margins(.all, 0)
+        }.margins(.all, 0).minSize(width: 0, height: 0)
         if let view = thinkingView {
             view.layer.removeAnimation(forKey: "thinkingEntrance")
             view.configuration = configuration
         } else {
             let view = configuration.makeContentView()
-            view.frame = CGRect(x: 16, y: 10, width: max(28, bounds.width - 32), height: max(16, ceil(view.intrinsicContentSize.height)))
-            view.autoresizingMask = [.flexibleWidth]
+            view.frame = CGRect(x: TranscriptMessageStyle.rowInset, y: 10, width: thinkingWidth,
+                                height: max(16, ceil(view.intrinsicContentSize.height)))
+            view.clipsToBounds = true
             view.accessibilityIdentifier = "transcript-thinking"
             let footer = tableFooterView ?? UIView()
             footer.addSubview(view)
@@ -714,6 +721,9 @@ private struct MobileToolCard: View {
     override func layoutSubviews() {
         super.layoutSubviews()
         if let thinkingView {
+            if thinkingView.bounds.width != thinkingWidth {
+                thinkingView.frame.size.width = thinkingWidth
+            }
             // Dynamic Type can change while the same status remains on screen.
             let height = max(16, ceil(thinkingView.intrinsicContentSize.height))
             if thinkingView.bounds.height != height {

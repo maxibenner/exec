@@ -90,31 +90,25 @@ import XCTest
         let disclosure = shell.buttons.firstMatch
         let read = table.cells["transcript-tool:result-second"]
         let reply = table.cells["transcript-message-reply"]
-        let group = table.buttons["Ran 2 tools"]
+        let group = table.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Ran 4 tools")).firstMatch
         let failure = table.cells["transcript-tool:result-inspect"]
-        let singleGroup = table.buttons["Ran 1 tool"]
-        let single = table.cells["transcript-tool:result-active"]
+        let last = table.cells["transcript-tool:result-active"]
         XCTAssertTrue(group.waitForExistence(timeout: 5))
         XCTAssertEqual(group.value as? String, "Collapsed")
+        XCTAssertTrue(group.label.contains("Includes unsuccessful tools"))
         XCTAssertFalse(shell.exists)
-        XCTAssertTrue(failure.exists)
-        XCTAssertTrue(singleGroup.exists)
-        XCTAssertEqual(singleGroup.value as? String, "Collapsed")
-        XCTAssertFalse(single.exists)
-        XCTAssertLessThan(group.frame.midY, failure.frame.midY)
-        XCTAssertLessThan(failure.frame.midY, singleGroup.frame.midY)
-        XCTAssertLessThan(singleGroup.frame.midY, reply.frame.midY)
-        singleGroup.tap()
-        XCTAssertTrue(single.waitForExistence(timeout: 5))
-        XCTAssertEqual(singleGroup.value as? String, "Expanded")
-        XCTAssertEqual(single.buttons.firstMatch.value as? String, "Collapsed")
-        XCTAssertTrue(single.buttons.firstMatch.label.contains("Print active"))
-        XCTAssertFalse(single.buttons.firstMatch.label.contains("printf"))
-        singleGroup.tap()
-        wait(NSPredicate(format: "exists == false"), on: single)
+        XCTAssertFalse(failure.exists)
+        XCTAssertFalse(last.exists)
+        XCTAssertLessThan(group.frame.midY, reply.frame.midY)
         group.tap()
         XCTAssertTrue(shell.waitForExistence(timeout: 5))
-        XCTAssertLessThan(shell.frame.midY, read.frame.midY)
+        XCTAssertTrue(last.exists)
+        let cards = [shell, read, failure, last].map { $0.buttons.firstMatch }
+        for (upper, lower) in zip(cards, cards.dropFirst()) {
+            XCTAssertEqual(upper.frame.maxY, lower.frame.minY, accuracy: 2, "Adjacent cards should meet without a gap")
+        }
+        XCTAssertTrue(last.buttons.firstMatch.label.contains("Print active"))
+        XCTAssertFalse(last.buttons.firstMatch.label.contains("printf"))
         XCTAssertFalse(table.cells["transcript-tool:result-quiet"].exists)
         XCTAssertEqual(disclosure.value as? String, "Collapsed")
         XCTAssertTrue(disclosure.label.contains("Run shell command"))
@@ -141,9 +135,8 @@ import XCTest
         group.tap()
         wait(NSPredicate(format: "exists == false"), on: shell)
         XCTAssertEqual(group.value as? String, "Collapsed")
-        XCTAssertTrue(failure.exists)
-        XCTAssertEqual(singleGroup.value as? String, "Collapsed")
-        XCTAssertFalse(single.exists)
+        XCTAssertFalse(failure.exists)
+        XCTAssertFalse(last.exists)
         XCTAssertTrue(reply.exists)
     }
 
