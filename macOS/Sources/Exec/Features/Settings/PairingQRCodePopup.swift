@@ -21,7 +21,6 @@ struct PairingQRCodePopup: View {
                     .keyboardShortcut(.cancelAction)
                 Button("Copy to clipboard", action: copyToClipboard)
                     .buttonStyle(.borderedProminent)
-                    .tint(AppColors.blue)
             }
         }
         .buttonStyle(.bordered)

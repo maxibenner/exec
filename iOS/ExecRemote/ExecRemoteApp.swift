@@ -383,9 +383,9 @@ private struct SessionNotice: View {
 struct PrimaryActionButtonStyle: ViewModifier {
     @ViewBuilder func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
-            content.buttonStyle(.glassProminent).tint(AppColors.blue).foregroundStyle(.white)
+            content.buttonStyle(.glassProminent).foregroundStyle(.white)
         } else {
-            content.buttonStyle(.borderedProminent).tint(AppColors.blue).foregroundStyle(.white)
+            content.buttonStyle(.borderedProminent).foregroundStyle(.white)
         }
     }
 }
@@ -536,7 +536,7 @@ struct ConversationScreen: View {
                             Spacer()
                             Button("Approve") {
                                 if let target { Task { await store.approve(target, approved: true) } }
-                            }.buttonStyle(.borderedProminent).tint(AppColors.blue)
+                            }.buttonStyle(.borderedProminent)
                         }
                     }
                     .padding(12).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
@@ -607,7 +607,7 @@ private struct RemoteChatComposer: View {
                 GlassEffectContainer(spacing: 8) {
                     HStack(alignment: .bottom, spacing: 8) {
                         field.glassEffect(.regular, in: RoundedRectangle(cornerRadius: 26)).overlay { outline }
-                        action.buttonStyle(.glassProminent).tint(AppColors.blue).frame(width: 48, height: fieldHeight)
+                        action.buttonStyle(.glassProminent).frame(width: 48, height: fieldHeight)
                     }
                 }
             } else {
@@ -615,7 +615,7 @@ private struct RemoteChatComposer: View {
                     field.background(.regularMaterial, in: RoundedRectangle(cornerRadius: 26)).overlay { outline }
                     action.buttonStyle(.plain).foregroundStyle(.white)
                         .frame(width: 48, height: fieldHeight)
-                        .background(AppColors.blue, in: Capsule())
+                        .background(.tint, in: Capsule())
                 }
             }
         }
@@ -832,7 +832,7 @@ private struct HostFolderPicker: View {
                             ForEach(listing["directories"].array, id: \.folderPath) { directory in
                                 Button { requestedPath = directory["path"].string } label: {
                                     Label(directory["name"].string ?? "Folder", systemImage: "folder")
-                                        .foregroundStyle(AppColors.blue)
+                                        .foregroundStyle(.tint)
                                 }
                                 .accessibilityIdentifier("host-folder-\(directory.folderPath)")
                             }

@@ -153,7 +153,7 @@ private struct PreviewActionStyle: ButtonStyle {
             .foregroundStyle(prominent ? .white : .primary)
             .padding(.horizontal, 12)
             .frame(height: Self.height)
-            .background(prominent ? AppColors.blue : Color.primary.opacity(0.08), in: .rect(cornerRadius: 6))
+            .background(prominent ? AppColors.systemAccent : Color.primary.opacity(0.08), in: .rect(cornerRadius: 6))
             .opacity(!isEnabled ? 0.45 : (configuration.isPressed ? 0.75 : 1))
     }
 }
