@@ -65,6 +65,50 @@ pub enum MessageStatus {
     Failed,
     Interrupted,
 }
+/// Display-only UTF-8 byte offsets into the exact (expanded) user message text.
+/// The untagged struct variant accepts JSON objects, not positional arrays.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum PasteRange {
+    Bytes { start: usize, length: usize },
+}
+
+pub(crate) fn validate_paste_ranges(text: &str, ranges: &[PasteRange]) -> Result<()> {
+    let mut previous_end = 0;
+    for &PasteRange::Bytes { start, length } in ranges {
+        let end = start
+            .checked_add(length)
+            .filter(|&end| length > 0 && start >= previous_end && text.get(start..end).is_some())
+            .ok_or(crate::Error::Invalid("Invalid paste ranges."))?;
+        previous_end = end;
+    }
+    Ok(())
+}
+
+/// File IDs on the wire, resolved references when accepting the message.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct UserInput<F> {
+    pub text: String,
+    #[serde(default)]
+    pub images: Vec<super::ImageRef>,
+    #[serde(default)]
+    pub files: Vec<F>,
+    #[serde(default)]
+    pub paste_ranges: Vec<PasteRange>,
+}
+
+impl<F> UserInput<F> {
+    pub fn new(text: String, images: Vec<super::ImageRef>, files: Vec<F>) -> Self {
+        Self {
+            text,
+            images,
+            files,
+            paste_ranges: vec![],
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "role", rename_all = "snake_case")]
 pub enum Message {
@@ -73,6 +117,8 @@ pub enum Message {
         images: Vec<super::ImageRef>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         files: Vec<super::FileRef>,
+        #[serde(rename = "pasteRanges", default, skip_serializing_if = "Vec::is_empty")]
+        paste_ranges: Vec<PasteRange>,
         id: String,
         text: String,
     },

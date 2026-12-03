@@ -19,9 +19,11 @@ struct LinkedText: NSViewRepresentable {
         self.fitsContentWidth = fitsContentWidth
     }
 
-    init(text: NSAttributedString, imageRatios: [MarkdownImageSource: CGFloat] = [:], imageAttachments: [UUID: ImageAttachment] = [:],
+    init(text: NSAttributedString, fitsContentWidth: Bool = false,
+         imageRatios: [MarkdownImageSource: CGFloat] = [:], imageAttachments: [UUID: ImageAttachment] = [:],
          directImages: [MarkdownImageSource: DirectMarkdownImages.State] = [:], directLoader: DirectMarkdownImages? = nil) {
         self.text = text
+        self.fitsContentWidth = fitsContentWidth
         self.imageRatios = imageRatios
         self.imageAttachments = imageAttachments
         self.directImages = directImages
@@ -65,12 +67,17 @@ struct LinkedText: NSViewRepresentable {
         context.coordinator.measurement.update(text, imageRatios: imageRatios)
     }
 
+    static var bodyParagraphStyle: NSParagraphStyle {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 3
+        return paragraph
+    }
+
     static func attributed(_ source: AttributedString, fontSize: CGFloat = NSFont.systemFontSize,
                            weight: NSFont.Weight = .regular,
                            foregroundColor: NSColor = .labelColor) -> NSAttributedString {
         let text = NSMutableAttributedString(string: "")
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineSpacing = 3
+        let paragraph = bodyParagraphStyle
         for run in source.runs {
             let intent = run.inlinePresentationIntent ?? []
             var font = intent.contains(.code)
@@ -508,6 +515,31 @@ struct LinkedText: NSViewRepresentable {
                 menu?.insertItem(item, at: 0)
             }
             return menu
+        }
+
+        // Leave native rich-text export alone for ordinary text and Markdown images.
+        private var selectionHasPasteBadge: Bool {
+            guard let storage = textStorage else { return false }
+            return selectedRanges.contains { selection in
+                let range = selection.rangeValue
+                guard range.length > 0 else { return false }
+                var found = false
+                storage.enumerateAttribute(.attachment, in: range) { value, _, stop in
+                    if value is ComposerPasteAttachment { found = true; stop.pointee = true }
+                }
+                return found
+            }
+        }
+
+        override var writablePasteboardTypes: [NSPasteboard.PasteboardType] {
+            selectionHasPasteBadge ? [.string] : super.writablePasteboardTypes
+        }
+
+        override func writeSelection(to pasteboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+            guard selectionHasPasteBadge, let storage = textStorage else { return super.writeSelection(to: pasteboard, type: type) }
+            guard type == .string || type.rawValue == "NSStringPboardType" else { return false }
+            let strings = selectedRanges.map { ComposerDraft(attributedString: storage.attributedSubstring(from: $0.rangeValue)).text }
+            return pasteboard.setString(strings.joined(separator: "\n"), forType: type)
         }
 
         @objc private func copyCode(_ sender: NSMenuItem) {

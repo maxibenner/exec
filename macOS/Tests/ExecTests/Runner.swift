@@ -301,6 +301,8 @@ import Foundation
             ("Composer paste badges share the body line height", { try ComposerPasteEditingTests().badgeDoesNotGrowASingleLine() }),
             ("Composer paste badges stay compact and conversation-local", { try ComposerPasteEditingTests().restoresCompactBadgeWithoutCrossingSessions() }),
             ("Composer paste badges submit verbatim on turns and steering", { try await ComposerPasteSubmissionTests().turnsAndSteeringSubmitPastesVerbatim() }),
+            ("Message paste badges render with native tooltips and copy full text", { try UserBubblePasteTests().rendersAndCopiesCompactPastes() }),
+            ("Message paste badges fall back to plain text for invalid ranges", { try UserBubblePasteTests().invalidRangesKeepEntireMessagePlain() }),
             ("Composer command and path isolation", { try ComposerCommandTests().recognizesOnlyLeadingCommands() }),
             ("Composer cursor excludes controls", { try ComposerCursorTests().excludesControlsWithoutLeavingGaps() }),
             ("Transcript cursor regions respect overlay coverage without hiding text", { try ComposerCursorTests().overlappingTranscriptPointersAreRestoredWithoutMovingTheMouse() }),

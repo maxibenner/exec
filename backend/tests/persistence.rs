@@ -466,6 +466,7 @@ fn validation_rejects_orphan_duplicate_and_unpaired_terminal_results() {
     });
     record.messages = vec![
         Message::User {
+            paste_ranges: vec![],
             files: vec![],
             images: vec![],
             id: new_id(),

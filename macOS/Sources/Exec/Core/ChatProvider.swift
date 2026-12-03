@@ -1,5 +1,11 @@
 import Foundation
 
+/// A compact paste's byte offset and byte count in the message's verbatim UTF-8 text.
+struct MessagePasteRange: Codable, Equatable, Sendable {
+    let start: Int
+    let length: Int
+}
+
 struct Message: Identifiable, Codable, Sendable, Equatable {
     enum Role: String, Codable, Sendable { case user, assistant, tool }
     enum Status: String, Codable, Sendable { case complete, streaming, interrupted, failed }
@@ -20,10 +26,12 @@ struct Message: Identifiable, Codable, Sendable, Equatable {
     var compaction: Compaction?
     var images: [ImageAttachment]
     var files: [FileAttachment]
+    var pasteRanges: [MessagePasteRange]
 
     init(id: UUID = UUID(), role: Role, text: String, status: Status = .complete,
          toolCalls: [ToolCall] = [], toolResult: ToolResult? = nil, images: [ImageAttachment] = [], files: [FileAttachment] = [],
-         pendingTool: PendingTool? = nil, compaction: Compaction? = nil) {
+         pendingTool: PendingTool? = nil, compaction: Compaction? = nil, pasteRanges: [MessagePasteRange] = []) {
+        self.pasteRanges = pasteRanges
         self.id = id; self.role = role; self.text = text; self.status = status
         self.toolCalls = toolCalls; self.toolResult = toolResult; self.images = images; self.files = files
         self.pendingTool = pendingTool
@@ -36,11 +44,27 @@ struct Message: Identifiable, Codable, Sendable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, role, text, status, toolCalls, toolResult, images, files, pendingTool, compaction
+        case id, role, text, status, toolCalls, toolResult, images, files, pendingTool, compaction, pasteRanges
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(id, forKey: .id)
+        try values.encode(role, forKey: .role)
+        try values.encode(text, forKey: .text)
+        try values.encode(status, forKey: .status)
+        try values.encode(toolCalls, forKey: .toolCalls)
+        try values.encodeIfPresent(toolResult, forKey: .toolResult)
+        try values.encodeIfPresent(pendingTool, forKey: .pendingTool)
+        try values.encodeIfPresent(compaction, forKey: .compaction)
+        try values.encode(images, forKey: .images)
+        try values.encode(files, forKey: .files)
+        if !pasteRanges.isEmpty { try values.encode(pasteRanges, forKey: .pasteRanges) }
     }
 
     init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
+        pasteRanges = try values.decodeIfPresent([MessagePasteRange].self, forKey: .pasteRanges) ?? []
         id = try values.decode(UUID.self, forKey: .id)
         role = try values.decode(Role.self, forKey: .role)
         text = try values.decode(String.self, forKey: .text)

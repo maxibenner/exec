@@ -102,6 +102,7 @@ struct AgentMessage: Decodable, Sendable, Equatable {
     let details: AgentJSON?
     let images: [AgentImage]?
     let files: [AgentFile]?
+    let pasteRanges: [MessagePasteRange]?
 }
 /// Like the broker, resolve each result by ordinal after the last non-tool
 /// message on this page. A provider ID alone is not a publication binding.
@@ -394,7 +395,8 @@ extension AgentSnapshot {
     private func userMessage(_ message: AgentMessage, images: [UUID: ImageAttachment]) -> Message {
         Message(id: message.id, role: .user, text: message.text,
                 images: (message.images ?? []).compactMap { images[$0.id] },
-                files: (message.files ?? []).map { FileAttachment(id: $0.id, name: $0.name, path: $0.path) })
+                files: (message.files ?? []).map { FileAttachment(id: $0.id, name: $0.name, path: $0.path) },
+                pasteRanges: message.pasteRanges ?? [])
     }
 
     /// Reconcile tool cards by stable message ID; pending cards never run tools locally.

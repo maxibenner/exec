@@ -1089,18 +1089,27 @@ impl Conversation {
         images: Vec<ImageRef>,
         instructions: Option<String>,
     ) -> Result<Submission> {
-        self.submit_attachments_with_naming(text, images, vec![], instructions, false, None)
+        self.submit_attachments_with_naming(
+            UserInput::new(text, images, vec![]),
+            instructions,
+            false,
+            None,
+        )
     }
     pub(crate) fn submit_attachments_with_naming(
         self: &Arc<Self>,
-        text: String,
-        images: Vec<ImageRef>,
-        files: Vec<FileRef>,
+        input: UserInput<FileRef>,
         instructions: Option<String>,
         automatic_titles: bool,
         expected_workspace: Option<&str>,
     ) -> Result<Submission> {
-        validate_message_input(&text, &images, &files)?;
+        let UserInput {
+            text,
+            images,
+            files,
+            paste_ranges,
+        } = input;
+        validate_message_input(&text, &images, &files, &paste_ranges)?;
         let mut s = self.state();
         if s.disposed {
             return Err(Error::Invalid("Conversation is closed."));
@@ -1175,6 +1184,7 @@ impl Conversation {
         s.record.messages.extend(pending);
         let message_id = new_id();
         s.record.messages.push(Message::User {
+            paste_ranges,
             id: message_id.clone(),
             text,
             images,
@@ -1414,16 +1424,20 @@ impl Conversation {
         text: String,
         images: Vec<ImageRef>,
     ) -> Result<String> {
-        self.steer_attachments(operation_id, text, images, vec![])
+        self.steer_attachments(operation_id, UserInput::new(text, images, vec![]))
     }
     pub(crate) fn steer_attachments(
         &self,
         operation_id: &str,
-        text: String,
-        images: Vec<ImageRef>,
-        files: Vec<FileRef>,
+        input: UserInput<FileRef>,
     ) -> Result<String> {
-        validate_message_input(&text, &images, &files)?;
+        let UserInput {
+            text,
+            images,
+            files,
+            paste_ranges,
+        } = input;
+        validate_message_input(&text, &images, &files, &paste_ranges)?;
         let mut s = self.state();
         if s.storage_error.is_some() {
             return Err(Error::Storage);
@@ -1459,6 +1473,7 @@ impl Conversation {
         let id = new_id();
         s.record.metadata.activity_at = SessionMetadata::activity();
         s.record.pending_input.push(Message::User {
+            paste_ranges,
             files,
             images,
             id: id.clone(),
@@ -2682,6 +2697,7 @@ mod tests {
             s.record.configuration.as_mut().unwrap().instructions_frozen = true;
             s.record.messages = (0..200)
                 .map(|n| Message::User {
+                    paste_ranges: vec![],
                     id: new_id(),
                     text: format!("message {n}"),
                     images: vec![],
@@ -2779,6 +2795,7 @@ mod tests {
                 let mut s = c.state();
                 s.record.messages = (0..200)
                     .map(|n| Message::User {
+                        paste_ranges: vec![],
                         id: new_id(),
                         text: format!("message {n}"),
                         images: vec![],
@@ -2792,6 +2809,7 @@ mod tests {
             {
                 let mut s = c.state();
                 s.record.messages.extend((0..growth).map(|n| Message::User {
+                    paste_ranges: vec![],
                     id: new_id(),
                     text: format!("late message {n}"),
                     images: vec![],
@@ -2863,9 +2881,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             c.submit_attachments_with_naming(
-                "first".into(),
-                vec![],
-                vec![],
+                UserInput::new("first".into(), vec![], vec![]),
                 Some("old instructions".into()),
                 false,
                 Some("/old"),

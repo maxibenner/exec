@@ -1089,7 +1089,15 @@ impl AgentManager {
         images: Vec<ImageRef>,
         file_ids: Vec<String>,
     ) -> Result<Submission> {
-        let files = self.resolve_files(id, file_ids).await?;
+        self.submit_input(id, UserInput::new(text, images, file_ids))
+            .await
+    }
+    pub(crate) async fn submit_input(
+        &self,
+        id: &str,
+        input: UserInput<String>,
+    ) -> Result<Submission> {
+        let input = self.resolve_input(id, input).await?;
         if self.catalog.lock().unwrap().blocks_sessions() {
             return Err(Error::Busy);
         }
@@ -1109,9 +1117,7 @@ impl AgentManager {
             return Err(Error::Busy);
         }
         conversation.submit_attachments_with_naming(
-            text,
-            images,
-            files,
+            input,
             instructions,
             !catalog.library_error && catalog.library.automatic_titles,
             Some(&snapshot.workspace),
@@ -1169,9 +1175,17 @@ impl AgentManager {
         images: Vec<ImageRef>,
         file_ids: Vec<String>,
     ) -> Result<String> {
-        let files = self.resolve_files(id, file_ids).await?;
-        self.get(id)?
-            .steer_attachments(operation_id, text, images, files)
+        self.steer_input(id, operation_id, UserInput::new(text, images, file_ids))
+            .await
+    }
+    pub(crate) async fn steer_input(
+        &self,
+        id: &str,
+        operation_id: &str,
+        input: UserInput<String>,
+    ) -> Result<String> {
+        let input = self.resolve_input(id, input).await?;
+        self.get(id)?.steer_attachments(operation_id, input)
     }
     pub async fn cancel_pending_input(
         &self,
@@ -1182,6 +1196,19 @@ impl AgentManager {
         self.get(id)?
             .cancel_pending_input(operation_id, message_id)
             .await
+    }
+    async fn resolve_input(
+        &self,
+        id: &str,
+        input: UserInput<String>,
+    ) -> Result<UserInput<FileRef>> {
+        let files = self.resolve_files(id, input.files).await?;
+        Ok(UserInput {
+            text: input.text,
+            images: input.images,
+            files,
+            paste_ranges: input.paste_ranges,
+        })
     }
     async fn resolve_files(&self, id: &str, ids: Vec<String>) -> Result<Vec<FileRef>> {
         if ids.is_empty() {

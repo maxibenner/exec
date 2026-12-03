@@ -320,11 +320,17 @@ The server bounds TCP connections to 64 and separately admits at most 64 non-GET
 | POST | `/v1/conversations/:id/fork` | `{model?,systemPrompt?,effort?,searchModel?,disabledTools?}` → `201` independent saved snapshot, including during an active turn |
 | DELETE | `/v1/conversations/:id` | No body → `200 {deleted:true}` after cancelling and settling active work, then durably deleting the session and descendants; conflicting mutations return 409 |
 | GET | `/v1/conversations/:id/events` | Live NDJSON |
-| POST | `/v1/conversations/:id/turns` | `{text,images?,files?:[assetID]}` → `202 {operationID,messageID}` for the newly submitted user message |
-| POST | `/v1/conversations/:id/steer` | `{operationID,text,images?,files?:[assetID]}` → `202 {operationID,messageID}` |
+| POST | `/v1/conversations/:id/turns` | `{text,images?,files?:[assetID],pasteRanges?}` → `202 {operationID,messageID}` for the newly submitted user message |
+| POST | `/v1/conversations/:id/steer` | `{operationID,text,images?,files?:[assetID],pasteRanges?}` → `202 {operationID,messageID}` |
 | POST | `/v1/conversations/:id/cancel-input` | `{operationID,messageID}` → `200 {messageID}` after checkpointing the removal |
 | POST | `/v1/conversations/:id/cancel` | `{operationID}` → `202 {accepted:true,operationID}` |
 | POST | `/v1/conversations/:id/approvals` | `{operationID,approvalID,approved:boolean}` → `{resolved:true}` |
+
+`pasteRanges` is optional display metadata on user messages, including `pendingInput`.
+Each `{start,length}` marks a compact paste by UTF-8 byte offset and byte count in `text`.
+Ranges must be sorted, nonoverlapping, nonempty, and start and end on Unicode scalar
+boundaries. Clients without badge support display `text` unchanged. The model receives
+the expanded text, not the ranges or badge labels.
 
 Sync's initial, older and reset pages contain at most 32 stored transcript entries,
 including user, assistant and tool-result entries. Incremental responses include the

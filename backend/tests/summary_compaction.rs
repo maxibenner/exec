@@ -1296,6 +1296,7 @@ async fn chunk_failure_keeps_durable_conversation_summary_usage_and_transcript_u
     let boundary = new_id();
     record.messages = vec![
         Message::User {
+            paste_ranges: vec![],
             id: new_id(),
             text: "earlier goal".into(),
             images: vec![],
@@ -1308,6 +1309,7 @@ async fn chunk_failure_keeps_durable_conversation_summary_usage_and_transcript_u
             status: MessageStatus::Completed,
         },
         Message::User {
+            paste_ranges: vec![],
             id: new_id(),
             text: "inspect output".into(),
             images: vec![],
@@ -1395,6 +1397,7 @@ async fn compaction_does_not_resolve_unavailable_images_in_retained_turns() {
     });
     for turn in 0..3 {
         record.messages.push(Message::User {
+            paste_ranges: vec![],
             id: new_id(),
             text: format!("turn {turn}"),
             files: vec![],

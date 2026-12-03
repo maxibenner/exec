@@ -1,22 +1,25 @@
 import AppKit
 
-/// One TextKit character in the editor; `text` is the unmodified paste, not the badge label.
+/// One selectable TextKit character in the composer or transcript; `text` is the unmodified paste.
 final class ComposerPasteAttachment: NSTextAttachment {
     let text: String
     private static let horizontalPadding: CGFloat = 7
 
     @MainActor
-    init(text: String, bodyFont: NSFont) {
+    init(text: String, bodyFont: NSFont, foregroundColor: NSColor) {
         self.text = text
         super.init(data: nil, ofType: nil)
 
         let count = text.count
         let label = "\(count) pasted \(count == 1 ? "character" : "characters")"
-        let font = NSFont.preferredFont(forTextStyle: .caption1)
         let cell = BadgeCell(textCell: label)
-        cell.font = font
-        cell.lineBreakMode = .byTruncatingTail
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        cell.attributedStringValue = NSAttributedString(string: label, attributes: [
+            .font: NSFont.preferredFont(forTextStyle: .caption1), .foregroundColor: foregroundColor, .paragraphStyle: style
+        ])
         cell.setAccessibilityLabel(label)
+        cell.setAccessibilityValue(text)
 
         let size = cell.attributedStringValue.size()
         // Fit on both sides of the body baseline so an adjacent glyph does not grow the line.
@@ -79,7 +82,8 @@ extension NSAttributedString.Key {
         self.init(parts: parts)
     }
 
-    func attributedString(font: NSFont) -> NSAttributedString {
+    func attributedString(font: NSFont, foregroundColor: NSColor = .labelColor,
+                          paragraphStyle: NSParagraphStyle? = nil) -> NSAttributedString {
         let result = NSMutableAttributedString(string: "")
         for part in parts {
             switch part {
@@ -87,11 +91,16 @@ extension NSAttributedString.Key {
             case .inlinePaste(let text):
                 result.append(NSAttributedString(string: text, attributes: [.composerInlinePaste: true]))
             case .paste(let text):
-                result.append(NSAttributedString(attachment: ComposerPasteAttachment(text: text, bodyFont: font)))
+                let badge = ComposerPasteAttachment(text: text, bodyFont: font, foregroundColor: foregroundColor)
+                let run = NSMutableAttributedString(attachment: badge)
+                // NSTextView resolves this attribute at the hovered glyph, including attachments.
+                run.addAttribute(.toolTip, value: text, range: NSRange(location: 0, length: run.length))
+                result.append(run)
             }
         }
-        result.addAttributes([.font: font, .foregroundColor: NSColor.labelColor],
-                             range: NSRange(location: 0, length: result.length))
+        let range = NSRange(location: 0, length: result.length)
+        result.addAttributes([.font: font, .foregroundColor: foregroundColor], range: range)
+        if let paragraphStyle { result.addAttribute(.paragraphStyle, value: paragraphStyle, range: range) }
         return result
     }
 }

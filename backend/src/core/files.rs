@@ -89,7 +89,9 @@ pub(crate) fn validate_message_input(
     text: &str,
     images: &[super::ImageRef],
     files: &[FileRef],
+    paste_ranges: &[super::PasteRange],
 ) -> Result<()> {
+    super::validate_paste_ranges(text, paste_ranges)?;
     validate_message_files(files)?;
     if images.len() > 8
         || images.iter().any(|image| image.validate().is_err())

@@ -26,6 +26,13 @@ import AppKit
         try expect(editor.string == "🐈[\u{fffc} + \u{fffc}]尾")
         try expect(draft.parts == [.text("🐈["), .paste(first), .text(" + "), .paste(second), .text("]尾")])
         try expect(draft.text.utf8.elementsEqual("🐈[\(first) + \(second)]尾".utf8))
+        let firstIndex = "🐈[".utf16.count
+        for (index, expected) in [(firstIndex, first), (firstIndex + 4, second)] {
+            var run = NSRange()
+            let tip = editor.textStorage?.attribute(.toolTip, at: index, effectiveRange: &run) as? String
+            try expect(tip?.utf8.elementsEqual(expected.utf8) == true && run == NSRange(location: index, length: 1))
+        }
+        try expect(editor.textStorage?.attribute(.toolTip, at: firstIndex + 1, effectiveRange: nil) == nil)
 
         // Exercise the write and delete steps of Cut without using the general clipboard.
         editor.setSelectedRange((editor.string as NSString).range(of: "\u{fffc} + \u{fffc}"))

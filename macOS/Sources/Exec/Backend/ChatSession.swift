@@ -727,16 +727,23 @@ import CryptoKit
                     files.append(ref.id.uuidString.lowercased())
                 }
                 guard canPrepareSubmission else { return }
+                struct Input: Encodable {
+                    let operationID: String?
+                    let text: String
+                    let images: [AgentImage]
+                    let files: [String]
+                    let pasteRanges: [MessagePasteRange]?
+                }
+                let ranges = originalDraft.pasteRanges
+                let input = Input(operationID: steeringOperationID?.uuidString.lowercased(), text: text,
+                                  images: images, files: files, pasteRanges: ranges.isEmpty ? nil : ranges)
                 requestDispatched = true
-                if let steeringOperationID {
+                if steeringOperationID != nil {
                     // Keep the original operation target even if it finishes during upload.
                     // A rejected/uncertain queue request must never become a new turn.
-                    struct Steering: Encodable { let operationID: String; let text: String; let images: [AgentImage]; let files: [String] }
-                    _ = try await api.send("POST", AgentAPI.path(id, "/steer"), body: Steering(
-                        operationID: steeringOperationID.uuidString.lowercased(), text: text, images: images, files: files))
+                    _ = try await api.send("POST", AgentAPI.path(id, "/steer"), body: input)
                 } else {
-                    struct Turn: Encodable { let text: String; let images: [AgentImage]; let files: [String] }
-                    let receipt = try await api.send("POST", AgentAPI.path(id, "/turns"), body: Turn(text: text, images: images, files: files))
+                    let receipt = try await api.send("POST", AgentAPI.path(id, "/turns"), body: input)
                     acceptedOperationID = receipt["operationID"].string.flatMap(UUID.init(uuidString:))
                     latestImmediateSendID = receipt["messageID"].string.flatMap(UUID.init(uuidString:))
                 }

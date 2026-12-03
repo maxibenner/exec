@@ -185,7 +185,14 @@ impl ConversationRecord {
                 return Err(bad);
             }
             match message {
-                Message::User { images, files, .. } => {
+                Message::User {
+                    images,
+                    files,
+                    text,
+                    paste_ranges,
+                    ..
+                } => {
+                    validate_paste_ranges(text, paste_ranges)?;
                     if (self.version < 8 && !files.is_empty())
                         || validate_message_files(files).is_err()
                         || files.iter().any(|f| {
@@ -377,8 +384,8 @@ impl ConversationRecord {
             return Err(bad);
         }
         for message in &self.pending_input {
-            if !matches!(message, Message::User { text, images, files, .. }
-                if validate_message_input(text, images, files).is_ok()
+            if !matches!(message, Message::User { text, images, files, paste_ranges, .. }
+                if validate_message_input(text, images, files, paste_ranges).is_ok()
                     && (self.version >= 8 || files.is_empty())
                     && files.iter().all(|f| self.resources.iter().any(|r| r.id == f.id && r.kind == ResourceKind::File && r.call_id.is_empty()))
                     && images.iter().all(|image| self.has_public_image(&image.id)))

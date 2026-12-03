@@ -558,16 +558,9 @@ struct UploadAsset {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Submit {
-    text: String,
-    #[serde(default)]
-    images: Vec<ImageRef>,
-    #[serde(default)]
-    files: Vec<String>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Steer {
+    #[serde(default, rename = "pasteRanges")]
+    paste_ranges: Vec<PasteRange>,
     #[serde(rename = "operationID")]
     operation_id: String,
     text: String,
@@ -1351,7 +1344,8 @@ async fn handle(
             Ok(json_response(200, json!({"autoApprove":auto_approve})))
         }
         ("POST", Some("turns")) => {
-            let submit: Submit = body(request, &request_cancel).await?;
+            let submit: UserInput<String> = body(request, &request_cancel).await?;
+            validate_paste_ranges(&submit.text, &submit.paste_ranges)?;
             if submit.images.is_empty() && submit.files.is_empty() {
                 text(&submit.text, 128 * 1024)?;
             } else if submit.text.len() > 128 * 1024 || submit.text.contains('\0') {
@@ -1365,7 +1359,7 @@ async fn handle(
             }
             let run = options
                 .manager
-                .submit_attachments(parts[0], submit.text, submit.images, submit.files)
+                .submit_input(parts[0], submit)
                 .await
                 .map_err(|error| match error {
                     Error::Invalid(message) => ApiError::uncertain(400, message),
@@ -1425,12 +1419,15 @@ async fn handle(
             identifier(&input.operation_id)?;
             let id = options
                 .manager
-                .steer_attachments(
+                .steer_input(
                     parts[0],
                     &input.operation_id,
-                    input.text,
-                    input.images,
-                    input.files,
+                    UserInput {
+                        text: input.text,
+                        images: input.images,
+                        files: input.files,
+                        paste_ranges: input.paste_ranges,
+                    },
                 )
                 .await?;
             Ok(json_response(
@@ -1721,6 +1718,7 @@ mod change_tests {
             error: None,
         });
         record.pending_input.push(Message::User {
+            paste_ranges: vec![],
             id: message_id.clone(),
             text: "retained input".into(),
             images: vec![],

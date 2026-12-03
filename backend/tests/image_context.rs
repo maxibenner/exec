@@ -129,6 +129,7 @@ fn history(images: &[ImageRef; 4]) -> ConversationRecord {
         .collect();
     record.messages = vec![
         Message::User {
+            paste_ranges: vec![],
             id: new_id(),
             text: "old upload".into(),
             images: vec![images[0].clone()],
@@ -329,6 +330,7 @@ async fn uncompacted_images_still_enforce_the_active_context_limit_without_sendi
     let images = images();
     let mut initial = history(&images);
     initial.messages.push(Message::User {
+        paste_ranges: vec![],
         id: new_id(),
         text: "another upload".into(),
         images: vec![images[2].clone()],

@@ -59,12 +59,9 @@ struct UserMessageBubble: View {
                 FileAttachmentStrip(files: message.files, scrollsWithTranscript: !isQueued)
             }
             if !message.text.isEmpty {
-                if isQueued {
-                    QueuedBubbleText(text: message.text).equatable()
-                        .padding(.leading, hasAttachments ? 2 : 0) // Match the strip’s content inset.
-                } else {
-                    LinkedText(source: AttributedString(message.text), foregroundColor: .white)
-                }
+                UserBubbleText(text: message.text, pasteRanges: message.pasteRanges, isQueued: isQueued)
+                    .equatable()
+                    .padding(.leading, isQueued && hasAttachments ? 2 : 0) // Match the strip’s content inset.
             }
         }
         .padding(isQueued ? .leading : .horizontal, 12)
@@ -78,10 +75,48 @@ struct UserMessageBubble: View {
     }
 }
 
-private struct QueuedBubbleText: View, Equatable {
+struct UserBubbleText: View, Equatable {
     let text: String
+    let pasteRanges: [MessagePasteRange]
+    let isQueued: Bool
 
     var body: some View {
-        LinkedText(source: AttributedString(text), fitsContentWidth: true)
+        LinkedText(text: rendered, fitsContentWidth: isQueued)
+    }
+
+    var rendered: NSAttributedString {
+        let color: NSColor = isQueued ? .labelColor : .white
+        guard !pasteRanges.isEmpty, let draft = compactDraft() else {
+            return LinkedText.attributed(AttributedString(text), foregroundColor: color)
+        }
+        return draft.attributedString(font: .systemFont(ofSize: NSFont.systemFontSize), foregroundColor: color,
+                                      paragraphStyle: LinkedText.bodyParagraphStyle)
+    }
+
+    // Metadata is optional decoration. A bad range must never hide or change the message.
+    private func compactDraft() -> ComposerDraft? {
+        let bytes = text.utf8
+        let count = bytes.count
+        var previousEnd = 0
+        var parts: [ComposerDraft.Part] = []
+        func slice(_ from: Int, _ to: Int) -> String? {
+            let start = bytes.index(bytes.startIndex, offsetBy: from)
+            let end = bytes.index(bytes.startIndex, offsetBy: to)
+            guard let lower = start.samePosition(in: text.unicodeScalars),
+                  let upper = end.samePosition(in: text.unicodeScalars) else { return nil }
+            return String(text.unicodeScalars[lower..<upper])
+        }
+        for range in pasteRanges {
+            guard range.start >= previousEnd, range.start <= count, range.length > 0,
+                  range.length <= count - range.start else { return nil }
+            let end = range.start + range.length
+            guard let prefix = slice(previousEnd, range.start), let paste = slice(range.start, end) else { return nil }
+            if !prefix.isEmpty { parts.append(.text(prefix)) }
+            parts.append(.paste(paste))
+            previousEnd = end
+        }
+        guard let suffix = slice(previousEnd, count) else { return nil }
+        if !suffix.isEmpty { parts.append(.text(suffix)) }
+        return ComposerDraft(parts: parts)
     }
 }
