@@ -17,8 +17,8 @@ import AppKit
         view.onChange = { draft = $0 }
         view.update(draft: draft, session: ObjectIdentifier(view), request: nil, enabled: true, focused: false)
 
-        let first = "  cafe\u{301}\r\n雪\t"
-        let second = "👩🏽‍💻\nβ  "
+        let first = "  cafe\u{301}\r\n雪\t\none\ntwo\nthree\nfour"
+        let second = "👩🏽‍💻\nβ  \none\ntwo\nthree\nfour"
         editor.setSelectedRange((editor.string as NSString).range(of: "old"))
         try paste(first, into: editor)
         editor.insertText(" + ", replacementRange: editor.selectedRange())
@@ -38,8 +38,52 @@ import AppKit
 
         editor.selectAll(nil)
         try paste("/clear", into: editor)
-        try expect(draft.command == nil && draft.text == "/clear")
+        try expect(draft.parts == [.inlinePaste("/clear")] && draft.command == nil && editor.string == "/clear")
+        let remounted = ComposerTextInput.EditorScrollView()
+        remounted.update(draft: draft, session: ObjectIdentifier(remounted), request: nil, enabled: true, focused: false)
+        try expect(ComposerDraft(attributedString: remounted.editor.attributedString()).command == nil)
+        editor.setSelectedRange(NSRange(location: 3, length: 0))
+        editor.insertText("X", replacementRange: editor.selectedRange())
+        try expect(draft.parts == [.inlinePaste("/cl"), .text("X"), .inlinePaste("ear")])
         try expect(ComposerDraft("/clear").command?.page == .clear)
+    }
+
+    func badgesOnlyUseLargePastes() throws {
+        _ = NSApplication.shared
+        let view = ComposerTextInput.EditorScrollView()
+        let editor = view.editor
+        var draft = ComposerDraft()
+        view.onChange = { draft = $0 }
+        view.update(draft: draft, session: ObjectIdentifier(view), request: nil, enabled: true, focused: false)
+        for (text, compact) in [
+            (String(repeating: "👩🏽‍💻", count: 499), false),
+            (String(repeating: "👩🏽‍💻", count: 500), true),
+            ("one\r\n\r\ntwo\n \nthree\nfour\nfive\n", false),
+            ("one\r\n\r\ntwo\n \nthree\nfour\nfive\nsix", true)
+        ] {
+            editor.selectAll(nil)
+            try paste(text, into: editor)
+            try expect(editor.string == (compact ? "\u{fffc}" : text))
+            try expect(draft.parts == [compact ? .paste(text) : .inlinePaste(text)])
+            try expect(draft.text.utf8.elementsEqual(text.utf8))
+        }
+    }
+
+    func badgeDoesNotGrowASingleLine() throws {
+        _ = NSApplication.shared
+        let view = ComposerTextInput.EditorScrollView()
+        let editor = view.editor
+        view.update(draft: ComposerDraft(), session: ObjectIdentifier(view), request: nil, enabled: true, focused: false)
+        let width: CGFloat = 360
+        let standardHeight = view.height(for: width)
+        try paste(String(repeating: "a", count: 500), into: editor)
+        try expect(view.height(for: width) == standardHeight)
+        editor.insertText(" Agyp", replacementRange: editor.selectedRange())
+        try expect(view.height(for: width) == standardHeight)
+        editor.insertText("Agyp ", replacementRange: NSRange(location: 0, length: 0))
+        try expect(view.height(for: width) == standardHeight)
+        editor.insertText("\nnext line", replacementRange: editor.selectedRange())
+        try expect(view.height(for: width) == 2 * standardHeight)
     }
 
     func undoesAndRedoesAtomicPasteEdits() throws {
@@ -55,7 +99,7 @@ import AppKit
         view.update(draft: draft, session: ObjectIdentifier(view), request: nil, enabled: true, focused: false)
         try expect(window.makeFirstResponder(editor))
         editor.setSelectedRange(NSRange(location: 1, length: 3))
-        let raw = "one\ntwo"
+        let raw = "one\ntwo\nthree\nfour\nfive\nsix"
         try paste(raw, into: editor)
         let pasted = draft.parts
         try expect(pasted == [.text("L"), .paste(raw), .text("R")])

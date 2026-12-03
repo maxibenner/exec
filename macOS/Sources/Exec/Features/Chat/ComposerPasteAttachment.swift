@@ -3,10 +3,10 @@ import AppKit
 /// One TextKit character in the editor; `text` is the unmodified paste, not the badge label.
 final class ComposerPasteAttachment: NSTextAttachment {
     let text: String
-    private static let horizontalPadding: CGFloat = 5
+    private static let horizontalPadding: CGFloat = 7
 
     @MainActor
-    init(text: String) {
+    init(text: String, bodyFont: NSFont) {
         self.text = text
         super.init(data: nil, ofType: nil)
 
@@ -19,8 +19,10 @@ final class ComposerPasteAttachment: NSTextAttachment {
         cell.setAccessibilityLabel(label)
 
         let size = cell.attributedStringValue.size()
-        bounds = NSRect(x: 0, y: floor(font.descender) - 1,
-                        width: ceil(size.width) + 2 * Self.horizontalPadding, height: ceil(size.height) + 2)
+        // Fit on both sides of the body baseline so an adjacent glyph does not grow the line.
+        let descent = floor(-bodyFont.descender)
+        let height = min(ceil(size.height) + 4, ceil(bodyFont.ascender) + descent)
+        bounds = NSRect(x: 0, y: -descent, width: ceil(size.width) + 2 * Self.horizontalPadding, height: height)
         attachmentCell = cell
     }
 
@@ -45,13 +47,19 @@ final class ComposerPasteAttachment: NSTextAttachment {
         override func draw(withFrame cellFrame: NSRect, in controlView: NSView?) {
             guard !cellFrame.isEmpty else { return }
             let radius = min(5, cellFrame.width / 2, cellFrame.height / 2)
-            NSColor.tertiarySystemFill.setFill()
+            NSColor.secondarySystemFill.setFill()
             NSBezierPath(roundedRect: cellFrame, xRadius: radius, yRadius: radius).fill()
 
-            let labelRect = cellFrame.insetBy(dx: ComposerPasteAttachment.horizontalPadding, dy: 1)
-            if !labelRect.isEmpty { attributedStringValue.draw(in: labelRect) }
+            let label = attributedStringValue
+            let verticalPadding = max(0, (cellFrame.height - ceil(label.size().height)) / 2)
+            let labelRect = cellFrame.insetBy(dx: ComposerPasteAttachment.horizontalPadding, dy: verticalPadding)
+            if !labelRect.isEmpty { label.draw(in: labelRect) }
         }
     }
+}
+
+extension NSAttributedString.Key {
+    static let composerInlinePaste = Self("app.exec.composerInlinePaste")
 }
 
 @MainActor extension ComposerDraft {
@@ -62,7 +70,10 @@ final class ComposerPasteAttachment: NSTextAttachment {
             if let badge = value as? ComposerPasteAttachment {
                 parts.append(contentsOf: repeatElement(.paste(badge.text), count: range.length))
             } else {
-                parts.append(.text(string.substring(with: range)))
+                attributedString.enumerateAttribute(.composerInlinePaste, in: range) { pasted, run, _ in
+                    let text = string.substring(with: run)
+                    parts.append(pasted == nil ? .text(text) : .inlinePaste(text))
+                }
             }
         }
         self.init(parts: parts)
@@ -73,7 +84,10 @@ final class ComposerPasteAttachment: NSTextAttachment {
         for part in parts {
             switch part {
             case .text(let text): result.append(NSAttributedString(string: text))
-            case .paste(let text): result.append(NSAttributedString(attachment: ComposerPasteAttachment(text: text)))
+            case .inlinePaste(let text):
+                result.append(NSAttributedString(string: text, attributes: [.composerInlinePaste: true]))
+            case .paste(let text):
+                result.append(NSAttributedString(attachment: ComposerPasteAttachment(text: text, bodyFont: font)))
             }
         }
         result.addAttributes([.font: font, .foregroundColor: NSColor.labelColor],

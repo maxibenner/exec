@@ -297,6 +297,8 @@ import Foundation
             ("Account usage fits settings widths", { try AccountUsageLabelTests().fitsAvailableWidths() }),
             ("Composer paste badges replace selections and copy as full text", { try ComposerPasteEditingTests().replacesSelectionAndCopiesMixedBadgeText() }),
             ("Composer paste badges support atomic undo and redo", { try ComposerPasteEditingTests().undoesAndRedoesAtomicPasteEdits() }),
+            ("Composer paste badges respect character and line thresholds", { try ComposerPasteEditingTests().badgesOnlyUseLargePastes() }),
+            ("Composer paste badges share the body line height", { try ComposerPasteEditingTests().badgeDoesNotGrowASingleLine() }),
             ("Composer paste badges stay compact and conversation-local", { try ComposerPasteEditingTests().restoresCompactBadgeWithoutCrossingSessions() }),
             ("Composer paste badges submit verbatim on turns and steering", { try await ComposerPasteSubmissionTests().turnsAndSteeringSubmitPastesVerbatim() }),
             ("Composer command and path isolation", { try ComposerCommandTests().recognizesOnlyLeadingCommands() }),
