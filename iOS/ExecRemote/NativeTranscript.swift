@@ -140,11 +140,11 @@ struct NativeTranscript: UIViewControllerRepresentable {
                     cell.configure(message, width: TranscriptMessageStyle.contentWidth(in: table.bounds.width),
                                    imageAspectRatios: self.imageAspectRatios)
                     return cell
-                case let .toolRun(count, open, includesIssues):
+                case let .toolRun(count, open):
                     let cell = table.dequeueReusableCell(withIdentifier: "tool", for: path)
                     cell.accessibilityIdentifier = "transcript-\(id)"
                     cell.contentConfiguration = UIHostingConfiguration {
-                        ToolRunDisclosure(count: count, expanded: open, includesIssues: includesIssues) { disclose(!open) }
+                        ToolRunDisclosure(count: count, expanded: open) { disclose(!open) }
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }.margins(.horizontal, TranscriptMessageStyle.rowInset)
                         .margins(.top, 4).margins(.bottom, open ? 0 : 4).minSize(height: 0)

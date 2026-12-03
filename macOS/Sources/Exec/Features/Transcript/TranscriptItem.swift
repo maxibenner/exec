@@ -31,21 +31,20 @@ enum TranscriptItem: Equatable {
     static func project(_ messages: [Message], turnActive: Bool, expandedRuns: Set<UUID>) -> [Self] {
         var rows: [Self] = []
         var owners: [String: UUID] = [:]
-        var calls: [(owner: UUID, call: ToolCall, message: Message)] = []
-        func card(_ entry: (owner: UUID, call: ToolCall, message: Message), first: Bool = true, last: Bool = true) -> Self {
-            .card(id: traceID("card", owner: entry.owner, call: entry.call.id), call: entry.call,
-                  message: entry.message, first: first, last: last)
-        }
+        typealias Entry = (owner: UUID, call: ToolCall, message: Message)
+        var calls: [Entry] = []
+        var lastIssue: Entry?
         func flush() {
-            guard let last = calls.last else { return }
-            defer { calls.removeAll(keepingCapacity: true) }
-            // Backfilling older calls must not reset an open group's disclosure.
-            let id = traceID("run", owner: last.owner, call: last.call.id)
+            guard let anchor = lastIssue ?? calls.last else { return }
+            defer { calls.removeAll(keepingCapacity: true); lastIssue = nil }
+            // A live issue stays inspectable as successes arrive or older calls are prepended.
+            let id = traceID("run", owner: anchor.owner, call: anchor.call.id)
             let expanded = expandedRuns.contains(id)
             rows.append(.run(id: id, count: calls.count, expanded: expanded))
             guard expanded else { return }
             for (i, entry) in calls.enumerated() {
-                rows.append(card(entry, first: i == 0, last: i == calls.count - 1))
+                rows.append(.card(id: traceID("card", owner: entry.owner, call: entry.call.id), call: entry.call,
+                                  message: entry.message, first: i == 0, last: i == calls.count - 1))
             }
         }
         for message in messages {
@@ -53,24 +52,14 @@ enum TranscriptItem: Equatable {
                let call = message.toolResult?.call ?? message.pendingTool?.call,
                !(call.name == "compact" && call.id.hasPrefix("compaction:")) {
                 // Pending calls belong to the live indicator or approval surface, not history rows.
-                guard let result = message.toolResult else { continue }
-                let entry = (owners[call.id] ?? message.id, call, message)
-                if ["failed", "denied", "interrupted", "not_executed"].contains(result.outcome) {
+                guard let result = message.toolResult, result.outcome != "running" else { continue }
+                let entry: Entry = (owners[call.id] ?? message.id, call, message)
+                calls.append(entry)
+                if ToolDisplayMetadata.isUnsuccessful(result.outcome) { lastIssue = entry }
+                // The call belongs in the run; its typed output also has its own row.
+                if message.isVisibleInTranscript {
                     flush()
-                    rows.append(card(entry))
-                    continue
-                }
-                switch ToolDisplayMetadata(name: call.name).transcriptStyle {
-                case .activityOnly: continue
-                case .action: calls.append(entry)
-                case .publication:
-                    if message.isVisibleInTranscript {
-                        flush()
-                        rows.append(.message(message))
-                    } else if result.outcome == "completed" {
-                        // Window lists and older results with no typed artifact remain inspectable.
-                        calls.append(entry)
-                    }
+                    rows.append(.message(message))
                 }
             } else {
                 if message.isVisibleInTranscript {
@@ -84,8 +73,8 @@ enum TranscriptItem: Equatable {
             }
         }
         // Approvals, cancelling and the footer's debounce can all hide the spinner
-        // without ending a tool-only gap. Only commit that tail once the turn ends.
-        if !turnActive { flush() }
+        // without ending a tool-only gap. Failed calls remain inspectable before the turn ends.
+        if !turnActive || lastIssue != nil { flush() }
         return rows
     }
 

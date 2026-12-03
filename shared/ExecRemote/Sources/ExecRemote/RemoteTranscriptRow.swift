@@ -7,7 +7,7 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
     public let id: String
     public enum Content: Equatable, Sendable {
         case message(RemoteJSON)
-        case toolRun(count: Int, expanded: Bool, includesIssues: Bool = false)
+        case toolRun(count: Int, expanded: Bool)
         case tool(call: RemoteJSON, result: RemoteJSON, expanded: Bool, first: Bool = true, last: Bool = true)
     }
 
@@ -40,8 +40,9 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
     public static func project(_ snapshot: RemoteJSON, expanded: Set<String> = []) -> [Self] {
         var rows: [Self] = []
         var calls: [String: RemoteJSON] = [:]
-        typealias Action = (id: String, call: RemoteJSON, result: RemoteJSON, hasIssue: Bool)
+        typealias Action = (id: String, call: RemoteJSON, result: RemoteJSON)
         var actions: [Action] = []
+        var lastIssueID: String?
         var seen: Set<String> = []
 
         func appendCard(_ action: Action, first: Bool = true, last: Bool = true) {
@@ -51,12 +52,11 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
         }
         func finishRun() {
             guard let last = actions.last else { return }
-            defer { actions.removeAll(keepingCapacity: true) }
+            defer { actions.removeAll(keepingCapacity: true); lastIssueID = nil }
             // Keep a live issue's badge stable as successful results arrive or
             // older actions are prepended with history.
-            let issue = actions.last(where: { $0.hasIssue })
-            let id = "tool-run:\((issue ?? last).id)", open = expanded.contains(id)
-            rows.append(Self(id: id, content: .toolRun(count: actions.count, expanded: open, includesIssues: issue != nil)))
+            let id = "tool-run:\(lastIssueID ?? last.id)", open = expanded.contains(id)
+            rows.append(Self(id: id, content: .toolRun(count: actions.count, expanded: open)))
             guard open else { return }
             for (index, action) in actions.enumerated() {
                 appendCard(action, first: index == 0, last: index == actions.count - 1)
@@ -81,30 +81,20 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
                 }
             case "tool":
                 guard let callID = message["callID"].string, !callID.isEmpty else { continue }
+                let outcome = message["outcome"].string
+                guard outcome != "running" else { continue }
                 let call = calls.removeValue(forKey: callID)
-                switch message["outcome"].string {
-                case "failed", "denied", "interrupted", "not_executed":
-                    // Retain issues from quiet tools and at history page boundaries.
-                    actions.append((id, call ?? .null, message, true))
-                    continue
-                default: break
-                }
-                guard let call else { continue }
-                let name = call["name"].string ?? "Tool"
-                if name == "compact", callID.hasPrefix("compaction:") { continue }
-                var style = ToolDisplayMetadata(name: name).transcriptStyle
-                if name == "take_screenshot" {
-                    style = call["arguments"]["target"].string == "list_windows" || message["details"]["type"].string == "windows"
-                        ? .action : .publication
-                }
-                switch style {
-                case .activityOnly: continue
-                case .action: actions.append((id, call, message, false))
-                case .publication:
-                    guard message["outcome"].string == "completed" else { continue }
+                let name = call?["name"].string
+                if callID.hasPrefix("compaction:"), name == nil || name == "compact" { continue }
+                let issue = ToolDisplayMetadata.isUnsuccessful(outcome)
+                // Preserve unpaired failures on a paged transcript until their plan is backfilled.
+                guard call != nil || issue else { continue }
+                actions.append((id, call ?? .null, message))
+                if issue { lastIssueID = id }
+                if outcome == "completed", let call, let name,
+                   let text = publicationText(name: name, call: call, result: message) {
                     finishRun()
                     // Remote publications have metadata, not trusted preview bytes.
-                    let text = publicationText(name: name, call: call, result: message)
                     rows.append(Self(id: id, content: .message(.object(["id": .string(id), "role": .string("tool"), "text": .string(text)]))))
                 }
             default: continue
@@ -117,20 +107,22 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
         case nil: live = snapshot["activeToolCallID"].string?.isEmpty == false || snapshot["approval"] != .null || snapshot["generatingToolArguments"].bool
         default: live = false
         }
-        if !live || actions.contains(where: { $0.hasIssue }) { finishRun() }
+        if !live || lastIssueID != nil { finishRun() }
         return rows
     }
 
-    private static func publicationText(name: String, call: RemoteJSON, result: RemoteJSON) -> String {
+    private static func publicationText(name: String, call: RemoteJSON, result: RemoteJSON) -> String? {
         let details = result["details"]
         switch (name, details["type"].string) {
         case ("generate_image", "image") where details["origin"].string == "generated":
             return result["details"]["image"]["name"].string.map { "Generated image: \($0)" } ?? "Generated image"
+        case ("take_screenshot", _) where call["arguments"]["target"].string == "list_windows" || details["type"].string == "windows": return nil
         case ("take_screenshot", _): return "Screenshot — preview unavailable"
         case ("show_file", "html"), ("show_file", "svg"), ("show_file", "shown_image"), ("show_html", "html"), ("show_visual", "visual"):
             let parts = [call["arguments"]["title"].string, result["text"].string].compactMap { $0 }.filter { !$0.isEmpty }
             return parts.isEmpty ? "Published result" : parts.joined(separator: "\n")
-        default: return "Preview unavailable"
+        case ("show_file", _), ("show_html", _), ("show_visual", _), ("generate_image", _): return "Preview unavailable"
+        default: return nil
         }
     }
 }

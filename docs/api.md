@@ -649,7 +649,7 @@ Auto/manual approval remains a separate setting.
 
 During tool execution, the chat indicator shows the current action instead of inserting a log entry for each call. Shell activity uses the call’s description, or “Running shell command” if none was supplied. If the provider streams tool arguments after visible prose, **Reasoning** can reappear after the usual 500 ms delay. A recognized **Create Illustration** call uses **Creating illustration** while the draft is being written. Silence alone does not trigger it.
 
-Each run of visible actions starts behind a collapsed badge: **Ran 1 tool** for one action or **Ran N tools** for several. Open the badge to see the tool cards, then expand a card to inspect its result. Published outputs and unsuccessful calls appear separately and end the preceding run. Otherwise the badge appears when visible conversation text resumes or the turn ends, even without a reply. This is display-only: stored calls, results, approvals, and provider context are unchanged.
+Every tool call with a final result counts once toward **Ran 1 tool** or **Ran N tools**, including failed, denied, interrupted, and unexecuted calls. The badge has no warning icon; expand it to see individual outcomes. A published output stays in its own row immediately after the badge that contains the publishing call. A run appears when visible text resumes, an output is published, the turn ends, or an unsuccessful call becomes available to inspect. Stored calls, results, approvals, and provider context are unchanged.
 
 ## Session files: create an illustration, edit, inspect, and show
 
