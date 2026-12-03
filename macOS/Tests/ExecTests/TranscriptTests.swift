@@ -542,7 +542,7 @@ import SwiftUI
         view.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
         var messages = (0..<30).map { Message(role: .user, text: "Message \($0)") }
         func update() {
-            view.update(messages: messages, jumpRequest: 0, bottomInset: 140, turnActive: true)
+            view.update(messages: messages, jumpRequest: 0, bottomInset: 140)
             view.layoutSubtreeIfNeeded(); view.refresh()
         }
         update()
@@ -564,8 +564,12 @@ import SwiftUI
             let result = ToolResult(call: call, text: "Done")
             messages.append(Message(role: .tool, text: result.text, toolResult: result))
             update()
-            try expect(state.layout.ids == ids && state.layout.totalHeight == height)
-            try expect(view.contentView.bounds.origin == origin)
+            if index == 0 {
+                try expect(Array(state.layout.ids.dropLast()) == ids && state.layout.totalHeight > height)
+            } else {
+                try expect(state.layout.ids == ids && state.layout.totalHeight == height)
+                try expect(view.contentView.bounds.origin == origin)
+            }
             try expect(abs(view.contentView.bounds.maxY - view.documentView!.bounds.height) < 1)
         }
         // Text and failures remain visible; stopping adds no label or empty row.
@@ -574,7 +578,7 @@ import SwiftUI
         let count = state.layout.ids.count
         messages[messages.count - 1].text = "Reply"
         update()
-        try expect(state.layout.ids.count == count + 2)
+        try expect(state.layout.ids.count == count + 1)
         messages[messages.count - 1].status = .interrupted
         update()
         try expect(state.layout.ids.last == messages.last!.id)

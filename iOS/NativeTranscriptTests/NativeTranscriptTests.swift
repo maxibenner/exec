@@ -275,7 +275,7 @@ import ExecTranscript
         defer { coordinator.detach(table); window.isHidden = true }
         update(coordinator, table)
         try await settle(table)
-        XCTAssertNotNil(table.rowTop?("tool-run:result-second"))
+        XCTAssertNotNil(table.rowTop?("tool-run:result-first"))
         XCTAssertNil(table.rowTop?(toolID))
         try await settle(table)
         table.beginReaderScroll()

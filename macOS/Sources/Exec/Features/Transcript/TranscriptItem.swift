@@ -28,16 +28,15 @@ enum TranscriptItem: Equatable {
         }
     }
 
-    static func project(_ messages: [Message], turnActive: Bool, expandedRuns: Set<UUID>) -> [Self] {
+    static func project(_ messages: [Message], expandedRuns: Set<UUID>) -> [Self] {
         var rows: [Self] = []
         var owners: [String: UUID] = [:]
         typealias Entry = (owner: UUID, call: ToolCall, message: Message)
         var calls: [Entry] = []
-        var lastIssue: Entry?
         func flush() {
-            guard let anchor = lastIssue ?? calls.last else { return }
-            defer { calls.removeAll(keepingCapacity: true); lastIssue = nil }
-            // A live issue stays inspectable as successes arrive or older calls are prepended.
+            // Appending results must not replace the live disclosure or close its cards.
+            guard let anchor = calls.first else { return }
+            defer { calls.removeAll(keepingCapacity: true) }
             let id = traceID("run", owner: anchor.owner, call: anchor.call.id)
             let expanded = expandedRuns.contains(id)
             rows.append(.run(id: id, count: calls.count, expanded: expanded))
@@ -51,11 +50,12 @@ enum TranscriptItem: Equatable {
             if message.role == .tool, message.compaction == nil,
                let call = message.toolResult?.call ?? message.pendingTool?.call,
                !(call.name == "compact" && call.id.hasPrefix("compaction:")) {
-                // Pending calls belong to the live indicator or approval surface, not history rows.
-                guard let result = message.toolResult else { continue }
+                // A running call can already have a partial result (e.g. delegate).
+                // Until finalized it belongs to the activity/approval surface only.
+                guard let result = message.toolResult, message.pendingTool == nil,
+                      message.status != .streaming, result.outcome != "running" else { continue }
                 let entry: Entry = (owners[call.id] ?? message.id, call, message)
                 if ["failed", "denied", "interrupted", "not_executed"].contains(result.outcome) {
-                    lastIssue = entry
                     calls.append(entry)
                     continue
                 }
@@ -82,9 +82,7 @@ enum TranscriptItem: Equatable {
                 }
             }
         }
-        // Approvals, cancelling and the footer's debounce can all hide the spinner
-        // without ending a tool-only gap. Failed calls remain inspectable before the turn ends.
-        if !turnActive || lastIssue != nil { flush() }
+        flush()
         return rows
     }
 

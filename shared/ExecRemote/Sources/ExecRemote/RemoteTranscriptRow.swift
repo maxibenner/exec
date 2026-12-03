@@ -37,29 +37,26 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
                                   description: call?["arguments"]["description"].string)
     }
 
-    public static func project(_ snapshot: RemoteJSON, expanded: Set<String> = []) -> [Self] {
+    public static func project(_ snapshot: RemoteJSON, expanded: Set<String> = [], preservingRunIDs: Set<String> = []) -> [Self] {
         var rows: [Self] = []
         var calls: [String: RemoteJSON] = [:]
-        typealias Action = (id: String, call: RemoteJSON, result: RemoteJSON, hasIssue: Bool)
+        typealias Action = (id: String, call: RemoteJSON, result: RemoteJSON)
         var actions: [Action] = []
         var seen: Set<String> = []
 
-        func appendCard(_ action: Action, first: Bool = true, last: Bool = true) {
-            let id = "tool:\(action.id)"
-            rows.append(Self(id: id, content: .tool(call: action.call, result: action.result,
-                expanded: expanded.contains(id), first: first, last: last)))
-        }
         func finishRun() {
-            guard let last = actions.last else { return }
+            guard let first = actions.first else { return }
             defer { actions.removeAll(keepingCapacity: true) }
-            // Keep a live issue's badge stable as successful results arrive or
-            // older actions are prepended with history.
-            let issue = actions.last(where: { $0.hasIssue })
-            let id = "tool-run:\((issue ?? last).id)", open = expanded.contains(id)
+            // Anchor to the first visible result. If paging reveals earlier results
+            // in this run, retain the badge the reader has already seen.
+            let anchor = actions.first { preservingRunIDs.contains("tool-run:\($0.id)") } ?? first
+            let id = "tool-run:\(anchor.id)", open = expanded.contains(id)
             rows.append(Self(id: id, content: .toolRun(count: actions.count, expanded: open)))
             guard open else { return }
             for (index, action) in actions.enumerated() {
-                appendCard(action, first: index == 0, last: index == actions.count - 1)
+                let cardID = "tool:\(action.id)"
+                rows.append(Self(id: cardID, content: .tool(call: action.call, result: action.result,
+                    expanded: expanded.contains(cardID), first: index == 0, last: index == actions.count - 1)))
             }
         }
 
@@ -81,15 +78,15 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
                 }
             case "tool":
                 guard let callID = message["callID"].string, !callID.isEmpty else { continue }
-                let call = calls.removeValue(forKey: callID)
                 switch message["outcome"].string {
                 case "failed", "denied", "interrupted", "not_executed":
                     // Retain issues from quiet tools and at history page boundaries.
-                    actions.append((id, call ?? .null, message, true))
+                    actions.append((id, calls.removeValue(forKey: callID) ?? .null, message))
                     continue
-                default: break
+                case "completed": break
+                default: continue // Mutable delegation progress isn't a finalized result.
                 }
-                guard let call else { continue }
+                guard let call = calls.removeValue(forKey: callID) else { continue }
                 let name = call["name"].string ?? "Tool"
                 if name == "compact", callID.hasPrefix("compaction:") { continue }
                 var style = ToolDisplayMetadata(name: name).transcriptStyle
@@ -99,9 +96,8 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
                 }
                 switch style {
                 case .activityOnly: continue
-                case .action: actions.append((id, call, message, false))
+                case .action: actions.append((id, call, message))
                 case .publication:
-                    guard message["outcome"].string == "completed" else { continue }
                     finishRun()
                     // Remote publications have metadata, not trusted preview bytes.
                     let text = publicationText(name: name, call: call, result: message)
@@ -110,14 +106,7 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
             default: continue
             }
         }
-        // Approvals and cancellation can hide the indicator before the turn settles.
-        let live: Bool
-        switch snapshot["operation"]["state"].string {
-        case "running", "cancelling", "awaiting_approval": live = true
-        case nil: live = snapshot["activeToolCallID"].string?.isEmpty == false || snapshot["approval"] != .null || snapshot["generatingToolArguments"].bool
-        default: live = false
-        }
-        if !live || actions.contains(where: { $0.hasIssue }) { finishRun() }
+        finishRun()
         return rows
     }
 

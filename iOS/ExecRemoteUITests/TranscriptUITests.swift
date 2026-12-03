@@ -159,12 +159,20 @@ import XCTest
         XCTAssertTrue(reply.exists)
     }
 
-    func testLiveToolOnlyTailUsesTheIndicatorUntilAVisibleBoundary() {
+    func testLiveBadgeShowsFinalizedToolsAboveCurrentActivity() {
         let app = launch(["--transcript-tools"])
         let table = app.tables["native-transcript"]
-        XCTAssertTrue(table.cells["transcript-message-tool-question"].waitForExistence(timeout: 5))
-        XCTAssertEqual(table.cells.count, 1)
-        XCTAssertTrue(app.staticTexts["Print active"].waitForExistence(timeout: 5))
+        let group = table.buttons["Ran 2 tools"]
+        let activity = app.staticTexts["Print active"]
+        XCTAssertTrue(group.waitForExistence(timeout: 5))
+        XCTAssertEqual(group.value as? String, "Collapsed")
+        XCTAssertTrue(activity.waitForExistence(timeout: 5))
+        XCTAssertLessThanOrEqual(group.frame.maxY, activity.frame.minY)
+        group.tap()
+        let last = table.cells["transcript-tool:result-second"]
+        XCTAssertTrue(last.waitForExistence(timeout: 5))
+        XCTAssertLessThanOrEqual(last.frame.maxY, activity.frame.minY)
+        XCTAssertFalse(table.cells["transcript-tool:result-quiet"].exists)
         let reasoning = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Reasoning"))
         XCTAssertEqual(reasoning.count, 0, "The dots beside a tool label are decorative")
 

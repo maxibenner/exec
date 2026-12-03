@@ -105,13 +105,12 @@ struct TranscriptView: View {
     let state: TranscriptState
     var images: ConversationImages?
     var bottomInset: CGFloat = 0
-    var turnActive = false
     var showsThinkingIndicator = false
     var activityLabel: String?
     var immediateSendID: UUID?
     var body: some View {
         VirtualTranscript(messages: messages, state: state, images: images, jumpRequest: state.jumpRequest,
-                          bottomInset: bottomInset, turnActive: turnActive, showsThinkingIndicator: showsThinkingIndicator,
+                          bottomInset: bottomInset, showsThinkingIndicator: showsThinkingIndicator,
                           activityLabel: activityLabel, immediateSendID: immediateSendID)
             .ignoresSafeArea(.container, edges: .top)
             .focusedSceneValue(\.transcriptNavigation, messages.contains { $0.role == .user } ? state : nil)
@@ -124,14 +123,13 @@ private struct VirtualTranscript: NSViewRepresentable {
     let images: ConversationImages?
     let jumpRequest: Int
     let bottomInset: CGFloat
-    let turnActive: Bool
     let showsThinkingIndicator: Bool
     let activityLabel: String?
     let immediateSendID: UUID?
     func makeNSView(context: Context) -> TranscriptScrollView { TranscriptScrollView(state: state, images: images) }
     func updateNSView(_ view: TranscriptScrollView, context: Context) {
         view.update(messages: messages, jumpRequest: jumpRequest, bottomInset: bottomInset,
-                    turnActive: turnActive, showsThinkingIndicator: showsThinkingIndicator, activityLabel: activityLabel, immediateSendID: immediateSendID)
+                    showsThinkingIndicator: showsThinkingIndicator, activityLabel: activityLabel, immediateSendID: immediateSendID)
     }
     static func dismantleNSView(_ view: TranscriptScrollView, coordinator: ()) { view.detach() }
 }
@@ -183,7 +181,6 @@ private struct VirtualTranscript: NSViewRepresentable {
     let state: TranscriptState
     private let images: ConversationImages?
     private var sourceMessages: [Message] = []
-    private var turnActive = false
     private var items: [TranscriptItem] = []
     // The clip can move independently of snapshot updates during elastic scrolling.
     // Keep the messages that own the committed layout so newly exposed rows can mount.
@@ -296,7 +293,7 @@ private struct VirtualTranscript: NSViewRepresentable {
     }
 
     func update(messages: [Message], jumpRequest: Int, bottomInset: CGFloat = 0,
-                turnActive: Bool = false, showsThinkingIndicator: Bool = false, activityLabel: String? = nil, immediateSendID: UUID? = nil) {
+                showsThinkingIndicator: Bool = false, activityLabel: String? = nil, immediateSendID: UUID? = nil) {
         guard !detached else { return }
         self.showsThinkingIndicator = showsThinkingIndicator
         if self.activityLabel != activityLabel {
@@ -305,7 +302,6 @@ private struct VirtualTranscript: NSViewRepresentable {
             thinkingFooter?.rootView = ThinkingFooter(label: activityLabel)
         }
         self.bottomInset = max(0, bottomInset)
-        self.turnActive = turnActive
         sourceMessages = messages
         updateProjection()
         // A receipt or its snapshot may arrive first. Anchor only this exact
@@ -336,7 +332,7 @@ private struct VirtualTranscript: NSViewRepresentable {
     }
 
     private func updateProjection() {
-        let next = TranscriptItem.project(sourceMessages, turnActive: turnActive, expandedRuns: state.expandedRuns)
+        let next = TranscriptItem.project(sourceMessages, expandedRuns: state.expandedRuns)
         streamingGrowthPending = initialized && Self.isStreamingGrowth(from: items, to: next)
         guard items != next else { return }
         if !streamingGrowthPending, growthMotion.isActive, !preservesCompletedRendering(from: items, to: next) {
