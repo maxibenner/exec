@@ -210,8 +210,12 @@ public struct ToolCallHeader: View {
     }
 }
 
-private struct ToolHeaderButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View { configuration.label }
+private struct ToolHeaderLinkBounds: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? { nil }
+
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = nextValue() ?? value
+    }
 }
 private struct InstantToolDisclosureStyle: DisclosureGroupStyle {
     let headerShape: UnevenRoundedRectangle?
@@ -245,19 +249,13 @@ private struct ToolDisclosureHeader<Label: View>: View {
             if let headerLink {
                 linkedHeader(headerLink)
             } else {
-                Button(action: toggle) {
+                disclosureButton {
                     HStack(spacing: 8) {
                         chevron
                         label
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(12).contentShape(Rectangle())
                 }
-                .buttonStyle(ToolHeaderButtonStyle())
-                .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
             }
-        }
-        .background {
-            if let shape { shape.fill(ToolCardAppearance.fill) }
         }
         .overlay(alignment: .bottom) {
             if shape != nil && isExpanded {
@@ -276,7 +274,37 @@ private struct ToolDisclosureHeader<Label: View>: View {
             .font(.caption).foregroundStyle(.secondary).frame(width: 12)
     }
 
+    private func disclosureButton<Row: View>(@ViewBuilder label: () -> Row) -> some View {
+        Button(action: toggle) {
+            label()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .background { if let shape { shape.fill(ToolCardAppearance.fill) } }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
+    }
+
     private func linkedHeader(_ link: ToolHeaderLink) -> some View {
+        let title = [presentation.title, presentation.detail].compactMap { $0 }.joined(separator: ", ")
+        return disclosureButton { linkedLabel(link) }
+            .accessibilityLabel(Text(verbatim: title))
+            .accessibilitySortPriority(1)
+            .overlayPreferenceValue(ToolHeaderLinkBounds.self) { anchor in
+                if let anchor {
+                    GeometryReader { proxy in
+                        let bounds = proxy[anchor]
+                        linkControl(link)
+                            .frame(width: bounds.width, height: bounds.height)
+                            .position(x: bounds.midX, y: bounds.midY)
+                    }
+                }
+            }
+            .font(.callout)
+    }
+
+    private func linkedLabel(_ link: ToolHeaderLink) -> some View {
         let header = ToolCallHeader(presentation: presentation)
         return HStack(alignment: .toolHeaderTextBaseline, spacing: 0) {
             HStack(spacing: 8) {
@@ -292,58 +320,51 @@ private struct ToolDisclosureHeader<Label: View>: View {
                 }
             }
             .padding(.trailing, link.prefix.isEmpty ? 8 : 0)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
 
-            Group {
-                switch link.destination {
-                case .action(let open):
-                    Button(action: open) { linkLabel(link) }
-                        .accessibilityRemoveTraits(.isButton)
-                        .accessibilityAddTraits(.isLink)
-                case .website(let url):
-                    Link(destination: url) { linkLabel(link) }
-                }
-            }
-            .buttonStyle(ToolHeaderButtonStyle())
-            .layoutPriority(1)
+            // Lay out the link inline; its interactive counterpart is a sibling of the disclosure.
+            linkLabel(link)
+                .hidden()
+                .alignmentGuide(.toolHeaderTextBaseline) { $0[.firstTextBaseline] }
+                .layoutPriority(1)
+                .anchorPreference(key: ToolHeaderLinkBounds.self, value: .bounds) { $0 }
 
             if let detail = presentation.detail {
                 header.detailLabel(detail)
                     .padding(.leading, 8)
-                    .allowsHitTesting(false)
             }
-        }
-        .font(.callout)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
-        .background {
-            // The link handles its own clicks; the disclosure owns the whole header behind it.
-            Button(action: toggle) { Color.clear.contentShape(Rectangle()) }
-                .buttonStyle(ToolHeaderButtonStyle())
-                .accessibilityLabel(Text(verbatim: presentation.title))
-                .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
-                .accessibilitySortPriority(1)
         }
     }
 
-    @ViewBuilder private func linkLabel(_ link: ToolHeaderLink) -> some View {
-        let text = Text(verbatim: link.text)
+    private func linkLabel(_ link: ToolHeaderLink) -> some View {
+        Text(verbatim: link.text)
             .foregroundStyle(link.color)
             .lineLimit(1).truncationMode(.middle)
             .contentShape(Rectangle())
-            .alignmentGuide(.toolHeaderTextBaseline) { $0[.firstTextBaseline] }
+    }
+
+    @ViewBuilder private func linkControl(_ link: ToolHeaderLink) -> some View {
+        let control = Group {
+            switch link.destination {
+            case .action(let open):
+                Button(action: open) { linkLabel(link) }
+                    .accessibilityRemoveTraits(.isButton)
+                    .accessibilityAddTraits(.isLink)
+            case .website(let url):
+                Link(destination: url) { linkLabel(link) }
+            }
+        }
+        .buttonStyle(.plain)
         #if os(macOS)
         if #available(macOS 15, *) {
-            text.pointerStyle(.link)
+            control.pointerStyle(.link)
         } else {
-            text.onHover { hovering in
+            control.onHover { hovering in
                 if hovering { NSCursor.pointingHand.set() }
                 else if NSCursor.current == .pointingHand { NSCursor.arrow.set() }
             }
         }
         #else
-        text
+        control
         #endif
     }
 }
