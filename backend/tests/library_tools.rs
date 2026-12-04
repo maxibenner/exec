@@ -7,6 +7,7 @@ use exec_agent::{
     service::start_persistent_service,
     storage::{ConversationStore, JsonConversationStore},
 };
+use futures_util::StreamExt;
 use serde_json::json;
 use std::fs;
 use support::{client::AgentClient, *};
@@ -208,17 +209,22 @@ fn unsolicited_calls(phase: &str) -> Script {
 }
 
 async fn assert_calls_denied(client: &AgentClient, id: &str, phase: &str) {
+    // Subscribe before submitting: GET can show the terminal checkpoint while the
+    // conversation is still busy. The terminal operation event follows idle release.
+    let mut events = client.events(id, Default::default());
+    events.next().await.unwrap().unwrap();
     let operation = client.submit(id, "preview").await.unwrap();
     let snapshot = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            let s = client.get(id).await.unwrap();
-            if s.operation
-                .as_ref()
-                .is_some_and(|op| op.id == operation && !op.state.active())
+            if let ServiceEvent::Runtime {
+                event,
+                snapshot: Some(snapshot),
+            } = events.next().await.unwrap().unwrap()
+                && event.operation_id == operation
+                && matches!(event.kind, EventKind::Operation { state } if !state.active())
             {
-                return s;
+                return snapshot;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
