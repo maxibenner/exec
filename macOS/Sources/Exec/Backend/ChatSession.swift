@@ -44,7 +44,8 @@ import CryptoKit
     private(set) var workspace: Workspace?
     private var workspaceChosen = false
     private var commitInheritedWorkspace = false
-    private(set) var isRestoringSession = false { didSet { updateThinkingIndicator() } }
+    private var restoringGeneration: UUID? { didSet { updateThinkingIndicator() } }
+    var isRestoringSession: Bool { restoringGeneration != nil }
     private(set) var isSending = false
     private(set) var isCompacting = false { didSet { updateThinkingIndicator() } }
     private(set) var isStopping = false { didSet { updateThinkingIndicator() } }
@@ -52,7 +53,18 @@ import CryptoKit
     private(set) var hasUnsavedChanges = false
     private var submitting = false
     private var acceptedOperationID: UUID?
-    private var snapshot: AgentSnapshot? { didSet { updateThinkingIndicator() } }
+    // Keep sync provenance attached to its immutable value. Direct command/restore
+    // snapshots carry none. Observation need not compare entire histories again.
+    private enum SnapshotSource {
+        case direct(AgentSnapshot), sync(AgentTranscriptState)
+        var value: AgentSnapshot {
+            switch self { case .direct(let value): value; case .sync(let state): state.snapshot }
+        }
+        var state: AgentTranscriptState? { if case .sync(let state) = self { state } else { nil } }
+    }
+    private var received: SnapshotSource? { didSet { updateThinkingIndicator() } }
+    private var snapshot: AgentSnapshot? { received?.value }
+    @ObservationIgnored private var projectedVersion: AgentTranscriptState.Version?
     private var operationActive: Bool { snapshot?.operation?.active == true }
     private var backendBusy: Bool { isRestoringSession || submitting || compactionTask != nil || operationActive || isStopping || clearTask != nil }
     var busy: Bool { !deletedRemotely && (backendBusy || commandTask != nil) }
@@ -522,12 +534,13 @@ import CryptoKit
     }
 
     func loadSession(_ id: UUID) async throws {
-        isRestoringSession = true
-        defer { isRestoringSession = false }
         pauseObservation()
+        let generation = observerGeneration
+        restoringGeneration = generation
+        defer { if restoringGeneration == generation { restoringGeneration = nil } }
         let reader = api.transcriptReader(id)
-        let value = try await reader.read()
-        try Task.checkCancellation()
+        let value = try await reader.readState()
+        guard observerGeneration == generation, !Task.isCancelled else { throw CancellationError() }
         transcriptReader = reader
         settingsDirty = false
         configurationUncertain = false
@@ -543,6 +556,7 @@ import CryptoKit
         }
     }
     private func pauseObservation() {
+        projectedVersion = nil
         observerGeneration = UUID()
         observer?.cancel()
         observer = nil
@@ -559,7 +573,7 @@ import CryptoKit
             if observerGeneration == generation { observe() }
         }
         let reader = api.transcriptReader(id)
-        let value = try await reader.read()
+        let value = try await reader.readState()
         guard observerGeneration == generation, !Task.isCancelled else {
             await reader.close()
             return
@@ -595,7 +609,7 @@ import CryptoKit
                 guard self?.observerGeneration == generation else { return }
                 do {
                     while true {
-                        let snapshot = try await reader.next()
+                        let snapshot = try await reader.nextState()
                         guard let self, self.observerGeneration == generation, !Task.isCancelled else { return }
                         try self.apply(snapshot)
                         self.observationLost = false
@@ -628,17 +642,36 @@ import CryptoKit
             }
         }
     }
-    func apply(_ value: AgentSnapshot, preserveSettings: Bool = false) throws {
+    enum ProjectionChange { case reconstructed, streamingText }
+
+    @discardableResult func apply(_ value: AgentSnapshot, preserveSettings: Bool = false) throws -> ProjectionChange {
+        try apply(.direct(value), preserveSettings: preserveSettings)
+    }
+    @discardableResult func apply(_ state: AgentTranscriptState) throws -> ProjectionChange {
+        try apply(.sync(state), preserveSettings: false)
+    }
+    private func apply(_ source: SnapshotSource, preserveSettings: Bool) throws -> ProjectionChange {
+        let value = source.value, predecessor = projectedVersion
+        projectedVersion = nil // Never bless a rejected, partial, or only partially projected snapshot.
         if let id = currentSessionID, id != value.id { throw ExecError("The backend returned a different conversation.") }
+        if let state = source.state, state.offset != 0 { throw ExecError("Incomplete conversation history.") }
         let wasActive = operationActive
         let hadSnapshot = snapshot != nil
-        // Reproject on queue/row changes, not each presentation read or streamed text update.
-        let queuedInputChanged = snapshot?.pendingInput != value.pendingInput ||
-            (!value.pendingInput.isEmpty && (snapshot?.messages.count != value.messages.count ||
-                                             snapshot?.messages.last?.id != value.messages.last?.id))
-        snapshot = value
-        conversationImages.updateReferences(value.imageReferences)
-        if queuedInputChanged { updateQueuedMessages(from: value) }
+        let change: ProjectionChange
+        if source.state?.replacesStreamingText(of: predecessor) == true, let tail = value.messages.last,
+           let row = messages.last, row.id == tail.id, row.role == .assistant, row.status == .streaming {
+            // Exactly one plain terminal assistant, no pending cards/inputs. The
+            // already-projected prefix, persisted result -> row indices, pending
+            // IDs and (empty) reference set all still belong to this predecessor.
+            messages[messages.count - 1].text = tail.text
+            change = .streamingText
+        } else {
+            messages = try projectMessages(value)
+            conversationImages.updateReferences(value.imageReferences)
+            if !value.pendingInput.isEmpty || !queuedMessages.isEmpty { updateQueuedMessages(from: value) }
+            change = .reconstructed
+        }
+        received = source
         currentSessionID = value.id
         if !commandsClosed { conversationImages.direct.connect(value.id, transport: api.transport) }
         workspace = Workspace(root: URL(fileURLWithPath: value.workspace))
@@ -657,8 +690,12 @@ import CryptoKit
         isStopping = stopTask != nil || value.operation?.state == "cancelling"
         isSending = value.operation?.active == true && !isCompacting
         if !operationActive { isCompacting = false }
-        messages = try projectMessages(value)
         try tools.apply(value.approval)
+        // Hydration/upload can change native rows independently of the wire
+        // transcript. Deliberately never seed reuse from image-bearing history.
+        if conversationImages.references.isEmpty && !commandsClosed && !deletedRemotely && !deletionPending {
+            projectedVersion = source.state?.version
+        }
         updateSleepActivity()
         loadImages()
         if !operationActive { drainCommands() }
@@ -672,13 +709,15 @@ import CryptoKit
                 catch { self?.error = error.localizedDescription }
             }
         }
+        return change
     }
     private func projectMessages(_ snapshot: AgentSnapshot) throws -> [Message] {
-        var indices: [UUID: Int] = [:]
+        var indices: [UUID: Int] = [:], ids = pendingIDs
         do {
-            let rows = try snapshot.transcript(images: conversationImages.cache, pendingIDs: &pendingIDs) { id, index in
+            let rows = try snapshot.transcript(images: conversationImages.cache, pendingIDs: &ids) { id, index in
                 indices[id] = index
             }
+            pendingIDs = ids
             investigationRows = indices
             return rows
         } catch {
@@ -689,8 +728,7 @@ import CryptoKit
 
     private func updateQueuedMessages(from snapshot: AgentSnapshot) {
         guard !deletedRemotely else { return }
-        let next = snapshot.queuedMessages(images: conversationImages.cache)
-        if next != queuedMessages { queuedMessages = next }
+        queuedMessages = snapshot.queuedMessages(images: conversationImages.cache)
     }
     private func nextImageToLoad() -> AgentImage? {
         conversationImages.references.values.first { conversationImages.cache[$0.id] == nil && !failedImageIDs.contains($0.id) }
@@ -714,13 +752,8 @@ import CryptoKit
                         if snapshot.pendingInput.contains(where: { $0.images?.contains(where: { $0.id == ref.id }) == true }) {
                             updateQueuedMessages(from: snapshot)
                         }
-                        let streamed = Dictionary(uniqueKeysWithValues: messages.filter { $0.status == .streaming }.map { ($0.id, $0.text) })
-                        let next = try projectMessages(snapshot).map { row in
-                            var row = row
-                            if row.status == .streaming, let text = streamed[row.id] { row.text = text }
-                            return row
-                        }
-                        if next != messages { messages = next }
+                        // Project the latest authoritative text, not a row saved before the image request.
+                        messages = try projectMessages(snapshot)
                     }
                 } catch {
                     guard !Task.isCancelled else { break }
