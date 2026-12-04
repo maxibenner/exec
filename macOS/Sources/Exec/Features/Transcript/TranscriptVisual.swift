@@ -197,7 +197,7 @@ struct TranscriptVisualMount: NSViewRepresentable {
                   window.isVisible, !window.isMiniaturized, window.alphaValue > 0, window.occlusionState.contains(.visible),
                   !isHiddenOrHasHiddenAncestor, window.attachedSheet == nil,
                   let transcript = enclosingScrollView as? TranscriptScrollView,
-                  transcript.state.scrollView === transcript, transcript.state.preview == nil,
+                  transcript.state.scrollView === transcript,
                   transcript.state.isSelectedSession?(window) == true else { return false }
             // Being mounted (including overscan) is not evidence that any part
             // of the illustration itself is exposed below the titlebar/composer.
@@ -213,8 +213,9 @@ struct TranscriptVisualMount: NSViewRepresentable {
             let panels = window.childWindows?.filter(\.isVisible).map(\.frame) ?? []
             func uncovered(_ area: CGRect) -> Bool {
                 guard !area.isEmpty else { return false }
-                return uncoveredCursorRects(in: area).contains { rect in
-                    let onScreen = window.convertToScreen(convert(rect, to: nil))
+                let pieces = CursorRegions.uncovered(in: convert(area, to: nil), excluding: transcript.illustrationExclusionsInWindow)
+                return pieces.contains { rect in
+                    let onScreen = window.convertToScreen(rect)
                     return CursorRegions.uncovered(in: onScreen, excluding: panels).contains { piece in
                         NSScreen.screens.contains { $0.frame.intersects(piece) }
                     }
