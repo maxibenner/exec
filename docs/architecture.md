@@ -88,6 +88,8 @@ strings remain available even when the UI does not display descriptions.
 
 Swift retains the virtualized native transcript, Markdown/diff/image/tool presentation, composer, sidebar, detached windows, selection and scroll state. It also owns unsent drafts, attachment normalization, local window/selection preferences, Finder/Terminal actions and Sparkle updates. Snapshot reconciliation preserves message identity. Like iOS, macOS uses the shared incremental `/sync` cursor and prefix-proof contract rather than subscribing to full-history conversation events. It backfills older pages before publication to retain complete transcript navigation and tool-call/result pairing. A shared `/v1/changes` connection invalidates the catalog or individual transcripts; the macOS reader fetches a changed suffix on notification. Only an unsupported changes endpoint (404/405) selects legacy transcript polling every 200 ms while active or every two seconds while idle. Unchanged snapshots do not trigger UI reconciliation; cancellation and mutations remain explicit, single-submit operations.
 
+For a proved suffix that changes only the terminal assistant text, macOS can reuse the native rows from the exact previous reader version. Resets, skipped versions, tool or queue changes, and image-bearing projections take the full path; matching message IDs alone is not proof of unchanged history.
+
 The app always launches its own bundled helper at `127.0.0.1:8765`, with separate ephemeral API and native credentials passed through the child environment. It strips standalone endpoint/token overrides and ambient provider credentials. There is no external-backend selection, port fallback or automatic attachment to an existing listener. Quit awaits owned-helper cancellation, child reaping and checkpoint completion; it does not force-kill the helper.
 
 Standalone hosting remains configurable for other trusted clients. The API token is a shared administrator credential, not per-user scopes. The Rust listener is HTTP-only: remote use requires HTTPS termination or an encrypted restricted tunnel, without upstream mutation retries or NDJSON buffering. Browser Origin/Fetch-Metadata requests are rejected. See the [API guide](api.md) for configuration and recovery.
@@ -95,6 +97,8 @@ Standalone hosting remains configurable for other trusted clients. The API token
 ### Storage and recovery
 
 The app profile is `~/Library/Application Support/Exec/Agent/`. Rust owns its private **plaintext** credentials, conversations, images, logs and caches. No legacy Swift data or Keychain entries are migrated or removed. Never share an active profile or downgrade its writer.
+
+Each committed conversation is a standalone JSON record. On macOS, eligible large private records are staged with a filesystem clone and changed-block writes; small or ineligible records and unsupported filesystems use the full writer. Neither path edits the live file, omits a durability barrier, or changes recovery.
 
 Normal shutdown releases the listener and store lock. After a crash, verify that the old backend **and its tool processes** have stopped before removing only that profile's stale `conversations/.lock`. Never steal a lock by PID/age, promote orphan staging files or replay interrupted work. A crash may leave orphan tool processes; restart does not terminate them.
 

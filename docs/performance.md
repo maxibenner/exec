@@ -3,7 +3,76 @@
 Run scripts from `macOS/`. These tools do not make model calls or read credentials.
 No third-party profiler installation is required.
 
+## Checkpoint writes and streaming CPU: before and after
+
+### Same recovery points, fewer writes
+
+A real Rust conversation turn appended one 4 KiB fake reply to an existing APFS
+record. Each save still produces a complete JSON file: eligible private macOS
+records of at least 256 KiB are cloned into a stage and only changed 16 KiB blocks
+are written. Validation, file sync, atomic rename and directory sync are unchanged.
+Small records and filesystems without cloning keep the full writer; there is no
+journal, migration or startup replay. Permission or identity uncertainty is not a
+reason to retry a partially attempted save.
+
+| History and delivery | Checkpoints (both) | Process disk writes before → after |
+|---|---:|---:|
+| 32 messages, burst / paced | 6 / 9 | 147,456 / 221,184 B, unchanged |
+| 2,000 messages, burst | 6 | 7,249,920 → 1,261,568 B (−83%) |
+| 2,000 messages, 50 ms/chunk | 9 | 10,870,784 → 1,298,432 B (−88%) |
+
+The paced turn still committed **10.83 MB of logical JSON**, and took 3.50 s before
+vs 3.54 s after. This is a write-volume improvement, not a latency claim: full
+serialization and comparison still do work, and an edit that shifts most of the
+JSON can still dirty most blocks. `ri_diskio_byteswritten` is the macOS
+charge to the test process during the turn, not physical NAND traffic or SSD wear.
+Seeding was excluded; the persisted final text and operation were read back.
+
+### Streamed Markdown in a long, tool-heavy chat
+
+On the same M1 on AC, two optimized builds ran the same notification fixture in
+before/after/after/before order (`d39798c` vs `b4382bf`). Each fresh 1000 × 760 pt
+window contained 2,000 messages and 500 completed tool pairs. An in-memory server
+sent 40 formatted tail updates at 200 ms intervals while following, then 40 while
+reading history. The production `/v1/changes` reader, `/sync` decoding, `ChatStore`,
+SwiftUI observation and native transcript all ran. This is **not** the older
+renderer-only benchmark below. Ranges span two trials per build; 100% CPU = one core.
+
+| View during 40 updates | App CPU before → after | Task energy before → after | Retired instructions before → after |
+|---|---:|---:|---:|
+| Following the reply | 20.3–20.6% → 15.3–15.7% | 0.906–0.920 → 0.533–0.548 J | 6.86–6.88 → 4.41–4.42 billion |
+| Reading earlier messages | 14.3–14.5% → 8.0–8.2% | 0.555–0.568 → 0.240–0.255 J | 4.85–4.87 → 2.46 billion |
+
+A second alternating-order comparison after integrating concurrent UI changes
+(`6d3f204` vs `3a7b1d0`) again used **36% fewer instructions following, 50% fewer
+reading history**. Following averaged 8.84% → 6.06% CPU and 2.03 → 1.36 J; reading
+history averaged 7.47% → 2.93% and 1.18 → 0.71 J. Absolute CPU and task energy
+varied substantially between measurement windows despite almost identical work
+counts. In the 32-message visible control, instructions fell only 3.5%, and CPU
+did **not** improve consistently. The clear win is avoiding work on long histories.
+
+Each phase delivered all 40 suffixes. The visible bottom gap and offscreen reading
+drift were both 0 pt; returning to the bottom displayed the final text. A 32-row
+control checks the visible phase only: its tail can remain mounted in overscan.
+Task energy excludes the helper, display, WindowServer and remote provider; these
+numbers are not a battery-life estimate.
+
+The native store reuses rows only for a verified change to the terminal assistant
+text against the exact previously rendered version. Other changes, including tool
+state, queue changes and image hydration, still get a full projection. The view
+also avoids copying history payloads into a second row array and reuses TextKit
+layout when the measured width matches. In the separate no-view full-vs-reuse
+comparison, the 2,000-row tool fixture's native projection averaged **3.54–3.56 →
+0.22–0.23 ms/update**; p95 including suffix merge and grouping was **4.85–4.87 →
+1.33–1.37 ms**. Neither figure is a frame time. Visible Markdown still costs CPU.
+
+To reproduce, use `BENCH_MODE=notified BENCH_COUNTS="32 2000" ./scripts/benchmark-transcript.sh`
+from `macOS/`. The `projection` mode and Rust `turn_cost` commands are listed below.
+
 ## Energy and latency baseline: macOS client and Rust helper
+
+The following measurements and implementation notes describe the earlier,
+pre-optimization build, not the current checkpoint writer or native streaming path.
 
 Measured on an 8-core Apple M1, 16 GiB, macOS 27.3 (26C5035r), on AC power.
 Production sources `651ff5f`; optimized Swift 6.4.2 and Rust 1.100.1 builds.
@@ -496,7 +565,7 @@ into a generated transcript copy; it does not change system preferences.
 
 Reports include actual presentation-layer offsets and converted native positions,
 logical scroll positions, current-offset overlap checks, same-frame coalescing,
-upward direction/settling, bounded offset, overscan geometry, tool-card opacity,
+upward direction/settling, bounded offset, overscan geometry, completed-tool disclosure opacity,
 passive/rejected hit-test stability, pre-delivery press/drag/context-menu rebasing,
 manual pause/resume (including the 2pt opt-out),
 resize/insets, Reduce Motion changes, history geometry and remount/navigation.
@@ -532,7 +601,7 @@ is clamped to the valid scroll range; preservation is necessarily limited at a
 boundary or when content itself reflows. Reduce Motion and detach still cancel
 immediately. Geometry-preserving status-only completion finishes existing motion
 without restarting; changed Markdown structure/styles and layout corrections settle.
-Tool entrances and the separate 200ms send anchor remain independent.
+Completed tool disclosures paint immediately; the separate 200ms send anchor is unchanged.
 
 The fixture is deterministic; compositor sampling cadence is not. These checks do
 not establish physical gesture feel, live provider pacing, GPU frame rate or final
