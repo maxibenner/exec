@@ -63,7 +63,6 @@ struct RemoteAccessSettingsView: View {
         }
         .formStyle(.grouped)
         .disabled(busy || settings.saving || !settings.loaded)
-        .ignoresSafeArea(.container, edges: .top)
         .mediaPopup(item: { invitation }, dismiss: { invitation = nil }) { code, _ in
             PairingQRCodePopup(code: code) { invitation = nil }
         }

@@ -37,8 +37,8 @@ struct SettingsView: View {
                 .frame(minWidth: 500, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .background(.background)
                 .background(SettingsWindowConfiguration())
-                // Remote Access extends only its form under the toolbar, not its QR presenter.
-                .ignoresSafeArea(.container, edges: store.settingsTab == .remoteAccess ? [] : .top)
+                // Unlike a session pane, Settings extends its detail and overlays under the toolbar.
+                .ignoresSafeArea(.container, edges: .top)
         }
         .toolbar(.visible, for: .windowToolbar)
         .navigationSplitViewStyle(.balanced)

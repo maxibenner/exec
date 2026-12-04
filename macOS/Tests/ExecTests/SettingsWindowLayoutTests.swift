@@ -75,15 +75,16 @@ import SwiftUI
             try expect(abs(contentTop - detailTop) < 1)
         }
 
-        // The QR host stops at the toolbar. Its underlying grouped form keeps its full height.
+        // The QR presenter and grouped form both reach the window top, not just the toolbar's lower edge.
         try await select(.remoteAccess)
         guard let content = window.contentView,
               let pane = find(SettingsWindowConfiguration.ConfigurationView.self, in: content),
               let form = find(RelayFocusDismissal.FocusView.self, in: content)?.enclosingScrollView else {
             throw CheckFailure(description: "Missing Remote Access pane or form")
         }
-        try expect(abs(pane.convert(pane.bounds, to: nil).maxY - window.contentLayoutRect.maxY) < 1)
-        try expect(abs(form.convert(form.bounds, to: nil).maxY - content.convert(content.bounds, to: nil).maxY) < 1)
+        let windowTop = content.convert(content.bounds, to: nil).maxY
+        try expect(abs(pane.convert(pane.bounds, to: nil).maxY - windowTop) < 1)
+        try expect(abs(form.convert(form.bounds, to: nil).maxY - windowTop) < 1)
     }
 
     private func findIcons(in view: NSView) -> [SettingsSidebarImageView] {
