@@ -99,6 +99,7 @@ async fn investigate_during_approval_never_runs_tools_or_changes_parent_or_queue
         assert_eq!(requests.len(), 3);
         for r in &requests[1..] {
             assert!(r.tools.is_empty());
+            assert!(!r.instructions.contains("Exec-Result-Refs:"));
             assert_eq!(r.model, before.model);
             assert_eq!(r.effort.as_deref(), Some("high"));
             for expected in ["custom style", "frozen project rules", &before.workspace] {
@@ -236,6 +237,103 @@ async fn investigate_http_requires_local_bearer_and_exact_bounded_contract() {
         .unwrap();
     assert_eq!(response.status(), 403);
     assert_eq!(provider.count(), 1);
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn investigate_http_only_returns_ids_of_offered_persisted_results() {
+    use exec_agent::storage::JsonConversationStore;
+    let root = directory();
+    let store = JsonConversationStore::open(root.path()).await.unwrap();
+    let parent = conversation(FakeProvider::new(vec![answer()]), vec![]);
+    complete(parent.submit("question".into()).unwrap()).await;
+    let mut record = parent.record();
+    let names = ["read_file", "inspect_file", "shell", "edit_file"];
+    record.messages.push(Message::Assistant {
+        id: new_id(),
+        text: String::new(),
+        status: MessageStatus::Completed,
+        calls: names
+            .iter()
+            .map(|&name| ToolCall {
+                name: name.into(),
+                id: format!("call-{name}"),
+                arguments: json!({"path":"not-to-be-duplicated"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            })
+            .collect(),
+    });
+    let ids = names.map(|name| {
+        let id = new_id();
+        record.messages.push(Message::Tool {
+            id: id.clone(),
+            call_id: format!("call-{name}"),
+            text: "recorded result".into(),
+            details: None,
+            outcome: if name == "edit_file" {
+                ToolOutcome::Denied
+            } else {
+                ToolOutcome::Completed
+            },
+        });
+        id
+    });
+    let id = record.id.clone();
+    store.save(record).await.unwrap();
+    let provider = FakeProvider::new(vec![response(vec![
+        ProviderEvent::Text("**Answer**\n\nExec-Result-Refs: R2 R1 R2".into()),
+        ProviderEvent::Done,
+    ])]);
+    let manager = AgentManager::open(store, |_| (provider.clone(), vec![]))
+        .await
+        .unwrap();
+    let c = manager.get(&id).unwrap();
+    let before = c.record();
+    let service = start_service(ServiceOptions {
+        manager,
+        provider: provider.clone(),
+        access: http_access(),
+        tools: vec![],
+        address: "127.0.0.1:0".parse().unwrap(),
+    })
+    .await
+    .unwrap();
+    let body = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!(
+            "http://{}/v1/conversations/{id}/investigate",
+            service.address
+        ))
+        .bearer_auth(API_TOKEN)
+        .json(&json!({"quote":"passage", "query":"why?"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        body,
+        json!({"answer":"**Answer**", "referencedResults":[ids[0], ids[2]]})
+    );
+    assert_eq!(c.record(), before);
+    {
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].tools.is_empty());
+        let prompt = &requests[0].instructions;
+        assert!(
+            prompt.contains("R1: shell (result 2)") && prompt.contains("R2: read_file (result 4)")
+        );
+        assert!(!prompt.contains("R3:") && !prompt.contains("not-to-be-duplicated"));
+        assert!(ids.iter().all(|id| !prompt.contains(id)));
+    }
     service.close().await.unwrap();
 }
 

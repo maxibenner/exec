@@ -1,24 +1,33 @@
 import AppKit
 
 @MainActor enum LinkedTextMenu {
-    // Keep AppKit's localized titles, targets, dynamic submenus and validation.
-    // Identify reading actions by selectors/identifiers, never by English titles.
+    // Strip the standard editing and Speech groups by their public commands.
+    // Leave selection-specific items (Look Up, Translate, links, Search, Share)
+    // intact: their localized titles, targets and even availability are AppKit's.
+    private static let excluded: Set<Selector> = [
+        #selector(NSText.cut(_:)), #selector(NSText.paste(_:)), #selector(NSText.delete(_:)),
+        #selector(NSTextView.pasteAsPlainText(_:)), #selector(NSTextView.pasteAsRichText(_:)),
+        #selector(NSFontManager.orderFrontFontPanel(_:)), #selector(NSText.underline(_:)),
+        #selector(NSText.checkSpelling(_:)), #selector(NSTextView.orderFrontSubstitutionsPanel(_:)),
+        #selector(NSResponder.uppercaseWord(_:)), #selector(NSResponder.makeBaseWritingDirectionNatural(_:)),
+        #selector(NSTextView.changeLayoutOrientation(_:)),
+        #selector(NSTextView.startSpeaking(_:)), #selector(NSTextView.stopSpeaking(_:))
+    ]
+
     static func keepReadingActions(in menu: NSMenu) {
-        let reading: Set<String> = [
-            "copy:", "copyLink:", "selectAll:", "lookUpSelection:", "quickLookWithEvent:",
-            "_rvMenuItemAction", "_searchWithGoogleFromMenu:", "_openLinkFromMenu:",
-            "_performStandardShareMenuItem:", "orderFrontSharingServicePicker:",
-            "toggleQuickLookPreviewPanel:", "startSpeaking:", "stopSpeaking:"
-        ]
-        func keep(_ item: NSMenuItem) -> Bool {
-            if item.menu === NSApp.servicesMenu || item.submenu != nil && item.submenu === NSApp.servicesMenu { return true }
-            if item.identifier?.rawValue == "__NSTextViewContextSubmenuIdentifierOpenWith" { return true }
-            if let action = item.action, reading.contains(NSStringFromSelector(action)) { return true }
-            return item.submenu?.items.contains(where: keep) == true
+        // Services and other plug-ins can be added *during presentation* without
+        // appearing in menu.items. Opt out here, not in a tracking callback.
+        menu.allowsContextMenuPlugIns = false
+        if #available(macOS 15.2, *) { menu.automaticallyInsertsWritingToolsItems = false }
+
+        func excludes(_ item: NSMenuItem) -> Bool {
+            if let action = item.action, excluded.contains(action) { return true }
+            guard let submenu = item.submenu else { return false }
+            return submenu === NSApp.servicesMenu || submenu.items.contains(where: excludes)
         }
         var afterSeparator = true
         for item in menu.items {
-            if item.isSeparatorItem ? afterSeparator : !keep(item) { menu.removeItem(item) }
+            if item.isSeparatorItem ? afterSeparator : excludes(item) { menu.removeItem(item) }
             else { afterSeparator = item.isSeparatorItem }
         }
         if let last = menu.items.last, last.isSeparatorItem { menu.removeItem(last) }

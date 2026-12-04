@@ -1,6 +1,7 @@
 import AppKit
 import CryptoKit
 import ExecTranscript
+import SwiftUI
 
 private func unwrap<T>(_ value: T?, _ description: String) throws -> T {
     guard let value else { throw CheckFailure(description: description) }
@@ -334,6 +335,51 @@ private actor SuspendedMarkdownImageTransport: AgentTransport {
         try await Task.sleep(for: .milliseconds(10))
         let finalRequests = try await requestedSources()
         try expect(finalRequests == [workspace, online, failed], "Redraw and popup activation must not repeat requests")
+        try checkOverlayGeometry(popup)
+    }
+
+    /// Measure the image and controls in a hosted popup, not just the aspect-fit calculation.
+    private func checkOverlayGeometry(_ landscape: ChatImagePreview) throws {
+        let enhancedUI = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = NSApp.accessibilityAttributeValue(enhancedUI)
+        NSApp.accessibilitySetValue(true, forAttribute: enhancedUI)
+        defer { NSApp.accessibilitySetValue(previous, forAttribute: enhancedUI) }
+
+        func frames(_ role: NSAccessibility.Role, in node: AnyObject) -> [CGRect] {
+            if node.accessibilityRole?() == role, let frame = node.accessibilityFrame?() { return [frame] }
+            return (node.accessibilityChildren?() ?? []).flatMap { frames(role, in: $0 as AnyObject) }
+        }
+        let state = TranscriptState()
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1200, height: 720), styleMask: .borderless,
+                              backing: .buffered, defer: false)
+        defer { window.contentView = nil }
+        func fixture(width: Int, height: Int) throws -> ChatImagePreview {
+            let bytes = try png(width: width, height: height)
+            return ChatImagePreview(image: try unwrap(NSImage(data: bytes), "Invalid fixture"), label: "Fixture",
+                                    data: bytes, filename: "Fixture.png")
+        }
+        for content in try [landscape, fixture(width: 1, height: 1), fixture(width: 1, height: 64), fixture(width: 64, height: 1)] {
+            let host = NSHostingView(rootView: ChatMediaOverlay(preview: ChatMediaPreview(content, owner: state)))
+            host.sizingOptions = []
+            window.contentView = host
+            for viewport in [CGSize(width: 1200, height: 720), CGSize(width: 400, height: 480)] {
+                window.setContentSize(viewport)
+                host.layoutSubtreeIfNeeded()
+                let bounds = window.convertToScreen(host.convert(host.bounds, to: nil))
+                let image = try unwrap(frames(.image, in: host).first, "Missing accessible popup image")
+                let buttons = frames(.button, in: host).sorted { $0.minX < $1.minX }
+                try expect(buttons.count == 2 && buttons.allSatisfy { !$0.isEmpty && bounds.contains($0) && $0.maxY < image.minY }
+                           && buttons[0].maxX <= buttons[1].minX, "Both controls must fit below the image: \(buttons)")
+                let source = content.image.size
+                let proportional = source.width > source.height
+                    ? abs(image.height - image.width * source.height / source.width) <= 1
+                    : abs(image.width - image.height * source.width / source.height) <= 1
+                let fillsWidth = abs(image.width - bounds.width) <= 1
+                let fillsHeight = abs(image.maxY - bounds.maxY) <= 1 && buttons[0].minY - bounds.minY <= 16
+                try expect(bounds.contains(image) && abs(image.midX - bounds.midX) <= 1 && proportional && (fillsWidth || fillsHeight),
+                           "Expected a centered, proportional edge-to-edge fit for \(source) in \(bounds); got \(image)")
+            }
+        }
     }
 
     func directImagesCancelInFlightAndDropQueuedDraws() async throws {

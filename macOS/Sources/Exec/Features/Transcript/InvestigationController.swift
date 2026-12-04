@@ -28,7 +28,10 @@ import os
     private var completed: [InvestigationRecord] = []
     private let cache: InvestigationCache
     @ObservationIgnored private var sessionID: UUID?
-    @ObservationIgnored private var request: Request?
+    typealias ReplyRequest = @MainActor (String, String) async throws -> InvestigationReply
+    typealias ResolveResults = @MainActor ([UUID]) -> [Message]
+    @ObservationIgnored private var request: ReplyRequest?
+    @ObservationIgnored private var resolveResults: ResolveResults?
     @ObservationIgnored private var task: Task<Void, Never>?
 
     // Windows may share a cache; clearing a session must also invalidate pending late replies.
@@ -43,6 +46,19 @@ import os
     deinit { task?.cancel() }
 
     func bind(sessionID: UUID?, request: @escaping Request) {
+        bind(sessionID: sessionID, resolveResults: { _ in [] }) { quote, query in
+            try await InvestigationReply(answer: request(quote, query))
+        }
+    }
+
+    func transcriptMessages(for record: InvestigationRecord) -> [Message] {
+        guard case let .answer(current, _) = presentation?.phase, current == record,
+              let ids = record.referencedResults, let resolveResults else { return record.transcriptMessages }
+        return record.transcriptMessages + resolveResults(ids)
+    }
+
+    func bind(sessionID: UUID?, resolveResults: @escaping ResolveResults, request: @escaping ReplyRequest) {
+        self.resolveResults = sessionID == nil ? nil : resolveResults
         self.request = sessionID == nil ? nil : request
         guard sessionID != self.sessionID else { return }
         dismiss()
@@ -93,10 +109,10 @@ import os
         task = Task { [weak self] in
             guard !Task.isCancelled else { return }
             do {
-                let answer = try await request(item.anchor.quote, query)
-                guard !answer.allSatisfy(\.isWhitespace) else { throw ExecError("No answer was returned.") }
+                let reply = try await request(item.anchor.quote, query)
+                guard !reply.answer.allSatisfy(\.isWhitespace) else { throw ExecError("No answer was returned.") }
                 guard let self, !Task.isCancelled, self.presentation?.id == item.id, self.sessionID == sessionID else { return }
-                let record = InvestigationRecord(id: UUID(), anchor: item.anchor, query: query, answer: answer)
+                let record = InvestigationRecord(id: UUID(), anchor: item.anchor, query: query, reply: reply)
                 var saved = false
                 do {
                     let records = try cache.append(record, sessionID: sessionID)

@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 @MainActor struct InvestigationRoutingTests {
     func routesMountedText() throws {
@@ -65,5 +66,53 @@ import AppKit
         view.update(messages: restored, jumpRequest: 0)
         view.toggleToolRun(run)
         try checkAddresses()
+
+        // The same independently hosted text, including expanded tool inputs, links and diff
+        // code, must not manufacture a new scope when mounted in a popup transcript.
+        let popupState = TranscriptState(surface: .investigation)
+        popupState.expandedRuns = state.expandedRuns
+        popupState.expanded = state.expanded
+        let popupScroll = TranscriptScrollView(state: popupState)
+        window.contentView = popupScroll
+        defer { popupScroll.detach() }
+        popupScroll.update(messages: restored, jumpRequest: 0)
+        popupScroll.layoutSubtreeIfNeeded()
+        let popupText = mountedText(in: popupScroll)
+        try expect(popupText.count == expected.values.reduce(0) { $0 + $1.count })
+        try expect(popupText.allSatisfy { $0.investigationScope == nil })
+
+        try checkPopupTranscript()
+    }
+
+    private func checkPopupTranscript() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = InvestigationCache(temporaryDirectory: root, profile: try AgentBundleConfiguration(info: [:]))
+        let anchor = InvestigationAnchor(messageID: UUID(), surface: "body", range: NSRange(location: 0, length: 1), quote: "A")
+        let record = InvestigationRecord(id: UUID(), anchor: anchor, query: "Why?",
+            answer: "**First.**\n\n" + String(repeating: "A paragraph.\n\n", count: 60) + "Last.")
+        let session = UUID(), controller = InvestigationController(cache: cache)
+        _ = try cache.append(record, sessionID: session)
+        controller.bind(sessionID: session) { _, _ in throw CancellationError() }
+        controller.reopen(record)
+        let size = CGSize(width: 400, height: 480)
+        let host = NSHostingView(rootView: InvestigationPopup(controller: controller, windowSize: size))
+        let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        func descendants<V: NSView>(_ type: V.Type, in root: NSView) -> [V] {
+            if let match = root as? V { return [match] }
+            return root.subviews.flatMap { descendants(type, in: $0) }
+        }
+        guard let scroll = descendants(TranscriptScrollView.self, in: host).first else {
+            throw CheckFailure(description: "Investigation did not mount the native transcript")
+        }
+        let text = descendants(LinkedText.TextView.self, in: scroll)
+        try expect(text.count == 2 && text.allSatisfy { $0.investigationScope == nil })
+        try expect(text.contains { $0.string == record.query })
+        try expect(text.contains { $0.string.hasPrefix("First.") && $0.string.contains("Last.") })
+        try expect(scroll.state.layout.totalHeight > scroll.contentSize.height && scroll.contentView.bounds.minY == 0)
+        try expect(host.fittingSize.width <= size.width && host.fittingSize.height <= size.height)
     }
 }

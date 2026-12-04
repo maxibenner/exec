@@ -63,6 +63,8 @@ import SwiftUI
         guard let body = requests[0].body else { throw CheckFailure(description: "Missing POST body") }
         try expect(try JSONDecoder().decode(AgentJSON.self, from: body) == .object(["quote": .string(anchor.quote), "query": .string(query)]))
         try expect(store.busy && store.messages == messages && store.queuedMessages == queued && store.error == nil)
+        guard let plain = try cache.load(id).first else { throw CheckFailure(description: "Missing text-only answer") }
+        try expect(plain.referencedResults == nil && controller.transcriptMessages(for: plain).map(\.text) == [query, answer])
         store.unbindInvestigations(controller, mount: detached)
         controller.begin(anchor)
         try expect(!controller.isPresented)
@@ -84,6 +86,70 @@ import SwiftUI
             try expect((reopened.error == nil) == succeeds)
             try expect(try cache.load(id).map(\.answer) == (succeeds ? [] : [answer]))
         }
+        try await referencedResultsAcrossRemount()
+    }
+
+    private func referencedResultsAcrossRemount() async throws {
+        let session = UUID(), shell = UUID(), list = UUID(), privateTool = UUID(), missing = UUID()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = InvestigationCache(temporaryDirectory: root, profile: try AgentBundleConfiguration(info: [:]))
+        let transport = FakeAgentTransport(), path = AgentAPI.path(session, "/investigate")
+        let provider = AgentAccounts(api: AgentAPI(transport: transport))
+        let store = ChatStore(provider: provider), controller = InvestigationController(cache: cache)
+        defer { store.closePresentation() }
+        guard case .object(var fields) = try AgentIntegrationTests.fixture() else { throw CheckFailure(description: "Missing fixture") }
+        fields["id"] = .string(session.uuidString)
+        let pending = try AgentJSON.object(fields).decoded(AgentSnapshot.self)
+        try store.apply(pending)
+        guard let transient = store.messages.last?.id else { throw CheckFailure(description: "Missing pending card") }
+        let anchor = InvestigationAnchor(messageID: pending.messages[0].id, surface: "body", range: NSRange(location: 0, length: 3), quote: "Run")
+        var history = fields["messages"]!.array
+        guard case .object(var plan) = history.removeLast() else { throw CheckFailure(description: "Missing plan") }
+        plan["calls"] = .array(plan["calls"]!.array + ["list_files", "inspect_file"].map {
+            .object(["id": .string($0), "name": .string($0), "arguments": .object([:])])
+        })
+        history.append(.object(plan))
+        for (id, call, text) in [(shell, "call-one", "actual shell output"), (list, "list_files", "actual directory listing"),
+                                 (privateTool, "inspect_file", "not for the popup")] {
+            history.append(.object(["id": .string(id.uuidString), "role": .string("tool"), "outcome": .string("completed"),
+                                    "callID": .string(call), "text": .string(text)]))
+        }
+        fields["messages"] = .array(history); fields["approval"] = .null; fields["operation"] = .null
+        let settled = try AgentJSON.object(fields).decoded(AgentSnapshot.self)
+        try store.apply(settled)
+        try expect(store.messages[2].id == transient && transient != shell)
+        let ids = [shell, shell, missing, list, privateTool, UUID()].map { AgentJSON.string($0.uuidString) }
+        let malformed: [AgentJSON] = [.number(0), .string(privateTool.uuidString + "\0trailing bytes")]
+        try await transport.reply(path, .object(["answer": .string("**Explanation**"), "referencedResults": .array(malformed + ids)]))
+        store.bindInvestigations(controller, mount: UUID())
+        controller.begin(anchor); controller.submit("Why?")
+        try await SessionLifecycleTests.wait("answer with references") { if case .answer = controller.presentation?.phase { true } else { false } }
+        guard let record = try cache.load(session).first else { throw CheckFailure(description: "Missing investigation") }
+        try expect(record.referencedResults == [shell, missing, list, privateTool])
+        let json = try JSONEncoder().encode(record)
+        guard case .object(let payload) = try JSONDecoder().decode(AgentJSON.self, from: json) else { throw CheckFailure(description: "Missing payload") }
+        try expect(Set(payload.keys) == ["id", "anchor", "query", "answer", "referencedResults"])
+        let rows = controller.transcriptMessages(for: record)
+        try expect(rows == record.transcriptMessages + [Message(id: shell, role: .tool, text: store.messages[2].text, toolResult: store.messages[2].toolResult), store.messages[3]])
+        let collapsed = TranscriptItem.project(rows, expandedRuns: [], earlierToolCalls: true)
+        guard collapsed.count == 3, case .run(let run, count: 2, expanded: false) = collapsed.last else {
+            throw CheckFailure(description: "Expected query, Markdown answer, and earlier shell/list disclosure")
+        }
+        let expanded = TranscriptItem.project(rows, expandedRuns: [run], earlierToolCalls: true)
+        try expect(expanded.count == 5 && Set(expanded.map(\.id)).count == 5)
+
+        let cold = ChatStore(provider: provider), reopened = InvestigationController(cache: cache)
+        defer { cold.closePresentation() }
+        try cold.apply(settled)
+        try expect(cold.messages[2].id == shell)
+        cold.bindInvestigations(reopened, mount: UUID()); reopened.reopen(record)
+        let restored = reopened.transcriptMessages(for: record)
+        try expect(TranscriptItem.project(restored, expandedRuns: [run], earlierToolCalls: true) == expanded)
+        try cold.apply(pending)
+        try expect(reopened.transcriptMessages(for: record) == record.transcriptMessages) // No completed rows available.
+        let requests = await transport.requests
+        try expect(requests.count == 1 && requests[0].path == path)
     }
 
     func confirmedDeletions() async throws {

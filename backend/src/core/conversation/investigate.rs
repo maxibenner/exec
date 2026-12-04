@@ -1,5 +1,7 @@
 //! A single private inference, not a submission, fork, or child conversation.
+mod references;
 use super::*;
+pub(crate) use references::InvestigationAnswer;
 
 const MAX_ANSWER: usize = 32 * 1024;
 const DEADLINE: Duration = Duration::from_secs(60);
@@ -39,6 +41,18 @@ impl Conversation {
         query: &str,
         caller: CancellationToken,
     ) -> Result<String> {
+        Ok(self
+            .investigate_with_references(quote, query, caller)
+            .await?
+            .answer)
+    }
+
+    pub(crate) async fn investigate_with_references(
+        &self,
+        quote: &str,
+        query: &str,
+        caller: CancellationToken,
+    ) -> Result<InvestigationAnswer> {
         for (text, limit) in [(quote, 16 * 1024), (query, 4 * 1024)] {
             if text.len() > limit || text.contains('\0') || text.trim().is_empty() {
                 return Err(Error::Invalid("Invalid investigation quote or query."));
@@ -46,7 +60,7 @@ impl Conversation {
         }
         check_cancel(&caller)?;
         let cancel = caller.child_token();
-        let (mut request, history, session) = {
+        let (mut request, cards, history, session) = {
             let state = self.state();
             if state.disposed {
                 return Err(Error::Closed);
@@ -71,6 +85,7 @@ impl Conversation {
             request.message_ids.push(new_id());
             (
                 request,
+                references::candidates(&record.messages[..end]),
                 record.provider_images(),
                 state.investigation_epoch.clone(),
             )
@@ -81,7 +96,10 @@ impl Conversation {
             self.provider
                 .prepare_model(&request.model, cancel.clone())
                 .await?;
-            self.resolve_images(&mut request, &history, false).await?;
+            let offered = {
+                let visible = self.resolve_images(&mut request, &history, false).await?;
+                references::offer(&mut request, &visible, cards)
+            };
             check_cancel(&cancel)?;
             check_cancel(&session)?;
             let mut stream = self.provider.stream(request);
@@ -106,7 +124,9 @@ impl Conversation {
                         answer = text
                     }
                     ProviderEvent::ResponseGap | ProviderEvent::Metadata { .. } => {}
-                    ProviderEvent::Done if !answer.trim().is_empty() => return Ok(answer),
+                    ProviderEvent::Done if !answer.trim().is_empty() => {
+                        return references::finish(answer, &offered);
+                    }
                     // No partial answer, tool preparation, or follow-up request.
                     _ => return Err(Error::Provider(ProviderFailure::MalformedResponse)),
                 }

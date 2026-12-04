@@ -13,12 +13,60 @@ struct InvestigationAnchor: Codable, Hashable {
     }
 }
 
+struct InvestigationReply {
+    let answer: String
+    let referencedResults: [UUID]?
+
+    init(answer: String, references: AgentJSON = .null) {
+        self.answer = answer
+        var ids: [UUID] = []
+        for entry in references.array {
+            // Darwin UUID parsing can ignore trailing bytes after a NUL.
+            guard let raw = entry.string, raw.utf8.count == 36,
+                  let id = UUID(uuidString: raw), !ids.contains(id) else { continue }
+            ids.append(id)
+            if ids.count == 4 { break }
+        }
+        referencedResults = ids.isEmpty ? nil : ids
+    }
+}
+
 /// The entire on-disk payload of a completed investigation. No transcript or request context.
 struct InvestigationRecord: Identifiable, Codable, Equatable {
     let id: UUID
     let anchor: InvestigationAnchor
     let query: String
     let answer: String
+    let referencedResults: [UUID]?
+
+    init(id: UUID, anchor: InvestigationAnchor, query: String, reply: InvestigationReply) {
+        self.id = id
+        self.anchor = anchor
+        self.query = query
+        answer = reply.answer
+        referencedResults = reply.referencedResults
+    }
+
+    init(id: UUID, anchor: InvestigationAnchor, query: String, answer: String) {
+        self.init(id: id, anchor: anchor, query: query, reply: .init(answer: answer))
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        // Missing (old cache) or malformed optional references cannot hide the answer.
+        try self.init(id: values.decode(UUID.self, forKey: .id), anchor: values.decode(InvestigationAnchor.self, forKey: .anchor),
+                      query: values.decode(String.self, forKey: .query),
+                      reply: .init(answer: values.decode(String.self, forKey: .answer),
+                                   references: (try? values.decode(AgentJSON.self, forKey: .referencedResults)) ?? .null))
+    }
+
+    var transcriptMessages: [Message] {
+        // Both identities derive from the cache record, not from mount or selection state.
+        var queryID = id.uuid
+        queryID.0 ^= 0x80
+        return [Message(id: UUID(uuid: queryID), role: .user, text: query),
+                Message(id: id, role: .assistant, text: answer)]
+    }
 }
 
 /// One atomic file per session, in completion order. This is intentionally a purgeable cache.

@@ -28,7 +28,7 @@ enum TranscriptItem: Equatable {
         }
     }
 
-    static func project(_ messages: [Message], expandedRuns: Set<UUID>) -> [Self] {
+    static func project(_ messages: [Message], expandedRuns: Set<UUID>, earlierToolCalls: Bool = false) -> [Self] {
         var rows: [Self] = []
         var owners: [String: UUID] = [:]
         typealias Entry = (owner: UUID, call: ToolCall, message: Message)
@@ -60,7 +60,10 @@ enum TranscriptItem: Equatable {
                     continue
                 }
                 switch ToolDisplayMetadata(name: call.name).transcriptStyle {
-                case .activityOnly: continue
+                case .activityOnly:
+                    // A normal transcript elides directory listings. When explicitly cited,
+                    // the very same completed result belongs in the earlier-calls disclosure.
+                    if earlierToolCalls, call.name == "list_files" { calls.append(entry) }
                 case .action: calls.append(entry)
                 case .publication:
                     if message.isVisibleInTranscript {

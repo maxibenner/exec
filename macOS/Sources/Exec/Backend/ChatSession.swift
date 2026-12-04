@@ -221,6 +221,9 @@ import CryptoKit
     private var stopTask: Task<Void, Never>?
     private var clearTask: Task<Void, Never>?
     private var pendingIDs: [String: UUID] = [:]
+    // Persisted result UUID -> verified parent row position. A live row may still
+    // use its pending UUID, and paged snapshots may replace or drop whole rows.
+    private var investigationRows: [UUID: Int] = [:]
     let conversationImages = ConversationImages()
 
     // Moving a shared TranscriptState between windows can mount the next view before
@@ -234,7 +237,16 @@ import CryptoKit
         if investigationMount != mount { controller.dismiss() }
         investigationMount = mount
         let id = investigationSessionID
-        controller.bind(sessionID: id) { [weak self] quote, query in
+        controller.bind(sessionID: id, resolveResults: { [weak self] ids in
+            guard let self, let id, investigationSessionID == id, investigationMount == mount else { return [] }
+            return ids.compactMap { storedID in
+                guard let index = investigationRows[storedID], messages.indices.contains(index),
+                      let tool = messages[index].toolResult else { return nil }
+                // Use the real projected result with its persisted identity in the popup;
+                // unlike the parent row, it never went through a pending state here.
+                return Message(id: storedID, role: .tool, text: messages[index].text, toolResult: tool)
+            }
+        }) { [weak self] quote, query in
             guard let self, let id, investigationSessionID == id, investigationMount == mount else { throw CancellationError() }
             // An investigation is independent of the active turn and never enters its queue.
             let response = try await api.request("POST", AgentAPI.path(id, "/investigate"),
@@ -242,7 +254,7 @@ import CryptoKit
             try Task.checkCancellation()
             guard investigationSessionID == id, investigationMount == mount else { throw CancellationError() }
             guard let answer = response["answer"].string else { throw ExecError("The backend returned an invalid investigation answer.") }
-            return answer
+            return InvestigationReply(answer: answer, references: response["referencedResults"])
         }
     }
 
@@ -645,7 +657,7 @@ import CryptoKit
         isStopping = stopTask != nil || value.operation?.state == "cancelling"
         isSending = value.operation?.active == true && !isCompacting
         if !operationActive { isCompacting = false }
-        messages = try value.transcript(images: conversationImages.cache, pendingIDs: &pendingIDs)
+        messages = try projectMessages(value)
         try tools.apply(value.approval)
         updateSleepActivity()
         loadImages()
@@ -661,6 +673,20 @@ import CryptoKit
             }
         }
     }
+    private func projectMessages(_ snapshot: AgentSnapshot) throws -> [Message] {
+        var indices: [UUID: Int] = [:]
+        do {
+            let rows = try snapshot.transcript(images: conversationImages.cache, pendingIDs: &pendingIDs) { id, index in
+                indices[id] = index
+            }
+            investigationRows = indices
+            return rows
+        } catch {
+            investigationRows = [:]
+            throw error
+        }
+    }
+
     private func updateQueuedMessages(from snapshot: AgentSnapshot) {
         guard !deletedRemotely else { return }
         let next = snapshot.queuedMessages(images: conversationImages.cache)
@@ -689,7 +715,7 @@ import CryptoKit
                             updateQueuedMessages(from: snapshot)
                         }
                         let streamed = Dictionary(uniqueKeysWithValues: messages.filter { $0.status == .streaming }.map { ($0.id, $0.text) })
-                        let next = try snapshot.transcript(images: conversationImages.cache, pendingIDs: &pendingIDs).map { row in
+                        let next = try projectMessages(snapshot).map { row in
                             var row = row
                             if row.status == .streaming, let text = streamed[row.id] { row.text = text }
                             return row

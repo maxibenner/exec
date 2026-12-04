@@ -1295,7 +1295,7 @@ async fn handle(
                 }
                 other => other.into(),
             })?;
-        return Ok(json_response(200, json!({"answer":answer})));
+        return Ok(json_response(200, answer));
     }
     let conversation = options.manager.get(parts[0])?;
     match (method.as_str(), action) {

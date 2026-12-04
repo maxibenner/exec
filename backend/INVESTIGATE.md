@@ -11,11 +11,34 @@ single non-streaming, non-cacheable JSON response:
 {"answer":"…"}
 ```
 
-Only those two string fields are accepted. Both must contain non-whitespace
+Only `quote` and `query` are accepted in the request. Both must contain non-whitespace
 text and no NUL. Limits are 16 KiB for the quote, 4 KiB for the query (UTF-8),
 128 KiB for the encoded body, and 32 KiB for the answer. The route requires a
 loopback TCP peer and API bearer authentication. It is not a browser or paired
 remote-device capability; forwarded headers do not establish locality.
+
+## Optional result cards
+
+A response can also include `referencedResults`: up to four unique, persisted **tool
+result message UUIDs** from this conversation (not call IDs). Render `answer` as
+Markdown, then append the corresponding already-held cards in array order. Skip
+unavailable cards; these IDs are not permission to load files, logs, resources,
+other conversations or more history. The field is omitted when empty.
+
+The side request can offer up to eight recent completed ordinary results of
+`read_file`, `edit_file`, `shell`, `list_files`, `search_text`, `web_search` and
+`fetch_content`. Only matching ordinary result types are considered; no private
+inspection, visual/publication, media or delegation results. Both the plan and
+result must be in the captured settled prefix and the adapter's visible context.
+The bounded index gives only request-local handles, tool names and result positions;
+it neither duplicates payloads nor exposes compacted history.
+
+If cards are offered, the model may append an unindented final line outside code,
+for example `Exec-Result-Refs: R2 R1`. The server removes that reserved metadata
+line, resolves only offered handles, and deduplicates in first-mention order.
+Unknown, malformed or excessive selections grant no cards; the Markdown body
+stands alone. Nonterminal mentions and fenced examples remain answer text. With
+no cards offered there is no index, footer instruction or footer interpretation.
 
 ## Inference boundary
 
