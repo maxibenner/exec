@@ -3,6 +3,157 @@
 Run scripts from `macOS/`. These tools do not make model calls or read credentials.
 No third-party profiler installation is required.
 
+## Energy and latency baseline: macOS client and Rust helper
+
+Measured on an 8-core Apple M1, 16 GiB, macOS 27.3 (26C5035r), on AC power.
+Production sources `651ff5f`; optimized Swift 6.4.2 and Rust 1.100.1 builds.
+The installed app observation below is identified separately. These are local
+measurements, not budgets, estimates of cloud compute, or battery-life predictions.
+
+### Native transcript
+
+Two fresh processes per history size, ordered short/long/long/short. Production
+virtual transcript, 1000 × 760 pt viewport, alternating user text and assistant
+Markdown with fenced code. Tables show the range of the two trials, not a
+confidence interval. CPU 100% is one core. Power is average **task** mW during
+that phase; energy in joules is often better for comparing a fixed amount of work.
+
+| Workload | 32 messages: CPU / task mW | 2,000 messages: CPU / task mW |
+|---|---:|---:|
+| Nearby scroll, 120 × 60 pt | 23–24% / 192–215 | 23% / 209–223 |
+| Distant history sweep, 240 positions | 27% / 271–302 | 94% / 2,415–2,435 |
+| Resize through 60 widths | 31–33% / 442–506 | 32–33% / 467–489 |
+| Follow 80 tail updates, 200 ms requested spacing | 14.8% / 61–62 | 17.7–18.4% / 99–103 |
+| Read earlier history during 40 tail updates | 1.7–1.9% / 1.0–1.1 | 7.0–7.4% / 21–24 |
+
+- Nearby scrolling was insensitive to history size in this fixture. Distant scrolling
+  was not: **1.36–1.45 J in 4.8–5.0 s vs 14.80–14.81 J in 6.1 s**. The normalized sweep
+  crosses far more distinct cold rows in a long history; this is not a same-distance
+  gesture or an FPS measurement. A separate 3 s stack sample during the long sweep
+  showed `TranscriptScrollView.refresh`, SwiftUI row fitting/layout, Markdown
+  construction and TextKit layout. The sampled trial is excluded from all numbers.
+- Visible streaming cost **13 mJ/update** for 32 messages and **21–22 mJ/update**
+  for 2,000, including the scheduled gaps and settling. The offscreen-tail phase
+  used shorter appended strings, so it is not a pure visibility A/B. Bottom gap
+  and reading offset drift were both 0 pt in all four virtual trials.
+- Process physical footprint at mount was 51–54 MiB; after traversing history it
+  was 96 MiB (short) and 113–116 MiB (long). Lifetime peak RSS was 108 vs 131–133
+  MiB by trial end. Footprint and RSS are different counters; neither is a leak test.
+- The isolated working indicator was visibly animating (15 active animations,
+  changed presentation opacity, zero new starts). All four settled ~10 s animated
+  phases across two processes used **<0.01% app CPU**. The first hidden-to-animated
+  transition, including 2 s settling, cost 38–73 ms CPU and raised end footprint
+  by about 12 MiB. This is **not** an estimate of GPU/WindowServer power or other
+  native spinners.
+
+**Before layout:** a separate warmed, no-view benchmark changes just one terminal
+message, 80 times per case. It measures the typed suffix merge, image-reference and
+message projection, and collapsed tool-run grouping, not transport, JSON decoding or
+frame presentation. Median wall ms/update, two trials:
+
+| History | Text only | One completed `read_file` plan/result pair per four messages |
+|---|---:|---:|
+| 32 messages | 0.024–0.025 | 0.074–0.075 |
+| 400 messages | 0.254–0.258 | 0.853–0.858 |
+| 2,000 messages | 1.23 | 4.11–4.32 (p95 4.29–4.43) |
+
+At 2,000 messages with tools, mean merge time was 0.09–0.10 ms, native message
+projection 2.85–2.95 ms, and grouping 1.06–1.10 ms. Unchanged pages took the
+no-projection path. A small wire response does **not** imply a small main-thread
+update: `ChatStore.apply` rebuilds rows via `AgentSnapshot.transcript`, and
+`TranscriptItem.project` groups them again for display.
+
+### Local transport, storage and sleep
+
+- **Reads:** a fresh release helper and production Swift HTTP reader, one disposable
+  conversation, 512 ASCII bytes/message. Cold means a new reader/proof cache, not
+  flushed OS disk caches. With 32 messages, backfill took 1 request, 20,062 response
+  bytes and 10–11 ms; with 2,000, **63 sequential requests, 1,254,638 bytes and
+  43–95 ms** before the full native snapshot was available. These are loopback
+  times, not first-paint or remote RTT. Fifty forced warm reads of the 2,000-message
+  fixture returned only 73,550 bytes **total** (about 1.47 kB/read).
+- **Idle:** one loaded 2,000-message reader stayed subscribed over a heartbeat:
+  **0 `/sync` reads in 23.1 s**; client/helper used 0.98/0.42 ms CPU respectively.
+  Injecting only the legacy `/changes` 404 gave 10 reads in 22.7 s (17.36/2.43 ms
+  CPU). Each reader then observed a deliberate title change. Counts are successful
+  request/response reads, not bytes or wakes from the long-lived notification socket.
+  The full app also has a catalog observer and native channel; this is not a claim
+  that the entire idle app makes zero requests or consumes zero power.
+- **Writes during a turn:** the real conversation runner and `JsonConversationStore`,
+  one fake provider response (4 KiB in 64 identical-size text chunks), no tools or
+  title inference. On 2,000 messages the burst committed **6 records / 7.22 MB**;
+  at 50 ms/chunk it committed **9 / 10.83 MB in 3.58 s**. On 32 messages the same
+  cases committed 0.128 and 0.196 MB. Measured from the committed file at each save,
+  excluding seeding and diagnostic logs; verified the reloaded final text and operation.
+  These are logical record bytes, **not SSD wear or measured drive energy**.
+  `Conversation::respond` checkpoints the first text delta and then roughly once
+  per second of continuing deltas, in addition to the operation-boundary checkpoints.
+- **Metadata:** eight sequential title changes on the long fixture returned 9.61 MB
+  of HTTP response bodies and charged 9.63 MB of disk writes to the helper; on the
+  short fixture both totals were about 0.16 MB. `PUT /title` returns a full snapshot;
+  the macOS catalog client decodes then discards it. These are explicit mutations,
+  not periodic idle work. Never skip durability barriers to improve this number.
+- **Installed app, different workload:** a counters-only observation of Exec 0.1.22
+  (25) and its child during an active investigation, three consecutive 10 s intervals:
+  app **4.15% CPU, 25.4 mW**, ~140 MiB footprint; helper **0.17%, 0.65 mW**, ~32 MiB.
+  App power ranged from 3.7 to 57.8 mW by interval. This was not a controlled idle
+  baseline; other sessions, window state, and child commands were not held constant.
+- **Sleep:** `pmset -g assertions` showed two `PreventUserIdleSystemSleep` assertions
+  owned by that app. `SessionSleepPrevention` intentionally takes an independent
+  assertion per busy resident session, including waits/awaiting approval; no display
+  sleep assertion is requested there. Preventing an otherwise sleeping Mac from
+  sleeping can matter more than the process CPU counters suggest. No unattended
+  battery-discharge or forced-sleep experiment was performed.
+
+### Reproduce and interpret
+
+```sh
+# In macOS/. Numeric PIDs from Activity Monitor; verify exec-agent's PPID is the app.
+./scripts/profile-process-cost.sh 10 3 APP_PID HELPER_PID
+# Fresh visible native windows; no focus/keyboard input needed.
+BENCH_MODE=virtual BENCH_COUNTS="32 2000" BENCH_STREAM_MS=200 ./scripts/benchmark-transcript.sh
+BENCH_MODE=projection BENCH_COUNTS="32 400 2000" ./scripts/benchmark-transcript.sh
+./scripts/profile-indicator.sh
+# Starts only its own helper (private temporary profile, random loopback port,
+# ephemeral token, no workspace tools/ambient provider credentials). Never attaches to Exec.
+./scripts/benchmark-helper.sh 32
+.build/helper-cost 2000 --idle
+# In backend/. Opt-in; creates and syncs temporary files, then removes them.
+CARGO_PROFILE_RELEASE_STRIP=none cargo test --locked --release --test turn_cost -- --ignored --nocapture
+```
+
+`ProcessCost.swift` differences `proc_pid_rusage` counters at phase boundaries:
+`ri_energy_nj` (OS-attributed task energy), user/system **Mach ticks** converted
+with `mach_timebase_info`, interrupt/package-idle wakeups, disk bytes written and
+end physical footprint. It checks process identity across samples. On this M1,
+a busy control reported 0.63453 CPU seconds vs 0.634527 from `getrusage`.
+Missing energy is `NA`; zero or short-interval deltas may be below accounting
+resolution. Don't add Activity Monitor's unitless Energy Impact to watts. No
+sudo, sampling thread inside the live app, screen capture, profile inspection,
+model call or upload is needed. The measured processes do not include external
+tools, WebKit services, WindowServer, display, Wi-Fi, or remote inference.
+
+**Priorities:** (1) For unattended drain, measure assertion-held minutes on battery,
+not just CPU; changing wait/sleep behavior would be a product decision. (2) For
+interactive work, target cold row mounting/fitting on jumps and reuse of the
+unchanged native prefix on streamed updates. Verify anchors, tool pairing and
+selection, not just timing. (3) For long-running tool sessions, investigate compact
+metadata acknowledgements and incremental durable storage, preserving input/intent
+and terminal-state recovery guarantees. Healthy idle polling and steady-state
+indicator *app CPU* are poor first targets on this evidence.
+
+For **whole-machine** evidence, run from Terminal outside an active Exec turn.
+On the same unplugged Mac hold brightness, display/refresh rate, Low Power Mode,
+other apps and window visibility fixed. Alternate equal-length idle and target
+phases, then repeat in reverse order. Record assertion state and compare both
+processes alongside a system baseline. If using Instruments Energy Log or a
+locally authorized `powermetrics -s cpu_power,gpu_power,battery -i 1000 -n 120`
+(where the samplers are supported), SoC power is shared and the battery gauge is
+coarse; no subtraction can attribute every joule to one app. Use longer intervals
+for discharge. No administrator access or personal transcript is needed to share
+workload labels and aggregate readings. iOS/tunnel, rich WebKit/image workloads,
+real provider latency, compositor frame rate and battery life remain unmeasured.
+
 ## Composer scene checks
 
 ```sh
@@ -168,7 +319,7 @@ updates during dragging, GPU cadence and composited pixel behavior remain manual
 
 The default phases use empty transcripts and explicit catalog refreshes. They do not
 establish reliability while loading or streaming conversations. Use the polling workload
-for the production two-second catalog loop, 200 ms active transcript readers, 32-message
+for the **legacy fallback** two-second catalog loop, 200 ms active transcript readers, 32-message
 backfill, streaming suffix updates, and title wrapping during child insertion/removal:
 
 ```sh

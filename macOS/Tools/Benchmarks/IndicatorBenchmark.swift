@@ -47,7 +47,7 @@ private struct FrozenIndicator: NSViewRepresentable {
             exit(1)
         }
         let app = NSApplication.shared
-        app.setActivationPolicy(.regular)
+        app.setActivationPolicy(.accessory)
         let state = BenchmarkState()
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 308, height: 100),
                               styleMask: [.titled], backing: .buffered, defer: false)
@@ -55,39 +55,42 @@ private struct FrozenIndicator: NSViewRepresentable {
         window.level = .floating // Keep samples visible while other apps are active.
         window.contentView = NSHostingView(rootView: BenchmarkView(state: state))
         window.center()
-        window.makeKeyAndOrderFront(nil)
-        app.activate(ignoringOtherApps: true)
+        window.orderFrontRegardless()
         Task { @MainActor in
-            print("10 seconds per phase after 2-second settling; CPU 100% = one core.")
-            print("Keep the benchmark window visible. No model calls or credential access.")
-            for (name, visible, frozen) in [
-                ("hidden", false, false), ("animated", true, false),
-                ("frozen", true, true), ("animated again", true, false)
-            ] {
-                state.visible = visible
-                state.frozen = frozen
-                try? await Task.sleep(for: .seconds(2))
-                let cpuStart = cpuSeconds()
-                let start = ProcessInfo.processInfo.systemUptime
-                let starts = WorkingIndicatorProbe.animationStarts
-                let before = presentationOpacities(in: window.contentView)
-                try? await Task.sleep(for: .seconds(10))
-                let cpu = cpuSeconds() - cpuStart
-                let duration = ProcessInfo.processInfo.systemUptime - start
-                print(String(format: "%@: CPU %.2f%%, active layer animations %d, new animations during sample %d, visible %@",
-                             name, cpu / duration * 100, WorkingIndicatorProbe.activeAnimations,
-                             WorkingIndicatorProbe.animationStarts - starts,
-                             window.occlusionState.contains(.visible) ? "yes" : "NO"))
-                if WorkingIndicatorProbe.activeAnimations > 0 {
-                    let after = presentationOpacities(in: window.contentView)
-                    let moving = before.count == 15 && after.count == 15
-                        && zip(before, after).contains { abs($0 - $1) > 0.01 }
-                    print("Presentation-layer opacity changed: \(moving ? "yes" : "NO — sample not verified")")
-                }
-            }
+            do { try await measure(state, in: window) }
+            catch { print("Indicator measurement failed: \(error)"); exit(1) }
             app.terminate(nil)
         }
         app.run()
+    }
+
+    @MainActor private static func measure(_ state: BenchmarkState, in window: NSWindow) async throws {
+        print("10 seconds per phase after 2-second settling; CPU 100% = one core.")
+        print("Keep the benchmark window visible. No model calls or credential access.")
+        for (name, visible, frozen) in [
+            ("hidden", false, false), ("animated", true, false),
+            ("frozen", true, true), ("animated_again", true, false)
+        ] {
+            let transition = try ProcessCost()
+            state.visible = visible
+            state.frozen = frozen
+            try? await Task.sleep(for: .seconds(2))
+            print("transition=\(name)", try ProcessCost().since(transition).fields)
+            let starts = WorkingIndicatorProbe.animationStarts
+            let before = presentationOpacities(in: window.contentView)
+            let start = try ProcessCost()
+            try? await Task.sleep(for: .seconds(10))
+            let cost = try ProcessCost().since(start)
+            print("phase=\(name)", cost.fields, "active_animations=\(WorkingIndicatorProbe.activeAnimations)",
+                  "new_animations=\(WorkingIndicatorProbe.animationStarts - starts)",
+                  "visible=\(window.occlusionState.contains(.visible))")
+            if WorkingIndicatorProbe.activeAnimations > 0 {
+                let after = presentationOpacities(in: window.contentView)
+                let moving = before.count == 15 && after.count == 15
+                    && zip(before, after).contains { abs($0 - $1) > 0.01 }
+                print("Presentation-layer opacity changed: \(moving ? "yes" : "NO — sample not verified")")
+            }
+        }
     }
 
     @MainActor private static func presentationOpacities(in view: NSView?) -> [Float] {
@@ -98,14 +101,5 @@ private struct FrozenIndicator: NSViewRepresentable {
             }
         }
         return view.subviews.flatMap { presentationOpacities(in: $0) }
-    }
-
-    private static func cpuSeconds() -> Double {
-        var usage = rusage()
-        guard getrusage(RUSAGE_SELF, &usage) == 0 else {
-            fatalError("Cannot measure process CPU time")
-        }
-        return Double(usage.ru_utime.tv_sec) + Double(usage.ru_utime.tv_usec) / 1_000_000
-            + Double(usage.ru_stime.tv_sec) + Double(usage.ru_stime.tv_usec) / 1_000_000
     }
 }

@@ -60,25 +60,15 @@ import Darwin
     }
 }
 
-private struct Snapshot {
-    let time: Double
-    let cpu: Double
-    let peakBytes: Int64
-    init() {
-        time = ProcessInfo.processInfo.systemUptime
-        var usage = rusage()
-        getrusage(RUSAGE_SELF, &usage)
-        cpu = Double(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec)
-            + Double(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1_000_000
-        peakBytes = Int64(usage.ru_maxrss)
-    }
-}
-
 @main @MainActor private enum TranscriptBenchmark {
     static func main() {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
-        Task { await run(); app.terminate(nil) }
+        Task {
+            do { try await run() }
+            catch { print("Transcript measurement failed: \(error)"); exit(1) }
+            app.terminate(nil)
+        }
         app.run()
     }
 
@@ -100,48 +90,55 @@ private struct Snapshot {
         scroll.reflectScrolledClipView(scroll.contentView)
     }
 
-    static func measure(_ name: String, operation: () async -> Void) async {
-        let start = Snapshot()
+    static func measure(_ name: String, operation: () async -> Void) async throws {
+        let start = try ProcessCost()
         await operation()
-        let end = Snapshot()
-        print(String(format: "phase=%@ wall_s=%.3f cpu_s=%.3f cpu_pct=%.1f peak_rss_mb=%.1f",
-                     name, end.time - start.time, end.cpu - start.cpu,
-                     100 * (end.cpu - start.cpu) / max(0.001, end.time - start.time),
-                     Double(end.peakBytes) / 1_048_576))
+        let interval = try ProcessCost().since(start)
+        var usage = rusage()
+        getrusage(RUSAGE_SELF, &usage)
+        print("phase=\(name)", interval.fields,
+              String(format: "peak_rss_mb=%.1f", Double(usage.ru_maxrss) / 1_048_576))
         fflush(nil)
     }
 
-    static func run() async {
+    static func run() async throws {
         let args = CommandLine.arguments
-        guard args.count == 4, ["virtual", "lazy"].contains(args[1]), let count = Int(args[2]), count > 1 else {
-            print("Usage: transcript-benchmark virtual|lazy MESSAGE_COUNT TRIAL")
+        if args.count == 4, args[1] == "projection", let count = Int(args[2]), (4...8192).contains(count), count.isMultiple(of: 4) {
+            try ProjectionBenchmark.run(count: count, trial: args[3])
             return
         }
+        guard args.count == 4, ["virtual", "lazy"].contains(args[1]), let count = Int(args[2]),
+              (2...8192).contains(count), count.isMultiple(of: 2) else {
+            print("Usage: transcript-benchmark virtual|lazy|projection EVEN_MESSAGE_COUNT_2_TO_8192 TRIAL (projection: multiple of 4)")
+            exit(2)
+        }
+        let streamMS = Int(ProcessInfo.processInfo.environment["BENCH_STREAM_MS"] ?? "30") ?? 0
+        guard (1...1000).contains(streamMS) else { print("BENCH_STREAM_MS must be 1...1000"); exit(2) }
         let mode = args[1]
-        print("BEGIN mode=\(mode) messages=\(count) trial=\(args[3]) os=\(ProcessInfo.processInfo.operatingSystemVersionString)")
+        print("BEGIN mode=\(mode) messages=\(count) trial=\(args[3]) stream_ms=\(streamMS) os=\(ProcessInfo.processInfo.operatingSystemVersionString)")
         let fixture = Fixture(count: count)
         let window = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 1000, height: 760),
                               styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.title = "Transcript benchmark — \(mode) — synthetic data"
         window.level = .floating
-        await measure("mount_bottom") {
+        try await measure("mount_bottom") {
             if mode == "virtual" {
                 window.contentView = NSHostingView(rootView: ObservedVirtual(fixture: fixture))
             } else {
                 window.contentView = NSHostingView(rootView: LazyTranscript(fixture: fixture))
             }
-            window.makeKeyAndOrderFront(nil)
+            window.orderFrontRegardless()
             await pause(1)
         }
         guard let content = window.contentView, let scroll = scrollView(in: content) else {
             print("ERROR: transcript scroll view not found")
-            return
+            exit(1)
         }
-        print("window_visible=\(window.isVisible) scroll_class=\(type(of: scroll)) viewport=\(scroll.contentSize)")
+        print("window_visible=\(window.occlusionState.contains(.visible)) scroll_class=\(type(of: scroll)) viewport=\(scroll.contentSize)")
         fixture.follow = false
         fixture.state.followsLatest = false
-        await measure("scroll_nearby") {
+        try await measure("scroll_nearby") {
             for step in 0..<120 {
                 let delta: CGFloat = step < 60 ? -60 : 60
                 let maximum = max(0, (scroll.documentView?.bounds.height ?? 0) - scroll.contentSize.height)
@@ -152,7 +149,7 @@ private struct Snapshot {
             }
             await pause(0.3)
         }
-        await measure("traverse_history") {
+        try await measure("traverse_history") {
             // Normalized sweeps exercise distant rows, not a hardware gesture/FPS test.
             for step in 0..<240 {
                 let progress = Double(step % 120) / 119
@@ -163,7 +160,7 @@ private struct Snapshot {
         }
         fixture.follow = true
         fixture.state.followsLatest = true
-        await measure("resize_bottom") {
+        try await measure("resize_bottom") {
             for step in 0..<60 {
                 let width = 1000 - 300 * sin(Double(step) / 59 * .pi)
                 window.setContentSize(NSSize(width: width, height: 760))
@@ -175,12 +172,12 @@ private struct Snapshot {
         fixture.follow = true
         fixture.state.followsLatest = true
         await pause(0.5)
-        await measure("stream_bottom") {
+        try await measure("stream_bottom") {
             fixture.messages[fixture.messages.count - 1].status = .streaming
             for _ in 0..<80 {
                 fixture.messages[fixture.messages.count - 1].text += " Additional streamed text with **formatting**."
                 fixture.revision += 1
-                await pause(0.03)
+                await pause(Double(streamMS) / 1000)
             }
             await pause(0.3)
         }
@@ -190,16 +187,16 @@ private struct Snapshot {
         position(scroll, fraction: 0.4)
         await pause(0.5)
         let readingY = scroll.contentView.bounds.minY
-        await measure("stream_scrolled_up") {
+        try await measure("stream_scrolled_up") {
             for _ in 0..<40 {
                 fixture.messages[fixture.messages.count - 1].text += " Offscreen streaming update."
                 fixture.revision += 1
-                await pause(0.03)
+                await pause(Double(streamMS) / 1000)
             }
             await pause(0.3)
         }
-        print(String(format: "checks bottom_gap_px=%.1f reading_offset_drift_px=%.1f", bottomGap, scroll.contentView.bounds.minY - readingY))
-        await measure("idle") { await pause(1) }
+        print(String(format: "checks bottom_gap_pt=%.1f reading_offset_drift_pt=%.1f", bottomGap, scroll.contentView.bounds.minY - readingY))
+        try await measure("idle") { await pause(1) }
         print("END mode=\(mode) messages=\(count) trial=\(args[3])")
         window.close()
     }
