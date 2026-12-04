@@ -70,50 +70,39 @@ extension EnvironmentValues {
 
 struct ChatMediaOverlay: View {
     let preview: ChatMediaPreview
+    /// Full presenter viewport. The outer margin is a fit constraint, not part of the card.
+    let availableSize: CGSize
     @FocusState private var cancelFocused: Bool
     @State private var download = ChatMediaDownload()
 
     var body: some View {
-        GeometryReader { geometry in
-            let spacing = MediaPopupAppearance.actionGap
-            let actionInset: CGFloat = 8
-            let footerHeight = PreviewActionStyle.height + 2 * actionInset
-            let area = CGSize(width: geometry.size.width, height: max(0, geometry.size.height - spacing - footerHeight))
-            let image = preview.content
-            let size = NSImage.imageRect(fitting: image.image.size, in: CGRect(origin: .zero, size: area)).size
+        let inset: CGFloat = 16
+        let margin: CGFloat = 24
+        let spacing = MediaPopupAppearance.actionGap
+        let area = CGRect(x: 0, y: 0, width: max(0, availableSize.width - 2 * (margin + inset)),
+                          height: max(0, availableSize.height - 2 * (margin + inset) - spacing - PreviewActionStyle.height))
+        let image = preview.content
+        let size = NSImage.imageRect(fitting: image.image.size, in: area).size
 
-            ZStack {
-                Color.black.opacity(0.3)
-                    .contentShape(Rectangle())
-                    .onTapGesture(perform: preview.dismiss)
-                    .accessibilityHidden(true)
-                VStack(spacing: spacing) {
-                    // The fitted image is its own container, even when narrower than the buttons.
-                    Image(nsImage: image.image).resizable()
-                        .frame(width: size.width, height: size.height)
-                        .accessibilityLabel(Text(verbatim: image.label))
-                        .background {
-                            Color.clear.contentShape(Rectangle()).onTapGesture {}.accessibilityHidden(true)
-                        }
-                    actions
-                        .fixedSize()
-                        .padding(actionInset)
-                        .background {
-                            MediaPopupAppearance.background
-                                .contentShape(MediaPopupAppearance.shape)
-                                .onTapGesture {} // Only the backdrop dismisses the preview.
-                        }
-                        .frame(minWidth: size.width, alignment: .trailing)
-                }
-            }
+        VStack(spacing: spacing) {
+            Image(nsImage: image.image).resizable().scaledToFit()
+                .frame(width: size.width, height: size.height)
+                .clipShape(.rect(cornerRadius: ChatImageAppearance.cornerRadius))
+                .accessibilityLabel(Text(verbatim: image.label))
+            actions.fixedSize()
+                .frame(minWidth: size.width, alignment: .trailing)
         }
+        .fixedSize() // A portrait card need only be as wide as the actual controls.
+        .padding(inset)
+        .background { MediaPopupAppearance.background }
+        .contentShape(MediaPopupAppearance.shape)
+        // If the card is in a sheet, attach Download to that sheet, not its occupied parent.
         .background(WindowReference { download.setWindow($0) })
         .onAppear { cancelFocused = true }
         .onDisappear {
             download.cancel()
             preview.owner?.previewDidDisappear(preview)
         }
-        .onExitCommand(perform: preview.dismiss)
         .onChange(of: download.isPresenting) { _, isPresenting in
             if !isPresenting { cancelFocused = true }
         }
