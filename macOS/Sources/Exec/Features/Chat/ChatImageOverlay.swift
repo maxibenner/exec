@@ -75,15 +75,12 @@ struct ChatMediaOverlay: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let inset: CGFloat = 16
-            let margin: CGFloat = 24
             let spacing = MediaPopupAppearance.actionGap
-            let actionsHeight = PreviewActionStyle.height
-            let width = max(1, geometry.size.width - 2 * (inset + margin))
-            let height = max(1, geometry.size.height - 2 * (inset + margin) - spacing - actionsHeight)
+            let actionInset: CGFloat = 8
+            let footerHeight = PreviewActionStyle.height + 2 * actionInset
+            let area = CGSize(width: geometry.size.width, height: max(0, geometry.size.height - spacing - footerHeight))
             let image = preview.content
-            let area = CGRect(x: 0, y: 0, width: min(width, image.image.size.width), height: height)
-            let size = NSImage.imageRect(fitting: image.image.size, in: area).size
+            let size = NSImage.imageRect(fitting: image.image.size, in: CGRect(origin: .zero, size: area)).size
 
             ZStack {
                 Color.black.opacity(0.3)
@@ -91,19 +88,22 @@ struct ChatMediaOverlay: View {
                     .onTapGesture(perform: preview.dismiss)
                     .accessibilityHidden(true)
                 VStack(spacing: spacing) {
-                    Image(nsImage: image.image).resizable().scaledToFit()
-                        .accessibilityLabel(Text(verbatim: image.label))
+                    // The fitted image is its own container, even when narrower than the buttons.
+                    Image(nsImage: image.image).resizable()
                         .frame(width: size.width, height: size.height)
-                        .clipShape(.rect(cornerRadius: ChatImageAppearance.cornerRadius))
+                        .accessibilityLabel(Text(verbatim: image.label))
+                        .background {
+                            Color.clear.contentShape(Rectangle()).onTapGesture {}.accessibilityHidden(true)
+                        }
                     actions
-                        .frame(height: actionsHeight)
-                }
-                .frame(width: max(size.width, min(width, 200)))
-                .padding(inset)
-                .background {
-                    MediaPopupAppearance.background
-                        .contentShape(MediaPopupAppearance.shape)
-                        .onTapGesture {} // Clicking the card is not an outside click.
+                        .fixedSize()
+                        .padding(actionInset)
+                        .background {
+                            MediaPopupAppearance.background
+                                .contentShape(MediaPopupAppearance.shape)
+                                .onTapGesture {} // Only the backdrop dismisses the preview.
+                        }
+                        .frame(minWidth: size.width, alignment: .trailing)
                 }
             }
         }
@@ -129,7 +129,6 @@ struct ChatMediaOverlay: View {
 
     private var actions: some View {
         HStack(spacing: 8) {
-            Spacer(minLength: 0)
             Button("Cancel", role: .cancel, action: preview.dismiss)
                 .buttonStyle(PreviewActionStyle(prominent: false))
                 .keyboardShortcut(.cancelAction)
