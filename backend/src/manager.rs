@@ -1152,7 +1152,7 @@ impl AgentManager {
         quote: &str,
         query: &str,
         caller: tokio_util::sync::CancellationToken,
-    ) -> Result<String> {
+    ) -> Result<InvestigationAnswer> {
         let conversation = self.get(id)?;
         let account = {
             let catalog = self.catalog.lock().unwrap();
@@ -1166,7 +1166,7 @@ impl AgentManager {
         };
         tokio::select! { biased;
             _ = caller.cancelled() => Err(Error::Cancelled),
-            result = conversation.investigate(quote, query, account) => result,
+            result = conversation.investigate_with_references(quote, query, account) => result,
         }
     }
     pub fn compact(&self, id: &str) -> Result<Submission> {

@@ -3,6 +3,7 @@ use super::*;
 use crate::{Error, ProviderFailure, Result, check_cancel};
 use async_trait::async_trait;
 use futures_util::{FutureExt, StreamExt};
+pub(crate) use investigate::InvestigationAnswer;
 use std::{
     collections::{HashMap, HashSet},
     panic::AssertUnwindSafe,
@@ -2144,7 +2145,7 @@ impl Conversation {
         request: &mut ProviderRequest,
         history: &HashMap<String, Vec<ImageRef>>,
         compaction: bool,
-    ) -> Result<()> {
+    ) -> Result<Vec<usize>> {
         let reader = self.images.lock().unwrap().clone();
         let mut total_bytes = 0usize;
         let indices = if compaction {
@@ -2152,7 +2153,7 @@ impl Conversation {
         } else {
             self.provider.image_context_indices(request)?
         };
-        for index in indices {
+        for &index in &indices {
             let id = request.message_ids.get(index).ok_or(Error::Internal)?;
             let Some(refs) = history.get(id) else {
                 continue;
@@ -2186,7 +2187,7 @@ impl Conversation {
             }
             request.images.insert(index, inputs);
         }
-        Ok(())
+        Ok(indices)
     }
     async fn ask(
         &self,

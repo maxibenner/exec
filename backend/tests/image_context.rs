@@ -365,7 +365,27 @@ async fn investigate_replays_compacted_openai_state_and_only_the_uncovered_image
     let provider = provider(root.path(), transport.clone()).await;
     let reader = Arc::new(Reader::default());
     let images = images();
-    let c = Conversation::new(config(provider, reader.clone()), Some(history(&images))).unwrap();
+    let mut initial = history(&images);
+    initial.messages.extend([
+        Message::Assistant {
+            id: new_id(),
+            status: MessageStatus::Completed,
+            text: String::new(),
+            calls: vec![ToolCall {
+                id: "covered-call".into(),
+                name: "shell".into(),
+                arguments: Arguments::new(),
+            }],
+        },
+        Message::Tool {
+            id: new_id(),
+            call_id: "covered-call".into(),
+            outcome: ToolOutcome::Completed,
+            details: None,
+            text: "covered shell output".into(),
+        },
+    ]);
+    let c = Conversation::new(config(provider, reader.clone()), Some(initial)).unwrap();
     assert_eq!(
         complete(c.compact().unwrap()).await.state,
         OperationState::Completed
@@ -400,5 +420,6 @@ async fn investigate_replays_compacted_openai_state_and_only_the_uncovered_image
     assert_eq!(body["tools"], json!([]));
     assert_eq!(body["input"][0]["encrypted_content"], "opaque summary");
     assert!(!body["input"].to_string().contains("old upload"));
+    assert!(!body.to_string().contains("Exec-Result-Refs:"));
     assert_eq!(sent_images(body), [image_url(&images[2])]);
 }
