@@ -39,14 +39,14 @@ struct ControlledAgentTransport: AgentTransport {
         defer { store.closePresentation() }
         try await store.loadSession(id)
         let messageIDs = store.messages.map(\.id)
-        for text in ["Hello ", "Hello 世界", "Hello 世界 👋"] {
+        for text in ["Hello ", "Hello 世界", "Hello 世界 👋", "café", "cafe\u{301}"] {
             guard case .object(var value) = initial, case .object(var assistant) = initial["messages"].array.last! else {
                 throw CheckFailure(description: "Invalid streaming fixture")
             }
             assistant["text"] = .string(text)
             value["messages"] = .array([initial["messages"].array[0], .object(assistant)])
             try await transport.reply(path, .object(value))
-            try await wait { store.messages.last?.text == text }
+            try await wait { store.messages.last?.text.utf8.elementsEqual(text.utf8) == true }
             try expect(store.messages.map(\.id) == messageIDs)
         }
         try await transport.reply(path, AgentIntegrationTests.fixture(state: "completed", result: true))

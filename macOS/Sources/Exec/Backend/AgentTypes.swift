@@ -9,6 +9,29 @@ import ExecRemote
 
 typealias AgentJSON = RemoteJSON
 
+// Swift String equality ignores normalization differences. Wire text, call IDs,
+// publication arguments and result details must survive the unchanged-page check verbatim.
+private func sameBytes(_ lhs: String?, _ rhs: String?) -> Bool {
+    guard let lhs, let rhs else { return lhs == nil && rhs == nil }
+    return lhs.utf8.elementsEqual(rhs.utf8)
+}
+
+private func sameWireJSON(_ lhs: AgentJSON?, _ rhs: AgentJSON?) -> Bool {
+    switch (lhs, rhs) {
+    case (nil, nil), (.null, .null): true
+    case let (.bool(a), .bool(b)): a == b
+    case let (.number(a), .number(b)): a.bitPattern == b.bitPattern
+    case let (.string(a), .string(b)): sameBytes(a, b)
+    case let (.array(a), .array(b)): a.elementsEqual(b, by: sameWireJSON)
+    case let (.object(a), .object(b)):
+        a.count == b.count && a.allSatisfy { key, value in
+            guard let index = b.index(forKey: key) else { return false }
+            return sameBytes(key, b[index].key) && sameWireJSON(value, b[index].value)
+        }
+    default: false
+    }
+}
+
 struct AgentSettings: Codable, Sendable, Equatable {
     var systemPrompt = ""
     var autoApprove = true
@@ -50,6 +73,10 @@ struct AgentImage: Codable, Sendable, Equatable {
     let height: Int
     let byteCount: Int
     let sha256: String
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id && sameBytes(lhs.name, rhs.name) && sameBytes(lhs.mediaType, rhs.mediaType) &&
+            lhs.width == rhs.width && lhs.height == rhs.height && lhs.byteCount == rhs.byteCount && sameBytes(lhs.sha256, rhs.sha256)
+    }
     private enum CodingKeys: String, CodingKey { case id, name, mediaType, width, height, byteCount, sha256 }
     func encode(to encoder: Encoder) throws {
         var values = encoder.container(keyedBy: CodingKeys.self)
@@ -68,11 +95,19 @@ struct AgentFile: Codable, Sendable, Equatable {
     let path: String
     let byteCount: Int
     let sha256: String
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id && sameBytes(lhs.name, rhs.name) && sameBytes(lhs.path, rhs.path) &&
+            lhs.byteCount == rhs.byteCount && sameBytes(lhs.sha256, rhs.sha256)
+    }
 }
 struct AgentCall: Decodable, Sendable, Equatable {
     let id: String
     let name: String
     let arguments: AgentJSON
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.matchesID(rhs.id) && sameBytes(lhs.name, rhs.name) && sameWireJSON(lhs.arguments, rhs.arguments)
+    }
 
     fileprivate func matchesID(_ other: String?) -> Bool {
         other?.utf8.elementsEqual(id.utf8) == true
@@ -103,6 +138,17 @@ struct AgentMessage: Decodable, Sendable, Equatable {
     let images: [AgentImage]?
     let files: [AgentFile]?
     let pasteRanges: [MessagePasteRange]?
+
+    var isPlainStreamingText: Bool {
+        role == "assistant" && status == "streaming" && calls?.isEmpty != false && callID == nil &&
+            outcome == nil && details == nil && images == nil && files == nil && pasteRanges == nil
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id && sameBytes(lhs.text, rhs.text) && sameBytes(lhs.role, rhs.role) && sameBytes(lhs.status, rhs.status) &&
+            lhs.calls == rhs.calls && sameBytes(lhs.callID, rhs.callID) && sameBytes(lhs.outcome, rhs.outcome) &&
+            sameWireJSON(lhs.details, rhs.details) && lhs.images == rhs.images && lhs.files == rhs.files && lhs.pasteRanges == rhs.pasteRanges
+    }
 }
 /// Like the broker, resolve each result by ordinal after the last non-tool
 /// message on this page. A provider ID alone is not a publication binding.
@@ -364,6 +410,11 @@ struct AgentMetadata: Decodable, Sendable, Equatable {
     let title: String?
     let manuallyNamed: Bool
     let activityAt: Double
+
+    fileprivate func hasSameStrings(as other: Self) -> Bool {
+        sameBytes(title, other.title) && sameBytes(parent?.toolCallId, other.parent?.toolCallId) &&
+            (storedDisabledTools ?? []).elementsEqual(other.storedDisabledTools ?? [], by: sameBytes)
+    }
 }
 struct AgentSnapshot: Decodable, Sendable, Equatable {
     let id: UUID
@@ -386,6 +437,22 @@ struct AgentSnapshot: Decodable, Sendable, Equatable {
 }
 
 extension AgentSnapshot {
+    // Structural equality covers all fields; additionally preserve the exact bytes
+    // of header strings (particularly an active/awaiting tool's binding). Warm
+    // reads call this on message-free headers, never on a retained message prefix.
+    func matchesSyncValue(_ other: Self?) -> Bool {
+        guard let other, self == other else { return false }
+        let a = configuration.settings, b = other.configuration.settings
+        return sameBytes(activeToolCallID, other.activeToolCallID) && sameBytes(activeToolName, other.activeToolName) &&
+            sameBytes(model, other.model) && sameBytes(workspace, other.workspace) && metadata.hasSameStrings(as: other.metadata) &&
+            sameBytes(configuration.workspaceInstructions, other.configuration.workspaceInstructions) &&
+            sameBytes(a.systemPrompt, b.systemPrompt) && sameBytes(a.effort, b.effort) && sameBytes(a.searchModel, b.searchModel) &&
+            sameBytes(operation?.state, other.operation?.state) && sameBytes(operation?.kind, other.operation?.kind) &&
+            sameBytes(operation?.error, other.operation?.error) && sameBytes(storageError, other.storageError) &&
+            sameBytes(approval?.description, other.approval?.description) && sameBytes(approval?.workspace, other.approval?.workspace) &&
+            sameWireJSON(approval?.details, other.approval?.details)
+    }
+
     var completedTurnID: UUID? { storageError == nil ? operation?.completedTurnID : nil }
 
     var hasExecutingTool: Bool { activeToolCallID?.isEmpty == false }
@@ -395,7 +462,7 @@ extension AgentSnapshot {
         // A provider can finish commentary or start drafting a tool while the paragraph is still marked streaming.
         if hasExecutingTool || responseGap == true || generatingToolArguments == true { return true }
         // Otherwise visible streaming text stays output, however long it is silent.
-        return !messages.contains { $0.role == "assistant" && $0.status == "streaming" && Message.hasNonWhitespaceText($0.text) }
+        return !messages.reversed().contains { $0.role == "assistant" && $0.status == "streaming" && Message.hasNonWhitespaceText($0.text) }
     }
 
     var toolActivityLabel: String? {
