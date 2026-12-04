@@ -148,6 +148,12 @@ import SwiftUI
         try expect(layout.readOffset(for: upper.id) == initial.offsets[0])
         try expect(layout.readOffset(for: lower.id) == initial.offsets[2] + 60)
         try expect(layout.readTotalHeight == initial.totalHeight + 60)
+
+        let beforeTailFit = layout
+        layout.measure(lower.id, height: lowerHint + 90)
+        try expect(layout.offsets == beforeTailFit.offsets && layout.totalHeight == beforeTailFit.totalHeight + 130)
+        try expect(layout.readOffset(for: lower.id) == beforeTailFit.readOffset(for: lower.id))
+        try expect(layout.readTotalHeight == beforeTailFit.readTotalHeight)
     }
 
     func batchedMeasurementsPreserveGeometryAcrossResizeAndEdits() throws {

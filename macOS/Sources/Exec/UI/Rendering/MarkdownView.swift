@@ -8,10 +8,12 @@ extension EnvironmentValues {
 
 struct MarkdownView: View {
     private let document: MarkdownText.Document
+    private let isStreaming: Bool
     @Environment(\.conversationImages) private var images
     @Environment(\.allowsDirectMarkdownImageReads) private var allowsDirectReads
 
     init(source: String, cache: MarkdownCache? = nil, isStreaming: Bool = false) {
+        self.isStreaming = isStreaming
         // Only mounted rows render. Measure actual Markdown on the first layout,
         // not literal source whose soft breaks may subsequently collapse away.
         document = cache?.document(for: source, isStreaming: isStreaming)
@@ -27,7 +29,8 @@ struct MarkdownView: View {
     }
 
     private var linkedText: LinkedText {
-        guard !document.imageSources.isEmpty, let images else { return LinkedText(text: document.text) }
+        guard !document.imageSources.isEmpty else { return LinkedText(text: document.text, reuseDisplayFit: isStreaming) }
+        guard let images else { return LinkedText(text: document.text) }
         var ratios: [MarkdownImageSource: CGFloat] = [:]
         var attachments: [UUID: ImageAttachment] = [:]
         var direct: [MarkdownImageSource: DirectMarkdownImages.State] = [:]

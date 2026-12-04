@@ -38,9 +38,10 @@ enum StreamingMarkdown {
             return (prefix.isEmpty ? [] : MarkdownDocument.parse(prefix)) + code
         }
         guard tailLine < lines.count else { return MarkdownDocument.parse(source) }
-        let prefix = lines.prefix(tailLine).joined(separator: "\n")
         let tail = lines.dropFirst(tailLine).joined(separator: "\n")
-        return MarkdownDocument.parse((tailLine == 0 ? "" : prefix + "\n") + projectInlineTail(tail))
+        guard let projected = projectInlineTail(tail) else { return MarkdownDocument.parse(source) }
+        let prefix = lines.prefix(tailLine).joined(separator: "\n")
+        return MarkdownDocument.parse((tailLine == 0 ? "" : prefix + "\n") + projected)
     }
 
     private static func fence(in line: String) -> (marker: Character, count: Int, info: String)? {
@@ -53,14 +54,16 @@ enum StreamingMarkdown {
         return (marker, count, String(rest.dropFirst(count)))
     }
 
-    private static func projectInlineTail(_ source: String) -> String {
+    private static let punctuationOrSymbol = CharacterSet.punctuationCharacters.union(.symbols)
+
+    private static func projectInlineTail(_ source: String) -> String? {
         let chars = Array(source)
         var index = 0
         var code: (start: Int, count: Int)?
         var emphasis: [(start: Int, token: String)] = []
         func punctuation(_ char: Character?) -> Bool {
             guard let char else { return false }
-            return char.unicodeScalars.allSatisfy { CharacterSet.punctuationCharacters.union(.symbols).contains($0) }
+            return char.unicodeScalars.allSatisfy { punctuationOrSymbol.contains($0) }
         }
         while index < chars.count {
             let char = chars[index]
@@ -88,7 +91,7 @@ enum StreamingMarkdown {
             }
             // Never synthesize delimiters in a link destination or HTML/autolink.
             if char == "<" {
-                guard let end = chars[index...].firstIndex(of: ">") else { return source }
+                guard let end = chars[index...].firstIndex(of: ">") else { return nil }
                 index = end + 1
                 continue
             }
@@ -101,7 +104,7 @@ enum StreamingMarkdown {
                     if chars[index] == ")" { depth -= 1 }
                     index += 1
                 }
-                if depth > 0 { return source }
+                if depth > 0 { return nil }
                 continue
             }
             if char == "`" {
@@ -129,6 +132,9 @@ enum StreamingMarkdown {
             }
             index += count
         }
+        // Balanced input needs no spelling changes. Parse the untouched source,
+        // without rebuilding its history or walking the tail again for whitespace.
+        guard code != nil || !emphasis.isEmpty else { return nil }
         var result = source
         if let code {
             if code.start + code.count == chars.count {

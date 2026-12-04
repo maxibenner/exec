@@ -213,14 +213,13 @@ private struct VirtualTranscript: NSViewRepresentable {
     private static let bottomTolerance: CGFloat = 2
     let state: TranscriptState
     private let images: ConversationImages?
-    private var sourceMessages: [Message] = []
-    private var items: [TranscriptItem] = []
+    private var items = TranscriptProjection()
     // The clip can move independently of snapshot updates during elastic scrolling.
     // Keep the messages that own the committed layout so newly exposed rows can mount.
-    private var renderedItems: [TranscriptItem] = []
+    private var renderedItems = TranscriptProjection()
     private var streamingGrowthPending = false
     private let growthMotion = TranscriptGrowthMotion()
-    private var itemsChanged = true
+    private var layoutNeedsUpdate = true
     private var rows: [UUID: MessageHost] = [:]
     private var reuse: [MessageHost] = []
     private var scheduled = false
@@ -335,8 +334,7 @@ private struct VirtualTranscript: NSViewRepresentable {
             thinkingFooter?.rootView = ThinkingFooter(label: activityLabel)
         }
         self.bottomInset = max(0, bottomInset)
-        sourceMessages = messages
-        updateProjection()
+        updateProjection(messages)
         // A receipt or its snapshot may arrive first. Anchor only this exact
         // local send, even when other user rows arrive in the same update.
         if let id = immediateSendID, id != state.handledImmediateSendID,
@@ -364,15 +362,26 @@ private struct VirtualTranscript: NSViewRepresentable {
         refresh()
     }
 
-    private func updateProjection() {
-        let next = TranscriptItem.project(sourceMessages, expandedRuns: state.expandedRuns, earlierToolCalls: state.surface == .investigation)
-        streamingGrowthPending = initialized && Self.isStreamingGrowth(from: items, to: next)
-        guard items != next else { return }
-        if !streamingGrowthPending, growthMotion.isActive, !preservesCompletedRendering(from: items, to: next) {
-            cancelGrowthMotion()
+    private func updateProjection(_ messages: [Message]) {
+        let next = TranscriptProjection(messages, expandedRuns: state.expandedRuns, earlierToolCalls: state.surface == .investigation)
+        let common = items.commonPrefixLength(with: next)
+        let oldSuffix = items[common...], newSuffix = next[common...]
+        streamingGrowthPending = initialized && Self.isStreamingGrowth(from: oldSuffix, to: newSuffix)
+        if !oldSuffix.isEmpty || !newSuffix.isEmpty {
+            if !streamingGrowthPending, growthMotion.isActive, !preservesCompletedRendering(from: oldSuffix, to: newSuffix) {
+                cancelGrowthMotion()
+            }
+            readingAnchor = nil
+            // Only a replacement of the last row can take this shortcut. Check all
+            // layout inputs; the mounted host still gets the new message and remeasures.
+            // Keep any *earlier* pending structural change through elastic/zero-size passes.
+            if !layoutNeedsUpdate, oldSuffix.count == 1, newSuffix.count == 1,
+               let a = oldSuffix.first, let b = newSuffix.first {
+                layoutNeedsUpdate = a.id != b.id || a.spacingAfter != b.spacingAfter || a.readHeightHint != b.readHeightHint
+            } else {
+                layoutNeedsUpdate = true
+            }
         }
-        readingAnchor = nil
-        itemsChanged = true
         items = next
     }
 
@@ -383,7 +392,7 @@ private struct VirtualTranscript: NSViewRepresentable {
         navigationAnchor = nil
         state.followsLatest = false
         if !state.expandedRuns.insert(id).inserted { state.expandedRuns.remove(id) }
-        updateProjection()
+        updateProjection(items.messages)
         refresh()
     }
 
@@ -605,30 +614,30 @@ private struct VirtualTranscript: NSViewRepresentable {
 
     // Only an append to a live tail or newly delivered live rows qualifies.
     // History replacement/removal, restyling and tool status updates are immediate.
-    private static func isStreamingGrowth(from old: [TranscriptItem], to new: [TranscriptItem]) -> Bool {
-        guard new.count >= old.count else { return false }
-        var grew = false
-        for (index, previous) in old.enumerated() {
-            let next = new[index]
-            if previous == next { continue }
-            guard index == old.count - 1, let previous = previous.visibleMessage, let next = next.visibleMessage,
-                  previous.id == next.id,
-                  previous.role == .assistant,
-                  previous.status == .streaming, next.text.hasPrefix(previous.text),
-                  next.text != previous.text else { return false }
-            grew = true
+    private static func isStreamingGrowth(from old: Slice<TranscriptProjection>, to new: Slice<TranscriptProjection>) -> Bool {
+        // The entire common prefix has already been compared. A change before the
+        // previous tail, or any removal, cannot be append-only growth.
+        guard old.count <= 1, new.count >= old.count, !new.isEmpty else { return false }
+        if let item = old.first {
+            guard var previous = item.visibleMessage, let next = new.first?.visibleMessage,
+                  previous.role == .assistant, previous.status == .streaming,
+                  next.status == .streaming || next.status == .complete,
+                  next.text.utf8.count > previous.text.utf8.count,
+                  next.text.utf8.starts(with: previous.text.utf8) else { return false }
+            previous.text = next.text
+            previous.status = next.status // A final delivery can carry the last appended bytes.
+            guard previous == next else { return false }
         }
-        for next in new.dropFirst(old.count) {
-            guard let next = next.visibleMessage, next.role == .assistant && next.status == .streaming else { return false }
-            grew = true
+        return new.dropFirst(old.count).allSatisfy {
+            guard let message = $0.visibleMessage else { return false }
+            return message.role == .assistant && message.status == .streaming
         }
-        return grew
     }
 
     // Completion can be data-only, but provisional Markdown may instead become
     // literal text or lose an empty fence. Preserve motion only for identical
     // rendering, not merely identical source or equal row height.
-    private func preservesCompletedRendering(from old: [TranscriptItem], to new: [TranscriptItem]) -> Bool {
+    private func preservesCompletedRendering(from old: Slice<TranscriptProjection>, to new: Slice<TranscriptProjection>) -> Bool {
         guard old.count == new.count else { return false }
         return zip(old, new).allSatisfy { previous, next in
             if previous == next { return true }
@@ -638,7 +647,7 @@ private struct VirtualTranscript: NSViewRepresentable {
                   previous.status == .streaming, next.status == .complete else { return false }
             var completed = previous
             completed.status = .complete
-            guard completed == next else { return false }
+            guard completed.hasSameRowContent(as: next) else { return false }
             // Compare renderer inputs, not native attributed strings: identical
             // code/table blocks allocate distinct NSTextTableBlock objects.
             func sameBlocks(_ a: [MarkdownBlock], _ b: [MarkdownBlock]) -> Bool {
@@ -821,13 +830,13 @@ private struct VirtualTranscript: NSViewRepresentable {
                 bottomInset != renderedBottomInset || topInset != renderedTopInset
             renderedBottomInset = bottomInset
             renderedTopInset = topInset
-            if itemsChanged {
+            if layoutNeedsUpdate {
                 state.layout.update(items: items, width: width)
-                renderedItems = items
-                itemsChanged = false
+                layoutNeedsUpdate = false
             } else {
                 state.layout.resize(to: width)
             }
+            renderedItems = items
             lastSize = size
             setDocumentSize()
             if pinBottom || needsRestore || oldHeight != state.layout.totalHeight || scrollAnimation != nil {
@@ -1117,7 +1126,7 @@ private struct MessageView: View, Equatable {
     // without rebuilding attributed text, tool presentations or decoded images.
     // Descendant SwiftUI state/environment updates still invalidate normally.
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.message == rhs.message && lhs.state === rhs.state
+        lhs.message.hasSameRowContent(as: rhs.message) && lhs.state === rhs.state
     }
 
     var body: some View {

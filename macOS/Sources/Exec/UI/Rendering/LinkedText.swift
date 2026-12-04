@@ -5,6 +5,7 @@ import ExecTranscript
 /// TextKit supplies link-only cursor rectangles while retaining normal text selection and wrapping.
 struct LinkedText: NSViewRepresentable {
     let text: NSAttributedString
+    private var reuseDisplayFit = false
     private var fitsContentWidth = false
     private var onAccentBackground = false
     private var imageRatios: [MarkdownImageSource: CGFloat] = [:]
@@ -21,10 +22,11 @@ struct LinkedText: NSViewRepresentable {
         self.fitsContentWidth = fitsContentWidth
     }
 
-    init(text: NSAttributedString, fitsContentWidth: Bool = false, onAccentBackground: Bool = false,
+    init(text: NSAttributedString, fitsContentWidth: Bool = false, onAccentBackground: Bool = false, reuseDisplayFit: Bool = false,
          imageRatios: [MarkdownImageSource: CGFloat] = [:], imageAttachments: [UUID: ImageAttachment] = [:],
          directImages: [MarkdownImageSource: DirectMarkdownImages.State] = [:], directLoader: DirectMarkdownImages? = nil) {
         self.text = text
+        self.reuseDisplayFit = reuseDisplayFit
         self.onAccentBackground = onAccentBackground
         self.fitsContentWidth = fitsContentWidth
         self.imageRatios = imageRatios
@@ -69,11 +71,11 @@ struct LinkedText: NSViewRepresentable {
         view.linkPress.isEnabled = context.environment.isEnabled
         view.presentImage = context.environment.isEnabled ? showChatImage : nil
         (view.layoutManager as? InvestigationLayoutManager)?.onAccentBackground = onAccentBackground
-        view.update(text, imageRatios: imageRatios)
+        let displayedSize = view.update(text, imageRatios: imageRatios, reuseDisplayFit: reuseDisplayFit)
         view.updateInvestigations(in: investigationScope, enabled: context.environment.isEnabled)
         view.updateImageAttachments(imageAttachments)
         view.updateDirectImages(directImages, loader: directLoader)
-        context.coordinator.measurement.update(text, imageRatios: imageRatios)
+        context.coordinator.measurement.update(text, imageRatios: imageRatios, displayedSize: displayedSize)
     }
 
     static var bodyParagraphStyle: NSParagraphStyle {
@@ -509,11 +511,12 @@ struct LinkedText: NSViewRepresentable {
             window?.invalidateCursorRects(for: self)
         }
 
-        func update(_ text: NSAttributedString, imageRatios: [MarkdownImageSource: CGFloat] = [:]) {
+        @discardableResult
+        func update(_ text: NSAttributedString, imageRatios: [MarkdownImageSource: CGFloat] = [:], reuseDisplayFit: Bool = false) -> CGSize? {
             let container = textContainer as? MarkdownTextContainer
             let ratiosChanged = container != nil && container?.imageRatios != imageRatios
             let textChanged = renderedText?.isEqual(to: text) != true
-            guard textChanged || ratiosChanged else { return }
+            guard textChanged || ratiosChanged else { return nil }
             let wasChanging = changingLayout
             changingLayout = true
             defer { changingLayout = wasChanging }
@@ -540,6 +543,16 @@ struct LinkedText: NSViewRepresentable {
             }
             invalidateIntrinsicContentSize()
             if !decodedImages.isEmpty || !loadedDirectSources.isEmpty { window?.invalidateCursorRects(for: self) }
+            // Both paths above just completed this full-height TextKit layout. Reuse its
+            // height *only at this exact width*, never resize the display to answer a probe.
+            // An empty/terminal paragraph can acquire typing attributes from the
+            // NSTextView (unlike the independent measuring stack).
+            guard reuseDisplayFit, text.length > 0, let container, let layoutManager,
+                  layoutManager.extraLineFragmentTextContainer == nil, container.widthTracksTextView,
+                  !container.heightTracksTextView, container.lineFragmentPadding == 0,
+                  textContainerInset == .zero, bounds.width >= 1, container.containerSize.width == bounds.width,
+                  container.containerSize.height == .greatestFiniteMagnitude else { return nil }
+            return CGSize(width: bounds.width, height: ceil(layoutManager.usedRect(for: container).height))
         }
 
         override func mouseDown(with event: NSEvent) {
@@ -672,7 +685,7 @@ final class LinkedTextMeasurement {
         layout.addTextContainer(container)
     }
 
-    func update(_ text: NSAttributedString, imageRatios: [MarkdownImageSource: CGFloat] = [:]) {
+    func update(_ text: NSAttributedString, imageRatios: [MarkdownImageSource: CGFloat] = [:], displayedSize: CGSize? = nil) {
         let textChanged = renderedText?.isEqual(to: text) != true
         guard textChanged || container.imageRatios != imageRatios else { return }
         container.imageRatios = imageRatios
@@ -683,6 +696,7 @@ final class LinkedTextMeasurement {
             layout.invalidateLayout(forCharacterRange: NSRange(location: 0, length: text.length), actualCharacterRange: nil)
         }
         sizes.removeAll(keepingCapacity: true)
+        if let displayedSize { sizes[displayedSize.width] = displayedSize }
     }
 
     func size(width: CGFloat?) -> CGSize {
@@ -708,7 +722,8 @@ struct RenderedTextEdit {
     init(from old: String, to new: String) {
         let before = old as NSString, after = new as NSString
         // Keep appends inside partial graphemes on the append path.
-        if after.length >= before.length, after.substring(to: before.length) == old {
+        if after.length >= before.length,
+           after.compare(old, options: .literal, range: NSRange(location: 0, length: before.length)) == .orderedSame {
             oldRange = NSRange(location: before.length, length: 0)
             newRange = NSRange(location: before.length, length: after.length - before.length)
             return
