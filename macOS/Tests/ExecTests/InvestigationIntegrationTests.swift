@@ -2,30 +2,81 @@ import AppKit
 import SwiftUI
 
 @MainActor struct InvestigationIntegrationTests {
-    func sheetFollowsMountedConversation() async throws {
+    func cardFollowsMountedConversation() async throws {
         let fixture = try LifecycleFixture()
-        defer { fixture.close() }
+        defer { fixture.close(); try? InvestigationCache().remove(fixture.parentID) }
         try await fixture.start()
         let library = fixture.library, windows = SessionWindows(library: library)
-        let controller = windows.presentation(for: library.current).investigations
+        let state = windows.presentation(for: library.current), controller = state.investigations
         let anchor = InvestigationAnchor(messageID: library.current.messages[0].id, surface: "body",
                                          range: NSRange(location: 0, length: 9), quote: "Synthetic")
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 600),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        window.contentView = NSHostingView(rootView: ChatView(store: library, windows: windows))
-        window.orderFront(nil)
+        let host = NSHostingView(rootView: ChatView(store: library, windows: windows))
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
         defer { window.orderOut(nil); window.contentView = nil }
+        func answer(in view: NSView) -> TranscriptState? {
+            if let scroll = view as? TranscriptScrollView, scroll.state.surface == .investigation { return scroll.state }
+            return view.subviews.lazy.compactMap { answer(in: $0) }.first
+        }
+        func pressEscape() {
+            window.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+                isARepeat: false, keyCode: 53)!)
+        }
         try await SessionLifecycleTests.wait("mounted investigation binding") {
             controller.begin(anchor)
             return controller.isPresented
         }
-        try await SessionLifecycleTests.wait("native investigation sheet") { window.attachedSheet != nil }
+        try await SessionLifecycleTests.wait("question owns the pane's field editor") {
+            window.isKeyWindow && (window.firstResponder as? NSTextView)?.isFieldEditor == true
+        }
+        try expect(window.attachedSheet == nil && NSApp.modalWindow == nil)
+        pressEscape()
+        try await SessionLifecycleTests.wait("Escape from the question field") { !controller.isPresented }
+
+        controller.begin(anchor)
+        let path = AgentAPI.path(fixture.parentID, "/investigate")
+        try await fixture.transport.responses.reply(path, .object(["answer": .string("An answer.")]))
+        controller.submit("Why?")
+        try await SessionLifecycleTests.wait("answer mounted in the same window") {
+            if case .answer = controller.presentation?.phase { return answer(in: host) != nil }
+            return false
+        }
+        guard let nested = answer(in: host), let id = controller.presentation?.id else {
+            throw CheckFailure(description: "Missing investigation answer")
+        }
+        nested.showImage(ChatImagePreview(image: NSImage(size: .init(width: 640, height: 480)), label: "Fixture",
+                                          data: Data(), filename: "fixture.png"))
+        try await SessionLifecycleTests.wait("nested preview covers the detail rather than the answer column") {
+            guard let bounds = nested.scrollView?.cursorExclusionsInWindow.last else { return false }
+            return abs(bounds.width - window.contentLayoutRect.width) < 1
+        }
+        pressEscape()
+        try await SessionLifecycleTests.wait("Escape closes only the nested preview") { nested.preview == nil }
+        try expect(controller.presentation?.id == id && answer(in: host) === nested)
+
+        // Switch with an in-flight question. A departing card must neither resume
+        // the request nor restore focus to the old transcript after unmounting.
+        var started = false, cancelled = false
+        controller.bind(sessionID: fixture.parentID) { _, _ in
+            started = true
+            do { try await Task.sleep(for: .seconds(30)) }
+            catch { cancelled = Task.isCancelled; throw error }
+            return "Unexpected late answer"
+        }
+        controller.begin(anchor)
+        controller.submit("Another question")
+        try await SessionLifecycleTests.wait("in-flight investigation") { started }
         library.openSession(fixture.otherID)
         await library.waitForNavigation()
-        try expect(library.currentSessionID == fixture.otherID)
-        try await SessionLifecycleTests.wait("switch dismisses native sheet") { window.attachedSheet == nil && !controller.isPresented }
+        try await SessionLifecycleTests.wait("switch cancels and unmounts the card") {
+            library.currentSessionID == fixture.otherID && cancelled && !controller.isPresented && answer(in: host) == nil
+        }
         controller.begin(anchor)
-        try expect(!controller.isPresented) // An old selection cannot reopen a sheet.
+        try expect(!controller.isPresented && window.attachedSheet == nil)
     }
     func busySessionRequestAndClear() async throws {
         let id = UUID(), cache = InvestigationCache()

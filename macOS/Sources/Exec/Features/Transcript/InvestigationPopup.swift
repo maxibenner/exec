@@ -1,52 +1,65 @@
 import ExecTranscript
 import SwiftUI
 
-/// The conversation owns the sheet and session binding, but not the sheet's transcript state.
+/// One selection's card. The presenter supplies the item so its content survives
+/// the exit transition, even after the controller has discarded its presentation.
 struct InvestigationPopup: View {
-    let controller: InvestigationController
-    var images: ConversationImages?
-    var workspaceRoot: URL?
-    var windowSize: CGSize?
+    private let content: InvestigationContent?
+
+    init(controller: InvestigationController, item: InvestigationController.Presentation? = nil,
+         images: ConversationImages? = nil, workspaceRoot: URL? = nil, windowSize: CGSize,
+         mountedTranscript: Binding<TranscriptState?> = .constant(nil)) {
+        content = (item ?? controller.presentation).map { snapshot in
+            let messages: [Message]
+            if case let .answer(record, _) = snapshot.phase { messages = controller.transcriptMessages(for: record) }
+            else { messages = [] }
+            return InvestigationContent(controller: controller, item: snapshot, answerMessages: messages, images: images,
+                                        workspaceRoot: workspaceRoot, windowSize: windowSize, mountedTranscript: mountedTranscript)
+        }
+    }
 
     var body: some View {
-        if let item = controller.presentation {
-            InvestigationContent(controller: controller, item: item, images: images,
-                                 workspaceRoot: workspaceRoot, windowSize: windowSize)
-                .environment(\.investigationScope, nil)
-                .id(item.id) // A fresh draft, scroll position and preview for each selection.
-        }
+        content.id(content?.item.id).environment(\.investigationScope, nil)
     }
 }
 
 private struct InvestigationContent: View {
     let controller: InvestigationController
     let item: InvestigationController.Presentation
+    let answerMessages: [Message]
     let images: ConversationImages?
     let workspaceRoot: URL?
-    let windowSize: CGSize?
+    let windowSize: CGSize
+    @Binding var mountedTranscript: TranscriptState?
     @State private var transcript = TranscriptState(surface: .investigation)
     @State private var failureID = UUID()
     @State private var draft = ""
-    @FocusState private var fieldFocused: Bool
+    @FocusState private var focus: Focus?
+
+    private enum Focus { case question, cancel, close }
+    private var preferredFocus: Focus {
+        switch item.phase {
+        case .question: .question
+        case .loading: .cancel
+        case .failed, .answer: .close
+        }
+    }
 
     private let inset = TranscriptColumn.horizontalInset
 
-    // Bound the entire sheet, not just its answer: a wrapped quote and the actions
-    // must fit even in a small detached window. Only the transcript scrolls.
-    private var width: CGFloat {
-        let available = max(1, windowSize?.width ?? 592)
-        // A media preview uses the session window's space, not the reading column's cap.
-        return transcript.preview == nil ? min(560, max(1, available - 32)) : available
-    }
+    // Only the transcript scrolls. Leave room around the entire reading card.
+    private var width: CGFloat { min(560, max(1, windowSize.width - 32)) }
     private var height: CGFloat? {
         if case .question = item.phase { return nil }
-        let available = max(1, windowSize?.height ?? 532)
-        return transcript.preview == nil ? min(500, max(1, available - 32)) : available
+        return min(500, max(1, windowSize.height - 32))
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Investigation").font(.headline).padding(.horizontal, inset)
+            Text("Investigation")
+                .font(.title2.weight(.semibold))
+                .accessibilityHeading(.h1)
+                .padding(.horizontal, inset)
             Text(verbatim: item.anchor.quote)
                 .foregroundStyle(.secondary)
                 .lineLimit(4)
@@ -60,17 +73,16 @@ private struct InvestigationContent: View {
             case .question:
                 TextField("Question", text: $draft)
                     .textFieldStyle(.roundedBorder)
-                    .focused($fieldFocused)
+                    .focused($focus, equals: .question)
                     .onSubmit { controller.submit(draft) }
-                    .onAppear { fieldFocused = true }
                     .padding(.horizontal, inset)
             case let .loading(query):
                 TranscriptView(messages: [queryMessage(query)], state: transcript, images: images, showsThinkingIndicator: true)
             case let .failed(query, message):
                 TranscriptView(messages: [queryMessage(query), Message(id: failureID, role: .assistant, text: message, status: .failed)],
                                state: transcript, images: images)
-            case let .answer(record, saved):
-                TranscriptView(messages: controller.transcriptMessages(for: record), state: transcript, images: images)
+            case let .answer(_, saved):
+                TranscriptView(messages: answerMessages, state: transcript, images: images)
                 if !saved { Text("Couldn’t save this investigation.").foregroundStyle(.secondary).padding(.horizontal, inset) }
             }
             HStack {
@@ -94,12 +106,15 @@ private struct InvestigationContent: View {
         }
         .padding(.vertical, inset)
         .frame(width: width, height: height, alignment: .topLeading)
-        .transcriptMediaOverlay(state: transcript)
-        .onChange(of: workspaceRoot, initial: true) { transcript.workspaceRoot = workspaceRoot }
-        .onExitCommand {
-            if let preview = transcript.preview { preview.dismiss() }
-            else { controller.dismiss() }
+        .background { MediaPopupAppearance.background }
+        .contentShape(MediaPopupAppearance.shape)
+        .onAppear { mountedTranscript = transcript }
+        .onDisappear {
+            transcript.closePreview(restoringFocus: false)
+            if mountedTranscript === transcript { mountedTranscript = nil }
         }
+        .onChange(of: workspaceRoot, initial: true) { transcript.workspaceRoot = workspaceRoot }
+        .onChange(of: preferredFocus, initial: true) { focus = preferredFocus }
     }
 
     private func queryMessage(_ query: String) -> Message {
@@ -107,10 +122,10 @@ private struct InvestigationContent: View {
     }
 
     private var cancelButton: some View {
-        Button("Cancel", role: .cancel, action: controller.dismiss).keyboardShortcut(.cancelAction)
+        Button("Cancel", action: controller.dismiss).focused($focus, equals: .cancel)
     }
 
     private var closeButton: some View {
-        Button("Close", action: controller.dismiss).keyboardShortcut(.cancelAction)
+        Button("Close", action: controller.dismiss).focused($focus, equals: .close)
     }
 }

@@ -21,7 +21,8 @@ import Foundation
         }
         Task { @MainActor in
             let allChecks: [(String, @MainActor () async throws -> Void)] = [
-                ("Investigation sheet follows the mounted conversation on switch", { try await InvestigationIntegrationTests().sheetFollowsMountedConversation() }),
+                ("Media preview stops below the header and leaves the sidebar interactive", { try await MediaPopupPaneTests().previewStaysInDetail() }),
+                ("Investigation card follows the mounted conversation on switch", { try await InvestigationIntegrationTests().cardFollowsMountedConversation() }),
                 ("Investigation selection menu and overlapping native highlights", { try await LinkedTextInvestigationTests().selectionMenuAndHighlights() }),
                 ("Live illustration focused session and viewport control execution", { try await LiveIllustrationTests().nativeFocusAndViewport() }),
                 ("Live illustration only runs in the selected owned row", { try await LiveIllustrationTests().nativeRowOwnership() }),

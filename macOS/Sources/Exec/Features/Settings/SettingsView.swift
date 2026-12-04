@@ -37,7 +37,8 @@ struct SettingsView: View {
                 .frame(minWidth: 500, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .background(.background)
                 .background(SettingsWindowConfiguration())
-                .ignoresSafeArea(.container, edges: .top)
+                // Remote Access extends only its form under the toolbar, not its QR presenter.
+                .ignoresSafeArea(.container, edges: store.settingsTab == .remoteAccess ? [] : .top)
         }
         .toolbar(.visible, for: .windowToolbar)
         .navigationSplitViewStyle(.balanced)
