@@ -731,6 +731,13 @@ impl Conversation {
         );
         runtime_tool_availability(names, &self.tools, &context)
     }
+    fn tool_enabled(&self, record: &ConversationRecord, name: &str, context: &ToolContext) -> bool {
+        record.metadata.tool_enabled(name)
+            && self
+                .tools
+                .get(name)
+                .is_some_and(|tool| tool.available(context))
+    }
     fn turn_request(
         &self,
         record: &mut ConversationRecord,
@@ -763,9 +770,7 @@ impl Conversation {
             let tools: Vec<_> = self
                 .definitions
                 .iter()
-                .filter(|d| {
-                    record.metadata.tool_enabled(&d.name) && self.tools[&d.name].available(&context)
-                })
+                .filter(|d| self.tool_enabled(record, &d.name, &context))
                 .cloned()
                 .collect();
             let enabled = tools.iter().map(|d| d.name.clone()).collect();
@@ -1401,7 +1406,7 @@ impl Conversation {
                 return Err(Error::Storage);
             }
             check_cancel(cancel)?;
-            if !valid_json_depth(&state, 0) || serde_json::to_vec(&state)?.len() > 8 * 1024 * 1024 {
+            if !valid_provider_state(&state) {
                 return Err(Error::Internal);
             }
             {
@@ -2034,11 +2039,7 @@ impl Conversation {
                                     return Err(Error::Provider(ProviderFailure::MalformedResponse));
                                 }
                                 if metadata.is_some()
-                                    || state.as_ref().is_some_and(|state| {
-                                        !valid_json_depth(state, 0)
-                                            || serde_json::to_vec(state)
-                                                .map_or(true, |bytes| bytes.len() > 8 * 1024 * 1024)
-                                    })
+                                    || state.as_ref().is_some_and(|state| !valid_provider_state(state))
                                 {
                                     return Err(Error::Provider(ProviderFailure::MalformedResponse));
                                 }

@@ -45,7 +45,7 @@ Slash commands: `/model`, `/reasoning`, `/auto-approve`, `/compact`, `/fork`, `/
 
 In the macOS composer, each text paste appears as an inline badge such as **300 pasted characters**. Type on either side or delete the badge as one item. Copying or sending it uses the original text, including line breaks.
 
-On macOS, select a passage in the transcript, right-click, and choose **Investigate…** to ask a side question. It inherits the session’s model and reasoning settings without adding a turn or running tools. An answer can show a relevant earlier tool result as an expandable card. Close the answer to return to the transcript; click the tinted passage to reopen it without another model call. Where highlights overlap, clicking opens the newest answer at that point. Completed answers live in a local temporary cache, not the conversation history.
+On macOS, select a passage in the transcript, right-click, and choose **Investigate…** to ask a side question. It inherits the session’s model and reasoning settings without adding a turn. It can read files, list directories, search text, search the web and fetch pages only when those tools are enabled and available in the session. An answer can show a relevant earlier tool result as an expandable card. Close the answer to return to the transcript; click the tinted passage to reopen it without another model call. Where highlights overlap, clicking opens the newest answer at that point. Completed answers live in a local temporary cache, not the conversation history.
 
 ![Exec showing an expanded Swift diff and three running subagents](docs/assets/screenshot-atlas-review.png)
 

@@ -243,15 +243,17 @@ impl SessionFiles {
         self.0.get(name)
     }
     pub(super) fn from_record(record: &ConversationRecord) -> Result<Self> {
+        Self::from_history(&record.messages, &record.resources)
+    }
+    pub(super) fn from_history(messages: &[Message], resources: &[ResourceRef]) -> Result<Self> {
         let mut current = Self::default();
         let mut writes = HashMap::new();
-        let files: HashMap<_, _> = record
-            .resources
+        let files: HashMap<_, _> = resources
             .iter()
             .filter(|r| r.kind == ResourceKind::File && !r.call_id.is_empty())
             .map(|r| (r.id.as_str(), r.call_id.as_str()))
             .collect();
-        for message in &record.messages {
+        for message in messages {
             match message {
                 Message::Assistant {
                     calls,

@@ -763,6 +763,61 @@ async fn inherited_and_session_writer_opt_outs_filter_bundled_schemas_and_execut
 }
 
 #[tokio::test]
+async fn investigate_reuses_session_only_reader_without_opening_workspace_scope() {
+    let profile = directory();
+    let workspace = directory();
+    let name = "notes.txt";
+    fs::write(workspace.path().join(name), "on disk").unwrap();
+    let provider = FakeProvider::new(vec![
+        response(vec![
+            edit("create", SESSION, name, "new", "", "session note"),
+            ProviderEvent::Done,
+        ]),
+        answer(),
+        response(vec![
+            read("private-read", SESSION, name),
+            ProviderEvent::Done,
+        ]),
+        answer(),
+        response(vec![read("disk-read", None, name), ProviderEvent::Done]),
+    ]);
+    let (service, client) = file_service(profile.path(), provider.clone(), false).await;
+    let c = client
+        .create("fake", workspace.path().to_str().unwrap())
+        .await
+        .unwrap();
+    client.submit(&c.id, "Write a session file").await.unwrap();
+    let before = terminal(&client, &c.id).await;
+    let route = format!("/v1/conversations/{}/investigate", c.id);
+    let question = || {
+        client.call(
+            "POST",
+            &route,
+            Some(json!({"quote":"note", "query":"what is in it?"})),
+        )
+    };
+    assert_eq!(
+        question().await.unwrap(),
+        json!({"answer":"Completed answer"})
+    );
+    assert_eq!(question().await, Err(Error::Api(502)));
+    assert_eq!(client.get(&c.id).await.unwrap(), before);
+    service.close().await.unwrap();
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    let tool = requests[2]
+        .tools
+        .iter()
+        .find(|t| t.name == "read_file")
+        .unwrap();
+    assert_eq!(
+        tool.parameters["properties"]["scope"]["enum"],
+        json!(["session"])
+    );
+    assert!(requests[3].messages.iter().any(|m| matches!(m, ContextMessage::Tool { call_id, text, .. } if call_id == "private-read" && text.contains("1: session note"))));
+}
+
+#[tokio::test]
 async fn session_files_require_edit_approval_and_publish_without_workspace_tools() {
     use ToolOutcome::{Completed, Denied, Failed, NotExecuted};
     // Raw byte cap, not encoded JSON length. Read the longest single-line draft intact.

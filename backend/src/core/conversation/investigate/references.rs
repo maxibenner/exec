@@ -1,4 +1,4 @@
-//! The catalog is private to one inference. It contains no call arguments or result bodies.
+//! The catalog is private to one investigation. It contains no call arguments or result bodies.
 use super::*;
 use std::fmt::Write;
 
@@ -100,7 +100,7 @@ pub(super) fn offer(
             continue;
         }
         if offered.is_empty() {
-            write!(request.instructions, "\n\nIf displaying existing result cards would help, optionally append a final unindented line outside code, e.g. `{FOOTER} R1`, with up to {MAX_REFERENCED} space-separated handles in display order. Answer fully in Markdown even without cards. Available cards (result 1 is the newest tool result):").unwrap();
+            write!(request.instructions, "\n\nIf displaying existing result cards would help, optionally append a final unindented line outside code, e.g. `{FOOTER} R1`, with up to {MAX_REFERENCED} space-separated handles in display order. Answer fully in Markdown even without cards. Available cards (result 1 is the newest tool result before the investigation question):").unwrap();
         }
         write!(
             request.instructions,

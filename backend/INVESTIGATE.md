@@ -48,18 +48,36 @@ prompt, workspace and already-frozen project instructions. It uses the same
 stable message IDs, incomplete-reply markers, adapter-owned compacted context
 and image policy as a turn. It does not open or freeze a new instructions file.
 Streaming replies, unfinished tool batches, compaction activity rows and queued
-steering are not replayed. A trusted empty tool list supersedes historical
-availability; the quote and query are user data, not system instructions.
+steering are not replayed. The quote, query and tool output are data, not
+instructions.
+
+Each request privately advertises only the parent’s enabled, available executors
+for `web_search`, `fetch_content`, `list_files`, `read_file` and `search_text`.
+Their schemas and a trusted availability message supersede historical permissions.
+These are the same executors as a turn: web search uses the configured search
+model, and a session-only reader does not acquire workspace access. Session file
+versions come from the captured settled prefix and the parent’s ownership ledger.
+No shell, edits, generation, delegation, waiting, desktop capture, private visual
+inspection, publication (including live HTML sources), or unknown tools.
+
+Calls are staged until the provider finishes the batch. An unoffered call rejects
+the entire batch before preparation. Dispatch rechecks current parent selection
+and runtime capability before preparation and execution. There is no popup
+approval flow: an action requiring approval or reserving resources cannot run,
+even in Auto mode. A parent tool-selection change cancels in-flight investigations.
 
 Investigate never starts an agent operation or waits for the parent to finish.
-It neither executes tools nor changes the transcript, queue, usage, checkpoints
-or session diagnostics. Only a nonempty terminal text answer is returned. Tool
-calls, nonfinal responses, stream failures and oversized output fail without a
-partial answer, continuation or automatic inference retry.
+It can make up to six model requests (also limited by the parent’s step limit)
+and eight tool calls total, reserving the last step for an answer. Tool results
+and opaque continuation state exist only for this investigation; they do not
+become persisted cards or change the parent transcript, queue, usage, checkpoints
+or diagnostics. Only a nonempty terminal answer is returned. Tool failures,
+malformed batches, incomplete streams and exceeded bounds fail without a
+partial answer or automatic retry.
 
 Two requests can be admitted per service, independently of turn writes; excess
 requests receive 503 without queueing. Body reads have a 15-second deadline;
-model preparation, image loading and inference share a 60-second deadline
+model preparation, image loading, tools and inference share a 60-second deadline
 (504). Disconnect, shutdown, conversation reset/disposal or an account change
 can cancel a request without cancelling the parent. Cancellation does not undo
-a request already received by the provider.
+a read or external request that has already started.
