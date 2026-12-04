@@ -67,6 +67,9 @@ private struct MediaPopup<Item: Identifiable, Card: View>: ViewModifier {
                     .animation(MediaPopupAppearance.fade, value: item?.id)
                 }
                 .clipped()
+                // The card and backdrop outlive the item during their exit transition.
+                // Gate their stable container so the next click reaches the pane.
+                .allowsHitTesting(item != nil)
             }
     }
 }
