@@ -6,6 +6,27 @@
         <description>Stable updates for Exec on macOS.</description>
         <language>en</language>
         <item>
+            <title>0.1.23</title>
+            <pubDate>Fri, 04 Dec 2026 21:13:57 +0100</pubDate>
+            <link>https://github.com/maxibenner/exec</link>
+            <sparkle:version>26</sparkle:version>
+            <sparkle:shortVersionString>0.1.23</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[Features
+- Added context menu option to follow op on highlighted text in transcripts
+
+Updates
+- Added animations to popups
+- Optimized transcript layout to improve ressource usage
+
+Fixes
+- Illustrations don't go dormant while popups are active
+- Fixed settings title overlay in settings
+]]></description>
+            <enclosure url="https://github.com/maxibenner/exec/releases/download/v0.1.23/Exec-0.1.23-macOS-arm64.zip" length="15993320" type="application/octet-stream" sparkle:edSignature="27VOVntf7mi9Hb+EdGv4tOuAr1kV39k/mlj5Q0wbArAYP/44jzv3gxX3bgXW3Xv9DVcK/1RJRkNYxYzCKi0JBw=="/>
+        </item>
+        <item>
             <title>0.1.22</title>
             <pubDate>Thu, 03 Dec 2026 23:34:08 +0100</pubDate>
             <link>https://github.com/maxibenner/exec</link>
