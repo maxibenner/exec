@@ -6,6 +6,7 @@ import SwiftUI
 struct ConversationView: View {
     @State private var panel: ChatPanel
     @State private var investigationMount = UUID()
+    @State private var investigationTranscript: TranscriptState?
     let presentation: TranscriptState
     let showsNavigationError: Bool
     let composerFocusRequest: Int?
@@ -33,7 +34,8 @@ struct ConversationView: View {
     private var error: String? { showsNavigationError ? panel.library.error : panel.current.error }
 
     var body: some View {
-        @Bindable var investigations = presentation.investigations
+        let investigations = presentation.investigations
+        let popupPresented = investigations.isPresented || presentation.preview != nil
         Group {
             if panel.hasConversation {
                 conversation
@@ -47,19 +49,22 @@ struct ConversationView: View {
             }
         }
         .frame(minWidth: 400, minHeight: 480)
+        // Both presenters use the detail's safe area, not the scrolled content,
+        // window, or sidebar. Images sit above (and never replace) an open answer.
+        .mediaPopup(item: { investigations.presentation }, dismiss: dismissPopup) { item, size in
+            InvestigationPopup(controller: investigations, item: item, images: panel.current.conversationImages,
+                               workspaceRoot: panel.workspace?.root, windowSize: size,
+                               mountedTranscript: $investigationTranscript)
+        }
+        .transcriptMediaOverlay(state: presentation, investigation: investigations.isPresented ? investigationTranscript : nil)
         .onChange(of: panel.current.investigationSessionID, initial: true) {
             panel.current.bindInvestigations(investigations, mount: investigationMount)
         }
-        .sheet(isPresented: $investigations.isPresented) {
-            InvestigationPopup(controller: investigations, images: panel.current.conversationImages,
-                               workspaceRoot: panel.workspace?.root, windowSize: panel.window?.contentLayoutRect.size)
-        }
         .onExitCommand {
-            if investigations.isPresented { investigations.dismiss() }
-            else if let preview = presentation.preview { preview.dismiss() }
+            if popupPresented { dismissPopup() }
             else if panel.isWorking { panel.stop() }
         }
-        .onChange(of: presentation.preview != nil) { _, presented in
+        .onChange(of: popupPresented) { _, presented in
             if presented { composerFocused = false }
         }
         .onDisappear {
@@ -88,6 +93,11 @@ struct ConversationView: View {
         }
     }
 
+    private func dismissPopup() {
+        if let preview = investigationTranscript?.preview ?? presentation.preview { preview.dismiss() }
+        else { presentation.investigations.dismiss() }
+    }
+
     private var conversation: some View {
         // The transcript determines the viewport. A tall queue grows above the
         // composer without making the viewport bigger than the window.
@@ -114,8 +124,6 @@ struct ConversationView: View {
                 .environment(\.showChatImage, presentation.showImage)
             }
             .ignoresSafeArea(.container, edges: .top)
-            // Keep the preview in the content area below the window title bar.
-            .transcriptMediaOverlay(state: presentation)
     }
 
     private var composerAccessories: some View {

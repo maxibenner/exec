@@ -84,7 +84,11 @@ import ExecTranscript
     func showImage(_ image: ChatImagePreview) {
         guard preview == nil else { return }
         pendingFocusReturn = nil
-        preview = ChatMediaPreview(image, owner: self)
+        // Capture the source before resigning it. Disabling a SwiftUI pane alone
+        // doesn't resign an embedded AppKit editor; it could still consume Escape.
+        let imagePreview = ChatMediaPreview(image, owner: self)
+        scrollView?.window?.makeFirstResponder(nil)
+        preview = imagePreview
     }
 
     func closePreview(restoringFocus: Bool) {
@@ -128,25 +132,24 @@ struct TranscriptView: View {
 }
 
 extension View {
-    /// Keep a preview modal to its own viewport (chat or investigation), including the
-    /// keyboard shortcuts, accessibility and native cursor regions underneath it.
-    func transcriptMediaOverlay(state: TranscriptState) -> some View {
-        disabled(state.preview != nil)
-            .allowsHitTesting(state.preview == nil)
-            .accessibilityHidden(state.preview != nil)
-            .overlay {
-                if let preview = state.preview {
-                    ChatMediaOverlay(preview: preview)
-                        .id(preview.id)
-                        .anchorPreference(key: TranscriptCursorOverlayBounds.self, value: .bounds) { [$0] }
+    /// Keep both the preview and the composer's native cursor exclusions scoped
+    /// to the mounted conversation (or investigation), never the split-view sidebar.
+    func transcriptMediaOverlay(state: TranscriptState, investigation: TranscriptState? = nil) -> some View {
+        func preview() -> ChatMediaPreview? { investigation?.preview ?? state.preview }
+        return mediaPopup(item: preview, dismiss: { preview()?.dismiss() }) { item, size in
+            ChatMediaOverlay(preview: item, availableSize: size)
+        }
+        .overlayPreferenceValue(TranscriptCursorOverlayBounds.self) { anchors in
+            GeometryReader { geometry in
+                let pane = CGRect(origin: .zero, size: geometry.size)
+                let coversPane = preview() != nil || state.investigations.isPresented
+                TranscriptCursorOverlay(state: state, regions: coversPane ? [pane] : anchors.map { geometry[$0] })
+                if let investigation, investigation.preview != nil {
+                    TranscriptCursorOverlay(state: investigation, regions: [pane])
                 }
             }
-            .overlayPreferenceValue(TranscriptCursorOverlayBounds.self) { anchors in
-                GeometryReader { geometry in
-                    TranscriptCursorOverlay(state: state, regions: anchors.map { geometry[$0] })
-                }
-                .accessibilityHidden(true)
-            }
+            .accessibilityHidden(true)
+        }
     }
 }
 

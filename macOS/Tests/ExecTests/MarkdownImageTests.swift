@@ -358,26 +358,45 @@ private actor SuspendedMarkdownImageTransport: AgentTransport {
             return ChatImagePreview(image: try unwrap(NSImage(data: bytes), "Invalid fixture"), label: "Fixture",
                                     data: bytes, filename: "Fixture.png")
         }
+        // Measure the actual card bounds before the presenter centers it in the viewport.
+        struct CardProbe: NSViewRepresentable {
+            let view = NSView()
+            func makeNSView(context: Context) -> NSView { view }
+            func updateNSView(_ view: NSView, context: Context) {}
+        }
+        func near(_ a: CGFloat, _ b: CGFloat) -> Bool { abs(a - b) <= 1 }
         for content in try [landscape, fixture(width: 1, height: 1), fixture(width: 1, height: 64), fixture(width: 64, height: 1)] {
-            let host = NSHostingView(rootView: ChatMediaOverlay(preview: ChatMediaPreview(content, owner: state)))
+            let preview = ChatMediaPreview(content, owner: state)
+            let probe = CardProbe()
+            let host = NSHostingView(rootView: GeometryReader { geometry in
+                ChatMediaOverlay(preview: preview, availableSize: geometry.size)
+                    .background(probe)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            })
             host.sizingOptions = []
             window.contentView = host
             for viewport in [CGSize(width: 1200, height: 720), CGSize(width: 400, height: 480)] {
                 window.setContentSize(viewport)
                 host.layoutSubtreeIfNeeded()
                 let bounds = window.convertToScreen(host.convert(host.bounds, to: nil))
+                let card = window.convertToScreen(probe.view.convert(probe.view.bounds, to: nil))
+                let inner = card.insetBy(dx: 16, dy: 16)
                 let image = try unwrap(frames(.image, in: host).first, "Missing accessible popup image")
                 let buttons = frames(.button, in: host).sorted { $0.minX < $1.minX }
-                try expect(buttons.count == 2 && buttons.allSatisfy { !$0.isEmpty && bounds.contains($0) && $0.maxY < image.minY }
-                           && buttons[0].maxX <= buttons[1].minX, "Both controls must fit below the image: \(buttons)")
+                try expect(buttons.count == 2 && buttons.allSatisfy { $0.width >= 44 && $0.height >= 24 && card.contains($0) }
+                           && buttons[0].maxX <= buttons[1].minX, "Both controls must fit inside the card: \(buttons)")
+                let row = buttons[0].union(buttons[1])
+                try expect(near(row.minY, inner.minY) && near(row.maxX, inner.maxX) && near(image.minY - row.maxY, 12),
+                           "Expected a trailing button row below the image, with shared padding and a 12-point gap")
+                try expect(near(card.midX, bounds.midX) && near(card.midY, bounds.midY) &&
+                           near(image.midX, inner.midX) && near(image.maxY, inner.maxY) && near(inner.width, max(image.width, row.width)),
+                           "The card must hug the fitted image or its wider controls; got \(card) for \(image) and \(row)")
+
                 let source = content.image.size
-                let proportional = source.width > source.height
-                    ? abs(image.height - image.width * source.height / source.width) <= 1
-                    : abs(image.width - image.height * source.width / source.height) <= 1
-                let fillsWidth = abs(image.width - bounds.width) <= 1
-                let fillsHeight = abs(image.maxY - bounds.maxY) <= 1 && buttons[0].minY - bounds.minY <= 16
-                try expect(bounds.contains(image) && abs(image.midX - bounds.midX) <= 1 && proportional && (fillsWidth || fillsHeight),
-                           "Expected a centered, proportional edge-to-edge fit for \(source) in \(bounds); got \(image)")
+                let fitBounds = bounds.insetBy(dx: 24 + 16, dy: 24 + 16)
+                let scale = min(fitBounds.width / source.width, (fitBounds.height - 12 - row.height) / source.height)
+                try expect(near(image.width, source.width * scale) && near(image.height, source.height * scale),
+                           "Expected an aspect fit for \(source) inside the padded window; got \(image.size)")
             }
         }
     }

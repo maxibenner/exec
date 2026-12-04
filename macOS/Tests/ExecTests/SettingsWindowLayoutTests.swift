@@ -26,15 +26,19 @@ import SwiftUI
             preferences.removePersistentDomain(forName: suite)
         }
 
-        var mountedIcons: [SettingsSidebarImageView]?
-        // Providers uses a padded stack rather than a grouped Form; both must
-        // retain the same compact native header when switching sections.
-        for section: ChatLibrary.SettingsTab in [.modelsAndTools, .tools, .systemPrompt, .accounts] {
+        func select(_ section: ChatLibrary.SettingsTab) async throws {
             store.settingsTab = section
             for _ in 0..<20 {
                 window.contentView?.layoutSubtreeIfNeeded()
                 try await Task.sleep(for: .milliseconds(20))
             }
+        }
+
+        var mountedIcons: [SettingsSidebarImageView]?
+        // Providers uses a padded stack rather than a grouped Form; both must
+        // retain the same compact native header when switching sections.
+        for section: ChatLibrary.SettingsTab in [.modelsAndTools, .tools, .systemPrompt, .accounts] {
+            try await select(section)
             guard let content = window.contentView,
                   let split = findSplit(in: content),
                   let sidebar = split.splitViewItems.first(where: { $0.behavior == .sidebar }),
@@ -64,12 +68,22 @@ import SwiftUI
             try expect(abs(sidebarTop - detailTop) < 1)
             // No custom toolbar view may recreate a section-title button.
             try expect(toolbar.items.allSatisfy { $0 is NSTrackingSeparatorToolbarItem || $0.view == nil })
-            guard let detailContent = findDetailContent(in: detail.viewController.view) else {
+            guard let detailContent = find(SettingsWindowConfiguration.ConfigurationView.self, in: detail.viewController.view) else {
                 throw CheckFailure(description: "Missing settings content")
             }
             let contentTop = detailContent.convert(detailContent.bounds, to: nil).maxY
             try expect(abs(contentTop - detailTop) < 1)
         }
+
+        // The QR host stops at the toolbar. Its underlying grouped form keeps its full height.
+        try await select(.remoteAccess)
+        guard let content = window.contentView,
+              let pane = find(SettingsWindowConfiguration.ConfigurationView.self, in: content),
+              let form = find(RelayFocusDismissal.FocusView.self, in: content)?.enclosingScrollView else {
+            throw CheckFailure(description: "Missing Remote Access pane or form")
+        }
+        try expect(abs(pane.convert(pane.bounds, to: nil).maxY - window.contentLayoutRect.maxY) < 1)
+        try expect(abs(form.convert(form.bounds, to: nil).maxY - content.convert(content.bounds, to: nil).maxY) < 1)
     }
 
     private func findIcons(in view: NSView) -> [SettingsSidebarImageView] {
@@ -77,10 +91,10 @@ import SwiftUI
         return view.subviews.flatMap { findIcons(in: $0) }
     }
 
-    private func findDetailContent(in view: NSView) -> SettingsWindowConfiguration.ConfigurationView? {
-        if let content = view as? SettingsWindowConfiguration.ConfigurationView { return content }
+    private func find<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
+        if let match = view as? T { return match }
         for child in view.subviews {
-            if let content = findDetailContent(in: child) { return content }
+            if let match = find(type, in: child) { return match }
         }
         return nil
     }

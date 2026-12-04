@@ -4,6 +4,7 @@ struct PairingQRCodePopup: View {
     let code: PairingQRCode
     var pasteboard: NSPasteboard = .general
     let dismiss: () -> Void
+    @FocusState private var cancelFocused: Bool
 
     var body: some View {
         VStack(spacing: MediaPopupAppearance.actionGap) {
@@ -19,6 +20,7 @@ struct PairingQRCodePopup: View {
                 Spacer(minLength: 0)
                 Button("Cancel", role: .cancel, action: dismiss)
                     .keyboardShortcut(.cancelAction)
+                    .focused($cancelFocused)
                 Button("Copy to clipboard", action: copyToClipboard)
                     .buttonStyle(.borderedProminent)
             }
@@ -29,7 +31,7 @@ struct PairingQRCodePopup: View {
         .padding(24)
         .frame(width: 292) // 220-point code, 12-point white border, 24-point card insets.
         .background { MediaPopupAppearance.background }
-        .onExitCommand(perform: dismiss)
+        .onAppear { cancelFocused = true }
     }
 
     func copyToClipboard() {

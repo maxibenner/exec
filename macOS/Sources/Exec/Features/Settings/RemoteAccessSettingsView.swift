@@ -62,19 +62,10 @@ struct RemoteAccessSettingsView: View {
             if let error = error ?? settings.error { Section { Text(error).foregroundStyle(.red).textSelection(.enabled) } }
         }
         .formStyle(.grouped)
-        .disabled(busy || settings.saving || !settings.loaded || invitation != nil)
-        .accessibilityHidden(invitation != nil)
-        .overlay {
-            if let code = invitation {
-                ZStack {
-                    Color.black.opacity(0.3)
-                        .contentShape(Rectangle())
-                        .onTapGesture { invitation = nil }
-                        .accessibilityHidden(true)
-
-                    PairingQRCodePopup(code: code) { invitation = nil }
-                }
-            }
+        .disabled(busy || settings.saving || !settings.loaded)
+        .ignoresSafeArea(.container, edges: .top)
+        .mediaPopup(item: { invitation }, dismiss: { invitation = nil }) { code, _ in
+            PairingQRCodePopup(code: code) { invitation = nil }
         }
         .confirmationDialog("Revoke this device?", isPresented: Binding(get: { revoking != nil }, set: { if !$0 { revoking = nil } })) {
             Button("Revoke", role: .destructive) {
@@ -91,10 +82,10 @@ struct RemoteAccessSettingsView: View {
                 while !Task.isCancelled {
                     try await Task.sleep(for: .seconds(2))
                     if !busy && !settings.saving {
-                        let observedInvitation = invitation?.text
+                        let observedInvitation = invitation?.id
                         try await settings.refresh()
                         // An older poll must not dismiss a newly created invitation.
-                        if !busy, observedInvitation == invitation?.text, !status["invitationActive"].bool {
+                        if !busy, observedInvitation == invitation?.id, !status["invitationActive"].bool {
                             invitation = nil
                         }
                     }
@@ -111,7 +102,8 @@ struct RemoteAccessSettingsView: View {
 }
 
 // Prepare both before presenting; redraws must not re-encode the invitation or replace its image.
-struct PairingQRCode {
+struct PairingQRCode: Identifiable {
+    let id = UUID()
     let text: String
     let image: NSImage
     let expires: TimeInterval?
