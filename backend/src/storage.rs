@@ -361,6 +361,68 @@ impl JsonConversationStore {
         .map_err(|_| Error::Internal)?
     }
 }
+#[cfg(target_os = "macos")]
+mod checkpoint_clone;
+
+fn new_checkpoint_file(temp: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(temp)
+}
+
+// Do not unlink a replacement entry on a failed or uncertain operation.
+fn discard_checkpoint(staged: &File, temp: &Path) {
+    if let Ok(ours) = staged.metadata()
+        && let Ok(named) = fs::symlink_metadata(temp)
+        && same_file(&ours, &named)
+    {
+        let _ = fs::remove_file(temp);
+    }
+}
+
+/// Returns a fully populated, *unpublished* unique sibling. Both strategies
+/// go through the same sync, ownership check, rename and directory sync.
+fn stage_checkpoint(target: &Path, temp: &Path, data: &[u8]) -> Result<File> {
+    match fs::symlink_metadata(target) {
+        Ok(info) if !info.is_file() => return Err(Error::Storage),
+        #[cfg(target_os = "macos")]
+        Ok(info) => {
+            if let Some(staged) = checkpoint_clone::try_stage(target, &info, temp, data)? {
+                return Ok(staged);
+            }
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Error::Storage),
+        _ => {}
+    }
+    let mut staged = new_checkpoint_file(temp)?;
+    if let Err(error) = staged.write_all(data) {
+        discard_checkpoint(&staged, temp);
+        return Err(error.into());
+    }
+    Ok(staged)
+}
+
+impl StoreState {
+    fn publish_checkpoint(&self, staged: File, temp: &Path, target: &Path) -> Result<()> {
+        let result = (|| {
+            staged.sync_all()?;
+            let info = staged.metadata()?;
+            if info.nlink() != 1 || !unchanged(&info, &fs::symlink_metadata(temp)?) {
+                return Err(Error::Storage);
+            }
+            self.owner()?;
+            fs::rename(temp, target)?;
+            self.sync()
+        })();
+        if result.is_err() {
+            discard_checkpoint(&staged, temp);
+        }
+        result
+    }
+}
+
 #[async_trait]
 impl Checkpoint for JsonConversationStore {
     async fn save(&self, record: ConversationRecord) -> Result<()> {
@@ -374,26 +436,9 @@ impl Checkpoint for JsonConversationStore {
                 return Err(Error::Storage);
             }
             let target = s.file(&record.id)?;
-            match fs::symlink_metadata(&target) {
-                Ok(info) if !info.is_file() => return Err(Error::Storage),
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Error::Storage),
-                _ => {}
-            }
             let temp = s.root.join(format!(".{}.{}.tmp", record.id, new_id()));
-            let mut staged = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp)?;
-            let result = (|| {
-                staged.write_all(&data)?;
-                staged.sync_all()?;
-                s.owner()?;
-                fs::rename(&temp, &target)?;
-                s.sync()
-            })();
-            let _ = fs::remove_file(&temp);
-            result
+            let staged = stage_checkpoint(&target, &temp, &data)?;
+            s.publish_checkpoint(staged, &temp, &target)
         })
         .await
         .map_err(|_| Error::Storage)

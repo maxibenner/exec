@@ -19,6 +19,44 @@ fn empty_record() -> ConversationRecord {
     conversation(FakeProvider::new(vec![]), vec![]).record()
 }
 #[tokio::test]
+async fn large_replacements_are_canonical_atomic_snapshots_across_restart() {
+    use std::io::Read;
+    // Honor TMPDIR so the same test can exercise a non-cloning volume.
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("profile");
+    let store = JsonConversationStore::open(&root).await.unwrap();
+    let mut record = empty_record();
+    let path = root.join(format!("{}.json", record.id));
+    let mut text = "a".repeat(320 * 1024 + 3);
+    record.provider_state = Some(serde_json::Value::String(text.clone()));
+    store.save(record.clone()).await.unwrap();
+    for edit in ["scattered", "grow", "shrink", "identical"] {
+        let mut reader = fs::File::open(&path).unwrap();
+        let before = serde_json::to_vec(&record).unwrap();
+        match edit {
+            "scattered" => {
+                for offset in [0, 16383, 91765, text.len() - 3] {
+                    text.replace_range(offset..offset + 2, "xy");
+                }
+            }
+            "grow" => text.push_str(&"\"🦀\n".repeat(4096)),
+            "shrink" => text.truncate(290 * 1024 - 1),
+            _ => {}
+        }
+        record.provider_state = Some(serde_json::Value::String(text.clone()));
+        store.save(record.clone()).await.unwrap();
+        let mut pinned = Vec::new();
+        reader.read_to_end(&mut pinned).unwrap();
+        assert!(pinned == before, "an already-open reader saw a mutation");
+        assert!(fs::read(&path).unwrap() == serde_json::to_vec(&record).unwrap());
+    }
+    store.close().await.unwrap();
+    let reopened = JsonConversationStore::open(&root).await.unwrap();
+    assert!(reopened.load().await.unwrap() == vec![record]);
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn unsafe_or_corrupt_deletion_manifests_fail_closed_without_removing_transcripts() {
     for kind in ["corrupt", "symlink", "public", "wrong-id"] {
         let root = directory();
