@@ -68,10 +68,11 @@ struct ToolHistoryCard: View {
             VStack(alignment: .leading, spacing: 12) {
                 if call.name == "edit_file", let edit = result?.edit {
                     DiffView(source: edit.diff)
+                        .toolInvestigationSurface("diff")
                 } else {
-                    ForEach(presentation.inputs.indices, id: \.self) { index in
-                        let field = presentation.inputs[index]
+                    ForEach(presentation.inputs, id: \.title) { field in
                         ToolTextSection(title: field.title, text: field.text)
+                            .toolInvestigationSurface("input.\(field.title)")
                     }
                     if call.name == "web_search", let search = result?.webSearch {
                         WebSearchView(result: search)
@@ -79,19 +80,34 @@ struct ToolHistoryCard: View {
                         ToolSection(title: presentation.outputTitle) {
                             MarkdownView(source: presentation.output.isEmpty ? "No output" : presentation.output,
                                          cache: state.markdown)
+                                .toolInvestigationSurface("output")
                         }
                     } else if isFileRead {
                         DiffView(source: presentation.output, isFileRead: true)
+                            .toolInvestigationSurface("file")
                     } else if result != nil, presentation.showsOutput {
                         ToolTextSection(title: presentation.outputTitle, text: presentation.output, emptyText: "No output")
+                            .toolInvestigationSurface("output")
                     } else if let detail = presentation.detail {
                         ToolTextSection(title: "Result", text: detail)
+                            .toolInvestigationSurface("detail")
                     }
                 }
             }
             .padding(.leading, isFileRead ? DiffCodeSurface.codeInset : 12)
             .padding(.trailing, showsCode ? 0 : 12)
             .padding(.bottom, 12)
+        }
+    }
+}
+
+extension View {
+    /// A card contains independent text documents whose UTF-16 ranges can overlap.
+    /// Rebuild the same keys when a disclosure or a virtual row remounts.
+    func toolInvestigationSurface(_ key: String) -> some View {
+        transformEnvironment(\.investigationScope) { scope in
+            guard let owner = scope else { return }
+            scope = InvestigationScope(controller: owner.controller, messageID: owner.messageID, surface: "tool.\(key)")
         }
     }
 }
@@ -103,13 +119,19 @@ private struct ToolTextSection: View {
 
     var body: some View {
         ToolSection(title: title) {
-            LinkedText(text: NSAttributedString(
-                string: text.isEmpty ? emptyText : text,
-                attributes: [
-                    .font: NSFont.monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular),
-                    .foregroundColor: NSColor.labelColor
-                ]
-            ))
+            ToolPlainText(text: text.isEmpty ? emptyText : text)
         }
+    }
+}
+
+/// Shared read-only surface for tool fields and plain approval previews.
+struct ToolPlainText: View {
+    let text: String
+
+    var body: some View {
+        LinkedText(text: NSAttributedString(string: text, attributes: [
+            .font: NSFont.monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular),
+            .foregroundColor: NSColor.labelColor
+        ]))
     }
 }

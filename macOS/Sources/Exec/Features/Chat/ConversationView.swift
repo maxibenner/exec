@@ -5,6 +5,7 @@ import SwiftUI
 /// requests are triggered by mounting or moving this view.
 struct ConversationView: View {
     @State private var panel: ChatPanel
+    @State private var investigationMount = UUID()
     let presentation: TranscriptState
     let showsNavigationError: Bool
     let composerFocusRequest: Int?
@@ -32,6 +33,7 @@ struct ConversationView: View {
     private var error: String? { showsNavigationError ? panel.library.error : panel.current.error }
 
     var body: some View {
+        @Bindable var investigations = presentation.investigations
         Group {
             if panel.hasConversation {
                 conversation
@@ -45,14 +47,22 @@ struct ConversationView: View {
             }
         }
         .frame(minWidth: 400, minHeight: 480)
+        .onChange(of: panel.current.investigationSessionID, initial: true) {
+            panel.current.bindInvestigations(investigations, mount: investigationMount)
+        }
+        .sheet(isPresented: $investigations.isPresented) {
+            InvestigationPopup(controller: investigations)
+        }
         .onExitCommand {
-            if let preview = presentation.preview { preview.dismiss() }
+            if investigations.isPresented { investigations.dismiss() }
+            else if let preview = presentation.preview { preview.dismiss() }
             else if panel.isWorking { panel.stop() }
         }
         .onChange(of: presentation.preview != nil) { _, presented in
             if presented { composerFocused = false }
         }
         .onDisappear {
+            panel.current.unbindInvestigations(investigations, mount: investigationMount)
             presentation.closePreview(restoringFocus: false)
             panel.current.conversationImages.direct.cancelPending()
         }
@@ -126,7 +136,7 @@ struct ConversationView: View {
         VStack(spacing: 0) {
             let destination = panel.current
             if !destination.queuedMessages.isEmpty {
-                QueuedMessagesView(messages: destination.queuedMessages,
+                QueuedMessagesView(messages: destination.queuedMessages, investigations: presentation.investigations,
                                    canCancel: panel.canNavigate && destination.canCancelQueuedInput) { messageID in
                     guard panel.canNavigate, panel.current === destination, destination.canCancelQueuedInput,
                           destination.queuedMessages.contains(where: { $0.id == messageID }) else { return }
@@ -148,7 +158,7 @@ struct ConversationView: View {
         HStack(alignment: .center, spacing: 10) {
             Image(systemName: "exclamationmark.circle").foregroundStyle(.red)
             ScrollView {
-                Text(verbatim: error).font(.callout).textSelection(.enabled)
+                LinkedText(source: AttributedString(error), fontSize: NSFont.preferredFont(forTextStyle: .callout).pointSize)
                     .frame(maxWidth: .infinity, minHeight: 20, alignment: .leading)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { errorHeight = $0 }
             }

@@ -4,9 +4,14 @@ import SwiftUI
 /// A full-height diff surface: only the code scrolls horizontally, not the gutter.
 struct DiffCodeView: NSViewRepresentable {
     let diff: DiffView.RenderedDiff
+    @Environment(\.investigationScope) private var investigationScope
 
     func makeNSView(context: Context) -> DiffCodeSurface { DiffCodeSurface(diff: diff) }
-    func updateNSView(_ view: DiffCodeSurface, context: Context) { view.update(diff) }
+    func updateNSView(_ view: DiffCodeSurface, context: Context) {
+        view.update(diff)
+        // Marks may change without a new RenderedDiff. Don't invalidate the cached gutter or layout.
+        view.code.updateInvestigations(in: investigationScope, enabled: context.environment.isEnabled)
+    }
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: DiffCodeSurface, context: Context) -> CGSize? {
         CGSize(width: proposal.width ?? nsView.codeSize.width, height: nsView.codeSize.height)
     }
@@ -20,21 +25,26 @@ struct DiffCodeView: NSViewRepresentable {
     }
     let scrollView = HorizontalContentScrollView(frame: .zero)
     private let content = DocumentView()
-    private let code = LinkedText.TextView()
+    fileprivate let code: LinkedText.TextView
     private let gutter = GutterView()
     private var diff: DiffView.RenderedDiff?
     private(set) var codeSize = CGSize.zero
 
     init(diff: DiffView.RenderedDiff) {
+        let storage = NSTextStorage()
+        let layout = InvestigationLayoutManager()
+        let container = NSTextContainer(size: CGSize(width: CGFloat.greatestFiniteMagnitude,
+                                                     height: CGFloat.greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        container.widthTracksTextView = false
+        storage.addLayoutManager(layout)
+        layout.addTextContainer(container)
+        code = LinkedText.TextView(frame: .zero, textContainer: container)
         super.init(frame: .zero)
         code.isEditable = false
         code.isSelectable = true
         code.drawsBackground = false
         code.textContainerInset = .zero
-        code.textContainer?.lineFragmentPadding = 0
-        code.textContainer?.widthTracksTextView = false
-        code.textContainer?.containerSize = CGSize(width: CGFloat.greatestFiniteMagnitude,
-                                                  height: CGFloat.greatestFiniteMagnitude)
         content.addSubview(code)
         scrollView.documentView = content
         gutter.code = code

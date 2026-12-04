@@ -52,8 +52,8 @@ struct ToolApprovalView: View {
                 DiffView(source: approval.content, isApprovalPreview: true)
             } else {
                 ScrollView([.horizontal, .vertical]) {
-                    Text(verbatim: approval.content).font(.system(.body, design: .monospaced))
-                        .textSelection(.enabled).fixedSize(horizontal: true, vertical: true)
+                    ToolPlainText(text: approval.content)
+                        .fixedSize(horizontal: true, vertical: true)
                         .padding(10)
                 }
                 .defaultScrollAnchor(.topLeading)

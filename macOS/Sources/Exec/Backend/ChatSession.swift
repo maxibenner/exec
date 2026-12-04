@@ -223,6 +223,35 @@ import CryptoKit
     private var pendingIDs: [String: UUID] = [:]
     let conversationImages = ConversationImages()
 
+    // Moving a shared TranscriptState between windows can mount the next view before
+    // the outgoing view disappears. Only the current mount can release the binding.
+    @ObservationIgnored private var investigationMount: UUID?
+    var investigationSessionID: UUID? {
+        !commandsClosed && !deletedRemotely && !deletionPending && clearTask == nil ? currentSessionID : nil
+    }
+
+    func bindInvestigations(_ controller: InvestigationController, mount: UUID) {
+        if investigationMount != mount { controller.dismiss() }
+        investigationMount = mount
+        let id = investigationSessionID
+        controller.bind(sessionID: id) { [weak self] quote, query in
+            guard let self, let id, investigationSessionID == id, investigationMount == mount else { throw CancellationError() }
+            // An investigation is independent of the active turn and never enters its queue.
+            let response = try await api.request("POST", AgentAPI.path(id, "/investigate"),
+                                                 .object(["quote": .string(quote), "query": .string(query)]))
+            try Task.checkCancellation()
+            guard investigationSessionID == id, investigationMount == mount else { throw CancellationError() }
+            guard let answer = response["answer"].string else { throw ExecError("The backend returned an invalid investigation answer.") }
+            return answer
+        }
+    }
+
+    func unbindInvestigations(_ controller: InvestigationController, mount: UUID) {
+        guard mount == investigationMount else { return }
+        investigationMount = nil
+        controller.bind(sessionID: nil) { _, _ in throw CancellationError() }
+    }
+
     private struct IllustrationInput: Encodable { let publicationID, name: String }
     private struct IllustrationRecord: Decodable { let value: String }
 
@@ -841,6 +870,7 @@ import CryptoKit
                     pendingCommands.removeAll()
                     throw error
                 }
+                InvestigationController.removeCache(sessionID: id)
                 acceptedOperationID = nil
                 pendingIDs.removeAll()
                 imageTask?.cancel()

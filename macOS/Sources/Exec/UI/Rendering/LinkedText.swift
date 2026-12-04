@@ -6,10 +6,12 @@ import ExecTranscript
 struct LinkedText: NSViewRepresentable {
     let text: NSAttributedString
     private var fitsContentWidth = false
+    private var onAccentBackground = false
     private var imageRatios: [MarkdownImageSource: CGFloat] = [:]
     private var imageAttachments: [UUID: ImageAttachment] = [:]
     private var directImages: [MarkdownImageSource: DirectMarkdownImages.State] = [:]
     private var directLoader: DirectMarkdownImages?
+    @Environment(\.investigationScope) private var investigationScope
     @Environment(\.openURL) private var openURL
     @Environment(\.showChatImage) private var showChatImage
 
@@ -19,10 +21,11 @@ struct LinkedText: NSViewRepresentable {
         self.fitsContentWidth = fitsContentWidth
     }
 
-    init(text: NSAttributedString, fitsContentWidth: Bool = false,
+    init(text: NSAttributedString, fitsContentWidth: Bool = false, onAccentBackground: Bool = false,
          imageRatios: [MarkdownImageSource: CGFloat] = [:], imageAttachments: [UUID: ImageAttachment] = [:],
          directImages: [MarkdownImageSource: DirectMarkdownImages.State] = [:], directLoader: DirectMarkdownImages? = nil) {
         self.text = text
+        self.onAccentBackground = onAccentBackground
         self.fitsContentWidth = fitsContentWidth
         self.imageRatios = imageRatios
         self.imageAttachments = imageAttachments
@@ -36,12 +39,13 @@ struct LinkedText: NSViewRepresentable {
         // Use the same complete-document engine as measurement. Viewport-driven
         // TextKit 2 can leave an unvisited tail estimated even in a full-height row.
         let storage = NSTextStorage()
-        let layout = NSLayoutManager()
+        let layout = InvestigationLayoutManager()
         let container = MarkdownTextContainer(size: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
         storage.addLayoutManager(layout)
         layout.addTextContainer(container)
         let view = TextView(frame: .zero, textContainer: container)
         view.isEditable = false
+        if #available(macOS 15.0, *) { view.writingToolsBehavior = .none }
         view.isSelectable = true
         view.drawsBackground = false
         view.textContainerInset = .zero
@@ -61,10 +65,12 @@ struct LinkedText: NSViewRepresentable {
     }
 
     func updateNSView(_ view: TextView, context: Context) {
-        context.coordinator.open = { url in openURL(url) }
+        context.coordinator.open = context.environment.isEnabled ? { url in openURL(url) } : nil
         view.linkPress.isEnabled = context.environment.isEnabled
         view.presentImage = context.environment.isEnabled ? showChatImage : nil
+        (view.layoutManager as? InvestigationLayoutManager)?.onAccentBackground = onAccentBackground
         view.update(text, imageRatios: imageRatios)
+        view.updateInvestigations(in: investigationScope, enabled: context.environment.isEnabled)
         view.updateImageAttachments(imageAttachments)
         view.updateDirectImages(directImages, loader: directLoader)
         context.coordinator.measurement.update(text, imageRatios: imageRatios)
@@ -179,6 +185,29 @@ struct LinkedText: NSViewRepresentable {
                 }
             }
             return result
+        }
+
+        private(set) var investigationScope: InvestigationScope?
+        private(set) var investigations: [InvestigationRecord] = []
+        private var sourceRecords: [InvestigationRecord] = []
+        private var pendingReopen: Task<Void, Never>?
+
+        func updateInvestigations(in scope: InvestigationScope?, enabled: Bool) {
+            investigationScope = enabled ? scope : nil
+            // Read the observable controller in updateNSView so completion/eviction
+            // refreshes the marks even when the message text hasn't changed.
+            let records = scope.map { $0.controller.records(messageID: $0.messageID, surface: $0.surface) } ?? []
+            guard records != sourceRecords else { return }
+            sourceRecords = records
+            matchInvestigations()
+        }
+
+        private func matchInvestigations() {
+            investigations = sourceRecords.filter { record in
+                guard let quote = investigationQuote(in: record.anchor.range) else { return false }
+                return quote.utf16.elementsEqual(record.anchor.quote.utf16)
+            }
+            (layoutManager as? InvestigationLayoutManager)?.ranges = investigations.map(\.anchor.range)
         }
 
         private var changingLayout = false
@@ -384,6 +413,7 @@ struct LinkedText: NSViewRepresentable {
             super.viewDidMoveToWindow()
             if window == nil {
                 linkPress.clear()
+                pendingReopen?.cancel()
                 spinnerRefresh?.task.cancel()
                 spinnerRefresh = nil
                 clearImageSpinners()
@@ -495,6 +525,7 @@ struct LinkedText: NSViewRepresentable {
                 let edit = RenderedTextEdit(from: string, to: text.string)
                 clearSyntaxColors()
                 textStorage?.setAttributedString(text)
+                matchInvestigations()
                 updateHighlighting(text)
                 completeLayout()
                 // Streaming updates must not clear an in-progress selection.
@@ -511,16 +542,61 @@ struct LinkedText: NSViewRepresentable {
             if !decodedImages.isEmpty || !loadedDirectSources.isEmpty { window?.invalidateCursorRects(for: self) }
         }
 
+        override func mouseDown(with event: NSEvent) {
+            pendingReopen?.cancel()
+            guard let scope = investigationScope, !investigations.isEmpty, let window,
+                  event.modifierFlags.intersection([.command, .option, .shift, .control]).isEmpty,
+                  let index = linkedTextCharacter(at: event), let record = investigation(at: index) else {
+                super.mouseDown(with: event)
+                return
+            }
+            // Peek, don't consume a drag. TextKit needs the original down *and*
+            // its tracking events for native selection, autoscroll, and word clicks.
+            if event.clickCount == 1,
+               let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp], until: .distantFuture,
+                                           inMode: .eventTracking, dequeue: false), next.type == .leftMouseUp,
+               let end = linkedTextCharacter(at: next), investigation(at: end)?.id == record.id {
+                // A double-click begins with an ordinary single click. Don't open
+                // a popup under the second down; let it select the word instead.
+                pendingReopen = Task { [weak self] in
+                    do { try await Task.sleep(for: .seconds(NSEvent.doubleClickInterval)) } catch { return }
+                    guard let self, self.window != nil, investigationScope == scope,
+                          investigation(at: end)?.id == record.id else { return }
+                    scope.controller.reopen(record)
+                }
+                return
+            }
+            // A native link can initiate a URL drag rather than a text selection.
+            // Mask only the touched link during native tracking; leave normal links,
+            // their context menus, and the original rich document unchanged.
+            var run = NSRange()
+            if investigationScope == scope, let current = linkedTextCharacter(at: event), investigation(at: current)?.id == record.id,
+               let storage = textStorage, let link = storage.attribute(.link, at: current, effectiveRange: &run) {
+                let document = renderedText
+                storage.removeAttribute(.link, range: run)
+                super.mouseDown(with: event)
+                if renderedText === document { storage.addAttribute(.link, value: link, range: run) }
+            } else {
+                super.mouseDown(with: event)
+            }
+        }
+
         override func menu(for event: NSEvent) -> NSMenu? {
-            let menu = super.menu(for: event)
-            let index = characterIndexForInsertion(at: convert(event.locationInWindow, from: nil))
-            if index < textStorage?.length ?? 0,
-               let code = textStorage?.attribute(MarkdownText.codeSnippet, at: index, effectiveRange: nil) as? String {
+            // AppKit selects the word under a context click in super.menu(for:).
+            // Resolve the original hit and capture the quote *before* that happens.
+            pendingReopen?.cancel()
+            let index = linkedTextCharacter(at: event)
+            let investigate = index.flatMap(investigationMenuItem(at:))
+            let code = index.flatMap { textStorage?.attribute(MarkdownText.codeSnippet, at: $0, effectiveRange: nil) as? String }
+            let menu = super.menu(for: event) ?? NSMenu()
+            LinkedTextMenu.keepReadingActions(in: menu)
+            if let code {
                 let item = NSMenuItem(title: "Copy Code", action: #selector(copyCode(_:)), keyEquivalent: "")
                 item.target = self
                 item.representedObject = code
-                menu?.insertItem(item, at: 0)
+                menu.insertItem(item, at: 0)
             }
+            if let investigate { menu.insertItem(investigate, at: 0) }
             return menu
         }
 

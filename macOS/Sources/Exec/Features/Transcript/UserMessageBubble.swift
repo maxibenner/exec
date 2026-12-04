@@ -81,7 +81,7 @@ struct UserBubbleText: View, Equatable {
     let isQueued: Bool
 
     var body: some View {
-        LinkedText(text: rendered, fitsContentWidth: isQueued)
+        LinkedText(text: rendered, fitsContentWidth: isQueued, onAccentBackground: !isQueued)
     }
 
     var rendered: NSAttributedString {

@@ -54,17 +54,11 @@ final class MarkdownLinkPress: NSGestureRecognizer {
     }
 
     private func linkRange(at event: NSEvent) -> NSRange? {
-        guard let text = view as? NSTextView, let layout = text.layoutManager,
-              let container = text.textContainer, let storage = text.textStorage, storage.length > 0 else { return nil }
-        let point = text.convert(event.locationInWindow, from: nil)
-        guard text.visibleRect.contains(point) else { return nil }
-        let location = NSPoint(x: point.x - text.textContainerOrigin.x, y: point.y - text.textContainerOrigin.y)
-        let glyph = layout.glyphIndex(for: location, in: container)
-        // TextKit returns the nearest glyph even in the empty space past a line.
-        guard glyph < layout.numberOfGlyphs,
-              layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container).contains(location) else { return nil }
+        guard let text = view as? LinkedText.TextView, let storage = text.textStorage,
+              let index = text.linkedTextCharacter(at: event),
+              text.investigationScope == nil || text.investigation(at: index) == nil else { return nil }
         var range = NSRange()
-        guard let url = storage.attribute(.link, at: layout.characterIndexForGlyph(at: glyph), longestEffectiveRange: &range,
+        guard let url = storage.attribute(.link, at: index, longestEffectiveRange: &range,
                                           in: NSRange(location: 0, length: storage.length)) as? URL,
               MarkdownDocument.allowsLink(url) else { return nil }
         return range

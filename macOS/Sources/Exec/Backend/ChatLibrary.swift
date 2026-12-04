@@ -735,7 +735,14 @@ import Observation
         let nextID: UUID? = parentID ?? rows.firstIndex(of: id).flatMap { index in
             index + 1 < rows.count ? rows[index + 1] : (index > 0 ? rows[index - 1] : nil)
         }
-        let family = Set([id] + childSessions(of: id).map(\.id))
+        // Match the backend cascade, including nonresident grandchildren, even when
+        // the successful deletion is followed by a failed catalog refresh.
+        let byParent = Dictionary(grouping: sessionList, by: { $0.parent?.sessionId })
+        var family = Set<UUID>(), remaining = [id]
+        while let next = remaining.popLast() {
+            guard family.insert(next).inserted else { continue }
+            remaining.append(contentsOf: (byParent[next] ?? []).map(\.id))
+        }
         navigate(reportingTo: wasDetached ? conversation(id) : nil) {
             let deleting = self.openConversations.filter { $0.currentSessionID.map(family.contains) == true }
             for conversation in deleting { await conversation.waitForPendingSave() }
@@ -749,8 +756,11 @@ import Observation
                 }
             }
             var failure: Error?
-            do { try await self.sessions.delete(id: id) }
-            catch { failure = error }
+            do {
+                try await self.sessions.delete(id: id)
+                // A successful DELETE confirms the cascade even if the catalog reread fails.
+                for member in family { InvestigationController.removeCache(sessionID: member) }
+            } catch { failure = error }
             try await self.refreshCatalog()
             let removed = family.subtracting(self.savedSummaries.map(\.id))
             let currentRemoved = self.currentSessionID.map(removed.contains) == true
@@ -952,7 +962,11 @@ import Observation
         let persisted = Set(summaries.map(\.id))
         let resident = Set(conversations.compactMap(\.currentSessionID))
         let missing = observedResidentIDs.union(savedSummaries.map(\.id)).subtracting(persisted)
-        for id in missing where !registeringIDs.contains(id) { forgetCompletions(in: id) }
+        // Includes nonresident sessions removed remotely or by a partial cascade.
+        for id in missing where !registeringIDs.contains(id) {
+            InvestigationController.removeCache(sessionID: id)
+            forgetCompletions(in: id)
+        }
         let known = observedResidentIDs.union(savedSummaries.lazy.filter { !$0.unreadable }.map(\.id))
         for summary in summaries {
             if let operationID = summary.completedTurnID {

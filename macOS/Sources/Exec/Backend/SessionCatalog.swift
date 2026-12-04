@@ -24,7 +24,11 @@ import Foundation
         return true
     }
     func list() async throws -> [SessionSummary] {
-        let summaries = try await api.get("/v1/conversations").array.map(SessionSummary.init)
+        // A malformed response is not a confirmed empty catalog (and must not purge caches).
+        guard case let .array(entries) = try await api.get("/v1/conversations") else {
+            throw ExecError("The backend returned an invalid session catalog.")
+        }
+        let summaries = try entries.map(SessionSummary.init)
         let order = configuration.order
         return summaries.sorted {
             let a = order.firstIndex(of: $0.id) ?? Int.max, b = order.firstIndex(of: $1.id) ?? Int.max

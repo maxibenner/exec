@@ -21,6 +21,8 @@ import Foundation
         }
         Task { @MainActor in
             let allChecks: [(String, @MainActor () async throws -> Void)] = [
+                ("Investigation sheet follows the mounted conversation on switch", { try await InvestigationIntegrationTests().sheetFollowsMountedConversation() }),
+                ("Investigation selection menu and overlapping native highlights", { try await LinkedTextInvestigationTests().selectionMenuAndHighlights() }),
                 ("Live illustration focused session and viewport control execution", { try await LiveIllustrationTests().nativeFocusAndViewport() }),
                 ("Live illustration only runs in the selected owned row", { try await LiveIllustrationTests().nativeRowOwnership() }),
                 ("Published HTML illustration remounts after conversation selection", { try await LiveIllustrationTests().publishedHTMLRemountsAfterSessionSelection() }),
@@ -97,6 +99,10 @@ import Foundation
             ("Command-Q awaits shutdown without blocking AppKit", { try await QuitLifecycleTests().commandQuitAwaitsShutdown() })
         ]
         let allChecks: [(String, @MainActor () async throws -> Void)] = [
+            ("Investigation controller caches completions and discards late answers", { try await InvestigationControllerTests().run() }),
+            ("Investigation routing reaches mounted transcript surfaces", { try InvestigationRoutingTests().routesMountedText() }),
+            ("Investigation sends an independent request during a turn and clears only confirmed results", { try await InvestigationIntegrationTests().busySessionRequestAndClear() }),
+            ("Investigation cache follows confirmed catalog removals and cascading deletion", { try await InvestigationIntegrationTests().confirmedDeletions() }),
             ("Syntax highlighting metadata excludes prose and labels", { try CodeSyntaxTests().metadataKeepsCodeSeparateFromProseAndLabels() }),
             ("Syntax highlighting changes display colors without storage or geometry edits", { try await CodeSyntaxTests().highlightingChangesOnlyDisplayColors() }),
             ("Syntax highlighting preserves streamed selection and rejects reused-view results", { try await CodeSyntaxTests().streamedCodeAndReuseRejectOldColors() }),

@@ -38,6 +38,7 @@ import ExecTranscript
     @ObservationIgnored var layout = TranscriptLayout()
     @ObservationIgnored var expandedRuns: Set<UUID> = []
     @ObservationIgnored var expanded: [UUID: Bool] = [:]
+    let investigations = InvestigationController()
     @ObservationIgnored let markdown = MarkdownCache()
     @ObservationIgnored let composerEditingState = ComposerEditingState()
     func jumpToLatest() { followsLatest = true; jumpRequest += 1 }
@@ -958,13 +959,19 @@ private struct TranscriptRow: View {
             switch item {
             case .message(let message):
                 MessageView(message: message, state: state).equatable()
+                    .environment(\.investigationScope, InvestigationScope(controller: state.investigations,
+                                                                          messageID: message.id, surface: "body"))
             case .run(let id, let count, let expanded):
                 // The outer transition alone leaves a recycled disclosure blank on first display.
                 ToolRunDisclosure(count: count, expanded: expanded) { state.scrollView?.toggleToolRun(id) }
                     .id(id).transition(.identity)
             case .card(let id, let call, let message, let first, let last):
+                // A finished result can retain its temporary pending UUID until reload. The card's
+                // per-call UUID comes from the persisted plan, not that transient ID or view position.
                 ToolHistoryCard(call: call, message: message, state: state, cardID: id,
                                 roundsTop: first, roundsBottom: last)
+                    .environment(\.investigationScope, InvestigationScope(controller: state.investigations,
+                                                                          messageID: id, surface: "tool.header"))
             case nil: EmptyView()
             }
         }

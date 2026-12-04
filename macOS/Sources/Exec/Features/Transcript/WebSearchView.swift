@@ -7,6 +7,7 @@ struct WebSearchView: View {
         VStack(alignment: .leading, spacing: 12) {
             if !result.answer.isEmpty {
                 MarkdownView(source: result.answer)
+                    .toolInvestigationSurface("search.answer")
             }
             ToolSection(title: "Sources") {
                 VStack(alignment: .leading, spacing: 8) {
@@ -14,11 +15,10 @@ struct WebSearchView: View {
                         Text("No sources returned").font(.callout).foregroundStyle(.secondary)
                     }
                     ForEach(Array(result.sources.enumerated()), id: \.offset) { index, source in
-                        if let url = source.link {
-                            LinkedText(source: citation(index: index, source: source, url: url), fontSize: 12)
-                        } else {
-                            LinkedText(source: AttributedString("[\(index + 1)] \(source.title)\n\(source.url)"), fontSize: 12)
-                        }
+                        // The citation number is part of the stored result, including for duplicate URLs.
+                        let number = index + 1
+                        LinkedText(source: citation(number: number, source: source), fontSize: 12)
+                            .toolInvestigationSurface("search.citation.\(number)")
                     }
                 }
             }
@@ -26,9 +26,9 @@ struct WebSearchView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func citation(index: Int, source: WebSearchResult.Source, url: URL) -> AttributedString {
-        var text = AttributedString("[\(index + 1)] \(source.title)\n\(source.url)")
-        text.link = url
+    private func citation(number: Int, source: WebSearchResult.Source) -> AttributedString {
+        var text = AttributedString("[\(number)] \(source.title)\n\(source.url)")
+        text.link = source.link
         return text
     }
 }

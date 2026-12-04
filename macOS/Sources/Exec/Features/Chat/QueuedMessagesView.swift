@@ -2,6 +2,7 @@ import SwiftUI
 
 struct QueuedMessagesView: View {
     let messages: [Message]
+    var investigations: InvestigationController? = nil
     let canCancel: Bool
     let cancel: (UUID) -> Void
 
@@ -10,6 +11,10 @@ struct QueuedMessagesView: View {
             ForEach(messages) { message in
                 UserMessageBubble(message: message, queuedAction: .init(isEnabled: canCancel) {
                     cancel(message.id)
+                })
+                // Keep the quote address when this queued message becomes a transcript row.
+                .environment(\.investigationScope, investigations.map {
+                    InvestigationScope(controller: $0, messageID: message.id, surface: "body")
                 })
             }
         }
