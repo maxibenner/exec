@@ -1,3 +1,4 @@
+mod investigate;
 use super::*;
 use crate::{Error, ProviderFailure, Result, check_cancel};
 use async_trait::async_trait;
@@ -65,6 +66,7 @@ struct Pending {
 }
 struct State {
     illustration_epoch: CancellationToken,
+    investigation_epoch: CancellationToken,
     record: ConversationRecord,
     active: Option<Active>,
     pending: Option<Pending>,
@@ -121,6 +123,10 @@ impl Drop for StateGuard<'_> {
     }
 }
 impl State {
+    fn storage_failed(&mut self) {
+        self.storage_error = Some(Error::Storage.to_string());
+        self.investigation_epoch.cancel();
+    }
     fn revoke_illustration_streams(&mut self) {
         std::mem::replace(&mut self.illustration_epoch, CancellationToken::new()).cancel();
     }
@@ -210,6 +216,7 @@ impl IdleReservation {
             return Err(Error::Busy);
         }
         state.revoke_illustration_streams();
+        state.investigation_epoch.cancel();
         state.disposed = true;
         state.updating = false;
         self.1 = false;
@@ -297,6 +304,7 @@ impl Conversation {
             id: record.id.clone(),
             state: Mutex::new(State {
                 illustration_epoch: CancellationToken::new(),
+                investigation_epoch: CancellationToken::new(),
                 record,
                 active: None,
                 pending: None,
@@ -612,6 +620,7 @@ impl Conversation {
             return Err(Error::Busy);
         }
         s.revoke_illustration_streams();
+        s.investigation_epoch.cancel();
         s.disposed = true;
         Ok(())
     }
@@ -674,7 +683,7 @@ impl Conversation {
                 let config = state.record.configuration.as_mut().unwrap();
                 config.settings.auto_approve = auto_approve;
             } else {
-                state.storage_error = Some(Error::Storage.to_string());
+                state.storage_failed();
             }
             conversation.publish_snapshot(&state);
             saved.map_err(|_| Error::Storage)?;
@@ -721,12 +730,12 @@ impl Conversation {
         );
         runtime_tool_availability(names, &self.tools, &context)
     }
-    fn request_context(
+    fn turn_request(
         &self,
         record: &mut ConversationRecord,
         end: usize,
         cancel: &CancellationToken,
-    ) -> (Vec<ContextMessage>, Vec<String>, Vec<ToolDefinition>) {
+    ) -> ProviderRequest {
         // Select schemas and trusted availability from the same local capability
         // snapshot. History stays intact when a tool is no longer offered.
         // Tool-free conversations need no policy unless replacing a previous set.
@@ -764,8 +773,7 @@ impl Conversation {
         } else {
             vec![]
         };
-        let (messages, message_ids) = record.provider_context(end);
-        (messages, message_ids, tools)
+        record.provider_request(end, tools, !self.definitions.is_empty(), cancel)
     }
     pub(crate) fn reserve_idle(self: &Arc<Self>) -> Result<IdleReservation> {
         let mut state = self.state();
@@ -864,7 +872,7 @@ impl Conversation {
             let mut state = conversation.state();
             state.updating = false;
             if saved.is_err() {
-                state.storage_error = Some(Error::Storage.to_string());
+                state.storage_failed();
             }
             let snapshot = state.snapshot(conversation.provider.as_ref());
             conversation.events.send(Arc::new(ServiceEvent::Snapshot {
@@ -914,6 +922,7 @@ impl Conversation {
             {
                 s.revoke_illustration_streams();
             }
+            std::mem::take(&mut s.investigation_epoch).cancel();
             if reserved {
                 // Transfer the root reservation to this mutation; release it under
                 // the publication lock so snapshots reflect the final idle state.
@@ -940,7 +949,7 @@ impl Conversation {
                     state.prefixes.invalidate(0);
                     state.record = record;
                 } else {
-                    state.storage_error = Some(Error::Storage.to_string());
+                    state.storage_failed();
                 }
                 let snapshot = state.snapshot(conversation.provider.as_ref());
                 conversation.events.send(Arc::new(ServiceEvent::Snapshot {
@@ -1345,29 +1354,9 @@ impl Conversation {
                     Err(Error::Invalid("There is no completed history to compact."))
                 };
             }
-            let (messages, message_ids, tools) = self.request_context(&mut s.record, end, cancel);
-            let history = &s.record.messages[..end];
-            ProviderRequest {
-                images: Default::default(),
-                model: s.record.model.clone(),
-                message_ids,
-                incomplete_message_ids: history
-                    .iter()
-                    .filter(|m| m.is_incomplete_reply())
-                    .map(|m| m.id().to_owned())
-                    .collect(),
-                messages,
-                instructions: s
-                    .record
-                    .configuration
-                    .as_ref()
-                    .unwrap()
-                    .instructions(&s.record.workspace, !self.definitions.is_empty()),
-                effort: None,
-                provider_state: s.record.provider_state.clone(),
-                tools,
-                cancel: cancel.clone(),
-            }
+            let mut request = self.turn_request(&mut s.record, end, cancel);
+            request.effort = None;
+            request
         };
         let call_id = format!("compaction:{}", new_id());
         let index = {
@@ -1398,7 +1387,7 @@ impl Conversation {
             // Persist the activity before starting effectful provider work.
             self.checkpoint(None).await?;
             self.diagnostic(DiagnosticEvent::CompactionStarted, Some(index), None).await;
-            let history = self.state().record.messages.clone();
+            let history = self.state().record.provider_images();
             self.resolve_images(&mut request, &history, true).await?;
             let mut compaction = Box::pin(self.provider.compact(request));
             let state = loop {
@@ -1582,7 +1571,7 @@ impl Conversation {
             let mut state = conversation.state();
             state.updating = false;
             if saved.is_err() {
-                state.storage_error = Some(Error::Storage.to_string());
+                state.storage_failed();
             }
             conversation.publish_snapshot(&state);
             saved.map(|()| true)
@@ -1669,7 +1658,7 @@ impl Conversation {
                     .await
                     .unwrap_or(Err(Error::Internal)),
                 Err(error) => {
-                    conversation.state().storage_error = Some(Error::Storage.to_string());
+                    conversation.state().storage_failed();
                     Err(error)
                 }
             };
@@ -1727,7 +1716,7 @@ impl Conversation {
         if let Some(persist) = &self.persist
             && persist.save(record).await.is_err()
         {
-            self.state().storage_error = Some(Error::Storage.to_string());
+            self.state().storage_failed();
             return Err(Error::Storage);
         }
         // Keep later checkpoints from persisting a pre-terminal operation.
@@ -1936,7 +1925,7 @@ impl Conversation {
             // which instructions belong to the response that is about to start.
             self.inject_pending_input(&mut s);
             let end = s.record.messages.len();
-            let (messages, message_ids, tools) = self.request_context(&mut s.record, end, cancel);
+            let request = self.turn_request(&mut s.record, end, cancel);
             let known: HashSet<String> = s
                 .record
                 .messages
@@ -1956,38 +1945,7 @@ impl Conversation {
                 status: MessageStatus::Streaming,
             });
             self.changed(&s, index);
-            (
-                ProviderRequest {
-                    images: Default::default(),
-                    incomplete_message_ids: s.record.messages[..index]
-                        .iter()
-                        .filter(|m| m.is_incomplete_reply())
-                        .map(|m| m.id().to_owned())
-                        .collect(),
-                    message_ids,
-                    model: s.record.model.clone(),
-                    effort: s
-                        .record
-                        .configuration
-                        .as_ref()
-                        .unwrap()
-                        .settings
-                        .effort
-                        .clone(),
-                    provider_state: s.record.provider_state.clone(),
-                    instructions: s
-                        .record
-                        .configuration
-                        .as_ref()
-                        .unwrap()
-                        .instructions(&s.record.workspace, !self.definitions.is_empty()),
-                    messages,
-                    tools,
-                    cancel: cancel.clone(),
-                },
-                index,
-                known,
-            )
+            (request, index, known)
         };
         let mut metadata = None;
         let response: Result<(Vec<ToolCall>, bool)> = async {
@@ -1995,7 +1953,7 @@ impl Conversation {
             check_cancel(cancel)?;
             self.diagnostic(DiagnosticEvent::ResponseStarted, Some(index), None)
                 .await;
-            let history = self.state().record.messages[..index].to_vec();
+            let history = self.state().record.provider_images();
             self.resolve_images(&mut request, &history, false).await?;
             check_cancel(cancel)?;
             let illustration_offered = request.tools.iter().any(|tool| tool.name == ILLUSTRATION_TOOL_NAME);
@@ -2184,13 +2142,10 @@ impl Conversation {
     async fn resolve_images(
         &self,
         request: &mut ProviderRequest,
-        history: &[Message],
+        history: &HashMap<String, Vec<ImageRef>>,
         compaction: bool,
     ) -> Result<()> {
         let reader = self.images.lock().unwrap().clone();
-        // Tool history is immutable, but revoking Show File must not retransmit private
-        // inspection pixels on a later inference or compaction request.
-        let inspection_enabled = self.state().record.metadata.tool_enabled("inspect_file");
         let mut total_bytes = 0usize;
         let indices = if compaction {
             self.provider.compaction_image_context_indices(request)?
@@ -2199,42 +2154,16 @@ impl Conversation {
         };
         for index in indices {
             let id = request.message_ids.get(index).ok_or(Error::Internal)?;
-            let refs = history
-                .iter()
-                .find(|m| m.id() == id)
-                .map(|message| match message {
-                    // An import is for display, not consent to send pixels to a chat
-                    // provider. It still participates in ownership and explicit edits.
-                    Message::Tool {
-                        details: Some(ToolDetails::Image { origin, .. }),
-                        ..
-                    } if origin == IMPORTED_IMAGE_ORIGIN => &[],
-                    // Private inspection supplies pixels at this result only. Do not put
-                    // previews in Message::images(), the selectable tool-input allowlist.
-                    Message::Tool {
-                        outcome: ToolOutcome::Completed,
-                        details: Some(ToolDetails::FileInspection { image }),
-                        ..
-                    } if inspection_enabled => std::slice::from_ref(image),
-                    _ => message.images(),
-                })
-                .unwrap_or_default();
-            if refs.is_empty() {
+            let Some(refs) = history.get(id) else {
                 continue;
-            }
+            };
             if !self
                 .provider
                 .accepts_images(&request.model, request.cancel.clone())
                 .await?
             {
-                if matches!(
-                    history.iter().find(|m| m.id() == id),
-                    Some(Message::Tool { .. })
-                ) {
-                    if let Some(ContextMessage::Tool { text, .. }) = request.messages.get_mut(index)
-                    {
-                        text.push_str("\n[Image contents are unavailable to this model. Do not claim to have inspected them.]");
-                    }
+                if let Some(ContextMessage::Tool { text, .. }) = request.messages.get_mut(index) {
+                    text.push_str("\n[Image contents are unavailable to this model. Do not claim to have inspected them.]");
                     continue;
                 }
                 return Err(Error::Invalid(

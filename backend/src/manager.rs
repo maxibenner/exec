@@ -97,6 +97,7 @@ struct Catalog {
     credential_edit: Option<CredentialEdit>,
     disconnecting_sessions: HashSet<String>,
     account_epoch: u64,
+    investigation_epoch: tokio_util::sync::CancellationToken,
     connection_attempt: Option<ConnectionAttempt>,
     connection_cancel: Option<tokio_util::sync::CancellationToken>,
     unreadable: HashSet<String>,
@@ -125,6 +126,7 @@ impl Catalog {
         self.credential_edit == Some(CredentialEdit::Exclusive)
     }
     fn set_credential_edit(&mut self, edit: Option<CredentialEdit>) {
+        std::mem::take(&mut self.investigation_epoch).cancel();
         self.credential_edit = edit;
         self.account_epoch = self.account_epoch.wrapping_add(1);
     }
@@ -971,6 +973,7 @@ impl AgentManager {
                 .map(|c| c.reserve_clear())
                 .collect::<Result<Vec<_>>>()?;
             for session in &family {
+                session.cancel_investigations();
                 if let Some(op) = session.snapshot().operation {
                     session.cancel(&op.id);
                 }
@@ -1142,6 +1145,29 @@ impl AgentManager {
                         .is_some_and(|op| op.id == parent.operation_id && op.state.active())
                 })
         })
+    }
+    pub(crate) async fn investigate(
+        &self,
+        id: &str,
+        quote: &str,
+        query: &str,
+        caller: tokio_util::sync::CancellationToken,
+    ) -> Result<String> {
+        let conversation = self.get(id)?;
+        let account = {
+            let catalog = self.catalog.lock().unwrap();
+            if catalog.closed {
+                return Err(Error::Closed);
+            }
+            if catalog.credential_edit.is_some() {
+                return Err(Error::Busy);
+            }
+            catalog.investigation_epoch.clone()
+        };
+        tokio::select! { biased;
+            _ = caller.cancelled() => Err(Error::Cancelled),
+            result = conversation.investigate(quote, query, account) => result,
+        }
     }
     pub fn compact(&self, id: &str) -> Result<Submission> {
         self.check_delegation_owner(self.get(id)?.as_ref())?;
@@ -1629,6 +1655,7 @@ impl AgentManager {
             let reserved: HashSet<_> = ids.into_iter().collect();
             catalog.mutating.extend(reserved.iter().cloned());
             for (conversation, _) in &conversations {
+                conversation.cancel_investigations();
                 if let Some(op) = conversation.snapshot().operation {
                     conversation.cancel(&op.id);
                 }
@@ -1853,7 +1880,8 @@ impl AgentManager {
     }
     pub async fn cancel_and_wait(&self) -> Result<()> {
         {
-            let c = self.catalog.lock().unwrap();
+            let mut c = self.catalog.lock().unwrap();
+            std::mem::take(&mut c.investigation_epoch).cancel();
             if let Some(cancel) = &c.connection_cancel {
                 cancel.cancel();
             }

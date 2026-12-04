@@ -136,6 +136,7 @@ impl Fixture {
             stop: CancellationToken::new(),
             handlers: Default::default(),
             mutations: Arc::new(Semaphore::new(0)),
+            investigations: tokio::sync::Semaphore::new(2),
             markdown_images: reads,
         });
         Self {

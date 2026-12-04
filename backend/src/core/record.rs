@@ -105,6 +105,63 @@ impl ConversationRecord {
         (messages, ids)
     }
 
+    /// Snapshot eligible image references, not another copy of the transcript.
+    /// Adapters select the effective indices after projecting compacted context.
+    pub(super) fn provider_images(&self) -> HashMap<String, Vec<ImageRef>> {
+        let inspection_enabled = self.metadata.tool_enabled("inspect_file");
+        self.messages
+            .iter()
+            .filter_map(|m| {
+                let refs = match m {
+                    // Imported pixels are for display, not implicit retransmission.
+                    Message::Tool {
+                        details: Some(ToolDetails::Image { origin, .. }),
+                        ..
+                    } if origin == IMPORTED_IMAGE_ORIGIN => return None,
+                    // A private inspection only supplies pixels at its own result while enabled.
+                    Message::Tool {
+                        outcome: ToolOutcome::Completed,
+                        details: Some(ToolDetails::FileInspection { image }),
+                        ..
+                    } if inspection_enabled => std::slice::from_ref(image),
+                    _ => m.images(),
+                };
+                (!refs.is_empty()).then(|| (m.id().to_owned(), refs.to_vec()))
+            })
+            .collect()
+    }
+
+    /// Build a request at a provider-visible boundary without modifying the record.
+    pub(super) fn provider_request(
+        &self,
+        end: usize,
+        tools: Vec<ToolDefinition>,
+        has_catalog: bool,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> ProviderRequest {
+        let config = self
+            .configuration
+            .as_ref()
+            .expect("validated configuration");
+        let (messages, message_ids) = self.provider_context(end);
+        ProviderRequest {
+            messages,
+            message_ids,
+            incomplete_message_ids: self.messages[..end]
+                .iter()
+                .filter(|m| m.is_incomplete_reply())
+                .map(|m| m.id().to_owned())
+                .collect(),
+            images: Default::default(),
+            provider_state: self.provider_state.clone(),
+            model: self.model.clone(),
+            instructions: config.instructions(&self.workspace, has_catalog),
+            effort: config.settings.effort.clone(),
+            tools,
+            cancel: cancel.clone(),
+        }
+    }
+
     /// Any accepted input or operation permanently binds its workspace, including
     /// failed/interrupted turns and legacy records with frozen instructions.
     pub(crate) fn workspace_locked(&self) -> bool {

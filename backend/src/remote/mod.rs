@@ -592,6 +592,7 @@ mod tests {
             "/v1/providers",
             "/v1/remote",
             "/v1/native/events",
+            &format!("/v1/conversations/{}/investigate", crate::core::new_id()),
             "/v1/library?x=1",
         ] {
             assert!(!permits("POST", path));

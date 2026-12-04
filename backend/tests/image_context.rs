@@ -357,3 +357,48 @@ async fn uncompacted_images_still_enforce_the_active_context_limit_without_sendi
     );
     assert!(c.snapshot().storage_error.is_none());
 }
+
+#[tokio::test]
+async fn investigate_replays_compacted_openai_state_and_only_the_uncovered_image() {
+    let root = directory();
+    let transport = Arc::new(ImageTransport::default());
+    let provider = provider(root.path(), transport.clone()).await;
+    let reader = Arc::new(Reader::default());
+    let images = images();
+    let c = Conversation::new(config(provider, reader.clone()), Some(history(&images))).unwrap();
+    assert_eq!(
+        complete(c.compact().unwrap()).await.state,
+        OperationState::Completed
+    );
+    reader
+        .unavailable
+        .lock()
+        .unwrap()
+        .extend([images[0].id.clone(), images[1].id.clone()]);
+    assert_eq!(
+        complete(
+            c.submit_images("latest upload".into(), vec![images[2].clone()], None)
+                .unwrap()
+        )
+        .await
+        .state,
+        OperationState::Completed
+    );
+    reader.loaded.lock().unwrap().clear();
+    let before = c.record();
+    assert_eq!(
+        c.investigate("answer", "explain?", CancellationToken::new())
+            .await
+            .unwrap(),
+        "answer"
+    );
+    assert_eq!(c.record(), before);
+    assert_eq!(*reader.loaded.lock().unwrap(), [images[2].id.clone()]);
+    let bodies = transport.responses.lock().unwrap();
+    assert_eq!(bodies.len(), 3);
+    let body = &bodies[2];
+    assert_eq!(body["tools"], json!([]));
+    assert_eq!(body["input"][0]["encrypted_content"], "opaque summary");
+    assert!(!body["input"].to_string().contains("old upload"));
+    assert_eq!(sent_images(body), [image_url(&images[2])]);
+}
