@@ -56,7 +56,9 @@ struct SessionContextMenu: NSViewRepresentable {
                     menu.addItem(.separator())
                 }
             }
-            NSMenu.popUpContextMenu(menu, with: event, for: self)
+            // Use a standard pop-up so macOS doesn't insert Ask Siri.
+            let location = convert(event.locationInWindow, from: nil)
+            menu.popUp(positioning: nil, at: location, in: self)
         }
     }
 
