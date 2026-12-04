@@ -21,6 +21,8 @@ import SwiftUI
                              checkForUpdates: updater.checkForUpdates)
             }
         }
+        // Hide the native title on open and reopen, before the detail pane attaches.
+        .windowToolbarStyle(.unifiedCompact(showsTitle: false))
         .defaultSize(width: 800, height: 560)
         .windowResizability(.contentSize)
     }
