@@ -194,10 +194,11 @@ impl ConversationRecord {
         if self.usage.as_ref().is_some_and(|usage| !usage.valid()) {
             return Err(Error::Invalid("Invalid usage measurement."));
         }
-        if self.provider_state.as_ref().is_some_and(|state| {
-            !valid_json_depth(state, 0)
-                || serde_json::to_vec(state).map_or(true, |bytes| bytes.len() > 8 * 1024 * 1024)
-        }) {
+        if self
+            .provider_state
+            .as_ref()
+            .is_some_and(|state| !valid_provider_state(state))
+        {
             return Err(Error::Invalid("Invalid provider state."));
         }
         let bad = Error::Invalid("Invalid or unsupported conversation record.");
@@ -703,6 +704,11 @@ fn valid_show_args(call: &ToolCall, text: &str, legacy: bool) -> bool {
             (!legacy).then_some(320),
         )
         .is_some()
+}
+
+pub(super) fn valid_provider_state(state: &serde_json::Value) -> bool {
+    valid_json_depth(state, 0)
+        && serde_json::to_vec(state).is_ok_and(|bytes| bytes.len() <= 8 * 1024 * 1024)
 }
 
 pub fn valid_json_depth(value: &serde_json::Value, depth: usize) -> bool {

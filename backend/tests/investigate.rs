@@ -34,7 +34,7 @@ impl Checkpoint for Audit {
 }
 
 #[tokio::test]
-async fn investigate_during_approval_never_runs_tools_or_changes_parent_or_queue() {
+async fn investigate_during_approval_cannot_run_parent_action_or_change_parent_or_queue() {
     let audit = Arc::new(Audit::default());
     let provider = FakeProvider::new(vec![
         response(vec![call("pending-call"), ProviderEvent::Done]),

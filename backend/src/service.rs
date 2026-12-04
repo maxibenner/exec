@@ -1290,6 +1290,7 @@ async fn handle(
                 Error::Provider(crate::ProviderFailure::Timeout) => {
                     ApiError::uncertain(504, "Investigation timed out.")
                 }
+                Error::Tool(message) => ApiError::uncertain(502, message),
                 Error::Provider(_) | Error::ProviderDetailed { .. } => {
                     ApiError::uncertain(502, "Investigation did not return a complete answer.")
                 }
