@@ -63,6 +63,27 @@ import SwiftUI
                 throw CheckFailure(description: "Visible output must separate runs even when a call ID is reused")
             }
         }
+
+        // A tail edit isn't proof about the prefix. Include byte-distinct Unicode,
+        // a metadata-only change, and an authoritative edit inside an open card.
+        let question = Message(role: .user, text: "café")
+        let tail = Message(role: .assistant, text: "Started", status: .streaming)
+        let source = [question, plan, readResult, tail]
+        let previous = TranscriptProjection(source, expandedRuns: [id])
+        func changed(at expected: Int, _ change: (inout [Message]) -> Void) throws {
+            var next = source
+            next[3].text += " 👩🏽‍💻"
+            change(&next)
+            let projection = TranscriptProjection(next, expandedRuns: [id])
+            try expect(previous.commonPrefixLength(with: projection) == expected)
+            try expect(previous.last == .message(tail) && projection.last == .message(next[3]))
+        }
+        try changed(at: 3) { _ in }
+        try changed(at: 0) { $0[0].text = "cafe\u{301}" }
+        try changed(at: 0) { $0[0].pasteRanges = [.init(start: 0, length: 3)] }
+        try changed(at: 2) { $0[2].toolResult?.pageText = "Corrected content" }
+        let closed = TranscriptProjection(source, expandedRuns: [])
+        try expect(previous.commonPrefixLength(with: closed) == 1)
     }
 
     func recycledBadgeDrawsOnFirstDisplay() async throws {

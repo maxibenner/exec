@@ -37,12 +37,10 @@ struct TranscriptLayout {
         update(items: messages.map(TranscriptItem.message), width: width)
     }
 
-    mutating func update(items: [TranscriptItem], width: CGFloat) {
+    mutating func update(items: some Collection<TranscriptItem>, width: CGFloat) {
         let ids = items.map(\.id), gaps = items.map(\.spacingAfter)
         let hints = items.reduce(into: [UUID: CGFloat]()) { hints, item in
-            if let widget = item.visibleMessage?.toolResult?.visual, widget.publicationID == item.id, !widget.liveSources.isEmpty {
-                hints[item.id] = CGFloat(widget.preferredHeight)
-            }
+            if let hint = item.readHeightHint { hints[item.id] = hint }
         }
         guard self.ids != ids || self.gaps != gaps || readHeights != hints else {
             resize(to: width)
@@ -80,18 +78,26 @@ struct TranscriptLayout {
     /// at most once, rather than once per corrected row.
     @discardableResult
     mutating func measure(_ measurements: [(id: UUID, height: CGFloat)]) -> Bool {
-        var changed = false
+        var firstChanged = heights.endIndex
         for (id, height) in measurements {
             guard let index = indices[id], height.isFinite else { continue }
             let height = max(1, ceil(height))
             measured[id] = height
             if abs(heights[index] - height) >= 1 {
                 heights[index] = height
-                changed = true
+                firstChanged = min(firstChanged, index)
             }
         }
-        if changed { rebuildOffsets() }
-        return changed
+        guard firstChanged < heights.endIndex else { return false }
+        if firstChanged == heights.count - 1 {
+            // No later row starts move. A fitted publication still occupies only
+            // its published footprint in the separate read-authorization geometry.
+            totalHeight = offsets[firstChanged] + heights[firstChanged] + 32
+            readTotalHeight = readOffsets.last.map { $0 + (readHeights[ids[firstChanged]] ?? heights[firstChanged]) + 32 } ?? totalHeight
+        } else {
+            rebuildOffsets()
+        }
+        return true
     }
 
     func anchor(at y: CGFloat) -> Anchor? {

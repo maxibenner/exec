@@ -28,25 +28,97 @@ enum TranscriptItem: Equatable {
         }
     }
 
+    var readHeightHint: CGFloat? {
+        guard let widget = visibleMessage?.toolResult?.visual, widget.publicationID == id,
+              !widget.liveSources.isEmpty else { return nil }
+        return CGFloat(widget.preferredHeight)
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        switch (lhs, rhs) {
+        case let (.message(a), .message(b)): a.hasSameRowContent(as: b)
+        case let (.run(a, n, x), .run(b, m, y)): a == b && n == m && x == y
+        case let (.card(a, c, m, f, l), .card(b, d, n, g, k)):
+            a == b && c == d && f == g && l == k && m.hasSameRowContent(as: n)
+        default: false
+        }
+    }
+
     static func project(_ messages: [Message], expandedRuns: Set<UUID>, earlierToolCalls: Bool = false) -> [Self] {
-        var rows: [Self] = []
+        Array(TranscriptProjection(messages, expandedRuns: expandedRuns, earlierToolCalls: earlierToolCalls))
+    }
+}
+
+extension Message {
+    // Native selection, copy and investigation ranges address the actual code units.
+    // Canonically equivalent strings can have different lengths and byte offsets.
+    func hasSameRowContent(as other: Self) -> Bool {
+        guard self == other else { return false }
+        var a = text, b = other.text
+        return a.withUTF8 { lhs in b.withUTF8 { rhs in
+            lhs.count == rhs.count && (lhs.isEmpty || lhs.baseAddress == rhs.baseAddress ||
+                memcmp(lhs.baseAddress!, rhs.baseAddress!, lhs.count) == 0)
+        } }
+    }
+}
+
+/// The clip keeps the committed snapshot during rubber-banding. Keep a compact row map
+/// into each authoritative array, not another history-sized array of full message payloads.
+struct TranscriptProjection: RandomAccessCollection {
+    private enum Row {
+        case message(Int)
+        case run(id: UUID, count: Int, expanded: Bool)
+        case card(id: UUID, index: Int, first: Bool, last: Bool)
+    }
+
+    let messages: [Message]
+    private let rows: [Row]
+    var startIndex: Int { rows.startIndex }
+    var endIndex: Int { rows.endIndex }
+    subscript(index: Int) -> TranscriptItem {
+        switch rows[index] {
+        case .message(let i): return .message(messages[i])
+        case .run(let id, let count, let expanded): return .run(id: id, count: count, expanded: expanded)
+        case .card(let id, let i, let first, let last):
+            // Only finalized tool results produce cards in this immutable snapshot.
+            let message = messages[i]
+            return .card(id: id, call: message.toolResult!.call, message: message, first: first, last: last)
+        }
+    }
+
+    /// Check the full visible values, not just row IDs, once. Ordinary rows can compare
+    /// their source messages directly without constructing pairs of large enum payloads.
+    func commonPrefixLength(with next: Self) -> Int {
+        let count = Swift.min(self.count, next.count)
+        for i in 0..<count {
+            if case .message(let a) = rows[i], case .message(let b) = next.rows[i] {
+                if !messages[a].hasSameRowContent(as: next.messages[b]) { return i }
+            } else if self[i] != next[i] { return i }
+        }
+        return count
+    }
+
+    init(_ messages: [Message] = [], expandedRuns: Set<UUID> = [], earlierToolCalls: Bool = false) {
+        self.messages = messages
+        var rows: [Row] = []
         var owners: [String: UUID] = [:]
-        typealias Entry = (owner: UUID, call: ToolCall, message: Message)
+        typealias Entry = (owner: UUID, call: ToolCall, index: Int)
         var calls: [Entry] = []
         func flush() {
             // Appending results must not replace the live disclosure or close its cards.
             guard let anchor = calls.first else { return }
             defer { calls.removeAll(keepingCapacity: true) }
-            let id = traceID("run", owner: anchor.owner, call: anchor.call.id)
+            let id = Self.traceID("run", owner: anchor.owner, call: anchor.call.id)
             let expanded = expandedRuns.contains(id)
             rows.append(.run(id: id, count: calls.count, expanded: expanded))
             guard expanded else { return }
             for (i, entry) in calls.enumerated() {
-                rows.append(.card(id: traceID("card", owner: entry.owner, call: entry.call.id), call: entry.call,
-                                  message: entry.message, first: i == 0, last: i == calls.count - 1))
+                rows.append(.card(id: Self.traceID("card", owner: entry.owner, call: entry.call.id),
+                                  index: entry.index, first: i == 0, last: i == calls.count - 1))
             }
         }
-        for message in messages {
+        for index in messages.indices {
+            let message = messages[index]
             if message.role == .tool, message.compaction == nil,
                let call = message.toolResult?.call ?? message.pendingTool?.call,
                !(call.name == "compact" && call.id.hasPrefix("compaction:")) {
@@ -54,7 +126,7 @@ enum TranscriptItem: Equatable {
                 // Until finalized it belongs to the activity/approval surface only.
                 guard let result = message.toolResult, message.pendingTool == nil,
                       message.status != .streaming, result.outcome != "running" else { continue }
-                let entry: Entry = (owners[call.id] ?? message.id, call, message)
+                let entry: Entry = (owners[call.id] ?? message.id, call, index)
                 if ["failed", "denied", "interrupted", "not_executed"].contains(result.outcome) {
                     calls.append(entry)
                     continue
@@ -68,7 +140,7 @@ enum TranscriptItem: Equatable {
                 case .publication:
                     if message.isVisibleInTranscript {
                         flush()
-                        rows.append(.message(message))
+                        rows.append(.message(index))
                     } else if result.outcome == "completed" {
                         // Window lists and older results with no typed artifact remain inspectable.
                         calls.append(entry)
@@ -77,7 +149,7 @@ enum TranscriptItem: Equatable {
             } else {
                 if message.isVisibleInTranscript {
                     flush()
-                    rows.append(.message(message))
+                    rows.append(.message(index))
                 }
                 if message.role == .user { owners.removeAll(keepingCapacity: true) }
                 if message.role == .assistant {
@@ -86,7 +158,7 @@ enum TranscriptItem: Equatable {
             }
         }
         flush()
-        return rows
+        self.rows = rows
     }
 
     /// Separate layout identities for the pill, detail and original artifact. Key
