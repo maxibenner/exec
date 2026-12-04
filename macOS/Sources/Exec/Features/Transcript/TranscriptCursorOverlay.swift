@@ -13,21 +13,24 @@ struct TranscriptCursorOverlayBounds: PreferenceKey {
 struct TranscriptCursorOverlay: NSViewRepresentable {
     let state: TranscriptState
     let regions: [CGRect]
+    let modalPane: CGRect?
 
     func makeNSView(context: Context) -> BridgeView { BridgeView() }
-    func updateNSView(_ view: BridgeView, context: Context) { view.update(state: state, regions: regions) }
+    func updateNSView(_ view: BridgeView, context: Context) { view.update(self) }
     static func dismantleNSView(_ view: BridgeView, coordinator: ()) { view.stop() }
 
     final class BridgeView: NSView {
         private weak var state: TranscriptState?
         private weak var transcript: TranscriptScrollView?
         private var regions: [CGRect] = []
+        private var modalPane: CGRect?
         override var isFlipped: Bool { true }
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-        func update(state: TranscriptState, regions: [CGRect]) {
-            self.state = state
-            self.regions = regions
+        func update(_ overlay: TranscriptCursorOverlay) {
+            state = overlay.state
+            regions = overlay.regions
+            modalPane = overlay.modalPane
             publish()
         }
 
@@ -44,17 +47,18 @@ struct TranscriptCursorOverlay: NSViewRepresentable {
         private func publish() {
             let next = state?.scrollView
             guard let window, let next, next.window === window else {
-                transcript?.clearCursorExclusions(from: self)
+                transcript?.clearOverlayRegions(from: self)
                 transcript = nil
                 return
             }
-            if transcript !== next { transcript?.clearCursorExclusions(from: self) }
+            if transcript !== next { transcript?.clearOverlayRegions(from: self) }
             transcript = next
-            next.setCursorExclusions(regions.filter { !$0.isEmpty }.map { convert($0, to: nil) }, from: self)
+            next.setOverlayRegions(regions.filter { !$0.isEmpty }.map { convert($0, to: nil) },
+                                   modalPane: modalPane.map { convert($0, to: nil) }, from: self)
         }
 
         func stop() {
-            transcript?.clearCursorExclusions(from: self)
+            transcript?.clearOverlayRegions(from: self)
             transcript = nil
             state = nil
         }

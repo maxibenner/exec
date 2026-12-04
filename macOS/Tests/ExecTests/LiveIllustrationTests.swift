@@ -94,18 +94,22 @@ import WebKit
         func close() { closed = true; finish(failing: true) }
     }
 
-    func publishedHTMLRemountsAfterSessionSelection() async throws {
-        let rowID = UUID(), html = "<!doctype html><style>body{margin:0}</style><main style='height:96px;background:teal'>Chart</main>"
+    private func chartFixture(rowID: UUID, sources: [AgentJSON] = []) async throws -> SidebarCreationFixture {
+        let html = "<!doctype html><style>body{margin:0}</style><main style='height:96px;background:teal'>Chart</main>"
         let revision = AgentJSON.string(FilePublication.digest(Data(html.utf8)))
         let name = AgentJSON.string("chart.html"), summary = AgentJSON.string("A chart")
         let call: AgentJSON = .object(["id": .string("chart"), "name": .string("show_file"), "arguments": .object([
-            "path": name, "revision": revision, "title": .string("Chart"), "summary": summary])])
-        let fixture = try await SidebarCreationFixture(messages: [
+            "path": name, "revision": revision, "title": .string("Chart"), "summary": summary, "sources": .array(sources)])])
+        return try await SidebarCreationFixture(messages: [
             .object(["id": .string(UUID().uuidString), "role": .string("assistant"), "status": .string("completed"),
                      "text": .string(""), "calls": .array([call])]),
             .object(["id": .string(rowID.uuidString), "role": .string("tool"), "callID": .string("chart"), "outcome": .string("completed"),
                      "text": summary, "details": .object(["type": .string("html"), "version": .number(1), "name": name,
                                                         "revision": revision, "source": .string(html)])])])
+    }
+
+    func publishedHTMLRemountsAfterSessionSelection() async throws {
+        let rowID = UUID(), fixture = try await chartFixture(rowID: rowID)
         defer { fixture.close() }
         let library = fixture.library, windows = fixture.windows, main = window()
         guard let id = library.currentSessionID, let otherID = try fixture.child?.decoded(AgentSnapshot.self).id else {
@@ -137,6 +141,62 @@ import WebKit
         windows.openSession(id)
         await library.waitForNavigation()
         try await SessionLifecycleTests.wait("published chart to render again in the selected window", until: chartIsVisible)
+    }
+
+    func liveChartSurvivesPopup(investigate: Bool) async throws {
+        let rowID = UUID(), fixture = try await chartFixture(rowID: rowID, sources: [
+            .object(["name": .string("plot"), "kind": .string("script"), "source": .string("plot.js")])])
+        defer { fixture.close() }
+        let state = fixture.windows.presentation(for: fixture.library.current), main = window()
+        let id = try fixture.roots[0].decoded(AgentSnapshot.self).id
+        try await fixture.transport.responses.reply(AgentAPI.path(id, "/illustration-source"), .object(["value": .string(plotScript)]))
+        let probe = try SourceProbe(holding: "plot", state: state)
+        defer { probe.close() }
+        main.contentView = NSHostingView(rootView: ChatView(store: fixture.library, windows: fixture.windows))
+        main.setContentSize(.init(width: 720, height: 600))
+        main.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        defer { main.orderOut(nil); main.contentView = nil; main.close() }
+        try await SessionLifecycleTests.wait("chart awaiting source in the selected window") {
+            guard probe.waiting, let scroll = state.scrollView, let slot = find(Slot.self, in: scroll) else { return false }
+            return rendered(slot, height: 96)
+        }
+        guard let scroll = state.scrollView, let slot = find(Slot.self, in: scroll), let guest = find(WKWebView.self, in: slot) else {
+            throw CheckFailure(description: "Missing original publication guest")
+        }
+        if investigate {
+            state.investigations.begin(.init(messageID: rowID, surface: "body", range: NSRange(location: 0, length: 5), quote: "Chart"))
+        } else {
+            state.showImage(.init(image: NSImage(size: .init(width: 160, height: 90)), label: "Fixture", data: Data(), filename: "fixture.png"))
+        }
+        func paneBlocksPointer() -> Bool {
+            scroll.cursorExclusionsInWindow.contains { $0.contains(slot.convert(slot.bounds, to: nil)) }
+        }
+        try await SessionLifecycleTests.wait("popup owns input in the same key window") {
+            paneBlocksPointer() && NSApp.keyWindow === main && main.attachedSheet == nil &&
+                (investigate ? (main.firstResponder as? NSTextView)?.isFieldEditor == true : state.preview != nil)
+        }
+        probe.finish()
+        try await SessionLifecycleTests.wait("original WebKit guest installs the in-flight source behind the popup") {
+            paneBlocksPointer() && guest.window === main && find(WKWebView.self, in: slot) === guest && rendered(slot, height: 196)
+        }
+        try expect(probe.calls == ["plot": 1] && probe.cancelled == [false])
+
+        // Keeping an in-pane popup open is not an exemption from genuine focus loss.
+        let other = window()
+        defer { other.close() }
+        other.makeKeyAndOrderFront(nil)
+        try await SessionLifecycleTests.wait("non-key popup window suspends the chart") {
+            NSApp.keyWindow === other && paneBlocksPointer() && guest.window == nil
+        }
+        main.makeKeyAndOrderFront(nil)
+        try await SessionLifecycleTests.wait("focused popup window resumes the chart") { paneBlocksPointer() && rendered(slot, height: 196) }
+        let resumed = find(WKWebView.self, in: slot)
+        if investigate { state.investigations.dismiss() } else { state.preview?.dismiss() }
+        try await SessionLifecycleTests.wait("dismissing the popup preserves the resumed guest") {
+            !paneBlocksPointer() && resumed?.window === main && rendered(slot, height: 196)
+        }
+        try expect(probe.calls == ["plot": 1])
     }
 
     func delayedMapFitsAcrossWidthAndRemount() async throws {

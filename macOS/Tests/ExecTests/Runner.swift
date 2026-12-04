@@ -24,6 +24,8 @@ import Foundation
                 ("Media preview stops below the header and leaves the sidebar interactive", { try await MediaPopupPaneTests().previewStaysInDetail() }),
                 ("Investigation card follows the mounted conversation on switch", { try await InvestigationIntegrationTests().cardFollowsMountedConversation() }),
                 ("Investigation selection menu and overlapping native highlights", { try await LinkedTextInvestigationTests().selectionMenuAndHighlights() }),
+                ("Live illustration stays active during image expansion", { try await LiveIllustrationTests().liveChartSurvivesPopup(investigate: false) }),
+                ("Live illustration stays active during Investigate", { try await LiveIllustrationTests().liveChartSurvivesPopup(investigate: true) }),
                 ("Live illustration focused session and viewport control execution", { try await LiveIllustrationTests().nativeFocusAndViewport() }),
                 ("Live illustration only runs in the selected owned row", { try await LiveIllustrationTests().nativeRowOwnership() }),
                 ("Published HTML illustration remounts after conversation selection", { try await LiveIllustrationTests().publishedHTMLRemountsAfterSessionSelection() }),

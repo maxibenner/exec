@@ -24,7 +24,7 @@ import ExecTranscript
     var jumpRequest = 0
     var trailingInset: CGFloat = 0
     var workspaceRoot: URL?
-    private(set) var preview: ChatMediaPreview? { didSet { illustrationVisibilityChanged() } }
+    private(set) var preview: ChatMediaPreview?
     var imagePreview: ChatImagePreview? { preview?.content }
     @ObservationIgnored var readIllustrationSource: LiveIllustration.Reader?
     @ObservationIgnored var streamIllustrationSource: LiveIllustration.StreamReader?
@@ -73,7 +73,7 @@ import ExecTranscript
         return visual
     }
 
-    // Navigation and preview changes need not move or lay out a native row.
+    // Session selection can change without moving or laying out a native row.
     func illustrationVisibilityChanged() {
         guard let rows = visualRows.objectEnumerator() else { return }
         for case let visual as TranscriptVisual in rows {
@@ -143,9 +143,9 @@ extension View {
             GeometryReader { geometry in
                 let pane = CGRect(origin: .zero, size: geometry.size)
                 let coversPane = preview() != nil || state.investigations.isPresented
-                TranscriptCursorOverlay(state: state, regions: coversPane ? [pane] : anchors.map { geometry[$0] })
+                TranscriptCursorOverlay(state: state, regions: anchors.map { geometry[$0] }, modalPane: coversPane ? pane : nil)
                 if let investigation, investigation.preview != nil {
-                    TranscriptCursorOverlay(state: investigation, regions: [pane])
+                    TranscriptCursorOverlay(state: investigation, regions: [], modalPane: pane)
                 }
             }
             .accessibilityHidden(true)
@@ -202,8 +202,11 @@ private struct VirtualTranscript: NSViewRepresentable {
     }
     private let readerScrollAction = ReaderScrollAction()
     private let content = DocumentView()
+    // A pane popup blocks all pointer interaction, but its dimmed transcript is
+    // still visible. Only ordinary overlays (e.g. the composer) clip exposure.
+    private(set) var illustrationExclusionsInWindow: [CGRect] = []
     var cursorExclusionsInWindow: [CGRect] { content.excludedCursorRectsInWindow }
-    private weak var cursorExclusionSource: NSView?
+    private weak var overlayRegionSource: NSView?
     private var cursorExclusionRefreshScheduled = false
     private var showsThinkingIndicator = false
     private var activityLabel: String?
@@ -294,20 +297,20 @@ private struct VirtualTranscript: NSViewRepresentable {
         if scrollerInsets.top != topInset { scrollerInsets.top = topInset }
     }
 
-    func setCursorExclusions(_ rects: [CGRect], from source: NSView) {
+    func setOverlayRegions(_ regions: [CGRect], modalPane: CGRect?, from source: NSView) {
         guard !detached else { return }
-        cursorExclusionSource = source
-        guard rects != cursorExclusionsInWindow else { return }
-        content.excludedCursorRectsInWindow = rects
+        overlayRegionSource = source
+        let cursorRects = modalPane.map { [$0] } ?? regions
+        guard cursorRects != cursorExclusionsInWindow || regions != illustrationExclusionsInWindow else { return }
+        content.excludedCursorRectsInWindow = cursorRects
+        illustrationExclusionsInWindow = regions
         scheduleCursorExclusionRefresh()
     }
 
-    func clearCursorExclusions(from source: NSView) {
-        guard cursorExclusionSource === source else { return }
-        cursorExclusionSource = nil
-        guard !cursorExclusionsInWindow.isEmpty else { return }
-        content.excludedCursorRectsInWindow = []
-        scheduleCursorExclusionRefresh()
+    func clearOverlayRegions(from source: NSView) {
+        guard overlayRegionSource === source else { return }
+        setOverlayRegions([], modalPane: nil, from: source)
+        overlayRegionSource = nil
     }
 
     private func scheduleCursorExclusionRefresh() {
