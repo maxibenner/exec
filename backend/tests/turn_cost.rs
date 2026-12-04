@@ -34,6 +34,28 @@ impl Checkpoint for CountedStore {
     }
 }
 
+// Whole-process counters around just the turn (including all fsyncs), not
+// checkpoint payload lengths, write(2) counts, or physical NAND traffic.
+#[cfg(target_os = "macos")]
+fn disk_bytes_written() -> u64 {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v2>::uninit();
+    // proc_pid_rusage takes a caller-allocated struct matching the flavor.
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V2,
+            usage.as_mut_ptr().cast(),
+        )
+    };
+    assert_eq!(
+        rc,
+        0,
+        "proc_pid_rusage: {}",
+        std::io::Error::last_os_error()
+    );
+    unsafe { usage.assume_init() }.ri_diskio_byteswritten
+}
+
 #[tokio::test]
 #[ignore = "local release performance probe: creates, syncs and removes disposable files"]
 async fn measure_turn_checkpoints() {
@@ -93,9 +115,15 @@ async fn measure_turn_checkpoints() {
                 .collect();
             inner.save(record.clone()).await.unwrap(); // fixture setup excluded
             let conversation = Conversation::new(opts, Some(record)).unwrap();
+            #[cfg(target_os = "macos")]
+            let before = disk_bytes_written();
             let start = Instant::now();
             let result = complete(conversation.submit("Synthetic question".into()).unwrap()).await;
             let wall = start.elapsed().as_secs_f64();
+            #[cfg(target_os = "macos")]
+            let io = format!(" process_disk_write_B={}", disk_bytes_written() - before);
+            #[cfg(not(target_os = "macos"))]
+            let io = "";
             assert_eq!(result.state, OperationState::Completed);
             assert_eq!(provider.count(), 1);
             let saved = inner.load().await.unwrap().pop().unwrap();
@@ -104,7 +132,7 @@ async fn measure_turn_checkpoints() {
             assert_eq!(saved.operation.unwrap().state, OperationState::Completed);
             let sizes = store.sizes.lock().unwrap().clone();
             println!(
-                "messages={count} chunks=64 delay_ms={delay_ms} wall_s={wall:.3} checkpoints={} record_payload_B={} last_record_B={}",
+                "messages={count} chunks=64 delay_ms={delay_ms} wall_s={wall:.3} checkpoints={} record_payload_B={} last_record_B={}{io}",
                 sizes.len(),
                 sizes.iter().sum::<u64>(),
                 sizes.last().unwrap()
