@@ -111,6 +111,18 @@ private struct RecordedToolResult {
     let result: AgentMessage
     let completedPlan: Bool
 
+    var isInvestigationCard: Bool {
+        guard completedPlan, result.outcome == "completed" else { return false }
+        let kind = result.details?["type"].string
+        switch call.name {
+        case "read_file", "list_files", "search_text", "shell": return result.details == nil
+        case "edit_file": return result.details == nil || kind == "edit"
+        case "web_search": return result.details == nil || kind == "search"
+        case "fetch_content": return result.details == nil || kind == "page"
+        default: return false
+        }
+    }
+
     init?(_ messages: [AgentMessage], at index: Int, after lastNonTool: Int?) {
         guard let lastNonTool else { return nil }
         let plan = messages[lastNonTool], ordinal = index - lastNonTool - 1
@@ -417,7 +429,8 @@ extension AgentSnapshot {
     }
 
     /// Reconcile tool cards by stable message ID; pending cards never run tools locally.
-    func transcript(images: [UUID: ImageAttachment], pendingIDs: inout [String: UUID]) throws -> [Message] {
+    func transcript(images: [UUID: ImageAttachment], pendingIDs: inout [String: UUID],
+                    investigationRow: (UUID, Int) -> Void = { _, _ in }) throws -> [Message] {
         var lastNonTool: Int?
         var result: [Message] = []
         var pendingAfter: [Int: [Message]] = [:]
@@ -499,6 +512,7 @@ extension AgentSnapshot {
                     }
                 }
                 let running = recorded.call.matchesID(activeToolCallID) || message.outcome == "running"
+                if !running, recorded.isInvestigationCard { investigationRow(message.id, result.count) }
                 result.append(Message(id: pendingIDs[recorded.call.pendingRowKey] ?? message.id, role: .tool, text: text,
                                       status: running ? .streaming : .complete, toolResult: tool))
             default: throw ExecError("The backend returned an unknown message role.")

@@ -5,7 +5,16 @@ import ExecTranscript
 
 /// Only data survives a conversation switch. No hidden scroll views or row hosts.
 @MainActor @Observable final class TranscriptState {
-    var followsLatest = true {
+    enum Surface { case conversation, investigation }
+    let surface: Surface
+
+    init(surface: Surface = .conversation) {
+        self.surface = surface
+        // Read a reopened investigation from its query, not the end of its answer.
+        followsLatest = surface == .conversation
+    }
+
+    var followsLatest: Bool {
         didSet {
             // Releasing the bottom pin (e.g. opening a tool disclosure) is a
             // native reading action even when the clip has not moved yet.
@@ -115,6 +124,29 @@ struct TranscriptView: View {
                           activityLabel: activityLabel, immediateSendID: immediateSendID)
             .ignoresSafeArea(.container, edges: .top)
             .focusedSceneValue(\.transcriptNavigation, messages.contains { $0.role == .user } ? state : nil)
+    }
+}
+
+extension View {
+    /// Keep a preview modal to its own viewport (chat or investigation), including the
+    /// keyboard shortcuts, accessibility and native cursor regions underneath it.
+    func transcriptMediaOverlay(state: TranscriptState) -> some View {
+        disabled(state.preview != nil)
+            .allowsHitTesting(state.preview == nil)
+            .accessibilityHidden(state.preview != nil)
+            .overlay {
+                if let preview = state.preview {
+                    ChatMediaOverlay(preview: preview)
+                        .id(preview.id)
+                        .anchorPreference(key: TranscriptCursorOverlayBounds.self, value: .bounds) { [$0] }
+                }
+            }
+            .overlayPreferenceValue(TranscriptCursorOverlayBounds.self) { anchors in
+                GeometryReader { geometry in
+                    TranscriptCursorOverlay(state: state, regions: anchors.map { geometry[$0] })
+                }
+                .accessibilityHidden(true)
+            }
     }
 }
 
@@ -333,7 +365,7 @@ private struct VirtualTranscript: NSViewRepresentable {
     }
 
     private func updateProjection() {
-        let next = TranscriptItem.project(sourceMessages, expandedRuns: state.expandedRuns)
+        let next = TranscriptItem.project(sourceMessages, expandedRuns: state.expandedRuns, earlierToolCalls: state.surface == .investigation)
         streamingGrowthPending = initialized && Self.isStreamingGrowth(from: items, to: next)
         guard items != next else { return }
         if !streamingGrowthPending, growthMotion.isActive, !preservesCompletedRendering(from: items, to: next) {
@@ -954,24 +986,32 @@ private struct TranscriptRow: View {
     let width: CGFloat
     var images: ConversationImages?
     var heightDidChange: ((CGFloat) -> Void)?
+    // Installed on each independent NSHostingView, including recycled tool cards.
+    private var investigationScope: InvestigationScope? {
+        guard state.surface == .conversation else { return nil }
+        switch item {
+        case .message(let message): return InvestigationScope(controller: state.investigations, messageID: message.id, surface: "body")
+        case .card(let id, _, _, _, _): return InvestigationScope(controller: state.investigations, messageID: id, surface: "tool.header")
+        default: return nil
+        }
+    }
+
     var body: some View {
         Group {
             switch item {
             case .message(let message):
                 MessageView(message: message, state: state).equatable()
-                    .environment(\.investigationScope, InvestigationScope(controller: state.investigations,
-                                                                          messageID: message.id, surface: "body"))
             case .run(let id, let count, let expanded):
                 // The outer transition alone leaves a recycled disclosure blank on first display.
-                ToolRunDisclosure(count: count, expanded: expanded) { state.scrollView?.toggleToolRun(id) }
+                ToolRunDisclosure(count: count, expanded: expanded, earlier: state.surface == .investigation) {
+                    state.scrollView?.toggleToolRun(id)
+                }
                     .id(id).transition(.identity)
             case .card(let id, let call, let message, let first, let last):
                 // A finished result can retain its temporary pending UUID until reload. The card's
                 // per-call UUID comes from the persisted plan, not that transient ID or view position.
                 ToolHistoryCard(call: call, message: message, state: state, cardID: id,
                                 roundsTop: first, roundsBottom: last)
-                    .environment(\.investigationScope, InvestigationScope(controller: state.investigations,
-                                                                          messageID: id, surface: "tool.header"))
             case nil: EmptyView()
             }
         }
@@ -979,6 +1019,8 @@ private struct TranscriptRow: View {
         // A recycled host must draw its new item immediately, without an insertion fade.
         .transition(.identity)
         // Row hosts do not inherit the SwiftUI chat viewport's environment.
+        .environment(\.investigationScope, investigationScope)
+        .environment(\.allowsDirectMarkdownImageReads, state.surface == .conversation)
         .environment(\.conversationImages, images)
         .environment(\.showChatImage, state.showImage)
         .frame(width: width, alignment: .leading)

@@ -51,7 +51,8 @@ struct ConversationView: View {
             panel.current.bindInvestigations(investigations, mount: investigationMount)
         }
         .sheet(isPresented: $investigations.isPresented) {
-            InvestigationPopup(controller: investigations)
+            InvestigationPopup(controller: investigations, images: panel.current.conversationImages,
+                               workspaceRoot: panel.workspace?.root, windowSize: panel.window?.contentLayoutRect.size)
         }
         .onExitCommand {
             if investigations.isPresented { investigations.dismiss() }
@@ -112,24 +113,9 @@ struct ConversationView: View {
                 .padding(.trailing, presentation.trailingInset)
                 .environment(\.showChatImage, presentation.showImage)
             }
-            .disabled(presentation.preview != nil)
-            .allowsHitTesting(presentation.preview == nil)
-            .accessibilityHidden(presentation.preview != nil)
             .ignoresSafeArea(.container, edges: .top)
             // Keep the preview in the content area below the window title bar.
-            .overlay {
-                if let preview = presentation.preview {
-                    ChatMediaOverlay(preview: preview)
-                        .id(preview.id)
-                        .anchorPreference(key: TranscriptCursorOverlayBounds.self, value: .bounds) { [$0] }
-                }
-            }
-            .overlayPreferenceValue(TranscriptCursorOverlayBounds.self) { anchors in
-                GeometryReader { geometry in
-                    TranscriptCursorOverlay(state: presentation, regions: anchors.map { geometry[$0] })
-                }
-                .accessibilityHidden(true)
-            }
+            .transcriptMediaOverlay(state: presentation)
     }
 
     private var composerAccessories: some View {

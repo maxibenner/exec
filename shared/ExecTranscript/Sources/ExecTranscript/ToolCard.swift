@@ -33,19 +33,21 @@ public enum ToolCardAppearance {
 
 /// Compact run control, using the same surface and outline as the cards it reveals.
 public struct ToolRunDisclosure: View {
-    let count: Int
+    let caption: String
     let expanded: Bool
     let toggle: () -> Void
 
-    public init(count: Int, expanded: Bool, toggle: @escaping () -> Void) {
-        self.count = count; self.expanded = expanded; self.toggle = toggle
+    public init(count: Int, expanded: Bool, earlier: Bool = false, toggle: @escaping () -> Void) {
+        caption = earlier ? (count == 1 ? "Earlier tool call" : "\(count) earlier tool calls")
+                          : (count == 1 ? "Ran 1 tool" : "Ran \(count) tools")
+        self.expanded = expanded; self.toggle = toggle
     }
 
     public var body: some View {
         let shape = RoundedRectangle(cornerRadius: ToolCardAppearance.cornerRadius)
         Button(action: toggle) {
             HStack(spacing: 6) {
-                Text(count == 1 ? "Ran 1 tool" : "Ran \(count) tools")
+                Text(verbatim: caption)
                 Image(systemName: expanded ? "chevron.up" : "chevron.down")
                     .imageScale(.small).accessibilityHidden(true)
             }

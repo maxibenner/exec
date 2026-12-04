@@ -2,9 +2,14 @@ import AppKit
 import ExecTranscript
 import SwiftUI
 
+extension EnvironmentValues {
+    @Entry var allowsDirectMarkdownImageReads = true
+}
+
 struct MarkdownView: View {
     private let document: MarkdownText.Document
     @Environment(\.conversationImages) private var images
+    @Environment(\.allowsDirectMarkdownImageReads) private var allowsDirectReads
 
     init(source: String, cache: MarkdownCache? = nil, isStreaming: Bool = false) {
         // Only mounted rows render. Measure actual Markdown on the first layout,
@@ -32,14 +37,17 @@ struct MarkdownView: View {
                 attachments[id] = images.attachment(id)
             } else {
                 let state = images.direct.state(for: source)
-                direct[source] = state
+                // A connected loader accepts new paths/URLs, not only references from the session's
+                // history. A side transcript may display its cached previews, but cannot initiate I/O.
+                if !allowsDirectReads, case .available = state { direct[source] = .unavailable }
+                else { direct[source] = state }
                 if case let .loaded(image, _) = state, image.size.height > 0 {
                     ratios[source] = image.size.width / image.size.height
                 }
             }
         }
         return LinkedText(text: document.text, imageRatios: ratios, imageAttachments: attachments,
-                          directImages: direct, directLoader: images.direct)
+                          directImages: direct, directLoader: allowsDirectReads ? images.direct : nil)
     }
 }
 
