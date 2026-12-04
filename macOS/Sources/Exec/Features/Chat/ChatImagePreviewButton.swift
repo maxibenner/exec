@@ -24,7 +24,7 @@ struct ChatImagePreviewButton<Label: View>: View {
     var body: some View {
         if let preview, let showChatImage {
             Button { showChatImage(preview) } label: { label.contentShape(Rectangle()) }
-                .buttonStyle(.plain)
+                .buttonStyle(ImagePreviewButtonStyle())
                 .background {
                     if isEnabled { ImagePreviewCursor(removeButtonSize: removeButtonSize) }
                 }
@@ -32,6 +32,11 @@ struct ChatImagePreviewButton<Label: View>: View {
             label
         }
     }
+}
+
+/// Keep the thumbnail unchanged on mouse-down; the loupe already indicates it can be opened.
+private struct ImagePreviewButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { configuration.label }
 }
 
 /// Cursor only: the native view must not intercept clicks or wheel events
