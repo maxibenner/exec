@@ -43,6 +43,7 @@ struct ProcessCost {
     struct Interval {
         let wall, cpu: Double // seconds; CPU time is also in Mach ticks before conversion
         let energy: Double? // OS-attributed task joules, not wall/battery energy
+        let instructions: UInt64?
         let interrupts, packageWakes, diskWriteBytes: UInt64
         let footprintMiB: Double // end of interval, not a phase peak
 
@@ -50,7 +51,7 @@ struct ProcessCost {
             let energyFields = energy.map { String(format: "task_mJ=%.3f task_mW=%.3f", $0 * 1000, $0 * 1000 / wall) }
                 ?? "task_mJ=NA task_mW=NA"
             return String(format: "wall_s=%.4f cpu_s=%.5f cpu_pct=%.3f ", wall, cpu, 100 * cpu / wall)
-                + energyFields
+                + energyFields + " instructions=\(instructions.map(String.init) ?? "NA")"
                 + String(format: " irq_wakes=%llu pkg_idle_wakes=%llu disk_write_B=%llu footprint_MiB=%.2f",
                          interrupts, packageWakes, diskWriteBytes, footprintMiB)
         }
@@ -60,12 +61,13 @@ struct ProcessCost {
         let a = old.usage, b = usage
         guard pid == old.pid, a.ri_proc_start_abstime == b.ri_proc_start_abstime, ticks > old.ticks,
               a.ri_user_time <= b.ri_user_time, a.ri_system_time <= b.ri_system_time,
-              a.ri_energy_nj <= b.ri_energy_nj, a.ri_interrupt_wkups <= b.ri_interrupt_wkups,
+              a.ri_energy_nj <= b.ri_energy_nj, a.ri_instructions <= b.ri_instructions, a.ri_interrupt_wkups <= b.ri_interrupt_wkups,
               a.ri_pkg_idle_wkups <= b.ri_pkg_idle_wkups, a.ri_diskio_byteswritten <= b.ri_diskio_byteswritten
         else { throw Failure.discontinuity }
         return Interval(wall: Double(ticks - old.ticks) * Self.secondsPerTick,
                         cpu: (Double(b.ri_user_time - a.ri_user_time) + Double(b.ri_system_time - a.ri_system_time)) * Self.secondsPerTick,
                         energy: b.ri_energy_nj == 0 ? nil : Double(b.ri_energy_nj - a.ri_energy_nj) * 1e-9,
+                        instructions: b.ri_instructions == 0 ? nil : b.ri_instructions - a.ri_instructions,
                         interrupts: b.ri_interrupt_wkups - a.ri_interrupt_wkups,
                         packageWakes: b.ri_pkg_idle_wkups - a.ri_pkg_idle_wkups,
                         diskWriteBytes: b.ri_diskio_byteswritten - a.ri_diskio_byteswritten,

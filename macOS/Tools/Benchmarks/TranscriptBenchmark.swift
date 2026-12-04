@@ -103,13 +103,14 @@ import Darwin
 
     static func run() async throws {
         let args = CommandLine.arguments
-        if args.count == 4, args[1] == "projection", let count = Int(args[2]), (4...8192).contains(count), count.isMultiple(of: 4) {
-            try ProjectionBenchmark.run(count: count, trial: args[3])
+        if args.count == 4, ["projection", "notified"].contains(args[1]), let count = Int(args[2]), (4...8192).contains(count), count.isMultiple(of: 4) {
+            if args[1] == "notified" { try await NotifiedStreamBenchmark.run(count: count, trial: args[3]) }
+            else { try ProjectionBenchmark.run(count: count, trial: args[3]) }
             return
         }
         guard args.count == 4, ["virtual", "lazy"].contains(args[1]), let count = Int(args[2]),
               (2...8192).contains(count), count.isMultiple(of: 2) else {
-            print("Usage: transcript-benchmark virtual|lazy|projection EVEN_MESSAGE_COUNT_2_TO_8192 TRIAL (projection: multiple of 4)")
+            print("Usage: transcript-benchmark virtual|lazy|projection|notified EVEN_MESSAGE_COUNT_2_TO_8192 TRIAL (projection/notified: multiple of 4)")
             exit(2)
         }
         let streamMS = Int(ProcessInfo.processInfo.environment["BENCH_STREAM_MS"] ?? "30") ?? 0

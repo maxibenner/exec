@@ -265,19 +265,22 @@ import AppKit
         report.checks.append("settling")
 
         try require(Array(state.layout.heights.prefix(history.count)) == historyHeights, "Streaming changed history geometry")
-        // Tool cards keep their independent entrance opacity.
+        // Completed actions group into an opaque disclosure, not a fading tool card.
         let call = ToolCall(id: "synthetic", name: "shell", arguments: "{}")
-        let tool = Message(role: .tool, text: "Synthetic result", toolResult: ToolResult(call: call, text: "Synthetic result"))
-        messages.append(tool); update()
-        let toolRow = view.documentView!.subviews.last!
+        let plan = Message(role: .assistant, text: "", toolCalls: [call])
+        let tool = Message(role: .tool, text: "Synthetic result", toolResult: ToolResult(call: call, text: "Synthetic result", outcome: "completed"))
+        messages.append(contentsOf: [plan, tool]); update()
+        guard case let .run(id, 1, false) = TranscriptItem.project(messages, expandedRuns: []).last,
+              let doc = view.documentView, let row = doc.subviews.first(where: { view.rowID(containing: $0) == id }),
+              doc.visibleRect.intersects(row.frame), let rowLayer = row.layer else { throw Failure(description: "Missing visible tool disclosure") }
         for _ in 0..<12 {
+            guard row.superview === doc, view.rowID(containing: row) == id else { throw Failure(description: "Tool disclosure lost its row") }
+            report.toolOpacities.append(rowLayer.presentation()?.opacity ?? rowLayer.opacity)
             try await Task.sleep(for: .milliseconds(20))
-            report.toolOpacities.append(toolRow.layer?.presentation()?.opacity ?? 1)
         }
-        if !reduced { try require(report.toolOpacities.contains { $0 > 0.55 && $0 < 0.99 }, "Tool fade missing") }
-        else { try require(report.toolOpacities.allSatisfy { $0 == 1 }, "Reduced-motion tool faded") }
-        report.checks.append("tool-fade")
-        messages.removeLast(); update()
+        try require(report.toolOpacities.allSatisfy { $0 == 1 }, "Completed tool disclosure faded")
+        report.checks.append("opaque-tool-disclosure")
+        messages.removeLast(2); update()
         func grow() {
             messages[messages.count - 1].text += "\n\nAnother arrived paragraph."
             update()
