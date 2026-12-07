@@ -156,26 +156,36 @@ private struct InvestigationContent: View {
     private var actions: some View {
         HStack(spacing: 8) {
             switch item.phase {
-            case .question, .loading:
-                Button("Cancel", action: controller.dismiss).focused($focus, equals: .cancel)
-            case .failed, .answer:
-                Button("Close", action: controller.dismiss).focused($focus, equals: .close)
-            }
-            Spacer(minLength: 0)
-            if case .question = item.phase {
+            case .question:
+                cancelButton
+                Spacer(minLength: 0)
                 Button("Investigate") { controller.submit(draft) }
                     .keyboardShortcut(.defaultAction)
                     .disabled(draft.allSatisfy(\.isWhitespace))
-            } else {
+            case .loading:
+                cancelButton
+                Spacer(minLength: 0)
+                continueButton
+            case .failed, .answer:
+                Spacer(minLength: 0)
                 if case .failed = item.phase {
                     Button("Retry", action: controller.retry).keyboardShortcut(.defaultAction)
                 }
-                Button("Continue in new session") { onContinue?() }
-                    .buttonStyle(.borderedProminent)
-                    .tint(AppColors.blue)
-                    .disabled(!canContinue)
+                Button("Close", action: controller.dismiss).focused($focus, equals: .close)
+                continueButton
             }
         }
+    }
+
+    private var cancelButton: some View {
+        Button("Cancel", action: controller.dismiss).focused($focus, equals: .cancel)
+    }
+
+    private var continueButton: some View {
+        Button("Continue in new session") { onContinue?() }
+            .buttonStyle(.borderedProminent)
+            .tint(AppColors.blue)
+            .disabled(!canContinue)
     }
 
     private func queryMessage(_ query: String) -> Message {
