@@ -263,10 +263,13 @@ struct ChatMediaOverlay: View {
 
     private var actions: some View {
         HStack(spacing: 8) {
-            Button("Cancel", role: .cancel, action: preview.dismiss)
-                .buttonStyle(PreviewActionStyle(prominent: false))
-                .keyboardShortcut(.cancelAction)
-                .focused($cancelFocused)
+            Button("Cancel", role: .cancel) {
+                // Finish releasing the button before starting the whole-card transition.
+                DispatchQueue.main.async { preview.dismiss() }
+            }
+            .buttonStyle(PreviewActionStyle(prominent: false))
+            .keyboardShortcut(.cancelAction)
+            .focused($cancelFocused)
             Button("Download") {
                 if let image = preview.content { download.begin(image) }
             }
