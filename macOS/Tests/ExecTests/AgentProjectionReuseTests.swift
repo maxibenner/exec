@@ -30,20 +30,25 @@ import Foundation
         ChatStore(provider: AgentAccounts(api: AgentAPI(transport: transport)), sleepPrevention: .init(begin: { NSObject() }, end: { _ in }))
     }
 
-    func verifiedTailPreservesExactRowsAndInvestigationBindings() throws {
+    func verifiedTailPreservesExactRowsAndInvestigationBindings() async throws {
         let store = store(); defer { store.closePresentation() }
         try store.apply(AgentIntegrationTests.fixture().decoded(AgentSnapshot.self))
         let transient = store.messages[2].id, persisted = AgentIntegrationTests.toolID
         var f = try Fixture(), state = try f.state()
         try expect(store.apply(state) == .reconstructed && store.messages[2].id == transient && transient != persisted)
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let cache = InvestigationCache(temporaryDirectory: root, profile: try AgentBundleConfiguration(info: [:]))
-        let record = InvestigationRecord(id: UUID(), anchor: .init(messageID: store.messages[0].id, surface: "body", range: NSRange(location: 0, length: 3), quote: "Run"),
-                                         query: "Why?", reply: .init(answer: "Fixture", references: .array([.string(persisted.uuidString)])))
-        _ = try cache.append(record, sessionID: state.snapshot.id)
-        let controller = InvestigationController(cache: cache)
-        store.bindInvestigations(controller, mount: UUID()); controller.reopen(record)
+        let anchor = InvestigationAnchor(messageID: store.messages[0].id, surface: "body", range: NSRange(location: 0, length: 3), quote: "Run")
+        let controller = InvestigationController(), mount = UUID()
+        store.bindInvestigations(controller, mount: mount)
+        controller.bind(sessionID: state.snapshot.id, resolveResults: { _ in [] }) { _, _ in
+            .init(answer: "Fixture", references: .array([.string(persisted.uuidString)]))
+        }
+        controller.begin(anchor); controller.submit("Why?")
+        try await SessionLifecycleTests.wait("answer for projection reuse") {
+            if case .answer = controller.presentation?.phase { return true }
+            return false
+        }
+        guard case let .answer(record) = controller.presentation?.phase else { throw CheckFailure(description: "Missing investigation") }
+        store.bindInvestigations(controller, mount: mount)
         // NFC -> NFD is a real wire edit despite Swift String/Message equality.
         for text in ["cafe\u{301}", "", " \n", "修正 👩🏽‍💻"] {
             f.tail["text"] = .string(text)

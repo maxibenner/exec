@@ -3,7 +3,7 @@ use super::*;
 use crate::{Error, ProviderFailure, Result, check_cancel};
 use async_trait::async_trait;
 use futures_util::{FutureExt, StreamExt};
-pub(crate) use investigate::InvestigationAnswer;
+pub(crate) use investigate::{InvestigationAnswer, InvestigationExchange};
 use std::{
     collections::{HashMap, HashSet},
     panic::AssertUnwindSafe,

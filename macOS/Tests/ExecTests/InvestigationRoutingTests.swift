@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 @MainActor struct InvestigationRoutingTests {
-    func routesMountedText() throws {
+    func routesMountedText() async throws {
         _ = NSApplication.shared
         let state = TranscriptState()
         let user = Message(role: .user, text: "User")
@@ -52,7 +52,7 @@ import SwiftUI
                 }
                 try expect(actual[scope.messageID, default: []].insert(scope.surface).inserted)
                 if scope.surface == "tool.file" {
-                    try expect(text.layoutManager is InvestigationLayoutManager && text.string == "code")
+                    try expect(text.string == "code")
                 }
             }
             try expect(actual == expected)
@@ -81,20 +81,20 @@ import SwiftUI
         try expect(popupText.count == expected.values.reduce(0) { $0 + $1.count })
         try expect(popupText.allSatisfy { $0.investigationScope == nil })
 
-        try checkPopupTranscript()
+        try await checkPopupTranscript()
     }
 
-    private func checkPopupTranscript() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let cache = InvestigationCache(temporaryDirectory: root, profile: try AgentBundleConfiguration(info: [:]))
+    private func checkPopupTranscript() async throws {
         let anchor = InvestigationAnchor(messageID: UUID(), surface: "body", range: NSRange(location: 0, length: 1), quote: "A")
-        let record = InvestigationRecord(id: UUID(), anchor: anchor, query: "Why?",
-            answer: "**First.**\n\n" + String(repeating: "A paragraph.\n\n", count: 60) + "Last.")
-        let session = UUID(), controller = InvestigationController(cache: cache)
-        _ = try cache.append(record, sessionID: session)
-        controller.bind(sessionID: session) { _, _ in throw CancellationError() }
-        controller.reopen(record)
+        let controller = InvestigationController()
+        controller.bind(sessionID: UUID()) { _, _ in
+            "**First.**\n\n" + String(repeating: "A paragraph.\n\n", count: 60) + "Last."
+        }
+        controller.begin(anchor); controller.submit("Why?")
+        try await SessionLifecycleTests.wait("answer for routing") {
+            if case .answer = controller.presentation?.phase { return true }
+            return false
+        }
         let size = CGSize(width: 400, height: 480)
         let host = NSHostingView(rootView: InvestigationPopup(controller: controller, windowSize: size))
         let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless, backing: .buffered, defer: false)
@@ -110,7 +110,7 @@ import SwiftUI
         }
         let text = descendants(LinkedText.TextView.self, in: scroll)
         try expect(text.count == 2 && text.allSatisfy { $0.investigationScope == nil })
-        try expect(text.contains { $0.string == record.query })
+        try expect(text.contains { $0.string == "Why?" })
         try expect(text.contains { $0.string.hasPrefix("First.") && $0.string.contains("Last.") })
         try expect(scroll.state.layout.totalHeight > scroll.contentSize.height && scroll.contentView.bounds.minY == 0)
         try expect(host.fittingSize.width <= size.width && host.fittingSize.height <= size.height)

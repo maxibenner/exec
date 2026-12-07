@@ -7,7 +7,6 @@ struct LinkedText: NSViewRepresentable {
     let text: NSAttributedString
     private var reuseDisplayFit = false
     private var fitsContentWidth = false
-    private var onAccentBackground = false
     private var imageRatios: [MarkdownImageSource: CGFloat] = [:]
     private var imageAttachments: [UUID: ImageAttachment] = [:]
     private var directImages: [MarkdownImageSource: DirectMarkdownImages.State] = [:]
@@ -22,12 +21,11 @@ struct LinkedText: NSViewRepresentable {
         self.fitsContentWidth = fitsContentWidth
     }
 
-    init(text: NSAttributedString, fitsContentWidth: Bool = false, onAccentBackground: Bool = false, reuseDisplayFit: Bool = false,
+    init(text: NSAttributedString, fitsContentWidth: Bool = false, reuseDisplayFit: Bool = false,
          imageRatios: [MarkdownImageSource: CGFloat] = [:], imageAttachments: [UUID: ImageAttachment] = [:],
          directImages: [MarkdownImageSource: DirectMarkdownImages.State] = [:], directLoader: DirectMarkdownImages? = nil) {
         self.text = text
         self.reuseDisplayFit = reuseDisplayFit
-        self.onAccentBackground = onAccentBackground
         self.fitsContentWidth = fitsContentWidth
         self.imageRatios = imageRatios
         self.imageAttachments = imageAttachments
@@ -41,7 +39,7 @@ struct LinkedText: NSViewRepresentable {
         // Use the same complete-document engine as measurement. Viewport-driven
         // TextKit 2 can leave an unvisited tail estimated even in a full-height row.
         let storage = NSTextStorage()
-        let layout = InvestigationLayoutManager()
+        let layout = NSLayoutManager()
         let container = MarkdownTextContainer(size: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
         storage.addLayoutManager(layout)
         layout.addTextContainer(container)
@@ -70,9 +68,8 @@ struct LinkedText: NSViewRepresentable {
         context.coordinator.open = context.environment.isEnabled ? { url in openURL(url) } : nil
         view.linkPress.isEnabled = context.environment.isEnabled
         view.presentImage = context.environment.isEnabled ? showChatImage : nil
-        (view.layoutManager as? InvestigationLayoutManager)?.onAccentBackground = onAccentBackground
+        view.investigationScope = context.environment.isEnabled ? investigationScope : nil
         let displayedSize = view.update(text, imageRatios: imageRatios, reuseDisplayFit: reuseDisplayFit)
-        view.updateInvestigations(in: investigationScope, enabled: context.environment.isEnabled)
         view.updateImageAttachments(imageAttachments)
         view.updateDirectImages(directImages, loader: directLoader)
         context.coordinator.measurement.update(text, imageRatios: imageRatios, displayedSize: displayedSize)
@@ -189,28 +186,7 @@ struct LinkedText: NSViewRepresentable {
             return result
         }
 
-        private(set) var investigationScope: InvestigationScope?
-        private(set) var investigations: [InvestigationRecord] = []
-        private var sourceRecords: [InvestigationRecord] = []
-        private var pendingReopen: Task<Void, Never>?
-
-        func updateInvestigations(in scope: InvestigationScope?, enabled: Bool) {
-            investigationScope = enabled ? scope : nil
-            // Read the observable controller in updateNSView so completion/eviction
-            // refreshes the marks even when the message text hasn't changed.
-            let records = scope.map { $0.controller.records(messageID: $0.messageID, surface: $0.surface) } ?? []
-            guard records != sourceRecords else { return }
-            sourceRecords = records
-            matchInvestigations()
-        }
-
-        private func matchInvestigations() {
-            investigations = sourceRecords.filter { record in
-                guard let quote = investigationQuote(in: record.anchor.range) else { return false }
-                return quote.utf16.elementsEqual(record.anchor.quote.utf16)
-            }
-            (layoutManager as? InvestigationLayoutManager)?.ranges = investigations.map(\.anchor.range)
-        }
+        var investigationScope: InvestigationScope?
 
         private var changingLayout = false
         // TextKit substitutes fallback fonts (for example emoji) in storage.
@@ -415,7 +391,6 @@ struct LinkedText: NSViewRepresentable {
             super.viewDidMoveToWindow()
             if window == nil {
                 linkPress.clear()
-                pendingReopen?.cancel()
                 spinnerRefresh?.task.cancel()
                 spinnerRefresh = nil
                 clearImageSpinners()
@@ -528,7 +503,6 @@ struct LinkedText: NSViewRepresentable {
                 let edit = RenderedTextEdit(from: string, to: text.string)
                 clearSyntaxColors()
                 textStorage?.setAttributedString(text)
-                matchInvestigations()
                 updateHighlighting(text)
                 completeLayout()
                 // Streaming updates must not clear an in-progress selection.
@@ -555,49 +529,9 @@ struct LinkedText: NSViewRepresentable {
             return CGSize(width: bounds.width, height: ceil(layoutManager.usedRect(for: container).height))
         }
 
-        override func mouseDown(with event: NSEvent) {
-            pendingReopen?.cancel()
-            guard let scope = investigationScope, !investigations.isEmpty, let window,
-                  event.modifierFlags.intersection([.command, .option, .shift, .control]).isEmpty,
-                  let index = linkedTextCharacter(at: event), let record = investigation(at: index) else {
-                super.mouseDown(with: event)
-                return
-            }
-            // Peek, don't consume a drag. TextKit needs the original down *and*
-            // its tracking events for native selection, autoscroll, and word clicks.
-            if event.clickCount == 1,
-               let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp], until: .distantFuture,
-                                           inMode: .eventTracking, dequeue: false), next.type == .leftMouseUp,
-               let end = linkedTextCharacter(at: next), investigation(at: end)?.id == record.id {
-                // A double-click begins with an ordinary single click. Don't open
-                // a popup under the second down; let it select the word instead.
-                pendingReopen = Task { [weak self] in
-                    do { try await Task.sleep(for: .seconds(NSEvent.doubleClickInterval)) } catch { return }
-                    guard let self, self.window != nil, investigationScope == scope,
-                          investigation(at: end)?.id == record.id else { return }
-                    scope.controller.reopen(record)
-                }
-                return
-            }
-            // A native link can initiate a URL drag rather than a text selection.
-            // Mask only the touched link during native tracking; leave normal links,
-            // their context menus, and the original rich document unchanged.
-            var run = NSRange()
-            if investigationScope == scope, let current = linkedTextCharacter(at: event), investigation(at: current)?.id == record.id,
-               let storage = textStorage, let link = storage.attribute(.link, at: current, effectiveRange: &run) {
-                let document = renderedText
-                storage.removeAttribute(.link, range: run)
-                super.mouseDown(with: event)
-                if renderedText === document { storage.addAttribute(.link, value: link, range: run) }
-            } else {
-                super.mouseDown(with: event)
-            }
-        }
-
         override func menu(for event: NSEvent) -> NSMenu? {
             // AppKit selects the word under a context click in super.menu(for:).
             // Resolve the original hit and capture the quote *before* that happens.
-            pendingReopen?.cancel()
             let index = linkedTextCharacter(at: event)
             let investigate = index.flatMap(investigationMenuItem(at:))
             let code = index.flatMap { textStorage?.attribute(MarkdownText.codeSnippet, at: $0, effectiveRange: nil) as? String }

@@ -1,4 +1,9 @@
-use crate::{Error, Result, core::*, manager::AgentManager, storage::JsonConversationStore};
+use crate::{
+    Error, Result,
+    core::*,
+    manager::{AgentManager, ForkOverrides},
+    storage::JsonConversationStore,
+};
 use axum::{
     body::{Body, to_bytes},
     http::{Request, Response, StatusCode},
@@ -1259,8 +1264,11 @@ async fn handle(
             })?;
         return Ok(json_response(200, snapshot));
     }
+    let authenticated_local = !remote_client
+        && request.extensions().get::<LoopbackPeer>().is_some()
+        && options.access.has_api_token();
     if method == "POST" && action == Some("investigate") {
-        if request.extensions().get::<LoopbackPeer>().is_none() || !options.access.has_api_token() {
+        if !authenticated_local {
             return Err(ApiError::rejected(
                 403,
                 "Investigate requires an authenticated local connection.",
@@ -1358,7 +1366,13 @@ async fn handle(
             ))
         }
         ("POST", Some("fork")) => {
-            let overrides = body(request, &request_cancel).await?;
+            let overrides: ForkOverrides = body(request, &request_cancel).await?;
+            if overrides.has_investigation() && !authenticated_local {
+                return Err(ApiError::rejected(
+                    403,
+                    "Investigation continuation requires an authenticated local connection.",
+                ));
+            }
             Ok(json_response(
                 201,
                 options
@@ -1664,6 +1678,78 @@ mod change_tests {
         }
         assert_eq!(ApiError::from(Error::Internal).status, 500);
         assert_eq!(ApiError::from(Error::Storage).status, 500);
+    }
+
+    #[tokio::test]
+    async fn investigation_fork_requires_an_authenticated_loopback_peer() {
+        let token = "a".repeat(64);
+        for (api_token, loopback, bearer, expected) in [
+            (true, false, true, 403),
+            (false, true, false, 403),
+            (true, true, false, 401),
+        ] {
+            let manager = Arc::new(AgentManager::default());
+            let provider = Arc::new(NoInference);
+            let conversation = manager
+                .create(ConversationOptions::new(provider.clone(), "test", "/test"))
+                .await
+                .unwrap();
+            let host = Arc::new(Host {
+                options: ServiceOptions {
+                    manager: manager.clone(),
+                    provider,
+                    tools: vec![],
+                    address: "127.0.0.1:0".parse().unwrap(),
+                    access: if api_token {
+                        HttpAccess::bearer(&token, None).unwrap()
+                    } else {
+                        HttpAccess::externally_secured(None).unwrap()
+                    },
+                },
+                remote: None,
+                stop: CancellationToken::new(),
+                handlers: tokio_util::task::TaskTracker::new(),
+                mutations: Arc::new(tokio::sync::Semaphore::new(1)),
+                investigations: tokio::sync::Semaphore::new(2),
+                markdown_images: MarkdownImages::new(false),
+            });
+            let request = |body: &str| {
+                let mut builder = Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/conversations/{}/fork", conversation.id))
+                    .header("Content-Type", "application/json")
+                    .header("X-Forwarded-For", "127.0.0.1");
+                if bearer {
+                    builder = builder.header("Authorization", format!("Bearer {token}"));
+                }
+                if loopback {
+                    builder = builder.extension(LoopbackPeer);
+                }
+                builder.body(Body::from(body.to_owned())).unwrap()
+            };
+            let payload = r#"{"investigation":{"quote":"q","query":"q","answer":"a"}}"#;
+            assert_eq!(
+                dispatch(host.clone(), request(payload), CancellationToken::new())
+                    .await
+                    .status(),
+                expected
+            );
+            assert_eq!(
+                remote_request(host.clone(), request(payload))
+                    .await
+                    .status(),
+                403
+            );
+            assert_eq!(manager.list().unwrap().len(), 1);
+            if expected == 403 {
+                assert_eq!(
+                    dispatch(host, request("{}"), CancellationToken::new())
+                        .await
+                        .status(),
+                    201
+                );
+            }
+        }
     }
 
     #[tokio::test]

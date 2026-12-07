@@ -55,8 +55,7 @@ final class MarkdownLinkPress: NSGestureRecognizer {
 
     private func linkRange(at event: NSEvent) -> NSRange? {
         guard let text = view as? LinkedText.TextView, let storage = text.textStorage,
-              let index = text.linkedTextCharacter(at: event),
-              text.investigationScope == nil || text.investigation(at: index) == nil else { return nil }
+              let index = text.linkedTextCharacter(at: event) else { return nil }
         var range = NSRange()
         guard let url = storage.attribute(.link, at: index, longestEffectiveRange: &range,
                                           in: NSRange(location: 0, length: storage.length)) as? URL,

@@ -133,7 +133,11 @@ async fn fork_fixture(
             .await
             .unwrap(),
     );
-    let tools = vec![create_fetch_tool(), create_wait_tool()];
+    let tools = vec![
+        create_fetch_tool(),
+        create_wait_tool(),
+        tool(None, |_| async { Ok("existing tool result".into()) }),
+    ];
     let manager = AgentManager::open(store.clone(), |_| (provider.clone(), tools.clone()))
         .await
         .unwrap();
@@ -243,6 +247,199 @@ async fn running_fork_overrides_are_in_the_first_save_and_first_request() {
         assert!(requests[1].instructions.contains("fork prompt"));
     }
     assert_eq!(client.get(&source.id).await.unwrap(), running);
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn investigation_fork_saves_the_completed_exchange_with_the_pruned_history() {
+    let workspace = directory();
+    let entered = CancellationToken::new();
+    let provider = FakeProvider::new(vec![
+        response(vec![call("existing-call"), ProviderEvent::Done]),
+        held_answer(entered.clone(), CancellationToken::new()),
+        answer(),
+    ]);
+    let (service, client, source, store) = fork_fixture(workspace.path(), provider.clone()).await;
+    client.submit(&source.id, "Source work").await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), entered.cancelled())
+        .await
+        .unwrap();
+    let running = client.get(&source.id).await.unwrap();
+    assert!(matches!(
+        running.messages.last(),
+        Some(Message::Assistant {
+            status: MessageStatus::Streaming,
+            ..
+        })
+    ));
+    let ordinary = client.fork(&source.id).await.unwrap();
+    assert_eq!(ordinary.messages.len(), 3);
+    assert_eq!(ordinary.messages, running.messages[..3]);
+    assert_eq!(
+        ordinary.operation.unwrap().state,
+        OperationState::Interrupted
+    );
+
+    let route = format!("/v1/conversations/{}/fork", source.id);
+    let gate = store.gate(Write::Record);
+    let request = client.call(
+        "POST",
+        &route,
+        Some(json!({
+            "systemPrompt": "fork prompt",
+            "investigation": {"quote":"existing passage", "query":"why?", "answer":"**The answer**"}
+        })),
+    );
+    tokio::pin!(request);
+    tokio::select! {
+        result = &mut request => panic!("fork returned before its first save: {result:?}"),
+        _ = gated_store::entered(&gate) => (),
+    }
+    let saved = store
+        .load()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id != source.id && r.id != ordinary.id)
+        .unwrap();
+    assert_eq!(client.list().await.unwrap().as_array().unwrap().len(), 2);
+    gate.release.cancel();
+    let fork: ConversationSnapshot = serde_json::from_value(request.await.unwrap()).unwrap();
+    assert_eq!(fork.id, saved.id);
+    assert_eq!(fork.messages, saved.messages);
+    assert_eq!(fork.operation, saved.operation);
+    saved.validate().unwrap();
+    assert!(fork.metadata.parent.is_none());
+    assert!(fork.pending_input.is_empty());
+    let operation = fork.operation.unwrap();
+    assert_eq!(operation.state, OperationState::Completed);
+    assert_ne!(operation.id, running.operation.as_ref().unwrap().id);
+    assert_eq!(provider.count(), 2);
+    assert_eq!(client.get(&source.id).await.unwrap(), running);
+
+    let (inherited, exchange) = fork.messages.split_at(ordinary.messages.len());
+    assert_eq!(inherited, ordinary.messages);
+    assert!(
+        matches!(inherited.last(), Some(Message::Tool { call_id, .. }) if call_id == "existing-call")
+    );
+    let [
+        Message::User {
+            id: question_id,
+            text: question,
+            ..
+        },
+        Message::Assistant {
+            id: answer_id,
+            text,
+            calls,
+            status: MessageStatus::Completed,
+        },
+    ] = exchange
+    else {
+        panic!("expected a plain, completed exchange")
+    };
+    assert_eq!(
+        question,
+        "Selected text:\nexisting passage\n\nQuestion:\nwhy?"
+    );
+    assert_eq!(text, "**The answer**");
+    assert!(calls.is_empty());
+    assert_ne!(question_id, answer_id);
+    assert!(
+        running
+            .messages
+            .iter()
+            .all(|m| m.id() != question_id && m.id() != answer_id)
+    );
+
+    client.submit(&fork.id, "Follow up").await.unwrap();
+    settled(&client, &fork.id).await;
+    {
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(!requests[1].cancel.is_cancelled());
+        let followup = &requests[2];
+        assert!(followup.instructions.contains("fork prompt"));
+        let question_index = followup
+            .message_ids
+            .iter()
+            .position(|id| id == question_id)
+            .unwrap();
+        assert_eq!(followup.message_ids[question_index + 1], *answer_id);
+        assert_eq!(
+            followup.messages[question_index..question_index + 2],
+            [
+                ContextMessage::User {
+                    text: question.clone()
+                },
+                ContextMessage::Assistant {
+                    text: text.clone(),
+                    calls: vec![]
+                },
+            ]
+        );
+        assert!(!followup.incomplete_message_ids.contains(answer_id));
+    }
+    assert_eq!(client.get(&source.id).await.unwrap(), running);
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn investigation_fork_of_empty_source_accepts_exact_utf8_limits() {
+    let workspace = directory();
+    fs::write(
+        workspace.path().join("AGENTS.md"),
+        "Fork project instructions",
+    )
+    .unwrap();
+    let provider = FakeProvider::new(vec![]);
+    let (service, client, source, store) = fork_fixture(workspace.path(), provider.clone()).await;
+    let route = format!("/v1/conversations/{}/fork", source.id);
+    let (quote, query, answer) = ("🌱".repeat(4096), "🌱".repeat(1024), "🌱".repeat(8192));
+    for invalid in [
+        json!(null),
+        json!(["quote", "query", "answer"]),
+        json!({"quote":"q", "query":"q"}),
+        json!({"quote":"q", "query":"q", "answer":"a", "referencedResults":[]}),
+        json!({"quote":" ", "query":"q", "answer":"a"}),
+        json!({"quote":"q", "query":"\0", "answer":"a"}),
+        json!({"quote":"q", "query":"q", "answer":" \n"}),
+        json!({"quote":"q", "query":"q", "answer":"a\0"}),
+        json!({"quote":format!("{quote}a"), "query":"q", "answer":"a"}),
+        json!({"quote":"q", "query":format!("{query}a"), "answer":"a"}),
+        json!({"quote":"q", "query":"q", "answer":format!("{answer}a")}),
+    ] {
+        assert_eq!(
+            client
+                .call("POST", &route, Some(json!({"investigation":invalid})))
+                .await
+                .unwrap_err(),
+            Error::Api(400)
+        );
+    }
+    assert_eq!(store.load().await.unwrap().len(), 1);
+    let fork: ConversationSnapshot = serde_json::from_value(
+        client
+            .call(
+                "POST",
+                &route,
+                Some(json!({
+                    "investigation": {"quote":quote, "query":query, "answer":answer}
+                })),
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fork.messages.len(), 2);
+    assert_eq!(fork.messages[1].text(), answer);
+    assert!(fork.configuration.instructions_frozen);
+    assert_eq!(
+        fork.configuration.workspace_instructions.as_deref(),
+        Some("Fork project instructions")
+    );
+    assert_eq!(client.get(&source.id).await.unwrap(), source);
+    assert_eq!(provider.count(), 0);
     service.close().await.unwrap();
 }
 

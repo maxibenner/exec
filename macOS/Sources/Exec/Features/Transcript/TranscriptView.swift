@@ -10,7 +10,7 @@ import ExecTranscript
 
     init(surface: Surface = .conversation) {
         self.surface = surface
-        // Read a reopened investigation from its query, not the end of its answer.
+        // Read an investigation from its query, not the end of its answer.
         followsLatest = surface == .conversation
     }
 

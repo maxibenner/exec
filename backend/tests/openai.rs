@@ -1839,6 +1839,131 @@ async fn image_edits_fail_without_retry_refresh_or_response_body_disclosure() {
 }
 
 #[tokio::test]
+async fn investigation_fork_keeps_openai_checkpoints_but_replays_import_as_plain_history() {
+    use exec_agent::{manager::AgentManager, service::*};
+    use support::{client::AgentClient, complete, directory, http_access};
+
+    let root = directory();
+    let path = root.path().join("credentials.json");
+    save(&path, &session(false));
+    let transport = Fake::new(|request| async move {
+        if matches!(request.endpoint, Endpoint::Models) {
+            return Ok(response(
+                json!({"models":[{"slug":"test","context_window":1000}]}),
+            ));
+        }
+        assert!(matches!(request.endpoint, Endpoint::Responses));
+        let body: Value = serde_json::from_str(request.body.as_ref().unwrap()).unwrap();
+        let input = body["input"].as_array().unwrap();
+        let output = if input.last().unwrap()["type"] == "compaction_trigger" {
+            vec![json!({"type":"compaction","encrypted_content":"parent-summary"})]
+        } else {
+            let question = input
+                .iter()
+                .rev()
+                .find(|item| item["role"] == "user")
+                .unwrap()["content"]
+                .as_str()
+                .unwrap();
+            let (reasoning, answer) = if question == "Follow up" {
+                assert_eq!(input[0]["encrypted_content"], "parent-summary");
+                assert!(
+                    input
+                        .iter()
+                        .any(|item| item["encrypted_content"] == "parent-reasoning")
+                );
+                assert!(
+                    !body["input"]
+                        .to_string()
+                        .contains("private-investigation-reasoning")
+                );
+                assert!(input.windows(2).any(|pair| pair == [
+                    json!({"role":"user","content":"Selected text:\npassage\n\nQuestion:\nwhy?"}),
+                    json!({"role":"assistant","content":"Investigation answer"}),
+                ]));
+                ("follow-up-reasoning", "Follow-up answer")
+            } else if question.starts_with('{') {
+                ("private-investigation-reasoning", "Investigation answer")
+            } else {
+                ("parent-reasoning", "Parent answer")
+            };
+            vec![
+                json!({"type":"reasoning","encrypted_content":reasoning}),
+                json!({"type":"message","content":[{"type":"output_text","text":answer}]}),
+            ]
+        };
+        Ok(wire(vec![json!({"type":"response.completed","response":{
+            "status":"completed","output":output
+        }})]))
+    });
+    let auth = Authentication::open(path, None, transport.clone())
+        .await
+        .unwrap();
+    let provider = Arc::new(OpenAIProvider::new(auth, transport.clone()));
+    let manager = Arc::new(AgentManager::default());
+    let source = manager
+        .create(ConversationOptions::new(
+            provider.clone(),
+            "test",
+            root.path().to_str().unwrap(),
+        ))
+        .await
+        .unwrap();
+    for question in ["Parent history", "After compaction"] {
+        assert_eq!(
+            complete(source.submit(question.into()).unwrap())
+                .await
+                .state,
+            OperationState::Completed
+        );
+        if question == "Parent history" {
+            assert_eq!(
+                complete(source.compact().unwrap()).await.state,
+                OperationState::Completed
+            );
+        }
+    }
+    let parent = source.record();
+    let answer = source
+        .investigate("passage", "why?", CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(answer, "Investigation answer");
+    let count = transport.requests.lock().unwrap().len();
+    let service = start_service(ServiceOptions {
+        manager: manager.clone(),
+        provider,
+        tools: vec![],
+        address: "127.0.0.1:0".parse().unwrap(),
+        access: http_access(),
+    })
+    .await
+    .unwrap();
+    let snapshot = AgentClient::new(service.address)
+        .unwrap()
+        .call(
+            "POST",
+            &format!("/v1/conversations/{}/fork", source.id),
+            Some(json!({
+                "investigation": {"quote":"passage", "query":"why?", "answer":answer}
+            })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(transport.requests.lock().unwrap().len(), count);
+    let fork = manager.get(snapshot["id"].as_str().unwrap()).unwrap();
+    assert_eq!(fork.record().provider_state, parent.provider_state);
+    assert_eq!(
+        complete(fork.submit("Follow up".into()).unwrap())
+            .await
+            .state,
+        OperationState::Completed
+    );
+    assert_eq!(source.record(), parent);
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn idle_and_active_forks_keep_compaction_without_replaying_omitted_live_work() {
     use exec_agent::{
         manager::AgentManager, providers::ProviderRegistry, storage::JsonConversationStore,

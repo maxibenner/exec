@@ -40,6 +40,25 @@ Unknown, malformed or excessive selections grant no cards; the Markdown body
 stands alone. Nonterminal mentions and fenced examples remain answer text. With
 no cards offered there is no index, footer instruction or footer interpretation.
 
+## Continue in a fork
+
+Pass the original `quote` and `query` and the response's `answer` to the existing
+`POST /v1/conversations/{id}/fork` route, optionally with its ordinary overrides:
+
+```json
+{"investigation":{"quote":"the selected passage","query":"Why does this matter?","answer":"…"}}
+```
+
+This member has the same authenticated loopback requirement and UTF-8 limits as
+investigate (16/4/32 KiB), and accepts only those three nonblank, NUL-free strings.
+The fork uses the source's standard fork history at the time of the fork, not a
+snapshot from the earlier side request. The first save atomically appends the
+selected text and question as a user message and the answer as a completed assistant
+message, both with fresh IDs. There is no inference, tool replay, or change to the
+source. Existing result cards remain in inherited history; do not send
+`referencedResults`. The imported answer is plain model history, not saved provider
+output. Send subsequent questions to the fork's normal `/turns` route.
+
 ## Inference boundary
 
 The server snapshots the parent at request time, not at the location of the

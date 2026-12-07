@@ -8,13 +8,15 @@ struct InvestigationPopup: View {
 
     init(controller: InvestigationController, item: InvestigationController.Presentation? = nil,
          images: ConversationImages? = nil, workspaceRoot: URL? = nil, windowSize: CGSize,
-         mountedTranscript: Binding<TranscriptState?> = .constant(nil)) {
+         mountedTranscript: Binding<TranscriptState?> = .constant(nil),
+         onContinue: (() -> Void)? = nil, continuationError: String? = nil) {
         content = (item ?? controller.presentation).map { snapshot in
             let messages: [Message]
-            if case let .answer(record, _) = snapshot.phase { messages = controller.transcriptMessages(for: record) }
+            if case let .answer(record) = snapshot.phase { messages = controller.transcriptMessages(for: record) }
             else { messages = [] }
             return InvestigationContent(controller: controller, item: snapshot, answerMessages: messages, images: images,
-                                        workspaceRoot: workspaceRoot, windowSize: windowSize, mountedTranscript: mountedTranscript)
+                                        workspaceRoot: workspaceRoot, windowSize: windowSize, onContinue: onContinue,
+                                        continuationError: continuationError, mountedTranscript: mountedTranscript)
         }
     }
 
@@ -30,6 +32,8 @@ private struct InvestigationContent: View {
     let images: ConversationImages?
     let workspaceRoot: URL?
     let windowSize: CGSize
+    let onContinue: (() -> Void)?
+    let continuationError: String?
     @Binding var mountedTranscript: TranscriptState?
     @State private var transcript = TranscriptState(surface: .investigation)
     @State private var failureID = UUID()
@@ -45,8 +49,6 @@ private struct InvestigationContent: View {
         }
     }
 
-    private let inset = TranscriptColumn.horizontalInset
-
     // Only the transcript scrolls. Leave room around the entire reading card.
     private var width: CGFloat { min(560, max(1, windowSize.width - 32)) }
     private var height: CGFloat? {
@@ -54,57 +56,33 @@ private struct InvestigationContent: View {
         return min(500, max(1, windowSize.height - 32))
     }
 
+    private let transcriptMargin: CGFloat = 12
+    private var contentInset: CGFloat {
+        if case .question = item.phase { return TranscriptColumn.horizontalInset }
+        return transcriptMargin + TranscriptColumn.horizontalInset
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Investigation")
-                .font(.title2.weight(.semibold))
-                .accessibilityHeading(.h1)
-                .padding(.horizontal, inset)
-            Text(verbatim: item.anchor.quote)
-                .foregroundStyle(.secondary)
-                .lineLimit(4)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(12)
-                .background(ToolCardAppearance.fill, in: .rect(cornerRadius: ToolCardAppearance.cornerRadius))
-                .accessibilityLabel("Selected text: \(item.anchor.quote)")
-                .padding(.horizontal, inset)
-
-            switch item.phase {
-            case .question:
-                TextField("Question", text: $draft)
-                    .textFieldStyle(.roundedBorder)
-                    .focused($focus, equals: .question)
-                    .onSubmit { controller.submit(draft) }
-                    .padding(.horizontal, inset)
-            case let .loading(query):
-                TranscriptView(messages: [queryMessage(query)], state: transcript, images: images, showsThinkingIndicator: true)
-            case let .failed(query, message):
-                TranscriptView(messages: [queryMessage(query), Message(id: failureID, role: .assistant, text: message, status: .failed)],
-                               state: transcript, images: images)
-            case let .answer(_, saved):
-                TranscriptView(messages: answerMessages, state: transcript, images: images)
-                if !saved { Text("Couldn’t save this investigation.").foregroundStyle(.secondary).padding(.horizontal, inset) }
-            }
-            HStack {
-                Spacer()
-                switch item.phase {
-                case .question:
-                    cancelButton
-                    Button("Investigate") { controller.submit(draft) }
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(draft.allSatisfy(\.isWhitespace))
-                case .loading:
-                    cancelButton
-                case .failed:
-                    closeButton
-                    Button("Retry", action: controller.retry).keyboardShortcut(.defaultAction)
-                case .answer:
-                    closeButton
+            selection.padding(.horizontal, contentInset)
+            if case .question = item.phase {
+                questionField.padding(.horizontal, contentInset)
+            } else {
+                transcriptView.padding(.horizontal, transcriptMargin)
+                if case .answer = item.phase, let continuationError {
+                    Label {
+                        Text(verbatim: continuationError).lineLimit(3)
+                    } icon: {
+                        Image(systemName: "exclamationmark.circle")
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, contentInset)
                 }
             }
-            .padding(.horizontal, inset)
+            actions.padding(.horizontal, contentInset)
         }
-        .padding(.vertical, inset)
+        .padding(.vertical, TranscriptColumn.horizontalInset)
         .frame(width: width, height: height, alignment: .topLeading)
         .background { MediaPopupAppearance.background }
         .contentShape(MediaPopupAppearance.shape)
@@ -117,15 +95,90 @@ private struct InvestigationContent: View {
         .onChange(of: preferredFocus, initial: true) { focus = preferredFocus }
     }
 
+    private var selection: some View {
+        var quote = AttributedString(item.anchor.quote)
+        // Highlight the glyph runs, including wrapped lines, instead of filling the text frame.
+        quote.backgroundColor = AppColors.systemAccent.opacity(0.24)
+        return Text(quote)
+            .lineLimit(4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityLabel("Selected text: \(item.anchor.quote)")
+    }
+
+    @ViewBuilder private var questionField: some View {
+        let field = TextField("Question", text: $draft)
+            .focused($focus, equals: .question)
+            .onSubmit { controller.submit(draft) }
+        if #available(macOS 26.0, *) {
+            let shape = RoundedRectangle(cornerRadius: 12)
+            field.textFieldStyle(.plain)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .glassEffect(.regular.interactive(), in: shape)
+                .overlay {
+                    if focus == .question {
+                        shape.strokeBorder(AppColors.systemAccent, lineWidth: 1)
+                            .allowsHitTesting(false)
+                    }
+                }
+        } else {
+            field.textFieldStyle(.roundedBorder)
+        }
+    }
+
+    private var transcriptView: some View {
+        let shape = RoundedRectangle(cornerRadius: 12)
+        return TranscriptView(messages: messages, state: transcript, images: images, showsThinkingIndicator: isLoading)
+            .background(.background, in: shape)
+            .clipShape(shape)
+    }
+
+    private var messages: [Message] {
+        switch item.phase {
+        case .question: []
+        case let .loading(query): [queryMessage(query)]
+        case let .failed(query, message):
+            [queryMessage(query), Message(id: failureID, role: .assistant, text: message, status: .failed)]
+        case .answer: answerMessages
+        }
+    }
+
+    private var isLoading: Bool {
+        if case .loading = item.phase { return true }
+        return false
+    }
+
+    private var canContinue: Bool {
+        if case .answer = item.phase { return onContinue != nil }
+        return false
+    }
+
+    private var actions: some View {
+        HStack(spacing: 8) {
+            switch item.phase {
+            case .question, .loading:
+                Button("Cancel", action: controller.dismiss).focused($focus, equals: .cancel)
+            case .failed, .answer:
+                Button("Close", action: controller.dismiss).focused($focus, equals: .close)
+            }
+            if case .question = item.phase {
+                Spacer(minLength: 0)
+                Button("Investigate") { controller.submit(draft) }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(draft.allSatisfy(\.isWhitespace))
+            } else {
+                Button("Continue in new session") { onContinue?() }
+                    .buttonStyle(.borderedProminent)
+                    .tint(AppColors.blue)
+                    .disabled(!canContinue)
+                if case .failed = item.phase {
+                    Button("Retry", action: controller.retry).keyboardShortcut(.defaultAction)
+                }
+            }
+        }
+    }
+
     private func queryMessage(_ query: String) -> Message {
-        Message(id: item.id, role: .user, text: query)
-    }
-
-    private var cancelButton: some View {
-        Button("Cancel", action: controller.dismiss).focused($focus, equals: .cancel)
-    }
-
-    private var closeButton: some View {
-        Button("Close", action: controller.dismiss).focused($focus, equals: .close)
+        Message(id: InvestigationRecord.queryMessageID(for: item.id), role: .user, text: query)
     }
 }

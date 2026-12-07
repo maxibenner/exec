@@ -25,6 +25,8 @@ pub(crate) enum ForkOverrides {
         search_model: Option<Option<String>>,
         #[serde(default, deserialize_with = "present")]
         disabled_tools: Option<Vec<String>>,
+        #[serde(default, deserialize_with = "present")]
+        investigation: Option<InvestigationExchange>,
     },
 }
 // Only omission defaults to None. A present null must be valid for T itself.
@@ -34,13 +36,24 @@ fn present<'de, T: serde::Deserialize<'de>, D: serde::Deserializer<'de>>(
     T::deserialize(deserializer).map(Some)
 }
 impl ForkOverrides {
-    fn apply(self, record: &mut ConversationRecord, tools: &[Arc<dyn Tool>]) -> Result<()> {
+    pub(crate) fn has_investigation(&self) -> bool {
+        matches!(
+            self,
+            Self::Fields {
+                investigation: Some(_),
+                ..
+            }
+        )
+    }
+
+    async fn apply(self, record: &mut ConversationRecord, tools: &[Arc<dyn Tool>]) -> Result<()> {
         let Self::Fields {
             model,
             system_prompt,
             effort,
             search_model,
             disabled_tools,
+            investigation,
         } = self;
         if let Some(model) = model {
             if !valid_model_id(&model) {
@@ -48,11 +61,11 @@ impl ForkOverrides {
             }
             set_record_model(record, model);
         }
-        let settings = &mut record
+        let configuration = record
             .configuration
             .as_mut()
-            .expect("validated configuration")
-            .settings;
+            .expect("validated configuration");
+        let settings = &mut configuration.settings;
         if let Some(prompt) = system_prompt {
             settings.system_prompt = prompt;
         }
@@ -65,6 +78,17 @@ impl ForkOverrides {
         if let Some(mut names) = disabled_tools {
             normalize_explicit_tools(&mut names, tools)?;
             record.metadata.disabled_tools = names;
+        }
+        if let Some(investigation) = investigation {
+            investigation.validate()?;
+            // On an empty source this is the fork's first accepted turn. Freeze
+            // instructions as on ordinary submission, without touching the parent.
+            if !configuration.instructions_frozen {
+                configuration.workspace_instructions =
+                    crate::workspace_instructions::load(record.workspace.clone()).await?;
+                configuration.instructions_frozen = true;
+            }
+            investigation.append_to(record);
         }
         Ok(())
     }
@@ -1040,7 +1064,7 @@ impl AgentManager {
             let result = AssertUnwindSafe(async {
                 let tools = manager.delegation_tools(provider.clone(), tools);
                 if let Some(overrides) = overrides {
-                    overrides.apply(&mut record, &tools)?;
+                    overrides.apply(&mut record, &tools).await?;
                 }
                 let mut options = ConversationOptions::new(
                     provider,

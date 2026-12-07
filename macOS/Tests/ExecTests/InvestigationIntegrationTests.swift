@@ -4,7 +4,7 @@ import SwiftUI
 @MainActor struct InvestigationIntegrationTests {
     func cardFollowsMountedConversation() async throws {
         let fixture = try LifecycleFixture()
-        defer { fixture.close(); try? InvestigationCache().remove(fixture.parentID) }
+        defer { fixture.close() }
         try await fixture.start()
         let library = fixture.library, windows = SessionWindows(library: library)
         let state = windows.presentation(for: library.current), controller = state.investigations
@@ -78,9 +78,8 @@ import SwiftUI
         controller.begin(anchor)
         try expect(!controller.isPresented && window.attachedSheet == nil)
     }
-    func busySessionRequestAndClear() async throws {
-        let id = UUID(), cache = InvestigationCache()
-        defer { try? cache.remove(id) }
+    func busySessionRequestAndDismiss() async throws {
+        let id = UUID()
         let transport = FakeAgentTransport()
         let provider = AgentAccounts(api: AgentAPI(transport: transport))
         let store = ChatStore(provider: provider)
@@ -114,40 +113,19 @@ import SwiftUI
         guard let body = requests[0].body else { throw CheckFailure(description: "Missing POST body") }
         try expect(try JSONDecoder().decode(AgentJSON.self, from: body) == .object(["quote": .string(anchor.quote), "query": .string(query)]))
         try expect(store.busy && store.messages == messages && store.queuedMessages == queued && store.error == nil)
-        guard let plain = try cache.load(id).first else { throw CheckFailure(description: "Missing text-only answer") }
+        guard case let .answer(plain) = controller.presentation?.phase else { throw CheckFailure(description: "Missing text-only answer") }
         try expect(plain.referencedResults == nil && controller.transcriptMessages(for: plain).map(\.text) == [query, answer])
         store.unbindInvestigations(controller, mount: detached)
         controller.begin(anchor)
         try expect(!controller.isPresented)
-        store.closePresentation()
-        try expect(try cache.load(id).map(\.answer) == [answer])
-
-        // A failed clear is not a cache purge. Only the acknowledged reset removes it.
-        fields["operation"] = .null; fields["approval"] = .null; fields["messages"] = .array([])
-        let clear = AgentAPI.path(id, "/clear")
-        try await transport.reply(clear, .object(fields))
-        try await transport.reply(AgentAPI.path(id), .object(fields))
-        await transport.failNext(clear)
-        for succeeds in [false, true] {
-            let reopened = ChatStore(provider: provider)
-            defer { reopened.closePresentation() }
-            try reopened.apply(initial)
-            reopened.clear()
-            await reopened.waitUntilIdle()
-            try expect((reopened.error == nil) == succeeds)
-            try expect(try cache.load(id).map(\.answer) == (succeeds ? [] : [answer]))
-        }
-        try await referencedResultsAcrossRemount()
+        try await referencedResultsWhileOpen()
     }
 
-    private func referencedResultsAcrossRemount() async throws {
+    private func referencedResultsWhileOpen() async throws {
         let session = UUID(), shell = UUID(), list = UUID(), privateTool = UUID(), missing = UUID()
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let cache = InvestigationCache(temporaryDirectory: root, profile: try AgentBundleConfiguration(info: [:]))
         let transport = FakeAgentTransport(), path = AgentAPI.path(session, "/investigate")
         let provider = AgentAccounts(api: AgentAPI(transport: transport))
-        let store = ChatStore(provider: provider), controller = InvestigationController(cache: cache)
+        let store = ChatStore(provider: provider), controller = InvestigationController()
         defer { store.closePresentation() }
         guard case .object(var fields) = try AgentIntegrationTests.fixture() else { throw CheckFailure(description: "Missing fixture") }
         fields["id"] = .string(session.uuidString)
@@ -176,11 +154,8 @@ import SwiftUI
         store.bindInvestigations(controller, mount: UUID())
         controller.begin(anchor); controller.submit("Why?")
         try await SessionLifecycleTests.wait("answer with references") { if case .answer = controller.presentation?.phase { true } else { false } }
-        guard let record = try cache.load(session).first else { throw CheckFailure(description: "Missing investigation") }
+        guard case let .answer(record) = controller.presentation?.phase else { throw CheckFailure(description: "Missing investigation") }
         try expect(record.referencedResults == [shell, missing, list, privateTool])
-        let json = try JSONEncoder().encode(record)
-        guard case .object(let payload) = try JSONDecoder().decode(AgentJSON.self, from: json) else { throw CheckFailure(description: "Missing payload") }
-        try expect(Set(payload.keys) == ["id", "anchor", "query", "answer", "referencedResults"])
         let rows = controller.transcriptMessages(for: record)
         try expect(rows == record.transcriptMessages + [Message(id: shell, role: .tool, text: store.messages[2].text, toolResult: store.messages[2].toolResult), store.messages[3]])
         let collapsed = TranscriptItem.project(rows, expandedRuns: [], earlierToolCalls: true)
@@ -190,46 +165,12 @@ import SwiftUI
         let expanded = TranscriptItem.project(rows, expandedRuns: [run], earlierToolCalls: true)
         try expect(expanded.count == 5 && Set(expanded.map(\.id)).count == 5)
 
-        let cold = ChatStore(provider: provider), reopened = InvestigationController(cache: cache)
-        defer { cold.closePresentation() }
-        try cold.apply(settled)
-        try expect(cold.messages[2].id == shell)
-        cold.bindInvestigations(reopened, mount: UUID()); reopened.reopen(record)
-        let restored = reopened.transcriptMessages(for: record)
-        try expect(TranscriptItem.project(restored, expandedRuns: [run], earlierToolCalls: true) == expanded)
-        try cold.apply(pending)
-        try expect(reopened.transcriptMessages(for: record) == record.transcriptMessages) // No completed rows available.
+        try store.apply(pending)
+        try expect(controller.transcriptMessages(for: record) == record.transcriptMessages) // No completed rows available.
+        controller.dismiss()
+        controller.begin(anchor)
+        guard case .question = controller.presentation?.phase else { throw CheckFailure(description: "Remounted previous answer") }
         let requests = await transport.requests
         try expect(requests.count == 1 && requests[0].path == path)
-    }
-
-    func confirmedDeletions() async throws {
-        let fixture = try LifecycleFixture(), cache = InvestigationCache()
-        let grandchildID = UUID()
-        let grandchild: AgentJSON = .object(["id": .string(grandchildID.uuidString), "metadata": .object([
-            "parent": .object(["sessionId": .string(fixture.childID.uuidString), "operationId": fixture.child["operation"]["id"],
-                               "toolCallId": .string("nested")])])])
-        let ids = [fixture.parentID, fixture.childID, grandchildID, fixture.otherID]
-        defer { fixture.close(); for id in ids { try? cache.remove(id) } }
-        try await fixture.start()
-        let anchor = InvestigationAnchor(messageID: UUID(), surface: "body", range: NSRange(location: 0, length: 1), quote: "A")
-        let record = InvestigationRecord(id: UUID(), anchor: anchor, query: "?", answer: "B")
-        for id in ids { _ = try cache.append(record, sessionID: id) }
-        let catalog = "/v1/conversations"
-        try await fixture.transport.responses.reply(catalog, .object([:]))
-        do { try await fixture.library.refreshSharedState(); throw CheckFailure(description: "Malformed catalog accepted") }
-        catch is ExecError { /* not evidence of deletion */ }
-        for id in ids { try expect(try cache.load(id) == [record]) }
-
-        try await fixture.transport.responses.reply(catalog, .array([fixture.root, fixture.child, grandchild]))
-        try await fixture.library.refreshSharedState()
-        try expect(try cache.load(fixture.otherID).isEmpty) // Remotely deleted, never resident.
-        try expect(try cache.load(fixture.parentID) == [record] && cache.load(fixture.childID) == [record])
-
-        // Successful DELETE still confirms the family when its follow-up GET fails.
-        await fixture.transport.responses.fail(catalog)
-        fixture.library.deleteSession(fixture.parentID)
-        await fixture.library.waitForNavigation()
-        for id in ids { try expect(try cache.load(id).isEmpty) }
     }
 }

@@ -4,10 +4,80 @@ mod research;
 use super::*;
 pub(crate) use references::InvestigationAnswer;
 
+const MAX_QUOTE: usize = 16 * 1024;
+const MAX_QUERY: usize = 4 * 1024;
 const MAX_ANSWER: usize = 32 * 1024;
 const MAX_STEPS: usize = 6;
 const MAX_CALLS: usize = 8;
 const DEADLINE: Duration = Duration::from_secs(60);
+
+#[derive(serde::Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum InvestigationExchange {
+    Fields {
+        quote: String,
+        query: String,
+        answer: String,
+    },
+}
+
+fn valid_text(text: &str, limit: usize) -> bool {
+    text.len() <= limit && !text.contains('\0') && !text.trim().is_empty()
+}
+
+fn validate_question(quote: &str, query: &str) -> Result<()> {
+    if !valid_text(quote, MAX_QUOTE) || !valid_text(query, MAX_QUERY) {
+        return Err(Error::Invalid("Invalid investigation quote or query."));
+    }
+    Ok(())
+}
+
+impl InvestigationExchange {
+    pub(crate) fn validate(&self) -> Result<()> {
+        let Self::Fields {
+            quote,
+            query,
+            answer,
+        } = self;
+        validate_question(quote, query)?;
+        if !valid_text(answer, MAX_ANSWER) {
+            return Err(Error::Invalid("Invalid investigation answer."));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn append_to(self, record: &mut ConversationRecord) {
+        let Self::Fields {
+            quote,
+            query,
+            answer,
+        } = self;
+        // A fresh user boundary before the answer means no inherited opaque
+        // output can be associated with it. Leave the existing checkpoints alone.
+        record.messages.extend([
+            Message::User {
+                id: new_id(),
+                text: format!("Selected text:\n{quote}\n\nQuestion:\n{query}"),
+                images: vec![],
+                files: vec![],
+                paste_ranges: vec![],
+            },
+            Message::Assistant {
+                id: new_id(),
+                text: answer,
+                calls: vec![],
+                status: MessageStatus::Completed,
+            },
+        ]);
+        record.operation = Some(Operation {
+            id: new_id(),
+            state: OperationState::Completed,
+            kind: Some(OperationKind::Turn),
+            error: None,
+        });
+        record.usage = None;
+    }
+}
 
 /// Valid records have ordered, contiguous call/result batches. While a batch is
 /// open, rewind to its request boundary rather than rewriting the assistant
@@ -67,11 +137,7 @@ impl Conversation {
         query: &str,
         caller: CancellationToken,
     ) -> Result<InvestigationAnswer> {
-        for (text, limit) in [(quote, 16 * 1024), (query, 4 * 1024)] {
-            if text.len() > limit || text.contains('\0') || text.trim().is_empty() {
-                return Err(Error::Invalid("Invalid investigation quote or query."));
-            }
-        }
+        validate_question(quote, query)?;
         check_cancel(&caller)?;
         let cancel = caller.child_token();
         let (mut request, cards, history, context, steps, session) = {

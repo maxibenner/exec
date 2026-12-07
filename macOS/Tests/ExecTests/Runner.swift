@@ -23,7 +23,7 @@ import Foundation
             let allChecks: [(String, @MainActor () async throws -> Void)] = [
                 ("Media preview stops below the header and leaves the sidebar interactive", { try await MediaPopupPaneTests().previewStaysInDetail() }),
                 ("Investigation card follows the mounted conversation on switch", { try await InvestigationIntegrationTests().cardFollowsMountedConversation() }),
-                ("Investigation selection menu and overlapping native highlights", { try await LinkedTextInvestigationTests().selectionMenuAndHighlights() }),
+                ("Investigation selection menu and native text interaction", { try await LinkedTextInvestigationTests().selectionMenuAndNativeInteraction() }),
                 ("Live illustration stays active during image expansion", { try await LiveIllustrationTests().liveChartSurvivesPopup(investigate: false) }),
                 ("Live illustration stays active during Investigate", { try await LiveIllustrationTests().liveChartSurvivesPopup(investigate: true) }),
                 ("Live illustration focused session and viewport control execution", { try await LiveIllustrationTests().nativeFocusAndViewport() }),
@@ -102,10 +102,10 @@ import Foundation
             ("Command-Q awaits shutdown without blocking AppKit", { try await QuitLifecycleTests().commandQuitAwaitsShutdown() })
         ]
         let allChecks: [(String, @MainActor () async throws -> Void)] = [
-            ("Investigation controller caches completions and discards late answers", { try await InvestigationControllerTests().run() }),
-            ("Investigation routing reaches mounted transcript surfaces", { try InvestigationRoutingTests().routesMountedText() }),
-            ("Investigation sends an independent request during a turn and clears only confirmed results", { try await InvestigationIntegrationTests().busySessionRequestAndClear() }),
-            ("Investigation cache follows confirmed catalog removals and cascading deletion", { try await InvestigationIntegrationTests().confirmedDeletions() }),
+            ("Investigation controller discards closed answers and late replies", { try await InvestigationControllerTests().run() }),
+            ("Investigation continuation forks without mutating the source", { try await SessionForkTests().investigationContinuesInAnIndependentSession() }),
+            ("Investigation routing reaches mounted transcript surfaces", { try await InvestigationRoutingTests().routesMountedText() }),
+            ("Investigation stays independent of a busy parent and discards dismissed answers", { try await InvestigationIntegrationTests().busySessionRequestAndDismiss() }),
             ("Syntax highlighting metadata excludes prose and labels", { try CodeSyntaxTests().metadataKeepsCodeSeparateFromProseAndLabels() }),
             ("Syntax highlighting changes display colors without storage or geometry edits", { try await CodeSyntaxTests().highlightingChangesOnlyDisplayColors() }),
             ("Syntax highlighting preserves streamed selection and rejects reused-view results", { try await CodeSyntaxTests().streamedCodeAndReuseRejectOldColors() }),
@@ -404,7 +404,7 @@ import Foundation
             ("Transcript read failures recover without catalog changes", { try await ChangeNotificationTests().transientReadFailuresRecoverWithoutCatalogChanges() }),
             ("Notifications coalesce, handle epoch/removal and close independently", { try await ChangeNotificationTests().coalescesEpochRemovalAndShutdown() }),
             ("Warm switching keeps hidden notification readers current", { try await ChangeNotificationTests().warmSwitchingKeepsHiddenResidentsCurrent() }),
-            ("Native projection reuse preserves exact rows and investigation bindings", { try AgentProjectionReuseTests().verifiedTailPreservesExactRowsAndInvestigationBindings() }),
+            ("Native projection reuse preserves exact rows and investigation bindings", { try await AgentProjectionReuseTests().verifiedTailPreservesExactRowsAndInvestigationBindings() }),
             ("Native projection reuse rejects skipped, direct, malformed and unproved bases", { try AgentProjectionReuseTests().refusesSkippedDirectMalformedAndUnprovedBases() }),
             ("Native projection reuse rebuilds queue, active and changed shapes", { try AgentProjectionReuseTests().queueActiveAndShapeChangesReconstruct() }),
             ("Native projection reuse preserves image hydration and latest text", { try await AgentProjectionReuseTests().hydrationUsesLatestTextAndReferences() }),

@@ -242,7 +242,7 @@ import CryptoKit
     // the outgoing view disappears. Only the current mount can release the binding.
     @ObservationIgnored private var investigationMount: UUID?
     var investigationSessionID: UUID? {
-        !commandsClosed && !deletedRemotely && !deletionPending && clearTask == nil ? currentSessionID : nil
+        canRequestCommands && !deletedRemotely && !deletionPending && clearTask == nil ? currentSessionID : nil
     }
 
     func bindInvestigations(_ controller: InvestigationController, mount: UUID) {
@@ -929,7 +929,6 @@ import CryptoKit
                     pendingCommands.removeAll()
                     throw error
                 }
-                InvestigationController.removeCache(sessionID: id)
                 acceptedOperationID = nil
                 pendingIDs.removeAll()
                 imageTask?.cancel()
@@ -1049,15 +1048,18 @@ import CryptoKit
         }
         return overrides
     }
-    func copyConversation(from source: ChatStore) async throws {
+    func copyConversation(from source: ChatStore, investigation: InvestigationRecord? = nil) async throws {
         await source.waitForPendingSave()
         try Task.checkCancellation()
-        if !source.busy && !source.pendingForkOverrides.isEmpty {
+        if investigation == nil && !source.busy && !source.pendingForkOverrides.isEmpty {
             try await source.saveIfIdle()
             try Task.checkCancellation()
         }
         guard source.canFork, let id = source.currentSessionID else { throw ExecError("Cannot fork this conversation right now.") }
-        let value = try await api.request("POST", AgentAPI.path(id, "/fork"), .object(source.pendingForkOverrides))
+        guard investigation == nil || source.investigationSessionID == id else { throw CancellationError() }
+        var overrides = source.pendingForkOverrides
+        overrides["investigation"] = investigation?.forkPayload
+        let value = try await api.request("POST", AgentAPI.path(id, "/fork"), .object(overrides))
         try apply(value.decoded(AgentSnapshot.self))
         observe()
     }

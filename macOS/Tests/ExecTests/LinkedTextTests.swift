@@ -25,7 +25,7 @@ struct LinkedTextTests {
     }
 
     private func checkedDisplayFits() throws {
-        let storage = NSTextStorage(), layout = InvestigationLayoutManager(), container = MarkdownTextContainer()
+        let storage = NSTextStorage(), layout = NSLayoutManager(), container = MarkdownTextContainer()
         storage.addLayoutManager(layout); layout.addTextContainer(container)
         let view = LinkedText.TextView(frame: .zero, textContainer: container)
         view.isEditable = false; view.isSelectable = true

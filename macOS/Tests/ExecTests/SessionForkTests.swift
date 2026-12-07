@@ -119,6 +119,51 @@ private actor ForkSnapshotTransport: AgentTransport {
         try expect(writes.count == 1 && writes[0].method == "POST" && writes[0].path == sourcePath + "/fork")
     }
 
+    func investigationContinuesInAnIndependentSession() async throws {
+        let sourceSnapshot = try snapshot(id: sourceID, settings: sourceSettings)
+        guard case .object(var fields) = try snapshot(id: forkID, settings: sourceSettings) else {
+            throw CheckFailure(description: "Missing fork fixture")
+        }
+        let quote = "Run", query = "Why?", answer = "**Explanation.**"
+        let context = "Selected text:\nRun\n\nQuestion:\nWhy?"
+        fields["messages"] = .array(fields["messages"]!.array + [("user", context), ("assistant", answer)].map { role, text in
+            .object(["id": .string(UUID().uuidString), "role": .string(role), "text": .string(text), "status": .string("completed")])
+        })
+        let sourcePath = AgentAPI.path(sourceID), forkPath = AgentAPI.path(forkID)
+        let transport = ForkSnapshotTransport(sourcePath: sourcePath, forkPath: forkPath, source: sourceSnapshot, fork: .object(fields))
+        let suite = "exec-investigation-fork-\(UUID())", preferences = UserDefaults(suiteName: suite)!
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let library = try await makeLibrary(transport, source: sourceSnapshot, preferences: preferences)
+        defer { library.closePresentations() }
+        let source = library.current
+        source.draft = "/fork"
+        let anchor = InvestigationAnchor(messageID: source.messages[0].id, surface: "body", range: NSRange(location: 0, length: 3), quote: quote)
+        let controller = InvestigationController()
+        let investigationPath = AgentAPI.path(sourceID, "/investigate")
+        try await transport.responses.reply(investigationPath, .object(["answer": .string(answer)]))
+        source.bindInvestigations(controller, mount: UUID())
+        controller.begin(anchor); controller.submit(query)
+        try await SessionLifecycleTests.wait("answer before dismissal") { if case .answer = controller.presentation?.phase { true } else { false } }
+        controller.dismiss()
+        let beforeFork = await transport.sessionWrites()
+        try expect(!controller.isPresented && beforeFork.map(\.path) == [investigationPath])
+
+        controller.begin(anchor); controller.submit(query)
+        try await SessionLifecycleTests.wait("answer before continuing") { if case .answer = controller.presentation?.phase { true } else { false } }
+        guard case let .answer(record) = controller.presentation?.phase else { throw CheckFailure(description: "Missing answer") }
+        var opened = false
+        library.forkConversation(source, investigation: record) { opened = true; controller.dismiss() }
+        await library.waitForNavigation()
+        try expect(opened && !controller.isPresented && library.currentSessionID == forkID)
+        try expect(library.current.messages.suffix(2).map(\.text) == [context, answer] && source.draft == "/fork")
+        try expectSnapshot(source, sourceSnapshot)
+        let writes = await transport.sessionWrites()
+        try expect(writes.map(\.path) == [investigationPath, investigationPath, sourcePath + "/fork"])
+        guard let payload = writes.last?.body else { throw CheckFailure(description: "Missing fork payload") }
+        try expect(try JSONDecoder().decode(AgentJSON.self, from: payload)["investigation"] == .object([
+            "quote": .string(quote), "query": .string(query), "answer": .string(answer)]))
+    }
+
     func forkSavesPendingSourceConfigurationBeforeCopying() async throws {
         for scheduled in [false, true] {
             let initial = try snapshot(id: sourceID, settings: sourceSettings)

@@ -1,32 +1,22 @@
 import AppKit
 
 @MainActor struct LinkedTextInvestigationTests {
-    func selectionMenuAndHighlights() async throws {
+    func selectionMenuAndNativeInteraction() async throws {
         _ = NSApplication.shared
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let cache = InvestigationCache(temporaryDirectory: root, profile: try AgentBundleConfiguration(info: [:]))
-        let controller = InvestigationController(cache: cache)
-        let session = UUID(), scope = InvestigationScope(controller: controller, messageID: UUID(), surface: "body")
+        let controller = InvestigationController()
+        let scope = InvestigationScope(controller: controller, messageID: UUID(), surface: "body")
+        controller.bind(sessionID: UUID(), request: { quote, query in
+            try expect(quote == "apple" && query == "Why?")
+            return "Answer"
+        })
         let text = NSMutableAttributedString(attributedString: LinkedText.attributed(AttributedString("🌱 apple pear\nnext")))
         let word = (text.string as NSString).range(of: "apple")
-        let overlap = NSRange(location: word.location + 2, length: 3)
         let link = URL(string: "https://example.invalid/")!
         text.addAttributes([.link: link, MarkdownText.codeSnippet: "apple"], range: word)
-        func save(_ range: NSRange, _ quote: String) throws -> InvestigationRecord {
-            let anchor = InvestigationAnchor(messageID: scope.messageID, surface: scope.surface, range: range, quote: quote)
-            let record = InvestigationRecord(id: UUID(), anchor: anchor, query: "?", answer: "Answer")
-            _ = try cache.append(record, sessionID: session)
-            return record
-        }
-        let old = try save(word, "apple"), newest = try save(overlap, "ple")
-        _ = try save(word, "stale")
-        _ = try save(NSRange(location: NSNotFound, length: 7), "missing")
-        controller.bind(sessionID: session) { _, _ in throw CheckFailure(description: "Unexpected request") }
 
         let frame = NSRect(x: 0, y: 0, width: 360, height: 100)
         let window = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
-        let storage = NSTextStorage(), layout = InvestigationLayoutManager(), container = NSTextContainer(size: frame.size)
+        let storage = NSTextStorage(), layout = NSLayoutManager(), container = NSTextContainer(size: frame.size)
         storage.addLayoutManager(layout)
         layout.addTextContainer(container)
         let view = LinkedText.TextView(frame: frame, textContainer: container)
@@ -60,13 +50,10 @@ import AppKit
         try expect(Set(kept).isDisjoint(with: ["cut:", "paste:", "pasteAsPlainText:", "underline:", "toggleSmartInsertDelete:",
                                               "startSpeaking:", "stopSpeaking:"]))
 
-        view.updateInvestigations(in: scope, enabled: true)
+        view.investigationScope = scope
         let pear = (text.string as NSString).range(of: "pear")
         try await verifyPresentedMenus(view, in: window, selectedPoint: finalLetter, otherPoint: point(pear.location),
                                        original: word, next: pear)
-        view.setSelectedRange(word)
-        try expect(layout.ranges == [word, overlap] && view.investigation(at: word.location)?.id == old.id)
-        try expect(view.investigation(at: overlap.location)?.id == newest.id && view.selectedRange() == word)
         // Neither the word AppKit will auto-select, nor a nearest glyph in blank space, counts.
         view.setSelectedRange(NSRange(location: 0, length: 2))
         try expect(view.menu(for: contextClick)?.item(withTitle: "Investigate…") == nil)
@@ -78,24 +65,25 @@ import AppKit
         guard let item = menu.item(withTitle: "Investigate…"), let action = item.action else {
             throw CheckFailure(description: "Missing investigation on the final selected character")
         }
-        view.update(NSAttributedString(string: "🌱 other pear\nnext"))
-        try expect(layout.ranges.isEmpty)
-        view.setSelectedRange(NSRange(location: 0, length: 0))
-        NSApp.sendAction(action, to: item.target, from: item)
-        try expect(controller.presentation?.anchor == old.anchor)
+        let anchor = InvestigationAnchor(messageID: scope.messageID, surface: scope.surface, range: word, quote: "apple")
+        try expect(NSApp.sendAction(action, to: item.target, from: item))
+        try expect(controller.presentation?.anchor == anchor && view.selectedRange() == word)
+        controller.submit("Why?")
+        let deadline = ContinuousClock.now + .seconds(3)
+        while case .loading = controller.presentation?.phase, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        guard case let .answer(record) = controller.presentation?.phase else {
+            throw CheckFailure(description: "Expected the investigation to complete")
+        }
+        try expect(record.anchor == anchor)
         controller.dismiss()
 
-        let badge = ComposerDraft(parts: [.text("<"), .paste("original\n🌱"), .text(">")]).attributedString(font: .systemFont(ofSize: 13))
-        view.update(badge)
-        try expect(view.investigationQuote(in: NSRange(location: 0, length: badge.length)) == "<original\n🌱>")
-        view.update(text)
-        try verifyStackedPaint(layout, sample: overlap)
         var opened: [URL] = []
         let coordinator = LinkedText.Coordinator()
         coordinator.open = { opened.append($0) }
         view.delegate = coordinator
         defer { withExtendedLifetime(coordinator) {} }
-        let start = point(overlap.location), end = point(NSMaxRange(word) - 1, fraction: 0.9)
         func press(_ pt: NSPoint, dragTo: NSPoint? = nil, count: Int = 1) {
             // Supply tracking events to this process only, not the desktop/window server.
             let up = event(.leftMouseUp, dragTo ?? pt, count: count)
@@ -106,24 +94,29 @@ import AppKit
                 view.mouseUp(with: up)
             }
         }
-        press(start, dragTo: end)
-        try expect(view.selectedRange() == overlap && storage.attribute(.link, at: overlap.location, effectiveRange: nil) as? URL == link)
-        press(start)
-        press(start, count: 2)
-        try await Task.sleep(for: .seconds(NSEvent.doubleClickInterval + 0.1))
-        try expect(view.selectedRange() == word && !controller.isPresented)
-        press(start)
-        try await Task.sleep(for: .seconds(NSEvent.doubleClickInterval + 0.1))
-        guard case let .answer(record, saved: true) = controller.presentation?.phase, record.id == newest.id else {
-            throw CheckFailure(description: "Single click on the overlap must reopen the newest saved answer")
-        }
-        controller.dismiss()
-        try expect(opened.isEmpty)
-        view.updateInvestigations(in: nil, enabled: true)
         view.setSelectedRange(NSRange(location: 0, length: 0))
-        press(start)
-        try expect(opened == [link])
-        try expect(layout.ranges.isEmpty && storage.attribute(.link, at: overlap.location, effectiveRange: nil) as? URL == link)
+        press(point(word.location + 2))
+        try expect(opened == [link] && !controller.isPresented)
+        try expect(storage.attribute(.link, at: word.location, effectiveRange: nil) as? URL == link)
+
+        view.setSelectedRange(NSRange(location: 0, length: 0))
+        press(point(pear.location), dragTo: point(NSMaxRange(pear) - 1, fraction: 0.9))
+        try expect(view.selectedRange() == pear)
+        view.setSelectedRange(NSRange(location: 0, length: 0))
+        let pearMiddle = point(pear.location + 1)
+        press(pearMiddle)
+        press(pearMiddle, count: 2)
+        try expect(view.selectedRange() == pear && !controller.isPresented)
+
+        // The menu item retains the original quote even if the rendered text changes.
+        view.update(NSAttributedString(string: "🌱 other pear\nnext"))
+        try expect(NSApp.sendAction(action, to: item.target, from: item))
+        try expect(controller.presentation?.anchor == anchor)
+        controller.dismiss()
+
+        let badge = ComposerDraft(parts: [.text("<"), .paste("original\n🌱"), .text(">")]).attributedString(font: .systemFont(ofSize: 13))
+        view.update(badge)
+        try expect(view.investigationQuote(in: NSRange(location: 0, length: badge.length)) == "<original\n🌱>")
     }
 
     // A contextual plug-in can appear in the tracked menu's accessibility children
@@ -197,26 +190,5 @@ import AppKit
             try expect(!tracking.displayed.contains(where: { $0.localizedCaseInsensitiveContains("Siri") }))
             try expect(tracking.displayed.contains("Investigate…") == existing && tracking.displayed.contains("Copy Code") == existing)
         }
-    }
-
-    private func verifyStackedPaint(_ layout: InvestigationLayoutManager, sample: NSRange) throws {
-        let ranges = layout.ranges
-        defer { layout.ranges = ranges }
-        // Sample only the overlapping glyphs on a transparent, offscreen surface.
-        // A single replacement background (last mark wins) would have equal opacity.
-        func opacity(layers: Int) -> Int {
-            layout.ranges = Array(ranges.prefix(layers))
-            let width = 360, height = 100
-            let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
-                                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-            NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
-            layout.drawBackground(forGlyphRange: layout.glyphRange(forCharacterRange: sample, actualCharacterRange: nil), at: .zero)
-            NSGraphicsContext.restoreGraphicsState()
-            let bytes = context.data!.assumingMemoryBound(to: UInt8.self)
-            return stride(from: 3, to: width * height * 4, by: 4).reduce(0) { $0 + Int(bytes[$1]) }
-        }
-        let none = opacity(layers: 0), one = opacity(layers: 1), two = opacity(layers: 2)
-        try expect(none < one && one < two)
     }
 }

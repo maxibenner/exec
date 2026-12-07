@@ -9,8 +9,7 @@ struct DiffCodeView: NSViewRepresentable {
     func makeNSView(context: Context) -> DiffCodeSurface { DiffCodeSurface(diff: diff) }
     func updateNSView(_ view: DiffCodeSurface, context: Context) {
         view.update(diff)
-        // Marks may change without a new RenderedDiff. Don't invalidate the cached gutter or layout.
-        view.code.updateInvestigations(in: investigationScope, enabled: context.environment.isEnabled)
+        view.code.investigationScope = context.environment.isEnabled ? investigationScope : nil
     }
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: DiffCodeSurface, context: Context) -> CGSize? {
         CGSize(width: proposal.width ?? nsView.codeSize.width, height: nsView.codeSize.height)
@@ -32,7 +31,7 @@ struct DiffCodeView: NSViewRepresentable {
 
     init(diff: DiffView.RenderedDiff) {
         let storage = NSTextStorage()
-        let layout = InvestigationLayoutManager()
+        let layout = NSLayoutManager()
         let container = NSTextContainer(size: CGSize(width: CGFloat.greatestFiniteMagnitude,
                                                      height: CGFloat.greatestFiniteMagnitude))
         container.lineFragmentPadding = 0

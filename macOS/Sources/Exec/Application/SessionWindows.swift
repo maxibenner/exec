@@ -51,14 +51,17 @@ import Observation
         showMainWindow()
     }
 
-    func forkConversation(_ source: ChatStore) {
+    func forkConversation(_ source: ChatStore, investigation: InvestigationRecord? = nil,
+                          onOpened: @escaping @MainActor () -> Void = {},
+                          onFailure: (@MainActor (String) -> Void)? = nil) {
         let previousIDs = topLevelSessionIDs
-        library.forkConversation(source) { [weak self] in
+        library.forkConversation(source, investigation: investigation, onOpened: { [weak self] in
+            onOpened()
             guard let self else { return }
             self.revealSidebarAfterCreation(previousIDs: previousIDs)
             self.composerFocusRequest += 1
             self.showMainWindow()
-        }
+        }, onFailure: onFailure)
     }
 
     private var topLevelSessionIDs: Set<UUID> {

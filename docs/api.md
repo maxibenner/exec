@@ -327,7 +327,7 @@ The server bounds TCP connections to 64 and separately admits at most 64 non-GET
 | PUT | `/v1/conversations/:id/model` | `{model}` → saved idle snapshot |
 | PUT | `/v1/conversations/:id/workspace` | `{workspace}` → saved idle snapshot, only before the first accepted turn; otherwise 409 |
 | POST | `/v1/conversations/:id/clear` | `{}` → `200 ConversationSnapshot`, after cancellation, settlement and durable context/transcript reset in the same session |
-| POST | `/v1/conversations/:id/fork` | `{model?,systemPrompt?,effort?,searchModel?,disabledTools?}` → `201` independent saved snapshot, including during an active turn |
+| POST | `/v1/conversations/:id/fork` | `{model?,systemPrompt?,effort?,searchModel?,disabledTools?,investigation?:{quote,query,answer}}` → `201` independent saved snapshot, including during an active turn |
 | DELETE | `/v1/conversations/:id` | No body → `200 {deleted:true}` after cancelling and settling active work, then durably deleting the session and descendants; conflicting mutations return 409 |
 | GET | `/v1/conversations/:id/events` | Live NDJSON |
 | POST | `/v1/conversations/:id/turns` | `{text,images?,files?:[assetID],pasteRanges?}` → `202 {operationID,messageID}` for the newly submitted user message |
@@ -426,6 +426,21 @@ To apply pending edits on the first save of the fork, supply only the changed fi
 their source values at the time of the fork. Auto mode always inherits the live policy;
 it is not an override. A model override clears the copied token usage. No override
 changes the source turn or consumes edits queued there.
+
+To continue an investigation, include `investigation: {quote, query, answer}` alongside
+any ordinary fork overrides. The member requires a loopback TCP peer and API bearer
+authentication, just like `/investigate`; forwarded headers do not establish locality.
+The object is optional but cannot be `null`. Its three strings must be nonblank and
+NUL-free, with UTF-8 limits of 16 KiB for `quote`, 4 KiB for `query`, and 32 KiB for
+`answer`. Invalid fields return 400; valid continuation payloads outside the local
+boundary are rejected (401 for missing or invalid required bearer credentials, otherwise 403).
+
+The first durable fork save includes the usual fork history plus two new messages:
+a user message containing the selected text and question, and a completed assistant
+message containing the answer. The source remains unchanged. This starts no inference
+or tool work; the next ordinary `/turns` call can continue from the exchange. Send only
+the answer text, not `referencedResults` or provider state: earlier result cards are
+already in the inherited history. See [Investigate](../backend/INVESTIGATE.md#continue-in-a-fork).
 
 ## Settings and instructions
 

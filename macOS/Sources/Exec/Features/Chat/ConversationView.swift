@@ -4,6 +4,7 @@ import SwiftUI
 /// Shared by the main detail pane and detached windows; no restoration or model
 /// requests are triggered by mounting or moving this view.
 struct ConversationView: View {
+    @Environment(SessionWindows.self) private var windows: SessionWindows?
     @State private var panel: ChatPanel
     @State private var investigationMount = UUID()
     @State private var investigationTranscript: TranscriptState?
@@ -54,7 +55,8 @@ struct ConversationView: View {
         .mediaPopup(item: { investigations.presentation }, dismiss: dismissPopup) { item, size in
             InvestigationPopup(controller: investigations, item: item, images: panel.current.conversationImages,
                                workspaceRoot: panel.workspace?.root, windowSize: size,
-                               mountedTranscript: $investigationTranscript)
+                               mountedTranscript: $investigationTranscript,
+                               onContinue: continuationAction(for: item), continuationError: investigations.continuationError)
         }
         .transcriptMediaOverlay(state: presentation, investigation: investigations.isPresented ? investigationTranscript : nil)
         .onChange(of: panel.current.investigationSessionID, initial: true) {
@@ -90,6 +92,24 @@ struct ConversationView: View {
             await Task.yield()
             guard !Task.isCancelled else { return }
             panel.chooseInitialWorkspaceIfNeeded()
+        }
+    }
+
+    private func continuationAction(for item: InvestigationController.Presentation) -> (() -> Void)? {
+        let source = panel.current, library = panel.library, controller = presentation.investigations
+        guard case let .answer(record) = item.phase, source.investigationSessionID != nil,
+              library.canForkConversation(source) else { return nil }
+        return {
+            guard controller.presentation?.id == item.id, library.canForkConversation(source) else { return }
+            controller.continuationError = nil
+            let onFailure: @MainActor (String) -> Void = { message in
+                if controller.presentation?.id == item.id { controller.continuationError = message }
+            }
+            let onOpened: @MainActor () -> Void = {
+                if controller.presentation?.id == item.id { controller.dismiss() }
+            }
+            if let windows { windows.forkConversation(source, investigation: record, onOpened: onOpened, onFailure: onFailure) }
+            else { library.forkConversation(source, investigation: record, onOpened: onOpened, onFailure: onFailure) }
         }
     }
 

@@ -551,16 +551,24 @@ import Observation
         canModify && source.canFork && hasConversation(source) && openConversations.contains { $0 === source }
     }
 
-    func forkConversation(_ source: ChatStore, onOpened: @escaping @MainActor () -> Void = {}) {
-        guard canForkConversation(source) else { return }
+    func forkConversation(_ source: ChatStore, investigation: InvestigationRecord? = nil,
+                          onOpened: @escaping @MainActor () -> Void = {},
+                          onFailure: (@MainActor (String) -> Void)? = nil) {
+        guard canForkConversation(source), investigation == nil || source.investigationSessionID != nil else { return }
         let commandDraft = source.composerDraft
-        navigate(reportingTo: source, onSuccess: onOpened) {
+        navigate(reportingTo: source, onSuccess: onOpened, onFailure: onFailure) {
             let next = try self.makeConversation()
             self.loading = next
-            try await next.copyConversation(from: source)
-            try await next.didCheckpoint?()
+            try await next.copyConversation(from: source, investigation: investigation)
+            if investigation != nil {
+                // The fork is already durable. A catalog failure must not invite a second fork.
+                do { try await next.didCheckpoint?() }
+                catch { next.error = error.localizedDescription }
+            } else {
+                try await next.didCheckpoint?()
+            }
             try Task.checkCancellation()
-            if source.composerDraft == commandDraft, let command = commandDraft.command,
+            if investigation == nil, source.composerDraft == commandDraft, let command = commandDraft.command,
                command.page == .fork || (command.page == nil && ComposerCommand.Page.fork.matches(command.query)) {
                 source.draft = ""
             }
@@ -758,8 +766,6 @@ import Observation
             var failure: Error?
             do {
                 try await self.sessions.delete(id: id)
-                // A successful DELETE confirms the cascade even if the catalog reread fails.
-                for member in family { InvestigationController.removeCache(sessionID: member) }
             } catch { failure = error }
             try await self.refreshCatalog()
             let removed = family.subtracting(self.savedSummaries.map(\.id))
@@ -964,7 +970,6 @@ import Observation
         let missing = observedResidentIDs.union(savedSummaries.map(\.id)).subtracting(persisted)
         // Includes nonresident sessions removed remotely or by a partial cascade.
         for id in missing where !registeringIDs.contains(id) {
-            InvestigationController.removeCache(sessionID: id)
             forgetCompletions(in: id)
         }
         let known = observedResidentIDs.union(savedSummaries.lazy.filter { !$0.unreadable }.map(\.id))
@@ -992,6 +997,7 @@ import Observation
 
     private func navigate(reportingTo destination: ChatStore? = nil,
                           onSuccess: @escaping @MainActor () -> Void = {},
+                          onFailure: (@MainActor (String) -> Void)? = nil,
                           _ operation: @escaping @MainActor () async throws -> Void) {
         navigating = true
         navigationError = nil
@@ -1020,7 +1026,8 @@ import Observation
             catch is CancellationError {}
             catch {
                 if request == navigationRequest {
-                    if let destination { destination.error = error.localizedDescription }
+                    if let onFailure { onFailure(error.localizedDescription) }
+                    else if let destination { destination.error = error.localizedDescription }
                     else { navigationError = error.localizedDescription }
                 }
             }
