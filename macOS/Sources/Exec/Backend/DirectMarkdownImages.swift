@@ -59,7 +59,7 @@ import UniformTypeIdentifiers
         return conversationID != nil && states.count < Self.sourceLimit ? .available : .unavailable
     }
 
-    /// Enqueue a direct image when its attachment is drawn in the visible transcript.
+    /// Enqueue a direct image when visible in the transcript or selected in its gallery.
     func display(_ source: MarkdownImageSource) {
         let value: String
         switch source {

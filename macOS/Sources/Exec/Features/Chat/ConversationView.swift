@@ -141,7 +141,7 @@ struct ConversationView: View {
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.trailing, presentation.trailingInset)
-                .environment(\.showChatImage, presentation.showImage)
+                .environment(\.showChatImage, { presentation.showImage($0, origin: $1) })
             }
             .ignoresSafeArea(.container, edges: .top)
     }

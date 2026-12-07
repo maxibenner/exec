@@ -198,7 +198,7 @@ struct LinkedText: NSViewRepresentable {
         private weak var directLoader: DirectMarkdownImages?
         private var pendingDirectImages: Set<MarkdownImageSource> = []
         private var loadedDirectSources: Set<MarkdownImageSource> = []
-        var presentImage: (@MainActor (ChatImagePreview) -> Void)? {
+        var presentImage: (@MainActor (ChatImagePreview, ChatImageOrigin) -> Void)? {
             didSet {
                 if (oldValue == nil) != (presentImage == nil) { window?.invalidateCursorRects(for: self) }
             }
@@ -462,17 +462,16 @@ struct LinkedText: NSViewRepresentable {
             presentImage != nil && markdownImage(source) != nil
         }
 
-        func activateMarkdownImage(_ reference: MarkdownImageReference) {
+        func activateMarkdownImage(_ reference: MarkdownImageReference, index: Int? = nil) {
             guard let presentImage else { return }
+            let origin: ChatImageOrigin = index.map { .markdown(index: $0) } ?? .standalone
             let source = reference.source
             if case let .asset(id) = source, let image = decodedImages[id], let attachment = imageAttachments[id] {
                 let label = reference.alt.isEmpty ? attachment.name : reference.alt
-                presentImage(ChatImagePreview(attachment: attachment, image: image, label: label))
+                presentImage(ChatImagePreview(attachment: attachment, image: image, label: label), origin)
             } else if case let .loaded(image, bytes) = directImages[source] {
-                // Direct URLs/paths and alt text aren't trustworthy filenames. The loader admits PNG and JPEG only.
-                let filename = bytes.starts(with: [0xff, 0xd8]) ? "Image.jpg" : "Image.png"
-                presentImage(ChatImagePreview(image: image, label: reference.alt.isEmpty ? "Image" : reference.alt,
-                                              data: bytes, filename: filename))
+                presentImage(ChatImagePreview(direct: image, label: reference.alt.isEmpty ? "Image" : reference.alt,
+                                              data: bytes), origin)
             }
         }
 

@@ -401,6 +401,89 @@ private actor SuspendedMarkdownImageTransport: AgentTransport {
         }
     }
 
+    func galleryStaysInItsSourceAndUsesTranscriptOrder() throws {
+        _ = NSApplication.shared
+        let data = try png(width: 64, height: 32)
+        func image(_ name: String, id: UUID = UUID()) -> ImageAttachment {
+            ImageAttachment(id: id, name: name, mediaType: "image/png", data: data)
+        }
+        let assets = ConversationImages(), state = TranscriptState()
+        let ref = reference(width: 64, height: 32, data: data)
+        let asset = image("Shared.png", id: ref.id)
+        assets.updateReferences([ref]); assets.cache[ref.id] = asset
+        let unsubmitted = image("Private draft.png")
+        assets.cache[unsubmitted.id] = unsubmitted
+        let user = Message(role: .user, text: "Attachments", images: [image("One.png"), image("Two.png")])
+        let otherUser = Message(role: .user, text: "Another message", images: [image("Other message.png")])
+        let markdown = "![First](asset:\(asset.id.uuidString)) ![Second](asset:\(asset.id.uuidString))"
+        let hidden = "![Unauthorized](asset:\(unsubmitted.id.uuidString))"
+        let reply = Message(role: .assistant, text: hidden + "\n\n" + markdown)
+        let call = ToolCall(id: "generation", name: "generate_image", arguments: "{}")
+        let generated = Message(role: .tool, text: "", toolResult: .init(call: call, text: "", generatedImage: image("Generated.png"), outcome: "completed"))
+        let projection = TranscriptProjection([user, reply, otherUser, generated])
+        let gallery = try unwrap(TranscriptImageGallery.build(from: projection, state: state, images: assets,
+                                                                 rowID: reply.id, origin: .markdown(index: 2)),
+                                 "Missing the second occurrence of the same image")
+        try expect(gallery.items.count == 3 && gallery.index == 1, "Only transcript images should appear, including both rendered occurrences")
+        try expect(state.markdown.renderedText(for: reply.text) == nil, "Collecting offscreen images must not create rendered text")
+        let imageView = try unwrap(NSImage(data: data), "Missing fixture pixels")
+        let preview = ChatMediaPreview(.init(attachment: asset, image: imageView, label: "Second"), owner: state, gallery: gallery)
+        try expect(preview.canGoPrevious && preview.canGoNext, "Expected the selected image in the middle")
+        preview.move(-1); preview.move(-1)
+        try expect(preview.content?.label == "First" && !preview.canGoPrevious, "Previous stops at the first image")
+        preview.move(1); preview.move(1); preview.move(1)
+        try expect(preview.content?.filename == "Generated.png" && !preview.canGoNext, "Next reaches the offscreen publication and stops")
+
+        for strip in [user.images, [image("Draft one.png"), image("Draft two.png")]] {
+            state.showImage(.init(attachment: strip[1], image: imageView, label: "Selected"), origin: .attachments(strip, index: 1))
+            let opened = try unwrap(state.preview, "Missing attachment gallery")
+            try expect(opened.hasNavigation && opened.canGoPrevious && !opened.canGoNext, "An attachment strip has its own bounds")
+            opened.move(-1)
+            try expect(opened.content?.filename == strip[0].name && opened.content?.data == strip[0].data,
+                       "The gallery must use the chosen attachment and its original download bytes")
+            state.closePreview(restoringFocus: false)
+        }
+        state.showImage(.init(attachment: otherUser.images[0], image: imageView, label: "Other"),
+                        origin: .attachments(otherUser.images, index: 0))
+        try expect(state.preview?.hasNavigation == false, "A single attachment has no gallery arrows")
+    }
+
+    func galleryOnlyLoadsTheDirectImageItSelects() async throws {
+        let data = try png(width: 64, height: 32)
+        let assets = ConversationImages(), transport = FakeAgentTransport(), session = UUID()
+        let endpoint = AgentAPI.path(session, "/markdown-image")
+        try await transport.reply(endpoint, .object(["base64": .string(data.base64EncodedString())]))
+        assets.direct.connect(session, transport: transport)
+        defer { assets.direct.disconnect() }
+        let ref = reference(width: 64, height: 32, data: data)
+        let asset = ImageAttachment(id: ref.id, name: "Known.png", mediaType: "image/png", data: data)
+        assets.updateReferences([ref]); assets.cache[ref.id] = asset
+        let first = Message(role: .assistant, text: "![Known](asset:\(ref.id.uuidString))")
+        let direct = Message(role: .assistant, text: "![Offscreen](gallery/offscreen.png) ![Next](https://example.invalid/next.png)")
+        let projection = TranscriptProjection([first, direct])
+        let scope = TranscriptState(surface: .investigation)
+        let privateGallery = TranscriptImageGallery.build(from: projection, state: scope, images: assets,
+                                                          rowID: first.id, origin: .markdown(index: 0))
+        try expect(privateGallery?.items.count == 1, "Investigation galleries cannot offer unloaded direct images")
+        let state = TranscriptState()
+        let gallery = TranscriptImageGallery.build(from: projection, state: state, images: assets,
+                                                    rowID: first.id, origin: .markdown(index: 0))
+        let imageView = try unwrap(NSImage(data: data), "Missing fixture pixels")
+        let preview = ChatMediaPreview(.init(attachment: asset, image: imageView, label: "Known"), owner: state, gallery: gallery)
+        let before = await transport.requests
+        try expect(preview.canGoNext && before.isEmpty, "Opening does not prefetch direct images")
+        preview.move(1)
+        try await SessionLifecycleTests.wait("selected offscreen gallery image") { preview.content?.label == "Offscreen" }
+        let after = await transport.requests
+        let request = try unwrap(after.first?.body, "Missing direct image request")
+        let payload = try JSONDecoder().decode(AgentJSON.self, from: request)
+        try expect(after.count == 1 && payload["source"].string == "gallery/offscreen.png" && preview.content?.data == data,
+                   "Only the selected offscreen image should load, and its download should use the original bytes")
+        preview.move(-1); preview.move(1)
+        let revisited = await transport.requests
+        try expect(revisited.count == 1 && preview.content?.label == "Offscreen", "Stepping back and forth reuses the bounded image cache")
+    }
+
     func directImagesCancelInFlightAndDropQueuedDraws() async throws {
         let images = DirectMarkdownImages()
         let transport = SuspendedMarkdownImageTransport()

@@ -82,11 +82,23 @@ import ExecTranscript
     }
 
     func showImage(_ image: ChatImagePreview) {
+        showImage(image, origin: .standalone)
+    }
+
+    func showImage(_ image: ChatImagePreview, origin: ChatImageOrigin, rowID: UUID? = nil) {
         guard preview == nil else { return }
+        let gallery: ChatImageGallery?
+        switch origin {
+        case .standalone: gallery = nil
+        case .attachments(let attachments, let index):
+            gallery = TranscriptImageGallery.attachmentStrip(attachments, index: index)
+        case .markdown, .tool:
+            gallery = rowID.flatMap { scrollView?.imageGallery(rowID: $0, origin: origin) }
+        }
         pendingFocusReturn = nil
         // Capture the source before resigning it. Disabling a SwiftUI pane alone
         // doesn't resign an embedded AppKit editor; it could still consume Escape.
-        let imagePreview = ChatMediaPreview(image, owner: self)
+        let imagePreview = ChatMediaPreview(image, owner: self, gallery: gallery)
         scrollView?.window?.makeFirstResponder(nil)
         preview = imagePreview
     }
@@ -529,6 +541,13 @@ private struct VirtualTranscript: NSViewRepresentable {
         rect.origin.y = contentView.bounds.minY + topInset + top - origin
         rect.size.height = height
         return slot.convert(rect, from: content)
+    }
+
+    func imageGallery(rowID: UUID, origin: ChatImageOrigin) -> ChatImageGallery? {
+        guard !detached else { return nil }
+        // Match the clicked host's committed projection, including its offscreen rows.
+        return TranscriptImageGallery.build(from: renderedItems, state: state, images: images,
+                                            rowID: rowID, origin: origin)
     }
 
     func rowID(containing view: NSView) -> UUID? {
@@ -1037,7 +1056,9 @@ private struct TranscriptRow: View {
         .environment(\.investigationScope, investigationScope)
         .environment(\.allowsDirectMarkdownImageReads, state.surface == .conversation)
         .environment(\.conversationImages, images)
-        .environment(\.showChatImage, state.showImage)
+        .environment(\.showChatImage, { [rowID = item?.id, state] image, origin in
+            state.showImage(image, origin: origin, rowID: rowID)
+        })
         .frame(width: width, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
         // Observe natural content height, before the outer frame accepts the

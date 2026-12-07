@@ -3,11 +3,12 @@ import ImageIO
 import UniformTypeIdentifiers
 
 struct GeneratedImageView: View {
+    static let previewLabel = "Generated image"
     let attachment: ImageAttachment
 
     var body: some View {
         if let image = NSImage(data: attachment.data) {
-            ToolImageView(preview: ChatImagePreview(attachment: attachment, image: image, label: "Generated image"))
+            ToolImageView(preview: ChatImagePreview(attachment: attachment, image: image, label: Self.previewLabel))
         }
     }
 }
@@ -18,7 +19,7 @@ struct ToolImageView: View {
     var cornerRadius = ChatImageAppearance.cornerRadius
 
     var body: some View {
-        ChatImagePreviewButton(preview: preview) {
+        ChatImagePreviewButton(preview: preview, origin: .tool) {
             Image(nsImage: preview.image).resizable().scaledToFit()
                 .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
                 .frame(maxHeight: maxHeight)

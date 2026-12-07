@@ -1,4 +1,5 @@
 import AppKit
+import ExecTranscript
 import ImageIO
 import Observation
 import SwiftUI
@@ -15,16 +16,53 @@ struct ChatImagePreview {
     let filename: String
 }
 
-@MainActor final class ChatMediaPreview: Identifiable {
-    let content: ChatImagePreview
-    fileprivate weak var owner: TranscriptState?
-    private weak var transcript: TranscriptScrollView?
-    private weak var window: NSWindow?
-    private weak var previousFocus: NSView?
+extension ChatImagePreview {
+    init(direct image: NSImage, label: String, data: Data) {
+        // The loader admits PNG and JPEG only. Don't use a URL, path, or alt text as a filename.
+        self.init(image: image, label: label, data: data,
+                  filename: data.starts(with: [0xff, 0xd8]) ? "Image.jpg" : "Image.png")
+    }
+}
+
+struct ChatImageGallery {
+    let items: [ChatImageGalleryItem]
+    let index: Int
+}
+
+enum ChatImageGalleryItem {
+    case attachment(ImageAttachment, label: String, published: Bool = false)
+    case direct(MarkdownImageSource, label: String, loader: DirectMarkdownImages, allowsRead: Bool)
+}
+
+enum ChatImageOrigin {
+    case standalone, attachments([ImageAttachment], index: Int), markdown(index: Int), tool
+}
+
+@MainActor @Observable final class ChatMediaPreview: Identifiable {
+    fileprivate enum ImageState {
+        case ready(ChatImagePreview), loading, unavailable
+    }
+
+    private let gallery: ChatImageGallery?
+    private var index: Int
+    private var localPreview: ChatImagePreview?
+    @ObservationIgnored fileprivate weak var owner: TranscriptState?
+    @ObservationIgnored private weak var transcript: TranscriptScrollView?
+    @ObservationIgnored private weak var window: NSWindow?
+    @ObservationIgnored private weak var previousFocus: NSView?
     private let focusedRow: UUID?
 
-    init(_ content: ChatImagePreview, owner: TranscriptState) {
-        self.content = content
+    init(_ content: ChatImagePreview, owner: TranscriptState, gallery: ChatImageGallery? = nil) {
+        let gallery = gallery.flatMap { $0.items.count > 1 && $0.items.indices.contains($0.index) ? $0 : nil }
+        let index = gallery?.index ?? 0
+        self.gallery = gallery
+        self.index = index
+        if case .direct = gallery?.items[index] {
+            // The loader owns the current image and bytes, including when its cache is cleared.
+            localPreview = nil
+        } else {
+            localPreview = content
+        }
         self.owner = owner
         let transcript = owner.scrollView
         self.transcript = transcript
@@ -32,6 +70,48 @@ struct ChatImagePreview {
         let focus = window?.firstResponder as? NSView
         previousFocus = focus
         focusedRow = focus.flatMap { transcript?.rowID(containing: $0) }
+    }
+
+    var content: ChatImagePreview? {
+        if case let .ready(image) = imageState { return image }
+        return nil
+    }
+
+    fileprivate var imageState: ImageState {
+        if case let .direct(source, label, loader, _) = gallery?.items[index] {
+            switch loader.state(for: source) {
+            case let .loaded(image, data): return .ready(ChatImagePreview(direct: image, label: label, data: data))
+            case .loading: return .loading
+            case .available, .unavailable: return .unavailable
+            }
+        }
+        if let localPreview { return .ready(localPreview) }
+        return .unavailable
+    }
+
+    var hasNavigation: Bool { gallery != nil }
+    var canGoPrevious: Bool { index > 0 }
+    var canGoNext: Bool { index + 1 < (gallery?.items.count ?? 0) }
+
+    func move(_ offset: Int) {
+        guard let gallery, offset != 0 else { return }
+        let (target, overflow) = index.addingReportingOverflow(offset)
+        guard !overflow, gallery.items.indices.contains(target) else { return }
+        index = target
+        switch gallery.items[target] {
+        case let .attachment(attachment, label, published):
+            if published {
+                localPreview = ChatImagePreview(published: attachment, label: label)
+            } else {
+                localPreview = NSImage(data: attachment.data).map {
+                    ChatImagePreview(attachment: attachment, image: $0, label: label)
+                }
+            }
+        case let .direct(source, _, loader, allowsRead):
+            localPreview = nil
+            // Explicit selection is the only gallery action that starts a request.
+            if allowsRead { loader.display(source) }
+        }
     }
 
     var isPresented: Bool { owner?.preview === self }
@@ -53,7 +133,7 @@ private struct ConversationImagesKey: EnvironmentKey {
 }
 
 private struct ShowChatImageKey: EnvironmentKey {
-    static let defaultValue: (@MainActor (ChatImagePreview) -> Void)? = nil
+    static let defaultValue: (@MainActor (ChatImagePreview, ChatImageOrigin) -> Void)? = nil
 }
 
 extension EnvironmentValues {
@@ -62,44 +142,69 @@ extension EnvironmentValues {
         set { self[ConversationImagesKey.self] = newValue }
     }
 
-    var showChatImage: (@MainActor (ChatImagePreview) -> Void)? {
+    var showChatImage: (@MainActor (ChatImagePreview, ChatImageOrigin) -> Void)? {
         get { self[ShowChatImageKey.self] }
         set { self[ShowChatImageKey.self] = newValue }
     }
 }
 
 struct ChatMediaOverlay: View {
+    private static let galleryFooterHeight: CGFloat = 36
+
     let preview: ChatMediaPreview
     /// Full presenter viewport. The outer margin is a fit constraint, not part of the card.
     let availableSize: CGSize
     @FocusState private var cancelFocused: Bool
     @State private var download = ChatMediaDownload()
+    @State private var galleryKeys = GalleryArrowKeys()
 
     var body: some View {
         let inset: CGFloat = 16
         let margin: CGFloat = 24
         let spacing = MediaPopupAppearance.actionGap
+        let footerHeight = preview.hasNavigation ? Self.galleryFooterHeight : PreviewActionStyle.height
         let area = CGRect(x: 0, y: 0, width: max(0, availableSize.width - 2 * (margin + inset)),
-                          height: max(0, availableSize.height - 2 * (margin + inset) - spacing - PreviewActionStyle.height))
-        let image = preview.content
-        let size = NSImage.imageRect(fitting: image.image.size, in: area).size
+                          height: max(0, availableSize.height - 2 * (margin + inset) - spacing - footerHeight))
+        let state = preview.imageState
+        let size = if case let .ready(image) = state {
+            NSImage.imageRect(fitting: image.image.size, in: area).size
+        } else {
+            CGSize.zero
+        }
 
         VStack(spacing: spacing) {
-            Image(nsImage: image.image).resizable().scaledToFit()
-                .frame(width: size.width, height: size.height)
-                .clipShape(.rect(cornerRadius: ChatImageAppearance.cornerRadius))
-                .accessibilityLabel(Text(verbatim: image.label))
-            actions.fixedSize()
-                .frame(minWidth: size.width, alignment: .trailing)
+            if preview.hasNavigation {
+                // The card and footer don't move as the selected image or its aspect ratio changes.
+                imageBody(state, size: size)
+                    .frame(width: area.width, height: area.height)
+                galleryActions
+                    .frame(minWidth: area.width)
+                    .frame(height: footerHeight)
+            } else {
+                imageBody(state, size: size)
+                actions.fixedSize()
+                    .frame(minWidth: size.width, alignment: .trailing)
+            }
         }
-        .fixedSize() // A portrait card need only be as wide as the actual controls.
+        .fixedSize() // A portrait singleton card need only be as wide as the actual controls.
         .padding(inset)
         .background { MediaPopupAppearance.background }
         .contentShape(MediaPopupAppearance.shape)
         // If the card is in a sheet, attach Download to that sheet, not its occupied parent.
-        .background(WindowReference { download.setWindow($0) })
+        .background(WindowReference { window in
+            download.setWindow(window)
+            if preview.hasNavigation {
+                galleryKeys.attach(to: window) { [weak preview, weak download] offset in
+                    guard let preview, preview.isPresented, let download,
+                          !download.isPresenting, download.error == nil else { return false }
+                    preview.move(offset)
+                    return true
+                }
+            }
+        })
         .onAppear { cancelFocused = true }
         .onDisappear {
+            galleryKeys.stop()
             download.cancel()
             preview.owner?.previewDidDisappear(preview)
         }
@@ -116,17 +221,90 @@ struct ChatMediaOverlay: View {
         }
     }
 
+    @ViewBuilder private func imageBody(_ state: ChatMediaPreview.ImageState, size: CGSize) -> some View {
+        switch state {
+        case let .ready(image):
+            Image(nsImage: image.image).resizable().scaledToFit()
+                .frame(width: size.width, height: size.height)
+                .clipShape(.rect(cornerRadius: ChatImageAppearance.cornerRadius))
+                .accessibilityLabel(Text(verbatim: image.label))
+        case .loading:
+            ProgressView().accessibilityLabel("Loading Image")
+        case .unavailable:
+            Label("Image Unavailable", systemImage: "photo").foregroundStyle(.secondary)
+        }
+    }
+
+    private var galleryActions: some View {
+        HStack(spacing: 8) {
+            navigationButton("Previous Image", symbol: "chevron.backward", offset: -1)
+                .disabled(!preview.canGoPrevious)
+            navigationButton("Next Image", symbol: "chevron.forward", offset: 1)
+                .disabled(!preview.canGoNext)
+            Spacer(minLength: MediaPopupAppearance.actionGap)
+            actions.fixedSize()
+        }
+    }
+
+    private func navigationButton(_ title: LocalizedStringKey, symbol: String, offset: Int) -> some View {
+        let button = Button { preview.move(offset) } label: {
+            Label(title, systemImage: symbol)
+                .labelStyle(.iconOnly)
+                .frame(width: 20, height: 20)
+        }
+        return Group {
+            if #available(macOS 26.0, *) {
+                button.buttonStyle(.glass)
+            } else {
+                button.buttonStyle(.bordered)
+            }
+        }
+        .buttonBorderShape(.circle)
+        .controlSize(.regular)
+        .help(title)
+    }
+
     private var actions: some View {
         HStack(spacing: 8) {
             Button("Cancel", role: .cancel, action: preview.dismiss)
                 .buttonStyle(PreviewActionStyle(prominent: false))
                 .keyboardShortcut(.cancelAction)
                 .focused($cancelFocused)
-            Button("Download") { download.begin(preview.content) }
-                .buttonStyle(PreviewActionStyle(prominent: true))
-                .keyboardShortcut(.defaultAction)
-                .disabled(download.isPresenting)
+            Button("Download") {
+                if let image = preview.content { download.begin(image) }
+            }
+            .buttonStyle(PreviewActionStyle(prominent: true))
+            .keyboardShortcut(.defaultAction)
+            .disabled(download.isPresenting || preview.content == nil)
         }
+    }
+}
+
+/// A preview can be open without a focused SwiftUI button (for example with
+/// keyboard navigation off). Handle arrows in its key window, not in other panes.
+@MainActor private final class GalleryArrowKeys {
+    private var monitor: Any?
+
+    func attach(to window: NSWindow?, move: @escaping (Int) -> Bool) {
+        stop()
+        guard let window else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak window] event in
+            guard let window, window.isKeyWindow, event.window === window, window.attachedSheet == nil,
+                  event.modifierFlags.intersection([.command, .option, .shift, .control]).isEmpty,
+                  let character = event.charactersIgnoringModifiers?.utf16.first else { return event }
+            let offset: Int
+            switch Int(character) {
+            case NSLeftArrowFunctionKey: offset = -1
+            case NSRightArrowFunctionKey: offset = 1
+            default: return event
+            }
+            return move(offset) ? nil : event
+        }
+    }
+
+    func stop() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
     }
 }
 

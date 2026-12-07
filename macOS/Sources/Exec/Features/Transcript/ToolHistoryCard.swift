@@ -14,7 +14,11 @@ struct ToolHistoryCard: View {
 
     private var result: ToolResult? { message.toolResult }
     private var isRunning: Bool { message.status == .streaming || result?.outcome == "running" }
-    private var isExpanded: Bool { expanded ?? state.expanded[cardID] ?? (result?.edit != nil) }
+    private var isExpanded: Bool { expanded ?? Self.isExpanded(cardID: cardID, result: result, state: state) }
+
+    static func isExpanded(cardID: UUID, result: ToolResult?, state: TranscriptState) -> Bool {
+        state.expanded[cardID] ?? (result?.edit != nil)
+    }
 
     private func headerLink(presentation: ToolPresentation) -> ToolHeaderLink? {
         guard !isRunning else { return nil }
@@ -76,9 +80,9 @@ struct ToolHistoryCard: View {
                     }
                     if call.name == "web_search", let search = result?.webSearch {
                         WebSearchView(result: search)
-                    } else if call.name == "delegate", result != nil {
+                    } else if call.name == "delegate", let result {
                         ToolSection(title: presentation.outputTitle) {
-                            MarkdownView(source: presentation.output.isEmpty ? "No output" : presentation.output,
+                            MarkdownView(source: result.text.isEmpty ? "No output" : result.text,
                                          cache: state.markdown)
                                 .toolInvestigationSurface("output")
                         }

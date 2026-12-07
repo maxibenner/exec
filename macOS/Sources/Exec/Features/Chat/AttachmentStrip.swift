@@ -9,8 +9,11 @@ struct AttachmentStrip: View {
     var body: some View {
         AttachmentStripScrollView(scrollsWithTranscript: scrollsWithTranscript) {
             HStack(spacing: 10) {
-                ForEach(images) { image in
-                    AttachmentThumbnail(attachment: image, hasRemoveButton: remove != nil)
+                ForEach(images.indices, id: \.self) { index in
+                    let image = images[index]
+                    AttachmentThumbnail(attachment: image, origin: .attachments(images, index: index),
+                                        hasRemoveButton: remove != nil)
+                        .id(image.id)
                         .overlay(alignment: .topTrailing) {
                             if let remove {
                                 AttachmentRemoveButton(name: image.name, overlaysImage: true) { remove(image.id) }
@@ -21,18 +24,22 @@ struct AttachmentStrip: View {
             .padding(2)
         }
     }
+
+    static func previewLabel(for attachment: ImageAttachment) -> String { "Attached image: \(attachment.name)" }
 }
 
 private struct AttachmentThumbnail: View {
     private static let height: CGFloat = 80
     let attachment: ImageAttachment
+    let origin: ChatImageOrigin
     let hasRemoveButton: Bool
     @State private var image: NSImage?
 
     var body: some View {
-        let title = "Attached image: \(attachment.name)"
+        let title = AttachmentStrip.previewLabel(for: attachment)
         let preview = image.map { ChatImagePreview(attachment: attachment, image: $0, label: title) }
-        ChatImagePreviewButton(preview: preview, removeButtonSize: hasRemoveButton ? ChatRemoveButton.hitSize : 0) {
+        ChatImagePreviewButton(preview: preview, origin: origin,
+                               removeButtonSize: hasRemoveButton ? ChatRemoveButton.hitSize : 0) {
             Group {
                 if let image {
                     Image(nsImage: image).resizable().scaledToFit()

@@ -1432,7 +1432,12 @@ the source host and may follow redirects to other public hosts. For these direct
 the placeholder and the loaded preview are both 160 points tall; the aspect ratio determines
 the image width. Groups wrap as needed, and previews that are too wide are cropped
 horizontally. Click a loaded image to open the full preview and optionally download the
-original bytes. iOS shows placeholders without downloading image bytes.
+original bytes. On macOS, the preview arrows stay within the gallery that was opened:
+transcript images in reading order, the current composer attachments, or one message’s
+attachments. Opening a gallery does not prefetch offscreen images; explicitly navigating to
+a direct reference can load it under the same rules as drawing it in the transcript. An
+investigation preview can navigate cached direct images but cannot start new direct reads.
+iOS shows placeholders without downloading image bytes.
 
 Direct references are read-only and may stop working if the source changes or disappears.
 They do not create managed assets, send image bytes to the model, or make the original file

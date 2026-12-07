@@ -21,6 +21,7 @@ import Foundation
         }
         Task { @MainActor in
             let allChecks: [(String, @MainActor () async throws -> Void)] = [
+                ("Image gallery arrow keys stay inside the popup and Escape restores focus", { try await MediaPopupPaneTests().galleryAcceptsArrowKeysAndRestoresFocus() }),
                 ("Media preview stops below the header and leaves the sidebar interactive", { try await MediaPopupPaneTests().previewStaysInDetail() }),
                 ("Investigation card follows the mounted conversation on switch", { try await InvestigationIntegrationTests().cardFollowsMountedConversation() }),
                 ("Investigation selection menu and native text interaction", { try await LinkedTextInvestigationTests().selectionMenuAndNativeInteraction() }),
@@ -365,6 +366,8 @@ import Foundation
             ("Markdown selection across blocks and streaming updates", { try MarkdownSelectionTests().selectsAndCopiesAcrossBlocksWithoutLosingFormatting() }),
             ("Markdown blocks and streaming code", { try MarkdownTests().preservesBlocksAndStreamingCode() }),
             ("Markdown link and image safety", { try MarkdownTests().stripsActiveContentAndUnsafeLinks() }),
+            ("Image gallery stays in its source and keeps transcript order", { try MarkdownImageTests().galleryStaysInItsSourceAndUsesTranscriptOrder() }),
+            ("Image gallery loads only the selected direct image", { try await MarkdownImageTests().galleryOnlyLoadsTheDirectImageItSelects() }),
             ("Markdown online images show the native spinner only for slow loads", { try await MarkdownImageTests().onlinePlaceholdersShowNativeSpinnerOnlyForSlowLoads() }),
             ("Markdown images load on visible draw and size to decoded widths", { try await MarkdownImageTests().directImagesLoadOnVisibleDrawAndUseDecodedWidths() }),
             ("Markdown image cancellation stops in-flight and queued draws", { try await MarkdownImageTests().directImagesCancelInFlightAndDropQueuedDraws() }),

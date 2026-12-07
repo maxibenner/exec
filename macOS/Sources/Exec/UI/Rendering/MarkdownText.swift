@@ -63,14 +63,23 @@ import SwiftUI
     final class Document {
         let text: NSAttributedString
         let imageSources: Set<MarkdownImageSource>
+        let imageReferences: [MarkdownImageReference]
 
-        init(text: NSAttributedString, imageSources: Set<MarkdownImageSource>) {
+        init(text: NSAttributedString, imageReferences: [MarkdownImageReference]) {
             self.text = NSAttributedString(attributedString: text)
-            self.imageSources = imageSources
+            self.imageSources = Set(imageReferences.map(\.source))
+            self.imageReferences = imageReferences
         }
     }
 
     static func render(_ blocks: [MarkdownBlock]) -> NSAttributedString { document(blocks).text }
+
+    static func imageReferences(in blocks: [MarkdownBlock]) -> [MarkdownImageReference] {
+        // Use the same traversal as TextKit rendering, but construct no styled content.
+        let renderer = Renderer(rendersText: false)
+        for block in blocks { renderer.append(block) }
+        return renderer.imageReferences
+    }
 
     static func document(_ blocks: [MarkdownBlock]) -> Document {
         let renderer = Renderer()
@@ -90,12 +99,15 @@ import SwiftUI
                 text.addAttribute(.paragraphStyle, value: finalStyle, range: range)
             }
         }
-        return Document(text: text, imageSources: renderer.imageSources)
+        return Document(text: text, imageReferences: renderer.imageReferences)
     }
 
     @MainActor private final class Renderer {
         let text = NSMutableAttributedString(string: "")
-        var imageSources = Set<MarkdownImageSource>()
+        var imageReferences: [MarkdownImageReference] = []
+        private let rendersText: Bool
+
+        init(rendersText: Bool = true) { self.rendersText = rendersText }
 
         func append(_ block: MarkdownBlock, indent: CGFloat = 0, containers: [NSTextBlock] = [], marker: String? = nil) {
             switch block.kind {
@@ -111,14 +123,19 @@ import SwiftUI
                     }
                 }
             case .blockQuote:
-                let quote = NSTextBlock()
-                quote.setWidth(3, type: .absoluteValueType, for: .border, edge: .minX)
-                quote.setBorderColor(.separatorColor, for: .minX)
-                quote.setWidth(10, type: .absoluteValueType, for: .padding, edge: .minX)
+                var quoteContainers = containers
+                if rendersText {
+                    let quote = NSTextBlock()
+                    quote.setWidth(3, type: .absoluteValueType, for: .border, edge: .minX)
+                    quote.setBorderColor(.separatorColor, for: .minX)
+                    quote.setWidth(10, type: .absoluteValueType, for: .padding, edge: .minX)
+                    quoteContainers.append(quote)
+                }
                 for (index, child) in block.children.enumerated() {
-                    append(child, indent: indent, containers: containers + [quote], marker: index == 0 ? marker : nil)
+                    append(child, indent: indent, containers: quoteContainers, marker: index == 0 ? marker : nil)
                 }
             case .codeBlock(let language):
+                guard rendersText else { return }
                 // AppKit lays out table cells but ignores standalone text-block
                 // padding/backgrounds. A single cell keeps code native/selectable.
                 let table = RoundedTable()
@@ -137,12 +154,13 @@ import SwiftUI
                 paragraph(block.text, indent: indent, containers: containers + [panel], marker: marker,
                           code: true, codeLanguage: language)
             case .thematicBreak:
+                guard rendersText else { return }
                 let rule = NSTextBlock()
                 rule.setWidth(1, type: .absoluteValueType, for: .border, edge: .minY)
                 rule.setBorderColor(.separatorColor, for: .minY)
                 paragraph(AttributedString(), indent: indent, containers: containers + [rule], size: 2)
             case .table(let columns):
-                guard !columns.isEmpty else { return }
+                guard rendersText, !columns.isEmpty else { return }
                 let table = RoundedTable()
                 table.numberOfColumns = columns.count
                 table.layoutAlgorithm = .fixedLayoutAlgorithm
@@ -205,11 +223,13 @@ import SwiftUI
                                marker: String? = nil, size: CGFloat = NSFont.systemFontSize,
                                weight: NSFont.Weight = .regular, alignment: NSTextAlignment = .left,
                                code: Bool = false, codeLanguage: String? = nil, images: [MarkdownImageReference] = []) {
+            let firstImageIndex = imageReferences.count
+            imageReferences.append(contentsOf: images)
+            guard rendersText else { return }
             let content: NSMutableAttributedString
             if !images.isEmpty {
-                imageSources.formUnion(images.map(\.source))
                 let attachment = NSTextAttachment()
-                attachment.attachmentCell = MarkdownImageCell(images)
+                attachment.attachmentCell = MarkdownImageCell(images, firstImageIndex: firstImageIndex)
                 content = NSMutableAttributedString(attributedString: NSAttributedString(attachment: attachment))
             } else if code {
                 content = NSMutableAttributedString(string: String(source.characters), attributes: [

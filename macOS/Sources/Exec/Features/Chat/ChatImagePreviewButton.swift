@@ -16,6 +16,7 @@ extension NSCursor {
 
 struct ChatImagePreviewButton<Label: View>: View {
     let preview: ChatImagePreview?
+    var origin: ChatImageOrigin = .standalone
     var removeButtonSize: CGFloat = 0
     @ViewBuilder var label: Label
     @Environment(\.showChatImage) private var showChatImage
@@ -23,7 +24,7 @@ struct ChatImagePreviewButton<Label: View>: View {
 
     var body: some View {
         if let preview, let showChatImage {
-            Button { showChatImage(preview) } label: { label.contentShape(Rectangle()) }
+            Button { showChatImage(preview, origin) } label: { label.contentShape(Rectangle()) }
                 .buttonStyle(ImagePreviewButtonStyle())
                 .background {
                     if isEnabled { ImagePreviewCursor(removeButtonSize: removeButtonSize) }

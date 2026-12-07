@@ -77,6 +77,16 @@ struct MarkdownView: View {
         return store(blocks, for: key, in: cache)
     }
 
+    // Opening a gallery can inspect offscreen candidates, but must not render
+    // their attributed documents or populate the width-independent cache.
+    func imageReferences(for source: String, isStreaming: Bool = false) -> [MarkdownImageReference] {
+        guard source.range(of: "![", options: .literal) != nil else { return [] }
+        let cache = isStreaming ? streamingEntries : entries
+        if let cached = cache.object(forKey: source as NSString) { return cached.imageReferences }
+        let blocks = isStreaming ? StreamingMarkdown.parse(source) : MarkdownDocument.parse(source)
+        return MarkdownText.imageReferences(in: blocks)
+    }
+
     func renderedText(for source: String) -> NSAttributedString? {
         entries.object(forKey: source as NSString)?.text
     }

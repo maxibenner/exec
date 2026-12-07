@@ -5,9 +5,11 @@ import ExecTranscript
 /// whole image paragraph without splitting text, tables or code into views.
 final class MarkdownImageCell: NSTextAttachmentCell {
     let references: [MarkdownImageReference]
+    let firstImageIndex: Int
 
-    init(_ references: [MarkdownImageReference]) {
+    init(_ references: [MarkdownImageReference], firstImageIndex: Int = 0) {
         self.references = references
+        self.firstImageIndex = firstImageIndex
         super.init(textCell: references.map(\.alt).joined(separator: ", "))
     }
 
@@ -89,8 +91,12 @@ final class MarkdownImageCell: NSTextAttachmentCell {
         }
     }
 
+    private func referenceOffset(at point: CGPoint, in cellFrame: CGRect, container: NSTextContainer?) -> Int? {
+        imageFrames(in: cellFrame, container: container).firstIndex(where: { $0.1.contains(point) })
+    }
+
     func reference(at point: CGPoint, in cellFrame: CGRect, container: NSTextContainer?) -> MarkdownImageReference? {
-        imageFrames(in: cellFrame, container: container).first(where: { $0.1.contains(point) })?.0
+        referenceOffset(at: point, in: cellFrame, container: container).map { references[$0] }
     }
 
     override func wantsToTrackMouse(for event: NSEvent, in cellFrame: NSRect, of controlView: NSView?,
@@ -106,12 +112,12 @@ final class MarkdownImageCell: NSTextAttachmentCell {
     override func trackMouse(with event: NSEvent, in cellFrame: NSRect, of controlView: NSView?,
                              atCharacterIndex charIndex: Int, untilMouseUp flag: Bool) -> Bool {
         guard let view = controlView as? LinkedText.TextView, let window = view.window,
-              let hit = reference(at: view.convert(event.locationInWindow, from: nil), in: cellFrame,
-                                  container: view.textContainer) else { return false }
+              let hit = referenceOffset(at: view.convert(event.locationInWindow, from: nil), in: cellFrame,
+                                        container: view.textContainer) else { return false }
         if let up = window.nextEvent(matching: .leftMouseUp, until: .distantFuture, inMode: .eventTracking, dequeue: true),
-           let released = reference(at: view.convert(up.locationInWindow, from: nil), in: cellFrame,
-                                    container: view.textContainer), hit.source == released.source {
-            view.activateMarkdownImage(hit)
+           let released = referenceOffset(at: view.convert(up.locationInWindow, from: nil), in: cellFrame,
+                                          container: view.textContainer), hit == released {
+            view.activateMarkdownImage(references[hit], index: firstImageIndex + hit)
         }
         return true
     }

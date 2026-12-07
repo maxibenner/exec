@@ -72,6 +72,54 @@ import SwiftUI
         try await wait("Escape dismissal") { state.preview == nil && window.firstResponder === editor }
     }
 
+    func galleryAcceptsArrowKeysAndRestoresFocus() async throws {
+        let state = TranscriptState(), editor = NSTextView()
+        let host = NSHostingController(rootView: VStack(spacing: 0) {
+            TranscriptView(messages: [], state: state)
+            Editor(editor: editor).frame(height: 60)
+        }.frame(minWidth: 450, minHeight: 450).transcriptMediaOverlay(state: state))
+        let window = NSWindow(contentViewController: host)
+        window.center(); window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        defer { window.orderOut(nil); window.contentView = nil }
+        try await wait("window ready") { state.scrollView?.window === window && window.isKeyWindow }
+        try expect(window.makeFirstResponder(editor))
+
+        let image = NSImage(size: .init(width: 64, height: 32), flipped: false) { rect in
+            NSColor.systemBlue.setFill(); rect.fill(); return true
+        }
+        guard let tiff = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff),
+              let png = bitmap.representation(using: .png, properties: [:]) else {
+            throw CheckFailure(description: "Could not make a fixture image")
+        }
+        let images = ["First.png", "Second.png", "Third.png"].map { ImageAttachment(name: $0, mediaType: "image/png", data: png) }
+        state.showImage(.init(attachment: images[1], image: image, label: "Middle"), origin: .attachments(images, index: 1))
+        try await wait("gallery intercepts detail focus") { !editor.isEditable && window.firstResponder !== editor }
+        try await Task.sleep(for: .milliseconds(200))
+        func press(_ character: String, _ keyCode: UInt16) {
+            for type in [NSEvent.EventType.keyDown, .keyUp] {
+                let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [], timestamp: 0,
+                                              windowNumber: window.windowNumber, context: nil, characters: character,
+                                              charactersIgnoringModifiers: character, isARepeat: false, keyCode: keyCode)!
+                NSApp.postEvent(event, atStart: false)
+            }
+        }
+        press("\u{f702}", 123)
+        try await wait("Left Arrow goes to the first image") { state.imagePreview?.filename == "First.png" }
+        press("\u{f702}", 123)
+        try await Task.sleep(for: .milliseconds(100))
+        try expect(state.imagePreview?.filename == "First.png")
+        press("\u{f703}", 124)
+        try await wait("Right Arrow goes to the second image") { state.imagePreview?.filename == "Second.png" }
+        press("\u{f703}", 124)
+        try await wait("Right Arrow goes to the last image") { state.imagePreview?.filename == "Third.png" }
+        press("\u{f703}", 124)
+        try await Task.sleep(for: .milliseconds(100))
+        try expect(state.imagePreview?.filename == "Third.png")
+        press("\u{1b}", 53)
+        try await wait("Escape closes the gallery and restores composer focus") { state.preview == nil && window.firstResponder === editor }
+    }
+
     private func wait(_ description: String, until condition: () -> Bool) async throws {
         for _ in 0..<150 {
             if condition() { return }

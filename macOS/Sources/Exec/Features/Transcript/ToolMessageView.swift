@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct ToolMessageView: View {
+    static let screenshotLabel = "Captured screenshot"
     let output: Message.ToolOutput
     let state: TranscriptState
     let message: Message
@@ -20,7 +21,7 @@ struct ToolMessageView: View {
             GeneratedImageView(attachment: attachment)
         case .screenshot(let attachment):
             if let image = NSImage(data: attachment.data) {
-                ToolImageView(preview: ChatImagePreview(attachment: attachment, image: image, label: "Captured screenshot"))
+                ToolImageView(preview: ChatImagePreview(attachment: attachment, image: image, label: Self.screenshotLabel))
             }
         }
     }
