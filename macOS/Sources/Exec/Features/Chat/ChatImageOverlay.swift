@@ -173,20 +173,17 @@ struct ChatMediaOverlay: View {
         }
 
         VStack(spacing: spacing) {
+            imageBody(state, size: size)
             if preview.hasNavigation {
-                // The card and footer don't move as the selected image or its aspect ratio changes.
-                imageBody(state, size: size)
-                    .frame(width: area.width, height: area.height)
                 galleryActions
-                    .frame(minWidth: area.width)
+                    .frame(minWidth: size.width)
                     .frame(height: footerHeight)
             } else {
-                imageBody(state, size: size)
                 actions.fixedSize()
                     .frame(minWidth: size.width, alignment: .trailing)
             }
         }
-        .fixedSize() // A portrait singleton card need only be as wide as the actual controls.
+        .fixedSize() // The card fits the image or its wider controls.
         .padding(inset)
         .background { MediaPopupAppearance.background }
         .contentShape(MediaPopupAppearance.shape)
