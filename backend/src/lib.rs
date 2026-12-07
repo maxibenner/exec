@@ -19,7 +19,10 @@ mod workspace_instructions;
 mod workspace_picker;
 
 mod provider_diagnostics;
-pub use provider_diagnostics::{ProviderDiagnostic, ProviderTransportKind, ProviderTransportPhase};
+pub use provider_diagnostics::{
+    ProviderDiagnostic, ProviderIoKind, ProviderNetworkDetail, ProviderProtocolFailure,
+    ProviderResponseCode, ProviderResponseEvent, ProviderTransportKind, ProviderTransportPhase,
+};
 
 use std::fmt;
 pub type Result<T> = std::result::Result<T, Error>;

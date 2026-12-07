@@ -2,7 +2,8 @@ mod support;
 
 use async_trait::async_trait;
 use exec_agent::{
-    Error, ProviderFailure, Result, core::*, manager::AgentManager, storage::JsonConversationStore,
+    Error, ProviderDiagnostic, ProviderFailure, ProviderResponseCode, ProviderResponseEvent,
+    Result, core::*, manager::AgentManager, storage::JsonConversationStore,
 };
 use std::{
     fs,
@@ -55,7 +56,7 @@ fn assert_trace(
 }
 
 #[tokio::test]
-async fn empty_response_after_completed_tool_is_precise_private_and_recoverable() {
+async fn failed_response_after_completed_tool_is_precise_private_and_recoverable() {
     use DiagnosticEvent::*;
     const PROMPT: &str = "private-user-prompt-67d8";
     const INSTRUCTIONS: &str = "private-system-instructions-b732";
@@ -72,6 +73,17 @@ async fn empty_response_after_completed_tool_is_precise_private_and_recoverable(
         unreachable!()
     };
     call.arguments.insert("value".into(), ARGUMENT.into());
+    let attempt_ids = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()];
+    let failed = |id| Error::ProviderDetailed {
+        reason: ProviderFailure::FailedResponse,
+        detail: ProviderDiagnostic::ResponseEvent {
+            event: ProviderResponseEvent::Failed,
+            code: Some(ProviderResponseCode::ServerError),
+            status: Some(200),
+            client_request_id: Some(id),
+        },
+    };
+    let [first_failure, final_failure] = attempt_ids.map(failed);
     let p = FakeProvider::new(vec![
         response(vec![
             ProviderEvent::Text(TEXT.into()),
@@ -82,8 +94,8 @@ async fn empty_response_after_completed_tool_is_precise_private_and_recoverable(
             },
             ProviderEvent::Done,
         ]),
-        failure(Error::Provider(ProviderFailure::EmptyResponse)),
-        failure(Error::Provider(ProviderFailure::EmptyResponse)),
+        failure(first_failure.clone()),
+        failure(final_failure.clone()),
         answer(),
     ]);
     let executions = Arc::new(AtomicUsize::new(0));
@@ -107,7 +119,7 @@ async fn empty_response_after_completed_tool_is_precise_private_and_recoverable(
     assert_eq!(operation.state, OperationState::Failed);
     assert_eq!(
         operation.error,
-        Some(Error::Provider(ProviderFailure::EmptyResponse).to_string())
+        Some(Error::Provider(ProviderFailure::FailedResponse).to_string())
     );
     assert_eq!(
         p.count(),
@@ -134,10 +146,8 @@ async fn empty_response_after_completed_tool_is_precise_private_and_recoverable(
         Message::Assistant { text, status: MessageStatus::Failed, .. } if text.is_empty()
     ));
     let failed_message = messages.last().unwrap().id();
-    let reason = DiagnosticFailure::Provider {
-        reason: ProviderFailure::EmptyResponse,
-        detail: None,
-    };
+    let first_reason = DiagnosticFailure::from(&first_failure);
+    let final_reason = DiagnosticFailure::from(&final_failure);
     let (before, previous) = diagnostics(&profile, &c.id);
     assert_trace(
         &previous,
@@ -148,17 +158,32 @@ async fn empty_response_after_completed_tool_is_precise_private_and_recoverable(
             (ResponseStarted, Some(messages[1].id()), None),
             (ResponseCompleted, Some(messages[1].id()), None),
             (ResponseStarted, Some(failed_message), None),
-            (ResponseFailed, Some(failed_message), Some(reason.clone())),
+            (ResponseFailed, Some(failed_message), Some(first_reason)),
             (ResponseStarted, Some(failed_message), None),
-            (ResponseFailed, Some(failed_message), Some(reason.clone())),
-            (OperationFailed, None, Some(reason)),
+            (
+                ResponseFailed,
+                Some(failed_message),
+                Some(final_reason.clone()),
+            ),
+            (OperationFailed, None, Some(final_reason)),
         ],
     );
-    let wire: serde_json::Value = serde_json::from_str(before.lines().nth(4).unwrap()).unwrap();
-    assert_eq!(
-        wire["failure"],
-        serde_json::json!({"category": "provider", "reason": "empty_response"})
-    );
+    for (index, id) in [
+        (4, attempt_ids[0]),
+        (6, attempt_ids[1]),
+        (7, attempt_ids[1]),
+    ] {
+        let wire: serde_json::Value =
+            serde_json::from_str(before.lines().nth(index).unwrap()).unwrap();
+        assert_eq!(
+            wire["failure"],
+            serde_json::json!({
+                "category": "provider", "reason": "failed_response",
+                "detail": {"kind": "response_event", "event": "response.failed", "code": "server_error",
+                           "status": 200, "client_request_id": id}
+            })
+        );
+    }
     manager.close().await.unwrap();
 
     let manager = AgentManager::open(JsonConversationStore::open(&profile).await.unwrap(), |_| {

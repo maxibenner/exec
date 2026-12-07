@@ -27,17 +27,26 @@ async fn detailed_failures_persist_safely_without_retry_and_recover_only_on_new_
     let mut cases = vec![
         (
             ProviderFailure::Authentication,
-            ProviderDiagnostic::HttpStatus { status: 401 },
+            ProviderDiagnostic::HttpStatus {
+                status: 401,
+                client_request_id: None,
+            },
             json!({"kind": "http_status", "status": 401}),
         ),
         (
             ProviderFailure::RateLimit,
-            ProviderDiagnostic::HttpStatus { status: 429 },
+            ProviderDiagnostic::HttpStatus {
+                status: 429,
+                client_request_id: None,
+            },
             json!({"kind": "http_status", "status": 429}),
         ),
         (
             ProviderFailure::Transport,
-            ProviderDiagnostic::HttpStatus { status: 503 },
+            ProviderDiagnostic::HttpStatus {
+                status: 503,
+                client_request_id: None,
+            },
             json!({"kind": "http_status", "status": 503}),
         ),
     ];
@@ -56,7 +65,13 @@ async fn detailed_failures_persist_safely_without_retry_and_recover_only_on_new_
         ] {
             cases.push((
                 ProviderFailure::Transport,
-                ProviderDiagnostic::Transport { phase, cause },
+                ProviderDiagnostic::Transport {
+                    phase,
+                    cause,
+                    network: None,
+                    status: None,
+                    client_request_id: None,
+                },
                 json!({"kind": "transport", "phase": phase_wire, "cause": cause_wire}),
             ));
         }
@@ -222,10 +237,16 @@ fn detailed_errors_preserve_existing_user_facing_display_for_every_reason() {
         Unsupported,
     ] {
         for detail in [
-            ProviderDiagnostic::HttpStatus { status: 599 },
+            ProviderDiagnostic::HttpStatus {
+                status: 599,
+                client_request_id: None,
+            },
             ProviderDiagnostic::Transport {
                 phase: ProviderTransportPhase::Body,
                 cause: ProviderTransportKind::Decode,
+                network: None,
+                status: None,
+                client_request_id: None,
             },
         ] {
             assert_eq!(

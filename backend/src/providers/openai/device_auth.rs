@@ -49,6 +49,7 @@ fn request(endpoint: Endpoint, body: Value) -> Request {
     Request {
         endpoint,
         session_id: None,
+        client_request_id: None,
         access: None,
         account: None,
         body: Some(body.to_string()),

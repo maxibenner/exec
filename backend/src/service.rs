@@ -1958,7 +1958,10 @@ mod change_tests {
             Error::Provider(crate::ProviderFailure::Transport),
             Error::ProviderDetailed {
                 reason: crate::ProviderFailure::Transport,
-                detail: crate::ProviderDiagnostic::HttpStatus { status: 503 },
+                detail: crate::ProviderDiagnostic::HttpStatus {
+                    status: 503,
+                    client_request_id: None,
+                },
             },
         ] {
             let expected = match &error {

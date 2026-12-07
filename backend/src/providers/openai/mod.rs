@@ -2,7 +2,16 @@
 pub mod auth;
 mod device_auth;
 pub mod transport;
-use crate::{Error, ProviderFailure as Failure, Result, check_cancel, core::*};
+use crate::{
+    Error, ProviderDiagnostic, ProviderFailure as Failure, ProviderTransportPhase as Phase, Result,
+    check_cancel,
+    core::*,
+    provider_diagnostics::{
+        ProviderResponseCode as Code, ProviderResponseEvent as Event, transport_timeout,
+        with_http_context,
+    },
+};
+
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream::BoxStream};
 use serde::{Deserialize, Serialize};
@@ -15,6 +24,39 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 use transport::{Endpoint, Request, Transport};
+fn response_failure(event: &Value, kind: Event, reason: Failure) -> Error {
+    let code = if reason == Failure::IncompleteResponse {
+        event["response"]["incomplete_details"]["reason"].as_str()
+    } else {
+        event["code"]
+            .as_str()
+            .or_else(|| event["error"]["code"].as_str())
+            .or_else(|| event["response"]["error"]["code"].as_str())
+    };
+    Error::ProviderDetailed {
+        reason,
+        detail: ProviderDiagnostic::ResponseEvent {
+            event: kind,
+            code: code.map(|code| match code {
+                "server_error" => Code::ServerError,
+                "internal_server_error" => Code::InternalServerError,
+                "rate_limit_exceeded" => Code::RateLimitExceeded,
+                "insufficient_quota" => Code::InsufficientQuota,
+                "invalid_prompt" => Code::InvalidPrompt,
+                "invalid_request_error" => Code::InvalidRequestError,
+                "context_length_exceeded" => Code::ContextLengthExceeded,
+                "model_not_found" => Code::ModelNotFound,
+                "vector_store_timeout" => Code::VectorStoreTimeout,
+                "max_output_tokens" => Code::MaxOutputTokens,
+                "content_filter" => Code::ContentFilter,
+                _ => Code::Unrecognized,
+            }),
+            status: None,
+            client_request_id: None,
+        },
+    }
+}
+
 fn invalid() -> Error {
     Error::Provider(Failure::Response)
 }
@@ -336,14 +378,21 @@ impl Decoder {
                     _ => None,
                 }
             }
-            Some("response.completed" | "response.done") => {
+            Some(terminal @ ("response.completed" | "response.done")) => {
+                let kind = if terminal == "response.completed" {
+                    Event::Completed
+                } else {
+                    Event::Done
+                };
                 let response = &event["response"];
                 match response["status"].as_str() {
                     Some("completed") => {}
                     Some("incomplete") => {
-                        return Err(Error::Provider(Failure::IncompleteResponse));
+                        return Err(response_failure(event, kind, Failure::IncompleteResponse));
                     }
-                    Some("failed") => return Err(Error::Provider(Failure::FailedResponse)),
+                    Some("failed") => {
+                        return Err(response_failure(event, kind, Failure::FailedResponse));
+                    }
                     _ => return Err(invalid()),
                 }
                 if let Some(output) = response.get("output") {
@@ -403,10 +452,25 @@ impl Decoder {
                 return Ok(Some(ResponseEvent::Completed(output, usage)));
             }
             Some("response.incomplete") => {
-                return Err(Error::Provider(Failure::IncompleteResponse));
+                return Err(response_failure(
+                    event,
+                    Event::Incomplete,
+                    Failure::IncompleteResponse,
+                ));
             }
-            Some("response.failed" | "error") => {
-                return Err(Error::Provider(Failure::FailedResponse));
+            Some("response.failed") => {
+                return Err(response_failure(
+                    event,
+                    Event::Failed,
+                    Failure::FailedResponse,
+                ));
+            }
+            Some("error") => {
+                return Err(response_failure(
+                    event,
+                    Event::Error,
+                    Failure::FailedResponse,
+                ));
             }
             _ => None,
         };
@@ -552,6 +616,7 @@ impl OpenAIProvider {
             self.transport.as_ref(),
             Request {
                 session_id: None,
+                client_request_id: None,
                 endpoint,
                 body: body.map(|v| v.to_string()),
                 access: Some(session.access_token),
@@ -573,17 +638,50 @@ impl OpenAIProvider {
         cancel: CancellationToken,
     ) -> BoxStream<'static, Result<ResponseEvent>> {
         Box::pin(async_stream::try_stream! {
-            let mut body=body;let session_id=body["prompt_cache_key"].as_str().filter(|id|valid_id(id)).map(str::to_owned).unwrap_or_else(new_id);body["prompt_cache_key"]=json!(session_id);let encoded=body.to_string();if encoded.len()>32*1024*1024{Err(Error::Provider(Failure::Request))?;}
-            let work=async {
-                let response=transport.send(Request{session_id:Some(session_id),endpoint:Endpoint::Responses,access:Some(session.access_token),account:Some(session.account_id),body:Some(encoded)},cancel.clone()).await?;transport::status(response.status)?;
-                // Successful Codex streams can omit Content-Type. Missing is allowed,
-                // but bounded SSE and terminal completion still validate the response.
-                if response.content_type.as_deref().is_some_and(|s| s.split(';').next().is_none_or(|t| !t.trim().eq_ignore_ascii_case("text/event-stream"))){return Err(Error::Provider(Failure::UnexpectedContentType));}Ok(response.body)
-            };
-            let bytes=tokio::select!{biased;_=cancel.cancelled()=>Err(Error::Cancelled),r=tokio::time::timeout(Duration::from_secs(120),work)=>r.unwrap_or(Err(Error::Provider(Failure::Timeout)))}?;
-            let mut source=super::response_stream::read_sse_bounded(bytes,5*1024*1024,Failure::MalformedResponse);let mut decoder=Decoder::default();let deadline=tokio::time::sleep(Duration::from_secs(600));tokio::pin!(deadline);
-            loop {let next=tokio::select!{biased;_=cancel.cancelled()=>Err(Error::Cancelled),_=&mut deadline=>Err(Error::Provider(Failure::Timeout)),r=source.next()=>Ok(r)}?;let Some(next)=next else {Err(Error::Provider(Failure::StreamEnded))?;unreachable!()};let event:Value=serde_json::from_str(&next?).map_err(|_|Error::Provider(Failure::MalformedResponse))?;
-                if let Some(decoded) = decoder.decode(&event)? {
+            let mut body = body;
+            let session_id = body["prompt_cache_key"].as_str().filter(|id| valid_id(id)).map(str::to_owned).unwrap_or_else(new_id);
+            body["prompt_cache_key"] = json!(session_id);
+            let encoded = body.to_string();
+            if encoded.len() > 32 * 1024 * 1024 {
+                Err(Error::Provider(Failure::Request))?;
+            }
+            let id = uuid::Uuid::new_v4();
+            let work = transport.send(Request {
+                session_id: Some(session_id),
+                client_request_id: Some(id),
+                endpoint: Endpoint::Responses,
+                access: Some(session.access_token),
+                account: Some(session.account_id),
+                body: Some(encoded),
+            }, cancel.clone());
+            let response = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(Error::Cancelled),
+                result = tokio::time::timeout(Duration::from_secs(120), work) =>
+                    result.unwrap_or_else(|_| Err(transport_timeout(Phase::Send))),
+            }.map_err(|error| with_http_context(error, None, id))?;
+            let status = response.status;
+            let contextualize = |error| with_http_context(error, Some(status), id);
+            transport::status(status).map_err(contextualize)?;
+            // Successful Codex streams can omit Content-Type. Bounded SSE and
+            // terminal completion still validate the response.
+            if response.content_type.as_deref().is_some_and(|s| s.split(';').next().is_none_or(|t| !t.trim().eq_ignore_ascii_case("text/event-stream"))) {
+                Err(contextualize(Error::Provider(Failure::UnexpectedContentType)))?;
+            }
+            let mut source = super::response_stream::read_sse_bounded(response.body, 5*1024*1024, Failure::MalformedResponse);
+            let mut decoder = Decoder::default();
+            let deadline = tokio::time::sleep(Duration::from_secs(600));
+            tokio::pin!(deadline);
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(Error::Cancelled),
+                    _ = &mut deadline => Err(transport_timeout(Phase::Body)),
+                    result = source.next() => Ok(result),
+                }.map_err(contextualize)?;
+                let next = next.ok_or_else(|| contextualize(Error::Provider(Failure::StreamEnded)))?.map_err(contextualize)?;
+                let event: Value = serde_json::from_str(&next).map_err(|_| contextualize(Error::Provider(Failure::MalformedResponse)))?;
+                if let Some(decoded) = decoder.decode(&event).map_err(contextualize)? {
                     let completed = matches!(decoded, ResponseEvent::Completed(..));
                     yield decoded;
                     if completed { break; }
@@ -1178,9 +1276,11 @@ mod tests {
         ] {
             let mut d = Decoder::default();
             assert!(d.decode(&json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"c","name":"shell","arguments":"{}"}})).unwrap().is_none());
-            assert_eq!(
-                d.decode(&json!({"type":event_type,"response":{}})),
-                Err(Error::Provider(failure))
+            assert!(
+                matches!(d.decode(&json!({"type":event_type,"response":{}})),
+                Err(Error::ProviderDetailed {
+                    reason, detail: ProviderDiagnostic::ResponseEvent { code: None, .. },
+                }) if reason == failure)
             );
         }
     }

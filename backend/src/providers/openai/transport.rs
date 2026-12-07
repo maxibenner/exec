@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 pub struct Request {
     pub endpoint: Endpoint,
     pub session_id: Option<String>,
+    pub client_request_id: Option<uuid::Uuid>,
     pub access: Option<String>,
     pub account: Option<String>,
     pub body: Option<String>,
@@ -111,9 +112,10 @@ impl Transport for Http {
             builder = builder.header("session-id", session);
         }
         if matches!(request.endpoint, Endpoint::Responses) {
-            builder = builder
-                .header("OpenAI-Beta", "responses=experimental")
-                .header("x-client-request-id", crate::core::new_id());
+            builder = builder.header("OpenAI-Beta", "responses=experimental");
+            if let Some(id) = request.client_request_id {
+                builder = builder.header("x-client-request-id", id.to_string());
+            }
         }
         if matches!(request.endpoint, Endpoint::Images | Endpoint::ImageEdits) {
             builder = builder.header("x-codex-image-turn-id", crate::core::new_id());
@@ -211,7 +213,8 @@ mod tests {
                 Error::ProviderDetailed {
                     reason,
                     detail: crate::ProviderDiagnostic::HttpStatus {
-                        status: status_code
+                        status: status_code,
+                        client_request_id: None,
                     },
                 }
             );

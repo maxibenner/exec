@@ -1199,11 +1199,12 @@ async fn assert_response_failure(
     reply: HttpResponse,
     failure: ProviderFailure,
     partial_text: Option<&str>,
-) {
+) -> Value {
     use futures_util::StreamExt;
     let root = support::directory();
     let path = root.path().join("credentials.json");
     save(&path, &session(false));
+    let status = reply.status;
     let reply = Mutex::new(Some(reply));
     let transport = Fake::new(move |request| {
         assert!(matches!(request.endpoint, Endpoint::Responses));
@@ -1232,16 +1233,30 @@ async fn assert_response_failure(
         tools: vec![],
         cancel: CancellationToken::new(),
     };
-    let events: Vec<_> = provider.stream(request).collect().await;
+    let mut events: Vec<_> = provider.stream(request).collect().await;
     // Only incremental text may escape a failed response, never calls, final
     // snapshots, opaque metadata, or Done. The error itself contains no wire text.
-    let mut expected = Vec::new();
-    if let Some(text) = partial_text {
-        expected.push(Ok(ProviderEvent::Text(text.into())));
+    let error = events.pop().unwrap().unwrap_err();
+    assert_eq!(
+        events,
+        partial_text
+            .map(|text| Ok(ProviderEvent::Text(text.into())))
+            .into_iter()
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(error.to_string(), Error::Provider(failure).to_string());
+    let wire = serde_json::to_value(DiagnosticFailure::from(&error)).unwrap();
+    assert_eq!(wire["reason"], json!(failure));
+    assert!(!wire.to_string().contains("synthetic private"));
+    let requests = transport.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let id = requests[0].client_request_id.unwrap();
+    let detail = &wire["detail"];
+    if failure != ProviderFailure::EmptyResponse {
+        assert_eq!(detail["status"], status);
+        assert_eq!(detail["client_request_id"], json!(id));
     }
-    expected.push(Err(Error::Provider(failure)));
-    assert_eq!(events, expected);
-    assert_eq!(transport.requests.lock().unwrap().len(), 1);
+    detail.clone()
 }
 
 #[tokio::test]
@@ -1291,7 +1306,7 @@ async fn response_failure_events_withhold_staged_calls_and_metadata() {
         ),
         ("response.done", "failed", ProviderFailure::FailedResponse),
     ] {
-        assert_response_failure(
+        let detail = assert_response_failure(
             wire(vec![
                 json!({"type":"response.output_text.delta","delta":"synthetic partial"}),
                 json!({"type":"response.output_item.done","output_index":0,"item":{
@@ -1307,7 +1322,47 @@ async fn response_failure_events_withhold_staged_calls_and_metadata() {
             Some("synthetic partial"),
         )
         .await;
+        assert_eq!(detail["kind"], "response_event");
+        assert_eq!(detail["event"], event_type);
+        assert_eq!(
+            detail["code"],
+            if status == "incomplete" {
+                "unrecognized"
+            } else {
+                "rate_limit_exceeded"
+            }
+        );
     }
+}
+
+#[tokio::test]
+async fn provider_codes_and_http_rejections_are_correlated_without_private_content() {
+    for (event, code, reason) in [
+        (
+            json!({"type":"error", "code":"server_error", "message":"synthetic private message"}),
+            "server_error",
+            ProviderFailure::FailedResponse,
+        ),
+        (
+            json!({"type":"error", "code":"synthetic-private-code"}),
+            "unrecognized",
+            ProviderFailure::FailedResponse,
+        ),
+        (
+            json!({"type":"response.incomplete", "response":{"incomplete_details":{"reason":"max_output_tokens"}}}),
+            "max_output_tokens",
+            ProviderFailure::IncompleteResponse,
+        ),
+    ] {
+        let detail = assert_response_failure(wire(vec![event]), reason, None).await;
+        assert_eq!(detail["code"], code);
+        assert!(!detail.to_string().contains("synthetic-private-code"));
+    }
+    let mut reply = response(json!({"error":{"message":"synthetic private message"}}));
+    reply.status = 503;
+    let detail = assert_response_failure(reply, ProviderFailure::Transport, None).await;
+    assert_eq!(detail["kind"], "http_status");
+    assert_eq!(detail["status"], 503);
 }
 
 #[tokio::test]
@@ -1771,7 +1826,10 @@ async fn image_edits_fail_without_retry_refresh_or_response_body_disclosure() {
                     429 => ProviderFailure::RateLimit,
                     _ => ProviderFailure::Transport,
                 },
-                detail: exec_agent::ProviderDiagnostic::HttpStatus { status },
+                detail: exec_agent::ProviderDiagnostic::HttpStatus {
+                    status,
+                    client_request_id: None,
+                },
             },
         };
         assert_eq!(error, expected);

@@ -326,6 +326,7 @@ impl Authentication {
             self.transport.as_ref(),
             Request {
                 session_id: None,
+                client_request_id: None,
                 endpoint: Endpoint::Token,
                 access: None,
                 account: None,
@@ -560,6 +561,7 @@ impl Authentication {
             self.transport.as_ref(),
             Request {
                 session_id: None,
+                client_request_id: None,
                 endpoint: Endpoint::Keys,
                 access: None,
                 account: None,
@@ -607,6 +609,7 @@ impl Authentication {
         let revoked = if let Some(current) = current {
             let request = Request {
                 session_id: None,
+                client_request_id: None,
                 endpoint: Endpoint::Revoke,
                 access: None,
                 account: None,

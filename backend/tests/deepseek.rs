@@ -249,7 +249,10 @@ async fn http_failures_sanitized_body_discarded_no_retry() {
             error,
             Error::ProviderDetailed {
                 reason: code,
-                detail: exec_agent::ProviderDiagnostic::HttpStatus { status },
+                detail: exec_agent::ProviderDiagnostic::HttpStatus {
+                    status,
+                    client_request_id: None
+                },
             }
         );
         assert!(!error.to_string().contains("synthetic-test-key"));

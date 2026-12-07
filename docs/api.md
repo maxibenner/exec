@@ -178,14 +178,24 @@ sessions without a diagnostic folder. Unsafe targets or unexpected folder conten
 are refused rather than followed or recursively removed.
 
 Provider failures retain their existing `reason` and may add a typed `detail`:
-`{"kind":"http_status","status":503}` identifies the actual provider HTTP status,
-while `{"kind":"transport","phase":"send","cause":"connect"}` distinguishes
-connection failures from response-body failures. Transport phases are `setup`, `send`
-and `body`; causes are `timeout`, `connect`, `request`, `body`, `decode` or `other`,
-classified only from the HTTP client's typed predicates. These are not raw exception
-messages: URLs, headers and response bodies are never logged. A connect failure does
-not establish whether DNS, TLS or another connection step failed. Older entries without
-`detail` remain readable. For invalid or incomplete chat responses, diagnostics record both attempts against the same message ID. The user sees an operation error only if the retry also fails.
+
+- `{"kind":"http_status","status":503}` records the actual HTTP status. A successful
+  HTTP status can accompany a failure that occurred while processing the stream.
+- `{"kind":"transport","phase":"send","cause":"connect","network":{"io_kind":"connection_refused","os_error":61}}`
+  records the transport phase (`setup`, `send`, or `body`), broad cause (`timeout`,
+  `connect`, `request`, `body`, `decode`, or `other`), and any available typed network
+  details. `network` can include a protocol failure, an I/O kind, or a platform-specific
+  OS error number. Not every transport error exposes a more specific cause.
+- `{"kind":"response_event","event":"response.failed","code":"server_error","status":200}`
+  identifies an OpenAI terminal stream error or incomplete response. Only known codes
+  are retained. Unknown codes become `unrecognized`; missing codes are omitted.
+
+OpenAI Responses requests carry an Exec-generated `client_request_id` (the
+`x-client-request-id` sent to OpenAI), which is kept with the failure when available.
+Each response attempt gets its own request ID, while automatic retries share the same
+message ID. The user sees an operation error only if the retry also fails. Older records
+remain readable. Diagnostics never copy provider headers, URLs, credentials, response
+bodies, or free-form exception messages.
 
 Insecure/symlinked profile directories are refused, never silently made private.
 

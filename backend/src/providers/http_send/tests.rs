@@ -107,16 +107,17 @@ async fn persistent_connect_failure_respects_attempt_limit_and_opt_out() {
         .expect("connect retries must terminate")
         .unwrap_err();
         assert_eq!(dns.calls.load(SeqCst), attempts);
-        assert_eq!(
+        assert!(matches!(
             error,
             crate::Error::ProviderDetailed {
                 reason: crate::ProviderFailure::Transport,
                 detail: crate::ProviderDiagnostic::Transport {
                     phase: crate::ProviderTransportPhase::Send,
                     cause: crate::ProviderTransportKind::Connect,
+                    ..
                 },
             }
-        );
+        ));
     }
 }
 
@@ -124,9 +125,14 @@ async fn persistent_connect_failure_respects_attempt_limit_and_opt_out() {
 async fn lost_response_does_not_replay_an_accepted_post() {
     let (port, posts) = chat_server(true).await;
     let (request, dns) = post(port, 0);
-    send(request, true, &CancellationToken::new())
+    let error = send(request, true, &CancellationToken::new())
         .await
         .unwrap_err();
+    let wire = serde_json::to_value(crate::core::DiagnosticFailure::from(&error)).unwrap();
+    assert_eq!(wire["detail"]["phase"], "send");
+    assert_eq!(wire["detail"]["cause"], "request");
+    assert_eq!(wire["detail"]["network"]["protocol"], "incomplete_message");
+    assert!(wire["detail"].get("status").is_none());
     assert_eq!(posts.load(SeqCst), 1);
     assert_eq!(dns.calls.load(SeqCst), 1);
 }
