@@ -66,8 +66,10 @@ import AppKit
             throw CheckFailure(description: "Missing investigation on the final selected character")
         }
         let anchor = InvestigationAnchor(messageID: scope.messageID, surface: scope.surface, range: word, quote: "apple")
+        let originalText = NSAttributedString(attributedString: storage)
         try expect(NSApp.sendAction(action, to: item.target, from: item))
-        try expect(controller.presentation?.anchor == anchor && view.selectedRange() == word)
+        try expect(controller.presentation?.anchor == anchor)
+        try expect(view.selectedRanges.allSatisfy { $0.rangeValue.length == 0 })
         controller.submit("Why?")
         let deadline = ContinuousClock.now + .seconds(3)
         while case .loading = controller.presentation?.phase, ContinuousClock.now < deadline {
@@ -78,6 +80,7 @@ import AppKit
         }
         try expect(record.anchor == anchor)
         controller.dismiss()
+        try expect(view.selectedRanges.allSatisfy { $0.rangeValue.length == 0 } && storage.isEqual(to: originalText))
 
         var opened: [URL] = []
         let coordinator = LinkedText.Coordinator()
@@ -108,10 +111,12 @@ import AppKit
         press(pearMiddle, count: 2)
         try expect(view.selectedRange() == pear && !controller.isPresented)
 
-        // The menu item retains the original quote even if the rendered text changes.
+        // A stale menu item retains the original quote without clearing a newer selection.
         view.update(NSAttributedString(string: "🌱 other pear\nnext"))
+        let currentSelection = view.selectedRange()
+        try expect(currentSelection.length > 0)
         try expect(NSApp.sendAction(action, to: item.target, from: item))
-        try expect(controller.presentation?.anchor == anchor)
+        try expect(controller.presentation?.anchor == anchor && view.selectedRange() == currentSelection)
         controller.dismiss()
 
         let badge = ComposerDraft(parts: [.text("<"), .paste("original\n🌱"), .text(">")]).attributedString(font: .systemFont(ofSize: 13))

@@ -63,5 +63,11 @@ extension EnvironmentValues {
         guard let (scope, anchor) = sender.representedObject as? (InvestigationScope, InvestigationAnchor),
               scope == investigationScope else { return }
         scope.controller.begin(anchor)
+        // The popup now owns the quote. Clear the captured native selection so
+        // AppKit doesn't paint its inactive outline in the source transcript.
+        guard scope.controller.presentation?.anchor == anchor,
+              selectedRanges.contains(where: { $0.rangeValue == anchor.range }),
+              investigationQuote(in: anchor.range)?.utf16.elementsEqual(anchor.quote.utf16) == true else { return }
+        setSelectedRange(NSRange(location: anchor.range.location, length: 0))
     }
 }
