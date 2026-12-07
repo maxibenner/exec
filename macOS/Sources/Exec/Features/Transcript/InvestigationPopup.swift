@@ -161,19 +161,19 @@ private struct InvestigationContent: View {
             case .failed, .answer:
                 Button("Close", action: controller.dismiss).focused($focus, equals: .close)
             }
+            Spacer(minLength: 0)
             if case .question = item.phase {
-                Spacer(minLength: 0)
                 Button("Investigate") { controller.submit(draft) }
                     .keyboardShortcut(.defaultAction)
                     .disabled(draft.allSatisfy(\.isWhitespace))
             } else {
+                if case .failed = item.phase {
+                    Button("Retry", action: controller.retry).keyboardShortcut(.defaultAction)
+                }
                 Button("Continue in new session") { onContinue?() }
                     .buttonStyle(.borderedProminent)
                     .tint(AppColors.blue)
                     .disabled(!canContinue)
-                if case .failed = item.phase {
-                    Button("Retry", action: controller.retry).keyboardShortcut(.defaultAction)
-                }
             }
         }
     }
