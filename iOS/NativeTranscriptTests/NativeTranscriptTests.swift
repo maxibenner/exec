@@ -163,6 +163,60 @@ import ExecTranscript
         updated.body.setLayoutWidth(updated.body.bounds.width)
     }
 
+    private func outgoingBubble(containing tile: TranscriptImageTile) throws -> UIView {
+        var ancestor = tile.superview
+        while let view = ancestor, view.backgroundColor != AppColors.nativeBlue { ancestor = view.superview }
+        let bubble = try XCTUnwrap(ancestor, "Even the undownloaded tile must be inside the blue surface")
+        XCTAssertGreaterThan(bubble.layer.cornerRadius, 0)
+        XCTAssertTrue(bubble.bounds.contains(tile.convert(tile.bounds, to: bubble)))
+        return bubble
+    }
+
+    func testOutgoingBubbleContainsCaptionAndDeferredTilesThroughDownload() async throws {
+        let (window, table, coordinator) = mount()
+        defer { coordinator.detach(table); window.isHidden = true }
+        let portrait = UUID(), panorama = UUID()
+        let message: RemoteJSON = .object(["id": .string("input"), "role": .string("user"), "text": .string("**Screenshot**"),
+            "images": .array([.object(["id": .string(portrait.uuidString), "width": .number(100), "height": .number(400)]),
+                              .object(["id": .string(panorama.uuidString), "width": .number(400), "height": .number(100)])])])
+        let png = UIGraphicsImageRenderer(size: CGSize(width: 20, height: 80)).pngData { $0.fill(CGRect(x: 0, y: 0, width: 20, height: 80)) }
+        var downloads: [MarkdownImageSource] = []
+        coordinator.imageData = { _, _, source, cacheOnly in
+            if cacheOnly { return nil }
+            downloads.append(source); return (png, "image/png")
+        }
+        coordinator.update(conversationID: "fixture", snapshot: .object(["id": .string("fixture"), "messages": .array([message])]),
+                           showsThinkingIndicator: false, viewState: TranscriptViewState(generation: 0), table: table)
+        try await settle(table)
+        let cell = try XCTUnwrap(table.visibleCells.first)
+        func descendants(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap(descendants) }
+        let tiles = descendants(cell).compactMap { $0 as? TranscriptImageTile }
+        XCTAssertEqual(tiles.count, 2)
+        let first = try XCTUnwrap(tiles.first), bubble = try outgoingBubble(containing: first)
+        let caption = try XCTUnwrap(descendants(bubble).compactMap { $0 as? MessagePasteTextView }.first)
+        XCTAssertEqual(caption.text, "**Screenshot**")
+        XCTAssertLessThan(caption.convert(caption.bounds, to: bubble).maxY, first.convert(first.bounds, to: bubble).minY)
+        XCTAssertEqual(bubble.convert(bubble.bounds, to: cell).maxX, cell.bounds.width - TranscriptMessageStyle.rowInset, accuracy: 1)
+        for tile in tiles {
+            XCTAssertTrue(try outgoingBubble(containing: tile) === bubble)
+            XCTAssertEqual(tile.accessibilityValue, "Download image")
+        }
+        XCTAssertGreaterThan(first.bounds.height, MarkdownImageLayout.previewHeight)
+        XCTAssertLessThan(first.bounds.height, table.bounds.height / 2)
+        XCTAssertEqual(first.bounds.width / first.bounds.height, 0.25, accuracy: 0.01)
+        XCTAssertTrue(downloads.isEmpty)
+        let center = first.convert(CGPoint(x: first.bounds.midX, y: first.bounds.midY), to: cell)
+        XCTAssertTrue(cell.hitTest(center, with: nil) is UIButton)
+        // The hostless runner cannot dispatch UIControl actions; activate the same load path directly.
+        XCTAssertTrue(first.accessibilityActivate())
+        try await settle(table)
+        XCTAssertEqual(downloads, [.asset(portrait)])
+        let menu = try XCTUnwrap(first.interactions.compactMap { $0 as? UIContextMenuInteraction }.first)
+        XCTAssertNotNil(first.contextMenuInteraction(menu, configurationForMenuAtLocation: .zero))
+        XCTAssertEqual(first.accessibilityCustomActions?.first?.name, "Save Image to Files")
+        XCTAssertTrue(try outgoingBubble(containing: first) === bubble)
+    }
+
     func testImageRowsUseLocalCacheAndScopedMetadataUntilActivated() async throws {
         let (window, table, coordinator) = mount()
         defer { coordinator.detach(table); window.isHidden = true }
@@ -199,7 +253,11 @@ import ExecTranscript
         }
         let input = try XCTUnwrap(table.visibleCells.first { $0.accessibilityIdentifier == "transcript-message-input" })
         let reply = try XCTUnwrap(table.visibleCells.first { $0.accessibilityIdentifier == "transcript-message-reply" })
-        XCTAssertEqual(tiles(input).map(\.frame.width), [120])
+        let imageOnly = try XCTUnwrap(tiles(input).first), bubble = try outgoingBubble(containing: imageOnly)
+        let insets = TranscriptMessageStyle.outgoingInsets
+        XCTAssertEqual(bubble.bounds.width, imageOnly.bounds.width + insets.left + insets.right, accuracy: 1)
+        XCTAssertEqual(bubble.bounds.height, imageOnly.bounds.height + insets.top + insets.bottom, accuracy: 1,
+                       "An image-only bubble has no empty caption or inter-item gap")
         XCTAssertEqual(tiles(reply).map(\.frame.width), [120, 80], "The markdown asset has no duplicate footer tile")
         XCTAssertEqual(cacheChecks, ["input": [asset], "reply": [asset, workspace]])
         XCTAssertEqual(Set(metadata), [workspace]); XCTAssertTrue(downloads.isEmpty)
