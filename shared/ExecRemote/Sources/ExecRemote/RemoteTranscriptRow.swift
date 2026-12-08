@@ -31,6 +31,15 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
         }
     }
 
+    /// The only source capability exposed to the renderer. Locations and other
+    /// source kinds stay on the publishing call; the paired host resolves names.
+    public struct IllustrationImages: Hashable, Sendable {
+        public let publicationID: UUID
+        public let revision: String
+        public let names: [String]
+    }
+
+    public private(set) var illustrationImages: IllustrationImages?
     public let content: Content
     public private(set) var images: [ManagedImage] = []
     public var message: RemoteJSON {
@@ -83,6 +92,12 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
         }
 
         let messages = snapshot["messages"].array
+        // Only build the UUID index if the page actually publishes live images.
+        lazy var uuidCounts = messages.reduce(into: [UUID: Int]()) { counts, message in
+            if let raw = message["id"].string, raw.utf8.count == 36, let uuid = UUID(uuidString: raw) {
+                counts[uuid, default: 0] += 1
+            }
+        }
         var planIndex: Int?
         for (index, message) in messages.enumerated() {
             if message["role"].string != "tool" { planIndex = message["role"].string == "assistant" ? index : nil }
@@ -129,7 +144,16 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
                         return calls.indices.contains(ordinal) && calls[ordinal] == call
                     } ?? false
                     if bound, let illustration = verifiedHTML(name: name, call: call, result: message, caption: text) {
-                        rows.append(Self(id: id, content: illustration))
+                        var row = Self(id: id, content: illustration)
+                        if name == "show_file", let planIndex, messages[planIndex]["status"].string == "completed",
+                           let revision = call["arguments"]["revision"].string, id.utf8.count == 36, let uuid = UUID(uuidString: id) {
+                            let disabled = Set(snapshot["metadata"]["disabledTools"].array.compactMap(\.string))
+                            let names = declaredImageNames(call["arguments"]["sources"], disabled: disabled)
+                            if !names.isEmpty, uuidCounts[uuid] == 1 {
+                                row.illustrationImages = .init(publicationID: uuid, revision: revision, names: names)
+                            }
+                        }
+                        rows.append(row)
                     } else {
                         let image = bound ? managedImage(name: name, call: call, result: message) : nil
                         let metadata: RemoteJSON = .object(["id": .string(id), "role": .string("tool"), "text": .string(text)])
@@ -168,6 +192,57 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
               !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               SHA256.hash(data: Data(html.utf8)).map({ String(format: "%02x", $0) }).joined() == revision else { return nil }
         return .illustration(source: html, revision: revision, caption: caption)
+    }
+
+    /// Fail closed on ambiguous or malformed manifests. Actual location / read
+    /// policy is enforced on the host; never turn a source string into a request here.
+    private static func declaredImageNames(_ value: RemoteJSON, disabled: Set<String>) -> [String] {
+        guard !disabled.contains("show_file"), case let .array(items) = value, items.count <= 4 else { return [] }
+        var seen: Set<String> = [], names: [String] = [], hasStream = false
+        for item in items {
+            guard case let .object(fields) = item,
+                  fields.keys.allSatisfy({ ["name", "kind", "source", "refresh", "sha256"].contains($0) }),
+                  let name = item["name"].string, name.utf8.count <= 32, name.utf8.allSatisfy({ $0 < 128 }),
+                  name.wholeMatch(of: #/[A-Za-z][A-Za-z0-9_-]{0,31}/#) != nil, seen.insert(name).inserted,
+                  let source = item["source"].string, validDeclaredLocation(source),
+                  let kind = item["kind"].string else { return [] }
+            switch item["refresh"] {
+            case .null, .bool(false): break
+            case .bool(true) where kind == "image" || kind == "text": break
+            default: return []
+            }
+            if item["sha256"] != .null {
+                guard kind == "script", let pin = item["sha256"].string,
+                      pin.wholeMatch(of: #/[0-9a-f]{64}/#) != nil else { return [] }
+            }
+            switch kind {
+            case "image":
+                if !disabled.contains(source.hasPrefix("https://") ? "fetch_content" : "read_file") { names.append(name) }
+            case "text": break
+            case "script" where source.hasPrefix("https://") || source.hasSuffix(".js"): break
+            case "stream" where !hasStream && source.hasPrefix("https://"): hasStream = true
+            default: return []
+            }
+        }
+        return names
+    }
+
+    // Syntax only: the paired endpoint owns public-address and workspace read policy.
+    private static func validDeclaredLocation(_ source: String) -> Bool {
+        guard !source.isEmpty, source.utf8.count <= 2048 else { return false }
+        if source.hasPrefix("https://") {
+            let authority = source.dropFirst(8).prefix { $0 != "/" && $0 != "?" }
+            guard !authority.isEmpty, !authority.contains("@"), !source.contains("\\"), !source.contains("#"),
+                  source.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil,
+                  let url = URLComponents(string: source), url.host?.isEmpty == false, url.url != nil,
+                  url.rangeOfPort == nil || url.port == 443 else { return false }
+            return true
+        }
+        return source.utf8.allSatisfy { $0 < 128 } && source.split(separator: "/", omittingEmptySubsequences: false).allSatisfy { part in
+            guard (1...255).contains(part.utf8.count), part.first != ".", part.last != ".",
+                  part.wholeMatch(of: #/[A-Za-z0-9_.-]+/#) != nil else { return false }
+            return part.prefix { $0 != "." }.uppercased().wholeMatch(of: #/AUX|CON|PRN|NUL|COM[1-9]|LPT[1-9]/#) == nil
+        }
     }
 
     private static func publicationText(name: String, call: RemoteJSON, result: RemoteJSON) -> String {

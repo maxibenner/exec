@@ -534,3 +534,4 @@ async fn stalled_read_cancels_times_out_and_shares_markdown_capacity() {
 }
 
 mod live_stream;
+mod paired_image;

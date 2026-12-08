@@ -98,15 +98,37 @@ fn unavailable() -> Error {
     Error::Invalid("Illustration source unavailable.")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReadMode {
+    Source,
+    Stream,
+    Image,
+}
+
+impl ReadMode {
+    fn accepts(self, kind: IllustrationSourceKind) -> bool {
+        match self {
+            Self::Source => kind != IllustrationSourceKind::Stream,
+            Self::Stream => kind == IllustrationSourceKind::Stream,
+            Self::Image => kind == IllustrationSourceKind::Image,
+        }
+    }
+}
+
 pub(super) async fn read_response(
     host: &Host,
     id: &str,
     request: Request<Body>,
     cancel: &CancellationToken,
-    streaming: bool,
+    mode: ReadMode,
+    paired: bool,
 ) -> ApiResult<Response<Body>> {
-    if request.extensions().get::<LoopbackPeer>().is_none() || !host.options.access.has_api_token()
-    {
+    let authorized = if paired {
+        mode == ReadMode::Image
+    } else {
+        request.extensions().get::<LoopbackPeer>().is_some() && host.options.access.has_api_token()
+    };
+    if !authorized {
         return Err(ApiError::rejected(
             403,
             "Illustration sources require an authenticated local desktop connection.",
@@ -114,7 +136,7 @@ pub(super) async fn read_response(
     }
     identifier(id)?;
     let reads = &host.markdown_images;
-    let permit = if streaming {
+    let permit = if mode == ReadMode::Stream {
         reads
             .stream_slots
             .clone()
@@ -139,10 +161,11 @@ pub(super) async fn read_response(
     let missing = || ApiError::rejected(404, "Illustration source unavailable.");
     let conversation = host.options.manager.get(id)?;
     let (source, workspace, epoch) = conversation
-        .authorize_illustration_read(|messages| published_source(messages, &publication, &name))
-        .filter(|(s, _, _)| (s.kind == IllustrationSourceKind::Stream) == streaming)
+        .authorize_illustration_read(|messages| {
+            published_source(messages, &publication, &name).filter(|s| mode.accepts(s.kind))
+        })
         .ok_or_else(missing)?;
-    if streaming {
+    if mode == ReadMode::Stream {
         return live::response(host, conversation, &source.source, cancel, epoch, permit).await;
     }
 

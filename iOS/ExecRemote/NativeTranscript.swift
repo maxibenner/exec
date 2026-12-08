@@ -21,9 +21,11 @@ struct NativeTranscript: UIViewControllerRepresentable {
     let hasEarlier: Bool
     let loadEarlier: @MainActor () async -> Void
     typealias ImageData = @MainActor (String, String, MarkdownImageSource, Bool) async throws -> (Data, String)?
+    typealias IllustrationImage = @MainActor (String, RemoteTranscriptRow.IllustrationImages, String, Bool) async throws -> String?
     typealias ImageRatio = @MainActor (String, String, MarkdownImageSource) async -> CGFloat?
     var imageData: ImageData = { _, _, _, _ in nil }
     var imageRatio: ImageRatio = { _, _, _ in nil }
+    var illustrationImage: IllustrationImage = { _, _, _, _ in nil }
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeUIViewController(context: Context) -> UITableViewController {
         let controller = TranscriptViewController(style: .plain)
@@ -51,6 +53,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
         context.coordinator.imageExporter.presenter = controller
         context.coordinator.imageData = imageData
         context.coordinator.imageRatio = imageRatio
+        context.coordinator.illustrationImage = illustrationImage
         table.contentInset.bottom = bottomPadding + 12
         table.verticalScrollIndicatorInsets.bottom = bottomPadding
         table.configureEarlierHistory(conversationID: conversationID, hasEarlier: hasEarlier, loadEarlier: loadEarlier)
@@ -75,6 +78,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
         }
         var imageData: ImageData = { _, _, _, _ in nil }
         var imageRatio: ImageRatio = { _, _, _ in nil }
+        var illustrationImage: IllustrationImage = { _, _, _, _ in nil }
         fileprivate let imageExporter = TranscriptImageExporter()
         private var source: UITableViewDiffableDataSource<Int, String>?
         private var items: [String: RemoteTranscriptRow] = [:]
@@ -157,10 +161,24 @@ struct NativeTranscript: UIViewControllerRepresentable {
                     return cell
                 case let .illustration(html, revision, caption):
                     let cell = table.dequeueReusableCell(withIdentifier: "tool", for: path)
+                    let scope = self.currentUpdate?.exportScope, publication = item.illustrationImages
+                    let cid = self.imageExporter.conversationID
                     cell.accessibilityIdentifier = "transcript-illustration-\(id)"
+                    let load: IllustrationImageLoader = { [weak self, weak cell] name, cacheOnly in
+                        guard let self, let cid, let scope, let publication, publication.names.contains(name) else { return nil }
+                        @MainActor func current() -> Bool {
+                            !Task.isCancelled && self.imageExporter.scope == scope && self.items[id]?.illustrationImages == publication
+                                && cell?.accessibilityIdentifier == "transcript-illustration-\(id)"
+                        }
+                        guard current() else { throw CancellationError() }
+                        let url = try await self.illustrationImage(cid, publication, name, cacheOnly)
+                        guard current() else { throw CancellationError() }
+                        return url
+                    }
                     cell.contentConfiguration = UIHostingConfiguration {
                         VStack(alignment: .leading, spacing: 8) {
-                            MobileIllustration(source: html).id(revision)
+                            MobileIllustration(source: html, imageNames: publication?.names ?? [], loadImage: load)
+                                .id(revision).id(id).id(scope)
                             Text(verbatim: caption).font(.footnote).foregroundStyle(.secondary).textSelection(.enabled)
                         }
                     }.margins(.horizontal, TranscriptMessageStyle.rowInset)
@@ -228,7 +246,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
             let previousScope = imageExporter.scope
             imageExporter.setOwner(owner, generation: viewState?.generation)
             if previousScope != imageExporter.scope {
-                for case let cell as MessageCell in table.visibleCells { cell.resetImages() }
+                resetVisibleImages(table)
             }
             let update = Update(conversationID: conversationID, exportScope: imageExporter.scope, snapshot: snapshot, sendPin: sendPin,
                                 showsThinkingIndicator: showsThinkingIndicator, viewState: viewState)
@@ -357,10 +375,18 @@ struct NativeTranscript: UIViewControllerRepresentable {
             presentation = value
             saveViewState?(id, value)
         }
+        private func resetVisibleImages(_ table: TranscriptTableView) {
+            for cell in table.visibleCells {
+                if let message = cell as? MessageCell { message.resetImages() }
+                else if cell.accessibilityIdentifier?.hasPrefix("transcript-illustration-") == true {
+                    cell.contentConfiguration = nil
+                }
+            }
+        }
         func detach(_ table: TranscriptTableView) {
             savePresentation(table)
             imageExporter.setOwner(nil, generation: nil)
-            for case let cell as MessageCell in table.visibleCells { cell.resetImages() }
+            resetVisibleImages(table)
             attached = false
             pendingUpdate = nil; currentUpdate = nil; source = nil; saveViewState = nil
             table.stopEarlierHistory()

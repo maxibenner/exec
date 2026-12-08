@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 import ExecRemote
 import ExecTranscript
@@ -22,6 +23,7 @@ private extension RemoteStore {
     func disconnect() async { await base.disconnect() }
     func request(_ method: String, _ path: String, body: RemoteJSON?) async throws -> RemoteJSON {
         let response = try await base.request(method, path, body: body)
+        if path.hasSuffix("/illustration-image") { messageRequests.append(body ?? .null); return image }
         if path.hasSuffix("/message-image") {
             messageRequests.append(body ?? .null)
             if let rejection { throw rejection }
@@ -68,6 +70,81 @@ private extension RemoteStore {
     }
     private func expectFailure(_ action: () async throws -> Void, line: UInt = #line) async {
         do { try await action(); XCTFail("Expected rejection", line: line) } catch {}
+    }
+
+    private let pixel = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPgEpEDAABoAD1UCKP3AAAAAElFTkSuQmCC"
+
+    private func publish(on store: RemoteStore, html: String = "<p>Chart</p>") throws -> RemoteTranscriptRow.IllustrationImages {
+        let revision = SHA256.hash(data: Data(html.utf8)).map { String(format: "%02x", $0) }.joined()
+        let args: RemoteJSON = .object(["path": .string("chart.html"), "revision": .string(revision), "summary": .string("Chart"),
+            "sources": .array([.object(["kind": .string("image"), "name": .string("photo"), "source": .string("private/chart.png")])])])
+        let plan: RemoteJSON = .object(["role": .string("assistant"), "id": .string("plan"), "status": .string("completed"),
+            "calls": .array([.object(["id": .string("c"), "name": .string("show_file"), "arguments": args])])])
+        let result: RemoteJSON = .object(["role": .string("tool"), "id": .string(asset.uuidString), "callID": .string("c"),
+            "outcome": .string("completed"), "text": .string("Chart"), "details": .object(["type": .string("html"), "version": .number(1),
+                "name": .string("chart.html"), "source": .string(html), "revision": .string(revision)])])
+        store.selected = id
+        store.snapshot = .object(["id": .string(id), "messages": .array([plan, result])])
+        return try XCTUnwrap(RemoteTranscriptRow.project(store.snapshot).first?.illustrationImages)
+    }
+
+    func testIllustrationCacheOnlyAndOneNamedPairedReadWithScopedOfflineReuse() async throws {
+        let cache = cache(), (store, peer, credential) = try await setup(cache)
+        let publication = try publish(on: store), initial = await peer.base.requests
+        peer.image = .object(["value": .string(pixel)])
+        let missing = try await store.illustrationImage(id, publication, "photo", true)
+        XCTAssertNil(missing)
+        await expectFailure { _ = try await store.illustrationImage(id, publication, "private/chart.png", false) }
+        let conversation = id
+        async let first = store.illustrationImage(conversation, publication, "photo", false)
+        async let second = store.illustrationImage(conversation, publication, "photo", false)
+        let values = try await [first, second]
+        XCTAssertEqual(values, [pixel, pixel])
+        let offline = RemoteStore(client: peer, imageCache: cache, loadHost: { credential })
+        _ = try publish(on: offline)
+        let restored = try await offline.illustrationImage(id, publication, "photo", true)
+        XCTAssertEqual(restored, pixel)
+        let changed = try publish(on: offline, html: "<p>Changed</p>")
+        await expectFailure { _ = try await offline.illustrationImage(id, publication, "photo", true) }
+        let newRevision = try await offline.illustrationImage(id, changed, "photo", true)
+        XCTAssertNil(newRevision)
+        let requests = await peer.base.requests
+        XCTAssertEqual(requests.dropFirst(initial.count), ["POST /v1/conversations/\(id)/illustration-image"])
+        XCTAssertEqual(peer.messageRequests, [.object(["publicationID": .string(asset.uuidString.lowercased()), "name": .string("photo")])])
+        let key = RemoteImageCache.Key(publication: publication, name: "photo")
+        let otherHost = await cache.read(.init(try host(key: 9)), cid, key)
+        let otherConversation = await cache.read(.init(credential), UUID(), key)
+        let managed = await cache.read(.init(credential), cid, assetKey(asset))
+        XCTAssertNil(otherHost); XCTAssertNil(otherConversation); XCTAssertNil(managed)
+        store.replaceCredential(credential)
+        let purged = await cache.read(.init(credential), cid, key)
+        XCTAssertNil(purged)
+    }
+
+    func testIllustrationRejectsInvalidResponsesAndRevokedInFlightPublication() async throws {
+        let cache = cache(), (store, peer, credential) = try await setup(cache), publication = try publish(on: store)
+        for invalid in ["https://example.org/a.png", "data:image/gif;base64,R0lG", "data:image/png;base64,???",
+                        "data:image/png;base64," + png.base64EncodedString(), pixel.replacingOccurrences(of: "png", with: "jpeg"),
+                        "data:image/png;base64," + Data(repeating: 0, count: 2 * 1024 * 1024 + 1).base64EncodedString()] {
+            peer.image = .object(["value": .string(invalid)])
+            await expectFailure { _ = try await store.illustrationImage(id, publication, "photo", false) }
+        }
+        peer.image = .object(["value": .string(pixel)])
+        await peer.base.holdNextRequest("POST", "/v1/conversations/\(id)/illustration-image")
+        let pending = Task { try await store.illustrationImage(id, publication, "photo", false) }
+        for _ in 0..<10_000 {
+            if await peer.base.waitingForRequest { break }
+            await Task.yield()
+        }
+        let held = await peer.base.waitingForRequest
+        XCTAssertTrue(held)
+        let previous = store.snapshot
+        store.snapshot = .null
+        store.snapshot = previous // Restoring the page must not revive the old in-flight read.
+        await peer.base.releaseRequest()
+        await expectFailure { _ = try await pending.value }
+        let file = await cache.read(.init(credential), cid, .init(publication: publication, name: "photo"))
+        XCTAssertNil(file)
     }
 
     func testOnDemandScopedGETAndOfflineReuseAfterRestart() async throws {

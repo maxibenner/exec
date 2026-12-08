@@ -1,9 +1,11 @@
 import CryptoKit
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 import ExecRemote
 import ExecTranscript
 
-/// Private Caches storage: <host digest>/<conversation UUID>/<asset UUID or message digest>.
+/// Private Caches storage: <host digest>/<conversation UUID>/<asset UUID or scoped image digest>.
 /// Derive MIME from the bytes rather than trusting a sidecar.
 struct RemoteImageCache: Sendable {
     static let standard = Self(root: URL.cachesDirectory.appending(path: "ExecRemote/Images-v1"))
@@ -21,7 +23,15 @@ struct RemoteImageCache: Sendable {
 
     struct Key: Hashable, Sendable {
         fileprivate let filename: String
+        fileprivate let illustration: Bool
+        fileprivate var limit: Int { illustration ? 2 * 1024 * 1024 : RemoteImageCache.imageLimit }
+
+        init(publication: RemoteTranscriptRow.IllustrationImages, name: String) {
+            illustration = true
+            filename = "illustration-" + RemoteImageCache.digest([publication.publicationID.uuidString, publication.revision, name])
+        }
         init(messageID: String, source: MarkdownImageSource) {
+            illustration = false
             switch source {
             case let .asset(id): filename = id.uuidString // Preserve existing downloads.
             case let .workspace(path): filename = "message-" + RemoteImageCache.digest([messageID, "workspace", path])
@@ -39,10 +49,37 @@ struct RemoteImageCache: Sendable {
         return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func mediaType(_ data: Data) -> String? {
-        if data.starts(with: [0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10]) { return "image/png" }
-        if data.starts(with: [0xff, 0xd8, 0xff]) { return "image/jpeg" }
-        return nil
+    private static func mediaType(_ data: Data, for key: Key) -> String? {
+        let type: UTType
+        if data.starts(with: [0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10]) { type = .png }
+        else if data.starts(with: [0xff, 0xd8, 0xff]) { type = .jpeg }
+        else { return nil }
+        // Do not persist a bad response that the renderer could never display,
+        // or keep returning corrupt disk bytes instead of allowing a fresh tap.
+        if key.illustration {
+            guard let image = CGImageSourceCreateWithData(data as CFData, nil),
+                  CGImageSourceGetType(image) as String? == type.identifier,
+                  CGImageSourceGetStatus(image) == .statusComplete, CGImageSourceGetCount(image) == 1,
+                  let properties = CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [CFString: Any],
+                  let w = properties[kCGImagePropertyPixelWidth] as? Int, (1...8192).contains(w),
+                  let h = properties[kCGImagePropertyPixelHeight] as? Int, (1...8192).contains(h), w * h <= 32_000_000
+            else { return nil }
+        }
+        return type == .png ? "image/png" : "image/jpeg"
+    }
+
+    private static func payload(_ response: RemoteJSON, for key: Key) -> (String, Substring)? {
+        if key.illustration {
+            guard let url = response["value"].string,
+                  url.utf8.count <= ((key.limit + 2) / 3) * 4 + "data:image/jpeg;base64,".utf8.count else { return nil }
+            for type in ["image/png", "image/jpeg"] {
+                let prefix = "data:\(type);base64,"
+                if url.hasPrefix(prefix) { return (type, url.dropFirst(prefix.count)) }
+            }
+            return nil
+        }
+        guard let type = response["mediaType"].string, let data = response["data"].string else { return nil }
+        return (type, data[...])
     }
 
     private func file(_ host: Namespace, _ conversation: UUID, _ image: Key) -> URL {
@@ -58,9 +95,9 @@ struct RemoteImageCache: Sendable {
                 let fm = FileManager.default
                 guard let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
                       info.isRegularFile == true else { continuation.resume(returning: nil); return }
-                guard let size = info.fileSize, size <= Self.imageLimit,
+                guard let size = info.fileSize, size <= image.limit,
                       let data = try? Data(contentsOf: url), data.count == size,
-                      let type = Self.mediaType(data) else {
+                      let type = Self.mediaType(data, for: image) else {
                     try? fm.removeItem(at: url)
                     continuation.resume(returning: nil); return
                 }
@@ -74,10 +111,9 @@ struct RemoteImageCache: Sendable {
         let url = file(host, conversation, image)
         return try await withCheckedThrowingContinuation { continuation in
             Self.io.async {
-                guard let type = response["mediaType"].string, ["image/png", "image/jpeg"].contains(type),
-                      let encoded = response["data"].string, encoded.utf8.count <= ((Self.imageLimit + 2) / 3) * 4,
-                      let data = Data(base64Encoded: encoded), data.count <= Self.imageLimit,
-                      Self.mediaType(data) == type else {
+                guard let (type, encoded) = Self.payload(response, for: image), encoded.utf8.count <= ((image.limit + 2) / 3) * 4,
+                      let data = Data(base64Encoded: String(encoded)), data.count <= image.limit,
+                      Self.mediaType(data, for: image) == type else {
                     continuation.resume(throwing: RemoteFailure("Invalid or oversized image response.")); return
                 }
                 // A full/unwritable cache must not prevent viewing valid host bytes.

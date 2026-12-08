@@ -1,12 +1,114 @@
+import ImageIO
 import SwiftUI
+import UniformTypeIdentifiers
 import WebKit
 
-/// A publication owns its WebKit realm and its layout; neither survives a change of source.
+typealias IllustrationImageLoader = @MainActor (_ name: String, _ cacheOnly: Bool) async throws -> String?
+
+/// The caller keys different publication revisions separately, even for identical HTML.
 struct MobileIllustration: View {
     let source: String
+    var imageNames: [String] = []
+    var loadImage: IllustrationImageLoader = { _, _ in nil }
 
     var body: some View {
-        IllustrationPreview(source: source).id(source)
+        IllustrationPreview(source: source, imageNames: imageNames, loadImage: loadImage)
+            .id(imageNames).id(source)
+    }
+}
+
+/// A source value is data, never a URL to resolve. Bound both encoded and raster sizes
+/// and verify the actual container independently of the caller's MIME declaration.
+private enum IllustrationRaster {
+    static func validate(_ url: String) async -> String? {
+        let limit = 2 * 1024 * 1024
+        let type: UTType, prefix: String
+        if url.hasPrefix("data:image/png;base64,") { type = .png; prefix = "data:image/png;base64," }
+        else if url.hasPrefix("data:image/jpeg;base64,") { type = .jpeg; prefix = "data:image/jpeg;base64," }
+        else { return nil }
+        guard (1...(4 * ((limit + 2) / 3))).contains(url.utf8.count - prefix.utf8.count),
+              let data = Data(base64Encoded: String(url.dropFirst(prefix.count))), data.count <= limit,
+              let image = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetType(image) as String? == type.identifier,
+              CGImageSourceGetStatus(image) == .statusComplete, CGImageSourceGetCount(image) == 1,
+              let props = CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int,
+              (1...8192).contains(w), (1...8192).contains(h), w * h <= 32_000_000 else { return nil }
+        return url
+    }
+}
+
+/// A receiver belongs to one sealed, fully authored guest. No guest-to-host source API.
+@MainActor @Observable private final class ImageReceiver: Identifiable {
+    private(set) var visibility: UUID?
+    func setVisible(_ visible: Bool) {
+        if visible != (visibility != nil) { visibility = visible ? UUID() : nil }
+    }
+
+    init(send: @escaping @MainActor (String, String?) async throws -> Void) { self.send = send }
+    let send: @MainActor (String, String?) async throws -> Void
+}
+
+private struct IllustrationImages: View {
+    let names: [String]
+    let load: IllustrationImageLoader
+    let receiver: ImageReceiver
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var delivered: Set<String> = []
+    @State private var attempted: Set<String> = []
+    @State private var retry = 0
+    @State private var reading = false
+
+    private struct Pass: Equatable { let visibility: UUID; let retry: Int }
+
+    var body: some View {
+        let pass = scenePhase == .active ? receiver.visibility.map { Pass(visibility: $0, retry: retry) } : nil
+        VStack(alignment: .leading) {
+            if pass != nil && !reading && attempted != delivered {
+                Button("Retry Images") {
+                    attempted = delivered
+                    retry += 1
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        // Bound to this ready receiver's visible lifetime, not WebKit layout or transcript updates.
+        .task(id: pass) {
+            guard let pass else { return }
+            reading = true
+            defer { if !Task.isCancelled { reading = false } }
+            do {
+                // Deliver every cache hit before waiting on any remote read.
+                try await read(cacheOnly: true, visibility: pass.visibility)
+                try await read(cacheOnly: false, visibility: pass.visibility)
+            } catch { /* Cancellation stops the pass without delivering a failure event. */ }
+        }
+    }
+
+    private func read(cacheOnly: Bool, visibility: UUID) async throws {
+        func checkCurrent() throws {
+            guard !Task.isCancelled, receiver.visibility == visibility else { throw CancellationError() }
+        }
+        for name in names where !attempted.contains(name) {
+            try checkCurrent()
+            if !cacheOnly { attempted.insert(name) }
+            let value: String?
+            do {
+                let raw = try await load(name, cacheOnly)
+                try checkCurrent()
+                if cacheOnly && raw == nil { continue } // Only a cache miss authorizes a download.
+                if let raw { value = await IllustrationRaster.validate(raw) } else { value = nil }
+            } catch is CancellationError { throw CancellationError() }
+            catch { value = nil }
+            try checkCurrent()
+            attempted.insert(name)
+            do {
+                try await receiver.send(name, value)
+                try checkCurrent()
+                if value != nil { delivered.insert(name) }
+            } catch is CancellationError { throw CancellationError() }
+            catch { /* Leave this name available for an explicit retry. */ }
+        }
     }
 }
 
@@ -23,6 +125,9 @@ private enum RenderMode {
 
 private struct IllustrationPreview: View {
     let source: String
+    let imageNames: [String]
+    let loadImage: IllustrationImageLoader
+    @State private var receiver: ImageReceiver?
     @State private var rules: WKContentRuleList?
     @State private var mode = RenderMode.initial
     @State private var failed = false
@@ -31,17 +136,18 @@ private struct IllustrationPreview: View {
     // Only the content-independent blocker is shared between publications.
     private static let blocker = Task { @MainActor in
         try? await WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "Exec-Mobile-Illustration-v2", encodedContentRuleList: IllustrationDocument.rules)
+            forIdentifier: "Exec-Mobile-Illustration-v3", encodedContentRuleList: IllustrationDocument.rules)
     }
 
     var body: some View {
-        Group {
+        VStack(alignment: .leading) {
             if failed {
                 Label("This illustration couldn’t be displayed offline.", systemImage: "photo")
                     .font(.callout).foregroundStyle(.secondary)
             } else if let rules {
                 ScrollView(.vertical) {
-                    IllustrationWebView(source: source, rules: rules, mode: mode, height: $height) {
+                    IllustrationWebView(source: source, rules: rules, mode: mode, height: $height,
+                                        onReady: imageNames.isEmpty ? nil : { receiver = $0 }) {
                         if mode == .interactive { mode = .readOnly } else { failed = true }
                     }
                     .id(mode).frame(height: min(height, 4096)).allowsHitTesting(mode == .interactive)
@@ -51,6 +157,10 @@ private struct IllustrationPreview: View {
                 }
                 .scrollDisabled(height <= 480)
                 .frame(height: min(height, 480))
+                if mode == .interactive, let receiver, !imageNames.isEmpty, imageNames.count <= 4,
+                   Set(imageNames).count == imageNames.count {
+                    IllustrationImages(names: imageNames, load: loadImage, receiver: receiver).id(receiver.id)
+                }
             } else {
                 ProgressView().accessibilityLabel("Preparing illustration")
             }
@@ -74,12 +184,14 @@ private struct IllustrationPreview: View {
     [{"trigger":{"url-filter":".*"},"action":{"type":"block"}},
      {"trigger":{"url-filter":"^exec-illustration://render/shell$","resource-type":["document"]},"action":{"type":"ignore-previous-rules"}},
      {"trigger":{"url-filter":"^exec-illustration://render/frame$","resource-type":["document"]},"action":{"type":"ignore-previous-rules"}},
-     {"trigger":{"url-filter":"^exec-illustration://render/preview$","resource-type":["document"]},"action":{"type":"ignore-previous-rules"}}]
+     {"trigger":{"url-filter":"^exec-illustration://render/preview$","resource-type":["document"]},"action":{"type":"ignore-previous-rules"}},
+     {"trigger":{"url-filter":"^data:image/png;base64,","resource-type":["image"]},"action":{"type":"ignore-previous-rules"}},
+     {"trigger":{"url-filter":"^data:image/jpeg;base64,","resource-type":["image"]},"action":{"type":"ignore-previous-rules"}}]
     """#
     private static let common = "default-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; connect-src 'none'; worker-src 'none'; style-src 'unsafe-inline'; webrtc 'block'"
     private static let shellPolicy = common + "; script-src 'none'; frame-src " + frame.absoluteString
-    private static let guestPolicy = common + "; script-src 'unsafe-inline'; frame-src 'none'"
-    private static let staticPolicy = common + "; script-src 'none'; frame-src 'none'"
+    private static let guestPolicy = common + "; script-src 'unsafe-inline'; frame-src 'none'; img-src data:"
+    private static let staticPolicy = common + "; script-src 'none'; frame-src 'none'; img-src data:"
     private static let denied = ["camera", "microphone", "display-capture", "geolocation", "payment", "fullscreen",
                                  "autoplay", "picture-in-picture", "clipboard-read", "clipboard-write", "web-share",
                                  "accelerometer", "gyroscope", "magnetometer", "publickey-credentials-get", "publickey-credentials-create"]
@@ -138,6 +250,45 @@ private struct IllustrationPreview: View {
 /// Keep native drops (including Files and Photos) out of WebKit without putting
 /// an overlay over canvas gestures, buttons or range controls.
 private final class IllustrationSurface: WKWebView {
+    weak var receiver: ImageReceiver? { didSet { observeViewport() } }
+    private var scrolling: NSKeyValueObservation?
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        observeViewport()
+    }
+
+    private func observeViewport() {
+        scrolling = nil
+        // A hosted transcript row can be prepared or retained outside the viewport.
+        if receiver != nil, window != nil {
+            var ancestor = superview
+            while let view = ancestor {
+                if let table = view as? UITableView {
+                    scrolling = table.observe(\.contentOffset) { [weak self] _, _ in
+                        MainActor.assumeIsolated { self?.updateVisibility() }
+                    }
+                    break
+                }
+                ancestor = view.superview
+            }
+        }
+        updateVisibility()
+    }
+
+    private func updateVisibility() {
+        guard let receiver else { return }
+        guard window != nil else { receiver.setVisible(false); return }
+        var rect = bounds, child: UIView = self
+        while let parent = child.superview {
+            rect = child.convert(rect, to: parent)
+            if parent.clipsToBounds || parent is UIWindow { rect = rect.intersection(parent.bounds) }
+            if parent.isHidden || rect.isEmpty { receiver.setVisible(false); return }
+            child = parent
+        }
+        receiver.setVisible(true)
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         func disableTransfers(in view: UIView) {
@@ -148,6 +299,7 @@ private final class IllustrationSurface: WKWebView {
             for child in view.subviews { disableTransfers(in: child) }
         }
         disableTransfers(in: self)
+        updateVisibility()
     }
 }
 
@@ -156,6 +308,7 @@ private struct IllustrationWebView: UIViewRepresentable {
     let rules: WKContentRuleList
     let mode: RenderMode
     @Binding var height: CGFloat
+    let onReady: ((ImageReceiver) -> Void)?
     let onFailure: () -> Void
 
     private static let layout = WKContentWorld.world(name: "MobileIllustrationLayout")
@@ -272,6 +425,16 @@ private struct IllustrationWebView: UIViewRepresentable {
             document.write(source); document.close(); return true;
             """
 
+        private static let deliver = """
+            if (!(\(safe))) return false;
+            for (const img of document.querySelectorAll('img[data-exec-source]')) {
+              if (img.getAttribute('data-exec-source') !== detail.name) continue;
+              if (detail.value === null) img.removeAttribute('src'); else img.src = detail.value;
+            }
+            window.dispatchEvent(new CustomEvent('exec-source', {detail}));
+            return true;
+            """
+
         // Measure the actual guest at the proposed row width, not the shell (whose
         // 100%-height iframe just echoes the host's height). Coalesce DOM/resize bursts.
         private static let measure = """
@@ -313,7 +476,7 @@ private struct IllustrationWebView: UIViewRepresentable {
             guard owner.mode == .interactive else { return }
             guard let guest else { fail(); return }
             phase = .running
-            Task { @MainActor in
+            Task { @MainActor [self] in
                 do {
                     guard try await webView.evaluateJavaScript(Self.safe, in: guest, contentWorld: .page) as? Bool == true,
                           view === webView, phase == .running else { fail(); return }
@@ -321,8 +484,32 @@ private struct IllustrationWebView: UIViewRepresentable {
                                                                 in: guest, contentWorld: .page) as? Bool == true else { fail(); return }
                     guard view === webView, phase == .running else { return }
                     _ = try await webView.evaluateJavaScript(Self.measure, in: guest, contentWorld: IllustrationWebView.layout)
+                    guard let onReady = owner.onReady, view === webView, phase == .running else { return }
+                    // document.close() need not have fired load yet. Let even listeners
+                    // installed by the authored load handler run before the first cache hit.
+                    _ = try await webView.callAsyncJavaScript("""
+                        if (document.readyState !== 'complete') await new Promise(done => addEventListener('load', done, {once:true}));
+                        return true;
+                        """, arguments: [:], in: guest, contentWorld: IllustrationWebView.layout)
+                    guard view === webView, phase == .running else { return }
+                    let receiver = ImageReceiver { [weak self] name, value in
+                        guard let self else { throw CancellationError() }
+                        try await send(name: name, value: value)
+                    }
+                    (webView as? IllustrationSurface)?.receiver = receiver
+                    onReady(receiver)
                 } catch { fail() }
             }
+        }
+
+        private func send(name: String, value: String?) async throws {
+            guard !Task.isCancelled, phase == .running, let view, let window = view.window, !window.isHidden,
+                  window.windowScene.map({ $0.activationState == .foregroundActive }) != false, view.url == IllustrationDocument.shell,
+                  let guest else { throw CancellationError() }
+            let detail: [String: Any] = ["kind": "image", "name": name, "value": value as Any? ?? NSNull()]
+            guard try await view.callAsyncJavaScript(Self.deliver, arguments: ["detail": detail],
+                                                     in: guest, contentWorld: .page) as? Bool == true
+            else { throw URLError(.resourceUnavailable) }
         }
 
         private func fail() {

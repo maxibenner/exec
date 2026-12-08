@@ -742,16 +742,18 @@ async fn handle(
         .and_then(|tail| tail.split_once('/'))
         .filter(|_| request.method() == "POST")
         .map(|(_, action)| action);
+    use illustration_source::ReadMode;
+    let illustration_read = match read_action {
+        Some("illustration-source") => Some(ReadMode::Source),
+        Some("illustration-stream") => Some(ReadMode::Stream),
+        Some("illustration-image") => Some(ReadMode::Image),
+        _ => None,
+    };
     let _mutation_permit = if request.method() == "GET"
+        || illustration_read.is_some()
         || matches!(
             read_action,
-            Some(
-                "markdown-image"
-                    | "message-image"
-                    | "illustration-source"
-                    | "illustration-stream"
-                    | "investigate"
-            )
+            Some("markdown-image" | "message-image" | "investigate")
         ) {
         None
     } else {
@@ -1184,14 +1186,14 @@ async fn handle(
         return Err(ApiError::rejected(404, "Route not found."));
     };
     let parts: Vec<_> = tail.split('/').collect();
-    if let Some(action @ ("illustration-source" | "illustration-stream")) = read_action {
-        let streaming = action == "illustration-stream";
+    if let Some(mode) = illustration_read {
         return illustration_source::read_response(
             &host,
             parts[0],
             request,
             &request_cancel,
-            streaming,
+            mode,
+            remote_client,
         )
         .await;
     }

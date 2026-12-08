@@ -120,6 +120,7 @@ extension RelayClient: RemoteTransport {}
     var selected: String? {
         didSet {
             guard selected != oldValue else { return }
+            illustrationGeneration = UUID()
             immediateSend = nil
             if pendingMessage?.conversationID != selected { cancelPendingMessage() }
             snapshot = selected.flatMap { recentConversations.visit($0) } ?? .null
@@ -130,6 +131,10 @@ extension RelayClient: RemoteTransport {}
     }
     var snapshot: RemoteJSON = .null {
         didSet {
+            if snapshot.id != oldValue.id || snapshot["metadata"]["disabledTools"] != oldValue["metadata"]["disabledTools"] {
+                illustrationGeneration = UUID()
+            }
+            illustrationPublications = nil
             recentConversations.update(snapshot)
             updateThinking(snapshot)
         }
@@ -276,6 +281,21 @@ extension RelayClient: RemoteTransport {}
     private(set) var reconnectDelay = 1.5
     private let sleep: @Sendable (Double) async throws -> Void
     private enum ImageMode: Hashable { case cacheOnly, download, metadata }
+    private enum ImageSource {
+        case message(MarkdownImageSource)
+        case illustration(RemoteTranscriptRow.IllustrationImages, name: String)
+
+        func key(messageID: String) -> RemoteImageCache.Key {
+            switch self {
+            case let .message(source): .init(messageID: messageID, source: source)
+            case let .illustration(publication, name): .init(publication: publication, name: name)
+            }
+        }
+    }
+    // Lazily verified from the current selected snapshot, never the UI's retained
+    // navigation presentation. Streaming snapshot updates invalidate this index.
+    @ObservationIgnored private var illustrationPublications: Set<RemoteTranscriptRow.IllustrationImages>?
+    private(set) var illustrationGeneration = UUID()
     private struct ImageID: Hashable {
         let conversation: UUID
         let messageID: String
@@ -284,6 +304,7 @@ extension RelayClient: RemoteTransport {}
     private struct ImageRequest: Hashable {
         let image: ImageID
         let mode: ImageMode
+        let illustrationOwner: UUID?
     }
     private struct ImageResult: Sendable {
         var bytes: (Data, String)?
@@ -467,11 +488,19 @@ extension RelayClient: RemoteTransport {}
     }
     func imageData(_ conversationID: String, _ messageID: String, _ source: MarkdownImageSource,
                    _ cacheOnly: Bool) async throws -> (Data, String)? {
-        try await resolveImage(conversationID, messageID, source, cacheOnly ? .cacheOnly : .download).bytes
+        try await resolveImage(conversationID, messageID, .message(source), cacheOnly ? .cacheOnly : .download).bytes
     }
 
     func imageRatio(_ conversationID: String, _ messageID: String, _ source: MarkdownImageSource) async -> CGFloat? {
-        try? await resolveImage(conversationID, messageID, source, .metadata).ratio
+        try? await resolveImage(conversationID, messageID, .message(source), .metadata).ratio
+    }
+
+    func illustrationImage(_ conversationID: String, _ publication: RemoteTranscriptRow.IllustrationImages,
+                           _ name: String, _ cacheOnly: Bool) async throws -> String? {
+        let result = try await resolveImage(conversationID, publication.publicationID.uuidString.lowercased(),
+                                            .illustration(publication, name: name), cacheOnly ? .cacheOnly : .download)
+        guard let (data, type) = result.bytes else { return nil }
+        return "data:\(type);base64," + data.base64EncodedString()
     }
 
     private func rememberRatio(_ ratio: CGFloat?, for id: ImageID) {
@@ -483,7 +512,7 @@ extension RelayClient: RemoteTransport {}
         imageRatios.updateValue(ratio, forKey: id)
     }
 
-    private func resolveImage(_ conversationID: String, _ messageID: String, _ source: MarkdownImageSource,
+    private func resolveImage(_ conversationID: String, _ messageID: String, _ source: ImageSource,
                               _ mode: ImageMode) async throws -> ImageResult {
         guard conversationID.utf8.count == 36, let cid = UUID(uuidString: conversationID) else {
             throw RemoteFailure("Invalid conversation identifier.")
@@ -496,22 +525,33 @@ extension RelayClient: RemoteTransport {}
             throw RemoteFailure("Conversation is no longer available.")
         }
         let namespace = RemoteImageCache.Namespace(host), connection = connectionGeneration, token = UUID()
+        let owner: UUID? = if case .illustration = source { illustrationGeneration } else { nil }
         imageReads[token] = cid
         defer { imageReads.removeValue(forKey: token) }
         func checkCurrent() throws {
             try Task.checkCancellation()
             guard hostIsActive, imageReads[token] == cid, connection == connectionGeneration,
                   self.host.map(RemoteImageCache.Namespace.init) == namespace else { throw CancellationError() }
+            if case let .illustration(publication, name) = source {
+                guard owner == illustrationGeneration, selected == conversationID,
+                      snapshot.id == conversationID, publication.names.contains(name) else {
+                    throw CancellationError()
+                }
+                if illustrationPublications == nil {
+                    illustrationPublications = Set(RemoteTranscriptRow.project(snapshot).compactMap(\.illustrationImages))
+                }
+                guard illustrationPublications?.contains(publication) == true else { throw CancellationError() }
+            }
         }
         try checkCurrent()
-        let id = ImageID(conversation: cid, messageID: messageID, key: .init(messageID: messageID, source: source))
+        let id = ImageID(conversation: cid, messageID: messageID, key: source.key(messageID: messageID))
         if mode == .metadata {
             if let memo = imageRatios[id] { return ImageResult(ratio: memo) }
             // A remote URL would require downloading bytes just to measure it.
-            if case .https = source { return ImageResult() }
+            if case .message(.https) = source { return ImageResult() }
             guard connected else { return ImageResult() }
         }
-        let request = ImageRequest(image: id, mode: mode)
+        let request = ImageRequest(image: id, mode: mode, illustrationOwner: owner)
         let task: Task<ImageResult, Error>
         if let flight = imageFlights[request], flight.connection == connection, imageReads[flight.owner] == cid {
             task = flight.task
@@ -564,18 +604,22 @@ extension RelayClient: RemoteTransport {}
         return ratio.isFinite && ratio > 0 ? ratio : nil
     }
 
-    private func requestImage(_ id: ImageID, source: MarkdownImageSource, metadataOnly: Bool) async throws -> RemoteJSON {
+    private func requestImage(_ id: ImageID, source: ImageSource, metadataOnly: Bool) async throws -> RemoteJSON {
         let base = "/v1/conversations/\(id.conversation.uuidString.lowercased())"
         let value: String
         switch source {
-        case let .asset(asset):
+        case let .illustration(publication, name):
+            return try await client.request("POST", "\(base)/illustration-image", body: .object([
+                "publicationID": .string(publication.publicationID.uuidString.lowercased()), "name": .string(name)
+            ]))
+        case let .message(.asset(asset)):
             let uuid = asset.uuidString.lowercased()
             if !metadataOnly { return try await client.request("GET", "\(base)/images/\(uuid)") }
             value = "asset:" + uuid
-        case let .workspace(path):
+        case let .message(.workspace(path)):
             guard !path.contains("://") else { throw RemoteFailure("Invalid workspace image path.") }
             value = path
-        case let .https(url):
+        case let .message(.https(url)):
             guard url.prefix(8).lowercased() == "https://" else { throw RemoteFailure("Invalid HTTPS image URL.") }
             value = url
         }
@@ -592,6 +636,7 @@ extension RelayClient: RemoteTransport {}
 
     /// Call on the discarded store after the saved-host directory commits a forget.
     func purgeCachedImages() {
+        illustrationGeneration = UUID()
         imageReads.removeAll(); imageRatios.removeAll(); imageCatalog = nil
         if let host { imageCache.purge(.init(host)) }
     }
