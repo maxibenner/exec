@@ -58,6 +58,10 @@ xcodebuild -project ExecRemote.xcodeproj -scheme ExecRemote \
 
 Store tests additionally use a manually released thinking-delay clock and fake change notifications for cancellation, response gaps, operation replacement, session switching, hidden streaming and suspension. Native tests drive the disclosure action and scroll-state input directly; physical touch/momentum, interactive keyboard dismissal and on-device Reduce Motion still need manual validation.
 
+## Transcript artifacts
+
+**Save Image to Files** retrieves the original PNG or JPEG only on tap, from the paired host that owns the conversation. Browsing history does not fetch image bytes. Repeat saves use a device cache (64 MiB total) until evicted. Confirmed conversation deletion clears its cached images; forgetting the host clears its cache. A copy exported to Files is independent. Published HTML has an offline, static inline preview; scripts, live sources and external resources do not run on the phone.
+
 ## Settings
 
 General contains the shared automatic title, auto mode, and default model settings. System Prompt is separate. Editing shared settings requires a connection.

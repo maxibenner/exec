@@ -124,6 +124,45 @@ final class TranscriptProjectionTests: XCTestCase {
         }
     }
 
+    func testInlineHTMLRequiresTheMatchingCompletedPublicationAndExactBytes() {
+        let source = "<p>Exact bytes.</p>\n", revision = "7b22ff7ff281599b995d4808497d7cbc1baa822a22dc60332b621172256b9676"
+        let payload: [String: RemoteJSON] = ["type": .string("html"), "version": .number(1), "name": .string("chart.html"),
+                                              "revision": .string(revision), "source": .string(source)]
+        let args: RemoteJSON = .object(["path": .string("chart.html"), "revision": .string(revision),
+                                        "title": .string("Chart"), "summary": .string("Summary")])
+        let show = plan("s", tool: "show_file", arguments: args), shown = result("s", details: .object(payload))
+        XCTAssertEqual(rows([show, shown]).map(\.content), [.illustration(source: source, revision: revision, caption: "Chart\nSummary")])
+        for (key, value): (String, RemoteJSON) in [("type", .string("file_inspection")), ("version", .number(2)),
+                ("name", .string("other.html")), ("revision", .string(String(repeating: "a", count: 64))),
+                ("source", .string(source.trimmingCharacters(in: .newlines))), ("source", .null)] {
+            var malformed = payload; malformed[key] = value
+            XCTAssertNotNil(rows([show, result("s", details: .object(malformed))]).first?.message["text"].string, key)
+        }
+        for messages in [[show, result("s", outcome: "failed", details: .object(payload))],
+                         [show, plan("other", tool: "inspect_file"), shown],
+                         [plan("s", tool: "create_illustration", arguments: args), shown], [shown]] {
+            XCTAssertFalse(rows(messages).contains { if case .illustration = $0.content { true } else { false } })
+        }
+    }
+
+    func testDownloadsUseOnlyKnownPublicImagesAndDoNotTrustMarkdownOrInspectionIDs() {
+        let uploaded = UUID(), generated = UUID(), shown = UUID(), other = UUID()
+        let revision = String(repeating: "a", count: 64)
+        func image(_ id: UUID) -> RemoteJSON { .object(["id": .string(id.uuidString), "sha256": .string(revision)]) }
+        func details(_ id: UUID, _ type: String, _ origin: String = "") -> RemoteJSON {
+            .object(["type": .string(type), "origin": .string(origin), "image": image(id)])
+        }
+        let user: RemoteJSON = .object(["id": .string("input"), "role": .string("user"), "images": .array([image(uploaded)])])
+        let args: RemoteJSON = .object(["path": .string("asset:" + shown.uuidString), "revision": .string(revision)])
+        let md = [shown, uploaded, generated, other, shown].map { "![Chart](asset:\($0.uuidString))" }.joined(separator: "\n\n")
+        let messages = [user, plan("gen", tool: "generate_image"), result("gen", details: details(generated, "image", "generated")),
+                        plan("show", tool: "show_file", arguments: args), result("show", details: details(shown, "shown_image")),
+                        plan("private", tool: "inspect_file"), result("private", details: details(other, "image", "generated")),
+                        plan("mismatch", tool: "show_file", arguments: args), result("mismatch", details: details(other, "shown_image")),
+                        plan("reply", tool: "shell", text: md)]
+        XCTAssertEqual(rows(messages).map { $0.downloads.map(\.id) }, [[uploaded], [generated], [shown], [], [shown, uploaded, generated]])
+    }
+
     func testScreenshotListingsAreActivityOnlyAndCapturesStayInToolCards() {
         for target in ["list_windows", "desktop", "window"] {
             let isListing = target == "list_windows"

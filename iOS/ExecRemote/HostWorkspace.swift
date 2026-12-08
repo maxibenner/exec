@@ -131,7 +131,7 @@ import ExecRemote
         isChangingHost = true
         defer { isChangingHost = false }
         if selectedHostID != nil { await activeStore.deactivateHost() }
-        if let id { stores.removeValue(forKey: id) }
+        if let id { stores.removeValue(forKey: id)?.purgeCachedImages() }
         directory = next
         if let record = next.hosts.first(where: { $0.id == next.selectedID }) {
             let store = store(for: record)

@@ -311,6 +311,13 @@ async fn uploaded_and_generated_images_survive_restart_and_last_fork_owns_deleti
             & 0o777,
         0o600
     );
+    let route = |cid: &str, asset: &str| format!("/v1/conversations/{cid}/images/{asset}");
+    let input_route = route(&c.id, &image.id);
+    // Merely uploading into the right conversation is not a transcript reference.
+    assert_eq!(
+        client.call("GET", &input_route, None).await,
+        Err(exec_agent::Error::Api(404))
+    );
     client
         .submit_images(&c.id, "", std::slice::from_ref(&image))
         .await
@@ -335,6 +342,39 @@ async fn uploaded_and_generated_images_survive_restart_and_last_fork_owns_deleti
         .unwrap();
     assert_eq!(p.generated.load(Ordering::SeqCst), 1);
     assert!(p.requests.lock().unwrap().last().unwrap().images.len() >= 2);
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let payload = json!({"data": STANDARD.encode(png()), "mediaType":"image/png"});
+    for id in [&image.id, &generated.id] {
+        assert_eq!(
+            client.call("GET", &route(&c.id, id), None).await.unwrap(),
+            payload
+        );
+    }
+    let anonymous = reqwest::get(format!("http://{}{input_route}", service.address))
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), 401);
+    for invalid in [route("bad", &image.id), route(&c.id, "bad")] {
+        assert_eq!(
+            client.call("GET", &invalid, None).await,
+            Err(exec_agent::Error::Api(400))
+        );
+    }
+    let other = client
+        .create("test", workspace.path().to_str().unwrap())
+        .await
+        .unwrap();
+    client
+        .submit(&other.id, &format!("![Guess](asset:{})", generated.id))
+        .await
+        .unwrap();
+    terminal(&client, &other.id).await;
+    assert_eq!(
+        client
+            .call("GET", &route(&other.id, &generated.id), None)
+            .await,
+        Err(exec_agent::Error::Api(404))
+    );
     let fork = client.fork(&c.id).await.unwrap();
     service.close().await.unwrap();
     let service = start_persistent_service(

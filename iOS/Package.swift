@@ -12,8 +12,8 @@ let package = Package(
             name: "ExecRemoteStore",
             dependencies: [.product(name: "ExecRemote", package: "ExecRemote")],
             path: "ExecRemote",
-            exclude: ["Assets.xcassets", "ExecRemoteApp.swift", "HostConnectionOverlay.swift", "Info.plist", "NativeTranscript.swift", "MessagePasteTextView.swift", "RemoteUIFixture.swift", "TranscriptUIFixture.swift", "ScannerView.swift"],
-            sources: ["RemoteStore.swift", "HostWorkspace.swift", "ConversationPresentation.swift", "DeviceStore.swift", "TranscriptScrollState.swift", "ThinkingIndicatorLifecycle.swift"]
+            exclude: ["Assets.xcassets", "ExecRemoteApp.swift", "HostConnectionOverlay.swift", "Info.plist", "MobileIllustration.swift", "NativeTranscript.swift", "MessagePasteTextView.swift", "RemoteUIFixture.swift", "TranscriptUIFixture.swift", "ScannerView.swift"],
+            sources: ["RemoteStore.swift", "RemoteImageCache.swift", "HostWorkspace.swift", "ConversationPresentation.swift", "DeviceStore.swift", "TranscriptScrollState.swift", "ThinkingIndicatorLifecycle.swift"]
         ),
         .testTarget(name: "ExecRemoteStoreTests", dependencies: ["ExecRemoteStore"], path: "Tests")
     ]

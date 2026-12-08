@@ -1191,6 +1191,22 @@ async fn handle(
     if read_action == Some("markdown-image") {
         return markdown_image::read_response(&host, parts[0], request, &request_cancel).await;
     }
+    if method == "GET"
+        && let [cid, "images", image_id] = parts.as_slice()
+    {
+        identifier(cid)?;
+        identifier(image_id)?;
+        let image = options
+            .manager
+            .get(cid)?
+            .download_image(image_id)
+            .await?
+            .ok_or_else(|| ApiError::rejected(404, "Image not found."))?;
+        return Ok(json_response(
+            200,
+            json!({"data":image.base64,"mediaType":image.media_type}),
+        ));
+    }
     if method == "DELETE" && parts.len() == 3 && parts[1] == "images" {
         identifier(parts[0])?;
         identifier(parts[2])?;

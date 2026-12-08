@@ -567,6 +567,18 @@ impl Conversation {
     pub(crate) fn has_public_image(&self, id: &str) -> bool {
         self.state().record.has_public_image(id)
     }
+    pub(crate) async fn download_image(&self, id: &str) -> Result<Option<ImageInput>> {
+        let Some(image) = self.state().record.downloadable_image(id).cloned() else {
+            return Ok(None);
+        };
+        let reader = self
+            .images
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(Error::Invalid("Image storage is unavailable."))?;
+        reader.load(&image).await.map(Some)
+    }
     pub fn resources(&self) -> Vec<ResourceRef> {
         self.state().record.resources.clone()
     }

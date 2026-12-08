@@ -189,6 +189,52 @@ impl ConversationRecord {
                 if call_id == &resource.call_id && image.id == id))
     }
 
+    /// A download needs both current ownership and an explicit display reference.
+    /// Resource reservations, Markdown text and model-only pixels aren't publications.
+    pub(super) fn downloadable_image(&self, id: &str) -> Option<&ImageRef> {
+        if !self.has_public_image(id) {
+            return None;
+        }
+        // Tool results follow their assistant batch in call order. Bind a result
+        // to its call rather than trusting its image metadata alone.
+        let mut batch = [].iter();
+        for message in self.messages.iter().chain(&self.pending_input) {
+            match message {
+                Message::User { images, .. } => {
+                    if let Some(image) = images.iter().find(|image| image.id == id) {
+                        return Some(image);
+                    }
+                    batch = [].iter();
+                }
+                Message::Assistant { calls, .. } => batch = calls.iter(),
+                Message::Tool {
+                    call_id,
+                    outcome,
+                    details,
+                    ..
+                } => {
+                    let Some(call) = batch.next() else { continue };
+                    if call.id != *call_id || *outcome != ToolOutcome::Completed {
+                        continue;
+                    }
+                    let image = match (call.name.as_str(), details) {
+                        ("show_file", Some(ToolDetails::ShownImage { image })) => image,
+                        ("generate_image", Some(ToolDetails::Image { image, origin }))
+                            if origin == "generated" =>
+                        {
+                            image
+                        }
+                        _ => continue,
+                    };
+                    if image.id == id {
+                        return Some(image);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.metadata.validate()?;
         if self.usage.as_ref().is_some_and(|usage| !usage.valid()) {
@@ -845,6 +891,38 @@ mod file_result_tests {
                 .unwrap()
                 .push(json!({"id":new_id(),"kind":"image","callID":"result"}));
             rejects(&record, "/resources", reserved);
+        }
+    }
+
+    #[test]
+    fn inspecting_a_capture_does_not_publish_it_but_showing_it_does() {
+        let image = image();
+        let id = image["id"].as_str().unwrap();
+        let mut capture = result_record(
+            "take_screenshot",
+            json!({"target":"desktop"}),
+            json!({"type":"image","origin":"screenshot","image":image}),
+        );
+        capture["resources"] = json!([{"id":id,"kind":"image","callID":"result"}]);
+        for (tool, kind) in [
+            ("inspect_file", "file_inspection"),
+            ("show_file", "shown_image"),
+        ] {
+            let mut args = json!({"path":format!("asset:{id}"), "revision":image["sha256"]});
+            if tool == "show_file" {
+                args["title"] = json!("Chart");
+                args["summary"] = json!("Result");
+            }
+            let mut next = result_record(tool, args, json!({"type":kind,"image":image}));
+            next["messages"][1]["calls"][0]["id"] = json!("next");
+            next["messages"][2]["callID"] = json!("next");
+            let mut record = capture.clone();
+            record["messages"]
+                .as_array_mut()
+                .unwrap()
+                .extend_from_slice(&next["messages"].as_array().unwrap()[1..]);
+            let record = parse(&record).recover().unwrap();
+            assert_eq!(record.downloadable_image(id).is_some(), tool == "show_file");
         }
     }
 

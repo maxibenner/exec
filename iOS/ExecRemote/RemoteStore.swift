@@ -259,6 +259,9 @@ extension RelayClient: RemoteTransport {}
     private(set) var lastChangeNotification: RemoteChangeNotification?
     private(set) var reconnectDelay = 1.5
     private let sleep: @Sendable (Double) async throws -> Void
+    private let imageCache: RemoteImageCache
+    @ObservationIgnored private var imageReads: [UUID: UUID] = [:]
+    @ObservationIgnored private var imageCatalog: Set<UUID>?
     private let client: any RemoteTransport
     private let backgroundTime: any SendBackgroundTime
     private var backgroundEnd: (() -> Void)?
@@ -279,6 +282,7 @@ extension RelayClient: RemoteTransport {}
     private let saveHost: (PairedHost) throws -> Void
     private let forgetHost: () throws -> Void
     init(client: any RemoteTransport = RelayClient(),
+         imageCache: RemoteImageCache? = nil,
          backgroundTime: any SendBackgroundTime = NoSendBackgroundTime(),
          loadHost: () throws -> PairedHost? = { nil },
          saveHost: @escaping (PairedHost) throws -> Void = { _ in },
@@ -288,12 +292,20 @@ extension RelayClient: RemoteTransport {}
          bufferNow: @escaping () -> ContinuousClock.Instant = { .now },
          bufferSleep: @escaping @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(30)) },
          hostIsActive: Bool = true) {
+        // Synthetic stores never inspect or prune the app's persistent files.
+        self.imageCache = imageCache ?? (client is RelayClient ? .standard :
+            RemoteImageCache(root: URL.temporaryDirectory.appending(path: UUID().uuidString)))
         self.thinking = ThinkingIndicatorLifecycle(sleep: thinkingSleep)
         self.client = client; self.backgroundTime = backgroundTime
         self.saveHost = saveHost; self.forgetHost = forgetHost
         self.hostIsActive = hostIsActive
         self.sleep = sleep; self.bufferNow = bufferNow; self.bufferSleep = bufferSleep
-        do { host = try loadHost() } catch { self.error = error.localizedDescription }
+        do {
+            host = try loadHost()
+            // A newly saved invitation may point at the same host as a previous
+            // pairing. Do not inherit its bytes before the new handshake.
+            if let host, host.invitation.secret != nil { self.imageCache.purge(.init(host)) }
+        } catch { self.error = error.localizedDescription }
     }
     private func updateThinking(_ value: RemoteJSON) {
         let id = value["id"].string ?? ""
@@ -415,6 +427,46 @@ extension RelayClient: RemoteTransport {}
             if !state.snapshot["messages"].array.contains(where: { $0.id == messageID }) { immediateSend = nil }
         }
     }
+    func downloadImage(_ conversationID: String, _ imageID: UUID) async throws -> (Data, String) {
+        guard conversationID.utf8.count == 36, let cid = UUID(uuidString: conversationID) else {
+            throw RemoteFailure("Invalid conversation identifier.")
+        }
+        guard hostIsActive, let host, host.invitation.secret == nil else {
+            throw RemoteFailure(Self.hostConnectionRequiredMessage)
+        }
+        guard imageCatalog?.contains(cid) != false,
+              !deletions.pendingIDs.contains(where: { UUID(uuidString: $0) == cid }) else {
+            throw RemoteFailure("Conversation is no longer available.")
+        }
+        let namespace = RemoteImageCache.Namespace(host), connection = connectionGeneration, token = UUID()
+        imageReads[token] = cid
+        defer { imageReads.removeValue(forKey: token) }
+        func checkCurrent() throws {
+            try Task.checkCancellation()
+            guard hostIsActive, imageReads[token] == cid, connection == connectionGeneration,
+                  self.host.map(RemoteImageCache.Namespace.init) == namespace else { throw CancellationError() }
+        }
+        try checkCurrent()
+        let cached = await imageCache.read(namespace, cid, imageID)
+        try checkCurrent()
+        if let cached { return cached }
+        guard connected else { throw RemoteFailure(Self.hostConnectionRequiredMessage) }
+        let path = "/v1/conversations/\(cid.uuidString.lowercased())/images/\(imageID.uuidString.lowercased())"
+        let response: RemoteJSON
+        do { response = try await client.request("GET", path) }
+        catch { try checkCurrent(); throw error }
+        try checkCurrent()
+        let result = try await imageCache.store(response, namespace, cid, imageID)
+        try checkCurrent()
+        return result
+    }
+
+    /// Call on the discarded store after the saved-host directory commits a forget.
+    func purgeCachedImages() {
+        imageReads.removeAll(); imageCatalog = nil
+        if let host { imageCache.purge(.init(host)) }
+    }
+
     func pair(_ text: String) async {
         guard !isConnecting, !hasPendingCommands else { return }
         do {
@@ -423,7 +475,7 @@ extension RelayClient: RemoteTransport {}
             // Preserve the identity even when pairing acknowledgement is lost.
             try saveHost(host)
             clearConversationState()
-            self.host = host
+            replaceCredential(host)
             await connect()
         } catch { self.error = error.localizedDescription }
     }
@@ -497,6 +549,8 @@ extension RelayClient: RemoteTransport {}
     }
 
     func replaceCredential(_ credential: PairedHost) {
+        purgeCachedImages()
+        if host.map(RemoteImageCache.Namespace.init) != .init(credential) { imageCache.purge(.init(credential)) }
         host = credential
         cachedHostNotice = nil
     }
@@ -640,6 +694,7 @@ extension RelayClient: RemoteTransport {}
         guard canForget else { return }
         do {
             try forgetHost()
+            purgeCachedImages()
             clearConversationState()
             host = nil
             // Keep the foreground observer alive for a subsequent pairing.
@@ -762,7 +817,10 @@ extension RelayClient: RemoteTransport {}
         let ticket = catalogReadTicket
         let list: [RemoteJSON], settings: RemoteJSON
         do {
-            list = try await client.request("GET", "/v1/conversations").array
+            guard case .array(let rows) = try await client.request("GET", "/v1/conversations") else {
+                throw RemoteFailure("Invalid conversation catalog.")
+            }
+            list = rows
             guard generation == hostGeneration, connection == connectionGeneration, !Task.isCancelled,
                   readGeneration == snapshotGeneration, ticket == catalogReadTicket else { return false }
             settings = try await client.request("GET", "/v1/library")
@@ -783,6 +841,16 @@ extension RelayClient: RemoteTransport {}
         conversations = deletions.reconcile(list); library = settings
         hasLoadedConversations = true; hasLoadedLibrary = true
         let ids = Set(conversations.compactMap { $0["id"].string }).union(deletions.pendingIDs)
+        // Only a complete, well-formed UUID catalog is authoritative for disk
+        // cleanup. Presentation also supports synthetic rows with non-UUID IDs.
+        if let host, list.allSatisfy({ $0["id"].string.flatMap(UUID.init(uuidString:)) != nil }) {
+            let retained = Set(ids.compactMap(UUID.init(uuidString:)))
+            if retained != imageCatalog {
+                imageCatalog = retained
+                imageReads = imageReads.filter { retained.contains($0.value) }
+                imageCache.retain(retained, on: .init(host))
+            }
+        }
         recentConversations.retain(ids)
         deferredHistoryRefreshes = deferredHistoryRefreshes.filter { recentConversations.contains($0) }
         syncStates = syncStates.filter { recentConversations.contains($0.key) }
@@ -1162,6 +1230,11 @@ extension RelayClient: RemoteTransport {}
             guard generation == hostGeneration else { return }
             snapshotGeneration += 1
             deletions.accept(id)
+            if let host, let cid = UUID(uuidString: id) {
+                imageReads = imageReads.filter { $0.value != cid }
+                imageCatalog?.remove(cid)
+                imageCache.purge(.init(host), conversation: cid)
+            }
             recentConversations.remove(id)
             thinking.remove(id)
             transcriptViewStates.removeValue(forKey: id)

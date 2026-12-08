@@ -1,3 +1,5 @@
+import CryptoKit
+import Foundation
 #if canImport(ExecTranscript)
 import ExecTranscript
 #endif
@@ -7,11 +9,24 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
     public let id: String
     public enum Content: Equatable, Sendable {
         case message(RemoteJSON)
+        case illustration(source: String, revision: String, caption: String)
         case toolRun(count: Int, expanded: Bool)
         case tool(call: RemoteJSON, result: RemoteJSON, expanded: Bool, first: Bool = true, last: Bool = true)
     }
 
+    public struct ImageDownload: Equatable, Sendable {
+        public let id: UUID
+        public let name: String?
+
+        fileprivate init?(_ image: RemoteJSON) {
+            guard let raw = image["id"].string, let id = UUID(uuidString: raw) else { return nil }
+            self.id = id
+            self.name = image["name"].string
+        }
+    }
+
     public let content: Content
+    public private(set) var downloads: [ImageDownload] = []
     public var message: RemoteJSON {
         if case .message(let value) = content { return value }
         return .null
@@ -61,18 +76,37 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
             }
         }
 
-        for message in snapshot["messages"].array {
+        let messages = snapshot["messages"].array
+        var planIndex: Int?
+        var knownImages: [UUID: ImageDownload] = [:]
+        for (index, message) in messages.enumerated() {
+            if message["role"].string != "tool" { planIndex = message["role"].string == "assistant" ? index : nil }
             guard let id = message["id"].string, !id.isEmpty, seen.insert(id).inserted else { continue }
             switch message["role"].string {
             case "user":
                 finishRun()
                 calls.removeAll(keepingCapacity: true)
-                rows.append(Self(id: id, content: .message(message)))
+                let images = message["images"].array.compactMap(ImageDownload.init)
+                for image in images { knownImages[image.id] = image }
+                rows.append(Self(id: id, content: .message(message), downloads: images))
             case "assistant":
                 let text = message["text"].string ?? ""
                 if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !message["images"].array.isEmpty {
                     finishRun()
-                    rows.append(Self(id: id, content: .message(message)))
+                    var downloads: [ImageDownload] = []
+                    if !knownImages.isEmpty, text.contains("!["), text.contains("asset:") {
+                        var used: Set<UUID> = []
+                        func collect(_ block: MarkdownBlock) {
+                            for ref in block.imageReferences {
+                                if case .asset(let id) = ref.source, let image = knownImages[id], used.insert(id).inserted {
+                                    downloads.append(image)
+                                }
+                            }
+                            block.children.forEach(collect)
+                        }
+                        MarkdownDocument.parse(text).forEach(collect)
+                    }
+                    rows.append(Self(id: id, content: .message(message), downloads: downloads))
                 }
                 for call in message["calls"].array {
                     if let id = call["id"].string, !id.isEmpty { calls[id] = call }
@@ -96,15 +130,54 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
                 case .action: actions.append((id, call, message))
                 case .publication:
                     finishRun()
-                    // Remote publications have metadata, not trusted preview bytes.
                     let text = publicationText(name: name, call: call, result: message)
-                    rows.append(Self(id: id, content: .message(.object(["id": .string(id), "role": .string("tool"), "text": .string(text)]))))
+                    // A provider ID alone isn't a publication binding. The result must
+                    // follow its own plan at the ordinal of its own call on this page.
+                    let bound = planIndex.map { plan in
+                        let calls = messages[plan]["calls"].array, ordinal = index - plan - 1
+                        return calls.indices.contains(ordinal) && calls[ordinal] == call
+                    } ?? false
+                    if bound, let illustration = verifiedHTML(name: name, call: call, result: message, caption: text) {
+                        rows.append(Self(id: id, content: illustration))
+                    } else {
+                        let image = bound ? managedImage(name: name, call: call, result: message) : nil
+                        if let image { knownImages[image.id] = image }
+                        let metadata: RemoteJSON = .object(["id": .string(id), "role": .string("tool"), "text": .string(text)])
+                        rows.append(Self(id: id, content: .message(metadata), downloads: image.map { [$0] } ?? []))
+                    }
                 }
             default: continue
             }
         }
         finishRun()
         return rows
+    }
+
+    private static func managedImage(name: String, call: RemoteJSON, result: RemoteJSON) -> ImageDownload? {
+        let details = result["details"], image = details["image"], args = call["arguments"]
+        switch (name, details["type"].string, details["origin"].string) {
+        case ("generate_image", "image", "generated"): break
+        case ("show_file", "shown_image", _):
+            guard let id = image["id"].string, args["path"].string == "asset:" + id,
+                  let revision = image["sha256"].string, revision.wholeMatch(of: #/[0-9a-f]{64}/#) != nil,
+                  args["revision"].string == revision else { return nil }
+        default: return nil
+        }
+        return ImageDownload(image)
+    }
+
+    private static func verifiedHTML(name: String, call: RemoteJSON, result: RemoteJSON, caption: String) -> Content? {
+        let details = result["details"], args = call["arguments"]
+        guard name == "show_file" || name == "show_html", details["type"].string == "html",
+              details["version"].number == 1, let path = details["name"].string, path.utf8.count <= 255,
+              path.wholeMatch(of: #/[A-Za-z0-9][A-Za-z0-9._-]*\.html/#) != nil,
+              args[name == "show_html" ? "name" : "path"].string == path,
+              let revision = details["revision"].string, args["revision"].string == revision,
+              let summary = args["summary"].string, let text = result["text"].string, summary.utf8.elementsEqual(text.utf8),
+              let html = details["source"].string, html.utf8.count <= 24 * 1024, !html.utf8.contains(0),
+              !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              SHA256.hash(data: Data(html.utf8)).map({ String(format: "%02x", $0) }).joined() == revision else { return nil }
+        return .illustration(source: html, revision: revision, caption: caption)
     }
 
     private static func publicationText(name: String, call: RemoteJSON, result: RemoteJSON) -> String {

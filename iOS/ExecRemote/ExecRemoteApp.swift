@@ -470,7 +470,8 @@ struct ConversationScreen: View {
                              sendPin: store.transcriptSendPin(for: conversationID),
                              saveViewState: { id, value in store.saveTranscriptViewState(value, for: id) },
                              bottomPadding: bottomOverlayHeight, hasEarlier: store.connected && store.selected == conversationID && store.hasEarlierMessages,
-                             loadEarlier: { if store.selected == conversationID { await store.loadEarlier() } })
+                             loadEarlier: { if store.selected == conversationID { await store.loadEarlier() } },
+                             downloadImage: store.downloadImage)
                 // Replace only the empty UIKit transcript, not the composer's
                 // focus-owning overlay, when a cold session receives history.
                 .id(current.snapshot == .null)

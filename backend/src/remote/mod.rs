@@ -389,6 +389,9 @@ pub(crate) fn permits(method: &str, path: &str) -> bool {
         return true;
     }
     let parts: Vec<_> = path.split('/').collect();
+    if let ["", "v1", "conversations", cid, "images", image_id] = parts.as_slice() {
+        return method == "GET" && valid_id(cid) && valid_id(image_id);
+    }
     if parts.len() < 4
         || parts[1] != "v1"
         || parts[2] != "conversations"
@@ -623,6 +626,28 @@ mod tests {
         assert!(!permits("PUT", &route));
         assert!(!permits("POST", &format!("{route}?force=true")));
         assert!(!permits("POST", "/v1/conversations/not-an-id/clear"));
+    }
+
+    #[test]
+    fn image_download_only_permits_an_exact_scoped_get() {
+        let cid = crate::core::new_id();
+        let image = crate::core::new_id();
+        let route = format!("/v1/conversations/{cid}/images/{image}");
+        assert!(permits("GET", &route));
+        for method in ["POST", "PUT", "HEAD", "DELETE", "PATCH"] {
+            assert!(!permits(method, &route));
+        }
+        for invalid in [
+            format!("/v1/images/{image}"),
+            format!("/v1/conversations/bad/images/{image}"),
+            format!("/v1/conversations/{cid}/images/{}", image.replace('-', "")),
+            format!("{route}/"),
+            format!("{route}/extra"),
+            format!("{route}?raw=true"),
+            route.replace("/images/", "/images%2F"),
+        ] {
+            assert!(!permits("GET", &invalid), "{invalid}");
+        }
     }
 
     #[test]
