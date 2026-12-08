@@ -60,7 +60,7 @@ Store tests additionally use a manually released thinking-delay clock and fake c
 
 ## Transcript artifacts
 
-**Save Image to Files** retrieves the original PNG or JPEG only on tap, from the paired host that owns the conversation. Browsing history does not fetch image bytes. Repeat saves use a device cache (64 MiB total) until evicted. Confirmed conversation deletion clears its cached images; forgetting the host clears its cache. A copy exported to Files is independent. Published HTML has an offline, static inline preview; scripts, live sources and external resources do not run on the phone.
+**Save Image to Files** retrieves the original PNG or JPEG only on tap, from the paired host that owns the conversation. Browsing history does not fetch image bytes. Repeat saves use a device cache (64 MiB total) until evicted. Confirmed conversation deletion clears its cached images; forgetting the host clears its cache. A copy exported to Files is independent. Published HTML can run inline scripts and respond to taps on iOS 18.4 or later. If the offline sandbox is unavailable, the phone displays a static preview instead. Live sources, external libraries, and network or file access remain unavailable.
 
 ## Settings
 

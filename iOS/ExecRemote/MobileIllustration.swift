@@ -1,7 +1,7 @@
 import SwiftUI
 import WebKit
 
-/// A read-only preview. Changing publications discards the previous WebKit realm and its layout.
+/// A publication owns its WebKit realm and its layout; neither survives a change of source.
 struct MobileIllustration: View {
     let source: String
 
@@ -10,16 +10,28 @@ struct MobileIllustration: View {
     }
 }
 
+private enum RenderMode {
+    case interactive, readOnly
+
+    static var initial: Self {
+        // Before 18.4 there is no public open-panel veto. A tap on an ordinary
+        // button could activate a file picker, even without an authored file input.
+        if #available(iOS 18.4, *) { return .interactive }
+        return .readOnly
+    }
+}
+
 private struct IllustrationPreview: View {
     let source: String
     @State private var rules: WKContentRuleList?
+    @State private var mode = RenderMode.initial
     @State private var failed = false
     @State private var height: CGFloat = 96
 
     // Only the content-independent blocker is shared between publications.
     private static let blocker = Task { @MainActor in
         try? await WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "Exec-Mobile-Static-Illustration-v1", encodedContentRuleList: IllustrationDocument.rules)
+            forIdentifier: "Exec-Mobile-Illustration-v2", encodedContentRuleList: IllustrationDocument.rules)
     }
 
     var body: some View {
@@ -28,11 +40,11 @@ private struct IllustrationPreview: View {
                 Label("This illustration couldn’t be displayed offline.", systemImage: "photo")
                     .font(.callout).foregroundStyle(.secondary)
             } else if let rules {
-                // Only the native container scrolls; guest links, file pickers, selection menus
-                // and form controls never receive a touch. Bound both the row and backing view.
                 ScrollView(.vertical) {
-                    StaticWebView(source: source, rules: rules, height: $height, failed: $failed)
-                        .frame(height: min(height, 4096)).allowsHitTesting(false)
+                    IllustrationWebView(source: source, rules: rules, mode: mode, height: $height) {
+                        if mode == .interactive { mode = .readOnly } else { failed = true }
+                    }
+                    .id(mode).frame(height: min(height, 4096)).allowsHitTesting(mode == .interactive)
                     if height > 4096 {
                         Text("Illustration clipped for preview.").font(.caption).foregroundStyle(.secondary)
                     }
@@ -53,131 +65,281 @@ private struct IllustrationPreview: View {
     }
 }
 
-/// The sole URL returns these in-memory bytes once. No path resolution, file access or proxy.
+/// One-shot in-memory documents. There is no path resolution, file access or proxy.
 @MainActor private final class IllustrationDocument: NSObject, WKURLSchemeHandler {
-    static let url = URL(string: "exec-illustration://render/document")!
+    static let shell = URL(string: "exec-illustration://render/shell")!
+    static let frame = URL(string: "exec-illustration://render/frame")!
+    static let preview = URL(string: "exec-illustration://render/preview")!
     static let rules = #"""
     [{"trigger":{"url-filter":".*"},"action":{"type":"block"}},
-     {"trigger":{"url-filter":"^exec-illustration://render/document$","resource-type":["document"]},"action":{"type":"ignore-previous-rules"}}]
+     {"trigger":{"url-filter":"^exec-illustration://render/shell$","resource-type":["document"]},"action":{"type":"ignore-previous-rules"}},
+     {"trigger":{"url-filter":"^exec-illustration://render/frame$","resource-type":["document"]},"action":{"type":"ignore-previous-rules"}},
+     {"trigger":{"url-filter":"^exec-illustration://render/preview$","resource-type":["document"]},"action":{"type":"ignore-previous-rules"}}]
     """#
-    // sandbox is a response directive (not a meta tag). No sandbox exceptions, including same-origin.
-    private static let headers = [
-        "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
-        "Content-Security-Policy": "sandbox; default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; frame-src 'none'; form-action 'none'; base-uri 'none'; webrtc 'block'",
-        "Permissions-Policy": "camera=(), microphone=(), display-capture=(), geolocation=(), payment=(), fullscreen=(), autoplay=(), clipboard-read=(), clipboard-write=(), web-share=()",
-        "X-DNS-Prefetch-Control": "off", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"
-    ]
-    private var bytes: Data?
-
-    init(source: String) {
-        bytes = Data("""
-        <!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-        <style>@layer exec-defaults {
+    private static let common = "default-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; connect-src 'none'; worker-src 'none'; style-src 'unsafe-inline'; webrtc 'block'"
+    private static let shellPolicy = common + "; script-src 'none'; frame-src " + frame.absoluteString
+    private static let guestPolicy = common + "; script-src 'unsafe-inline'; frame-src 'none'"
+    private static let staticPolicy = common + "; script-src 'none'; frame-src 'none'"
+    private static let denied = ["camera", "microphone", "display-capture", "geolocation", "payment", "fullscreen",
+                                 "autoplay", "picture-in-picture", "clipboard-read", "clipboard-write", "web-share",
+                                 "accelerometer", "gyroscope", "magnetometer", "publickey-credentials-get", "publickey-credentials-create"]
+    static let theme = """
+        @layer exec-defaults {
           :root {color-scheme:light dark; font: 1em/1.4 -apple-system,system-ui,sans-serif; --exec-label:CanvasText;
             --exec-secondary-label:GrayText; --exec-accent:-apple-system-blue; --exec-separator:-apple-system-separator;
             --exec-series-1:-apple-system-blue; --exec-series-2:-apple-system-orange; --exec-series-3:-apple-system-purple; --exec-series-4:-apple-system-green}
           body {margin:0;color:var(--exec-label)} .exec-card {padding:1em;border:1px solid var(--exec-separator);border-radius:8px}
-        }</style>
-        \(source)
-        """.utf8)
+        }
+        """
+    private static func head(_ policy: String) -> String {
+        """
+        <!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta http-equiv="Content-Security-Policy" content="\(policy)"><meta http-equiv="x-dns-prefetch-control" content="off">
+        """
+    }
+
+    private var resources: [URL: (policy: String, data: Data)]
+
+    init(staticSource: String?) {
+        if let staticSource {
+            resources = [Self.preview: (Self.staticPolicy + "; sandbox", Data("""
+                \(Self.head(Self.staticPolicy))<style>\(Self.theme)</style>\(staticSource)
+                """.utf8))]
+        } else {
+            // Neither document contains guest bytes. Both the iframe attribute and
+            // response sandbox omit same-origin, forms, popups, downloads and navigation.
+            let shell = """
+                \(Self.head(Self.shellPolicy))
+                <style>html,body,iframe{border:0;margin:0;padding:0;width:100%;height:100%;display:block;background:transparent}body{overflow:hidden}</style>
+                <iframe title="Illustration" sandbox="allow-scripts" referrerpolicy="no-referrer"
+                  allow="\(Self.denied.map { "\($0) 'none'" }.joined(separator: "; "))" src="\(Self.frame.absoluteString)"></iframe>
+                """
+            resources = [Self.shell: (Self.shellPolicy, Data(shell.utf8)),
+                         Self.frame: (Self.guestPolicy + "; sandbox allow-scripts", Data((Self.head(Self.guestPolicy) + "<body></body>").utf8))]
+        }
     }
 
     func webView(_ webView: WKWebView, start task: any WKURLSchemeTask) {
-        guard task.request.url == Self.url, task.request.httpMethod == "GET", let bytes,
-              let response = HTTPURLResponse(url: Self.url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: Self.headers)
-        else { task.didFailWithError(URLError(.resourceUnavailable)); return }
-        self.bytes = nil
+        guard task.request.httpMethod == "GET", let url = task.request.url,
+              let resource = resources.removeValue(forKey: url) else { task.didFailWithError(URLError(.resourceUnavailable)); return }
+        let headers = ["Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
+                       "Content-Security-Policy": resource.policy, "Permissions-Policy": Self.denied.map { "\($0)=()" }.joined(separator: ", "),
+                       "X-DNS-Prefetch-Control": "off", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"]
+        guard let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)
+        else { task.didFailWithError(URLError(.cannotParseResponse)); return }
         task.didReceive(response)
-        task.didReceive(bytes)
+        task.didReceive(resource.data)
         task.didFinish()
     }
 
     func webView(_ webView: WKWebView, stop task: any WKURLSchemeTask) {} // Served synchronously.
 }
 
-private struct StaticWebView: UIViewRepresentable {
+/// Keep native drops (including Files and Photos) out of WebKit without putting
+/// an overlay over canvas gestures, buttons or range controls.
+private final class IllustrationSurface: WKWebView {
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        func disableTransfers(in view: UIView) {
+            for interaction in view.interactions {
+                if interaction is UIDropInteraction { view.removeInteraction(interaction) }
+                if let drag = interaction as? UIDragInteraction { drag.isEnabled = false }
+            }
+            for child in view.subviews { disableTransfers(in: child) }
+        }
+        disableTransfers(in: self)
+    }
+}
+
+private struct IllustrationWebView: UIViewRepresentable {
     let source: String
     let rules: WKContentRuleList
+    let mode: RenderMode
     @Binding var height: CGFloat
-    @Binding var failed: Bool
+    let onFailure: () -> Void
+
+    private static let layout = WKContentWorld.world(name: "MobileIllustrationLayout")
+    private var firstURL: URL { mode == .interactive ? IllustrationDocument.shell : IllustrationDocument.preview }
 
     func makeCoordinator() -> Coordinator { Coordinator(owner: self) }
 
     func makeUIView(context: Context) -> WKWebView {
+        let interactive = mode == .interactive
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
-        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        config.defaultWebpagePreferences.allowsContentJavaScript = interactive
+        if interactive { config.defaultWebpagePreferences.isLockdownModeEnabled = true }
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        config.preferences.isFraudulentWebsiteWarningEnabled = false
+        config.preferences.isElementFullscreenEnabled = false
+        config.preferences.isTextInteractionEnabled = false
         config.dataDetectorTypes = []
         config.mediaTypesRequiringUserActionForPlayback = .all
+        config.allowsAirPlayForMediaPlayback = false
+        config.allowsPictureInPictureMediaPlayback = false
+        if #available(iOS 18.0, *) { config.writingToolsBehavior = .none }
         config.userContentController.add(rules)
-        config.setURLSchemeHandler(IllustrationDocument(source: source), forURLScheme: "exec-illustration")
+        if interactive { config.userContentController.add(context.coordinator, contentWorld: Self.layout, name: "height") }
+        config.setURLSchemeHandler(IllustrationDocument(staticSource: interactive ? nil : source), forURLScheme: "exec-illustration")
 
-        let view = WKWebView(frame: .zero, configuration: config)
+        let view = IllustrationSurface(frame: .zero, configuration: config)
         view.isOpaque = false
         view.backgroundColor = .clear
         view.scrollView.backgroundColor = .clear
         view.scrollView.isScrollEnabled = false
-        view.isUserInteractionEnabled = false
+        view.isUserInteractionEnabled = interactive
         view.allowsLinkPreview = false
+        view.setAllMediaPlaybackSuspended(true, completionHandler: nil)
         view.navigationDelegate = context.coordinator
         view.uiDelegate = context.coordinator
-        context.coordinator.observeSize(of: view)
-        view.load(URLRequest(url: IllustrationDocument.url))
+        context.coordinator.view = view
+        if !interactive { context.coordinator.observeStaticSize(of: view) }
+        view.load(URLRequest(url: firstURL))
         return view
     }
 
-    func updateUIView(_ view: WKWebView, context: Context) {} // Immutable for this source identity.
+    func updateUIView(_ view: WKWebView, context: Context) {} // Immutable for this source and mode.
 
     static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
+        coordinator.view = nil
         coordinator.sizeObservation = nil
+        view.configuration.userContentController.removeScriptMessageHandler(forName: "height", contentWorld: layout)
         view.navigationDelegate = nil
         view.uiDelegate = nil
         view.stopLoading()
     }
 
-    @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
-        private enum Phase { case initial, requested, sealed }
+    @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+        private enum Phase { case initial, mainResponse, frameAction, frameResponse, sealed, running, failed }
         private var phase = Phase.initial
-        private let owner: StaticWebView
+        private let owner: IllustrationWebView
+        private var guest: WKFrameInfo?
+        weak var view: WKWebView?
         var sizeObservation: NSKeyValueObservation?
 
-        init(owner: StaticWebView) { self.owner = owner }
+        init(owner: IllustrationWebView) { self.owner = owner }
 
-        func observeSize(of view: WKWebView) {
+        private func setHeight(_ h: CGFloat) {
+            guard view != nil, h.isFinite else { return }
+            let height = min(4097, max(96, ceil(h)))
+            if owner.height != height { owner.height = height }
+        }
+
+        func observeStaticSize(of view: WKWebView) {
             sizeObservation = view.scrollView.observe(\.contentSize, options: [.new]) { [weak self] _, change in
-                guard let h = change.newValue?.height, h.isFinite else { return }
-                Task { @MainActor [weak self] in
-                    guard let self, sizeObservation != nil else { return }
-                    let height = min(4097, max(96, ceil(h)))
-                    if owner.height != height { owner.height = height }
-                }
+                guard let h = change.newValue?.height else { return }
+                Task { @MainActor [weak self] in self?.setHeight(h) }
             }
         }
 
+        func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard phase == .running, message.webView === view, !message.frameInfo.isMainFrame,
+                  message.frameInfo.request.url == IllustrationDocument.frame, let h = message.body as? Double else { return }
+            setHeight(h)
+        }
+
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
-            guard phase == .initial, action.navigationType == .other, !action.shouldPerformDownload,
-                  action.sourceFrame.isMainFrame, action.targetFrame?.isMainFrame == true,
-                  action.request.httpMethod == "GET", action.request.url == IllustrationDocument.url else { return .cancel }
-            phase = .requested
+            guard webView === view, action.navigationType == .other, !action.shouldPerformDownload,
+                  action.sourceFrame.isMainFrame, let target = action.targetFrame, action.request.httpMethod == "GET" else { return .cancel }
+            switch (phase, target.isMainFrame, action.request.url) {
+            case (.initial, true, owner.firstURL): phase = .mainResponse
+            case (.frameAction, false, IllustrationDocument.frame): guest = target; phase = .frameResponse
+            default: return .cancel
+            }
             return .allow
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse) async -> WKNavigationResponsePolicy {
-            guard phase == .requested, response.isForMainFrame, response.canShowMIMEType,
-                  response.response.url == IllustrationDocument.url, response.response.mimeType == "text/html" else { return .cancel }
-            phase = .sealed
+            guard webView === view, response.canShowMIMEType, response.response.mimeType == "text/html" else { return .cancel }
+            switch (phase, response.isForMainFrame, response.response.url) {
+            case (.mainResponse, true, owner.firstURL): phase = owner.mode == .interactive ? .frameAction : .sealed
+            case (.frameResponse, false, IllustrationDocument.frame): phase = .sealed
+            default: return .cancel
+            }
             return .allow
         }
 
+        // Lockdown is a public configuration request, not the proof. Probe the pristine
+        // page world (not an isolated global) before even sending the source argument.
+        private static let safe = """
+            self !== top && parent === top && self.origin === 'null' && location.href === '\(IllustrationDocument.frame.absoluteString)' &&
+            !('RTCPeerConnection' in self) && !('webkitRTCPeerConnection' in self) && !('WebTransport' in self)
+            """
+        private static let render = """
+            if (!(\(safe))) return false;
+            const sheet = new CSSStyleSheet(); sheet.replaceSync(theme);
+            document.open(); document.adoptedStyleSheets = [sheet];
+            document.write(source); document.close(); return true;
+            """
+
+        // Measure the actual guest at the proposed row width, not the shell (whose
+        // 100%-height iframe just echoes the host's height). Coalesce DOM/resize bursts.
+        private static let measure = """
+            (() => {
+              // Fragments without a doctype otherwise inherit WebKit's viewport-height
+              // body floor, preventing a once-tall preview from ever shrinking again.
+              const quirks = new CSSStyleSheet();
+              quirks.replaceSync('@layer { :where(html,body) { height:fit-content } }');
+              let pending = false, previous = -1;
+              function measure() {
+                pending = false;
+                const body = document.body;
+                if (!body) return;
+                const backCompat = document.compatMode === 'BackCompat';
+                if (backCompat) document.adoptedStyleSheets.push(quirks);
+                let h;
+                try {
+                  const rect = body.getBoundingClientRect();
+                  let bottom = rect.top + body.scrollHeight;
+                  if (document.scrollingElement === body) {
+                    const range = document.createRange(); range.selectNodeContents(body);
+                    bottom = range.getBoundingClientRect().bottom;
+                  }
+                  h = Math.min(4097, Math.ceil(scrollY + Math.max(document.documentElement.getBoundingClientRect().bottom,
+                    Math.max(rect.bottom, bottom) + (parseFloat(getComputedStyle(body).marginBottom) || 0))));
+                } finally { if (backCompat) document.adoptedStyleSheets.pop(); }
+                if (h !== previous) { previous = h; webkit.messageHandlers.height.postMessage(h); }
+              }
+              function schedule() { if (!pending) { pending = true; setTimeout(measure, 32); } }
+              new ResizeObserver(schedule).observe(document.documentElement);
+              new MutationObserver(schedule).observe(document, {subtree:true, childList:true, attributes:true, characterData:true});
+              addEventListener('resize', schedule); addEventListener('load', schedule, true); measure();
+            })()
+            """
+
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            if phase != .sealed { owner.failed = true }
+            guard webView === view else { return }
+            guard phase == .sealed else { if phase != .running { fail() }; return }
+            guard owner.mode == .interactive else { return }
+            guard let guest else { fail(); return }
+            phase = .running
+            Task { @MainActor in
+                do {
+                    guard try await webView.evaluateJavaScript(Self.safe, in: guest, contentWorld: .page) as? Bool == true,
+                          view === webView, phase == .running else { fail(); return }
+                    guard try await webView.callAsyncJavaScript(Self.render, arguments: ["source": owner.source, "theme": IllustrationDocument.theme],
+                                                                in: guest, contentWorld: .page) as? Bool == true else { fail(); return }
+                    guard view === webView, phase == .running else { return }
+                    _ = try await webView.evaluateJavaScript(Self.measure, in: guest, contentWorld: IllustrationWebView.layout)
+                } catch { fail() }
+            }
         }
-        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) { owner.failed = true }
-        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) { owner.failed = true }
-        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { owner.failed = true }
+
+        private func fail() {
+            guard view != nil, phase != .failed else { return }
+            phase = .failed
+            owner.onFailure()
+        }
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) { fail() }
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) { fail() }
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { fail() }
         func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                      for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? { nil }
+        func webView(_ webView: WKWebView, contextMenuConfigurationFor elementInfo: WKContextMenuElementInfo) async -> UIContextMenuConfiguration? { nil }
+        func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo) async {}
+        func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo) async -> Bool { false }
+        func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?,
+                     initiatedByFrame frame: WKFrameInfo) async -> String? { nil }
         @available(iOS 18.4, *)
         func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
                      initiatedByFrame frame: WKFrameInfo) async -> [URL]? { nil }

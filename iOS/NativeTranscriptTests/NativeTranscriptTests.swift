@@ -1,5 +1,7 @@
 import XCTest
 import UIKit
+import SwiftUI
+import WebKit
 import ExecRemote
 import ExecTranscript
 
@@ -365,5 +367,96 @@ import ExecTranscript
         update(coordinator, table, thinking: false)
         try await settle(table)
         XCTAssertTrue(table.tableFooterView.map { dots($0).isEmpty } ?? true)
+    }
+}
+
+@MainActor final class MobileIllustrationTests: XCTestCase {
+    private func mount(_ source: String) throws -> UIWindow {
+        guard #available(iOS 18.4, *) else { throw XCTSkip("Earlier iOS versions use the read-only preview") }
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        window.rootViewController = UIHostingController(rootView: MobileIllustration(source: source))
+        window.makeKeyAndVisible()
+        return window
+    }
+
+    private func waitForText(_ text: String, in window: UIWindow) async throws -> WKWebView {
+        func webView(in view: UIView) -> WKWebView? {
+            if let web = view as? WKWebView { return web }
+            for child in view.subviews { if let web = webView(in: child) { return web } }
+            return nil
+        }
+        var observed = "No loaded WebKit view"
+        let deadline = ContinuousClock.now + .seconds(10)
+        repeat {
+            window.layoutIfNeeded()
+            if let web = webView(in: window), !web.isLoading, let url = web.url {
+                guard web.configuration.defaultWebpagePreferences.allowsContentJavaScript else {
+                    observed = "Renderer selected the read-only preview at \(url)"
+                    break
+                }
+                // Find searches the rendered guest without same-origin access or a native bridge.
+                if try await web.find(text, configuration: WKFindConfiguration()).matchFound { return web }
+                observed = "No match in \(url)"
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        } while ContinuousClock.now < deadline
+        return try XCTUnwrap(nil as WKWebView?, "Expected '\(text)'; \(observed)")
+    }
+
+    func testAuthoredScriptUpdatesButtonAndClickChangesItsLabel() async throws {
+        let window = try mount("""
+            <!doctype html><button style="position:fixed;inset:0">Loading</button>
+            <script>
+              const button = document.querySelector('button');
+              button.textContent = 'Counter ready';
+              button.addEventListener('click', () => button.textContent = 'Count is one');
+              addEventListener('message', e => { if (e.data === 'press') button.click() });
+            </script>
+            """)
+        defer { window.isHidden = true }
+        let web = try await waitForText("Counter ready", in: window)
+        // A DOM click alone would pass with UIKit interaction disabled or SwiftUI
+        // swallowing touches. The button fills the guest; hit-test at its center.
+        let center = web.convert(CGPoint(x: web.bounds.midX, y: web.bounds.midY), to: window)
+        let hit = try XCTUnwrap(window.hitTest(center, with: nil))
+        XCTAssertTrue(hit.isDescendant(of: web), "Expected WebKit to receive touches over the button")
+        _ = try await web.evaluateJavaScript("frames[0].postMessage('press', '*'); true")
+        _ = try await waitForText("Count is one", in: window)
+    }
+
+    func testGuestIsIsolatedAndRemainsUsableAfterBlockedNavigation() async throws {
+        let window = try mount("""
+            <!doctype html><output></output><a href="about:blank">Leave</a>
+            <script>
+              const status = document.querySelector('output');
+              const probe = 'https://127.0.0.1:0/offline-test';
+              let noParentAccess = false;
+              try { void parent.document } catch (e) { noParentAccess = e.name === 'SecurityError' }
+              const violation = new Promise(resolve => {
+                document.addEventListener('securitypolicyviolation', e => {
+                  if (e.effectiveDirective === 'connect-src') resolve();
+                });
+              });
+              Promise.all([violation, fetch(probe).then(() => false, () => true)]).then(([, rejected]) => {
+                const noDirectTransport = [typeof RTCPeerConnection, typeof webkitRTCPeerConnection, typeof WebTransport]
+                    .every(type => type === 'undefined');
+                if (self !== top && self.origin === 'null' && noParentAccess && !window.webkit?.messageHandlers &&
+                    noDirectTransport && rejected) status.textContent = 'Isolated and offline';
+              });
+              addEventListener('message', e => {
+                if (e.data === 'navigate') {
+                  document.querySelector('a').click();
+                  setTimeout(() => status.textContent = 'Still in original guest', 200);
+                }
+              });
+            </script>
+            """)
+        defer { window.isHidden = true }
+        let web = try await waitForText("Isolated and offline", in: window)
+        let shell = try XCTUnwrap(web.url)
+        _ = try await web.evaluateJavaScript("frames[0].postMessage('navigate', '*'); true")
+        let remaining = try await waitForText("Still in original guest", in: window)
+        XCTAssertTrue(remaining === web)
+        XCTAssertEqual(remaining.url, shell)
     }
 }
