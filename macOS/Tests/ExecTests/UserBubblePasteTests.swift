@@ -24,6 +24,7 @@ import AppKit
                 try expect(run == NSRange(location: position, length: 1) && tip?.utf8.elementsEqual(full.utf8) == true)
                 let badge = text.attribute(.attachment, at: position, effectiveRange: nil) as? ComposerPasteAttachment
                 let cell = badge?.attachmentCell as? NSTextAttachmentCell
+                try expect(cell?.stringValue == (offset == 0 ? "2 pasted words" : "0 pasted words"))
                 try expect(cell?.attributedStringValue.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == color)
             }
             for (range, expected) in [(NSRange(location: index, length: 1), first),

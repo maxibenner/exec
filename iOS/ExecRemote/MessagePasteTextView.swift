@@ -56,8 +56,7 @@ final class MessagePasteBadge: NSTextAttachment {
 
     @MainActor init(source: String, bodyFont: UIFont, surface: MessageTextSurface, traits: UITraitCollection) {
         self.source = source
-        let count = source.count
-        title = "\(count) pasted \(count == 1 ? "character" : "characters")"
+        title = PasteBadgeLabel.title(for: source)
         let style = NSMutableParagraphStyle()
         style.lineBreakMode = .byTruncatingTail
         label = NSAttributedString(string: title, attributes: [

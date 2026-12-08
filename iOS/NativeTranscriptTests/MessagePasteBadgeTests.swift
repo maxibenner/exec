@@ -19,10 +19,12 @@ import XCTest
             view.update(source: source + "\n[Image attachment]", pastes: runs, surface: surface)
             XCTAssertEqual(view.text, prefix + "\u{fffc}\u{fffc}" + suffix + "\n[Image attachment]")
             XCTAssertEqual(view.accessibilityValue, source + "\n[Image attachment]")
-            let badge = try XCTUnwrap(view.attributedText.attribute(.attachment, at: position + 1,
-                                                                  effectiveRange: nil) as? MessagePasteBadge)
-            XCTAssertEqual(badge.title, "1 pasted character")
-            XCTAssertNotNil(badge.image)
+            for (offset, title) in ["2 pasted words", "0 pasted words"].enumerated() {
+                let badge = try XCTUnwrap(view.attributedText.attribute(.attachment, at: position + offset,
+                                                                        effectiveRange: nil) as? MessagePasteBadge)
+                XCTAssertEqual(badge.title, title)
+                XCTAssertNotNil(badge.image)
+            }
             XCTAssertEqual(view.attributedText.attribute(.foregroundColor, at: position, effectiveRange: nil) as? UIColor, surface.textColor)
             for (selection, expected) in [(NSRange(location: position, length: 1), first),
                                           (NSRange(location: position + 1, length: 2), second + "]"),

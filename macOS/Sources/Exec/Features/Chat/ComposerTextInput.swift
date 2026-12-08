@@ -343,8 +343,7 @@ struct ComposerTextInput: NSViewRepresentable {
             guard isEditable, let text = pasteboard.string(forType: type), !text.isEmpty else { return false }
             let range = rangeForUserTextChange
             guard range.location != NSNotFound else { return false }
-            let isLarge = text.count >= 500 || text.split(whereSeparator: \.isNewline)
-                .lazy.filter { !$0.allSatisfy(\.isWhitespace) }.prefix(6).count == 6
+            let isLarge = text.count >= 800
             let paste = ComposerDraft(parts: [isLarge ? .paste(text) : .inlinePaste(text)])
             // Validated replacement participates in native cut/delete and undo/redo.
             return performValidatedReplacement(in: range, with: paste.attributedString(font: font ?? .preferredFont(forTextStyle: .body)))

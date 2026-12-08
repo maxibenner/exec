@@ -1,4 +1,5 @@
 import AppKit
+import ExecTranscript
 
 /// One selectable TextKit character in the composer or transcript; `text` is the unmodified paste.
 final class ComposerPasteAttachment: NSTextAttachment {
@@ -10,8 +11,7 @@ final class ComposerPasteAttachment: NSTextAttachment {
         self.text = text
         super.init(data: nil, ofType: nil)
 
-        let count = text.count
-        let label = "\(count) pasted \(count == 1 ? "character" : "characters")"
+        let label = PasteBadgeLabel.title(for: text)
         let cell = BadgeCell(textCell: label)
         let style = NSMutableParagraphStyle()
         style.lineBreakMode = .byTruncatingTail

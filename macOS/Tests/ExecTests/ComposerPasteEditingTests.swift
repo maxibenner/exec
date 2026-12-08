@@ -17,8 +17,8 @@ import AppKit
         view.onChange = { draft = $0 }
         view.update(draft: draft, session: ObjectIdentifier(view), request: nil, enabled: true, focused: false)
 
-        let first = "  cafe\u{301}\r\n雪\t\none\ntwo\nthree\nfour"
-        let second = "👩🏽‍💻\nβ  \none\ntwo\nthree\nfour"
+        let first = "  cafe\u{301}\r\n雪\t\n" + String(repeating: "first paste\n", count: 80)
+        let second = "👩🏽‍💻\nβ  \n" + String(repeating: "second paste\n", count: 80)
         editor.setSelectedRange((editor.string as NSString).range(of: "old"))
         try paste(first, into: editor)
         editor.insertText(" + ", replacementRange: editor.selectedRange())
@@ -63,10 +63,9 @@ import AppKit
         view.onChange = { draft = $0 }
         view.update(draft: draft, session: ObjectIdentifier(view), request: nil, enabled: true, focused: false)
         for (text, compact) in [
-            (String(repeating: "👩🏽‍💻", count: 499), false),
-            (String(repeating: "👩🏽‍💻", count: 500), true),
-            ("one\r\n\r\ntwo\n \nthree\nfour\nfive\n", false),
-            ("one\r\n\r\ntwo\n \nthree\nfour\nfive\nsix", true)
+            (String(repeating: "👩🏽‍💻", count: 799), false),
+            (String(repeating: "👩🏽‍💻", count: 800), true),
+            ("one\r\n\r\ntwo\n \nthree\nfour\nfive\nsix", false)
         ] {
             editor.selectAll(nil)
             try paste(text, into: editor)
@@ -83,7 +82,9 @@ import AppKit
         view.update(draft: ComposerDraft(), session: ObjectIdentifier(view), request: nil, enabled: true, focused: false)
         let width: CGFloat = 360
         let standardHeight = view.height(for: width)
-        try paste(String(repeating: "a", count: 500), into: editor)
+        try paste(String(repeating: "a", count: 800), into: editor)
+        let badge = editor.textStorage?.attribute(.attachment, at: 0, effectiveRange: nil) as? ComposerPasteAttachment
+        try expect((badge?.attachmentCell as? NSTextAttachmentCell)?.stringValue == "1 pasted word")
         try expect(view.height(for: width) == standardHeight)
         editor.insertText(" Agyp", replacementRange: editor.selectedRange())
         try expect(view.height(for: width) == standardHeight)
@@ -106,7 +107,7 @@ import AppKit
         view.update(draft: draft, session: ObjectIdentifier(view), request: nil, enabled: true, focused: false)
         try expect(window.makeFirstResponder(editor))
         editor.setSelectedRange(NSRange(location: 1, length: 3))
-        let raw = "one\ntwo\nthree\nfour\nfive\nsix"
+        let raw = String(repeating: "line one\nline two\n", count: 50)
         try paste(raw, into: editor)
         let pasted = draft.parts
         try expect(pasted == [.text("L"), .paste(raw), .text("R")])
@@ -135,7 +136,7 @@ import AppKit
                         enabled: true, focused: false, editingState: session)
         }
 
-        let raw = String(repeating: "👩🏽‍💻e\u{301}\n", count: 100)
+        let raw = String(repeating: "👩🏽‍💻 cafe\u{301}!\r\n", count: 100)
         var saved = ComposerDraft("")
         let original = ComposerTextInput.EditorScrollView()
         original.onChange = { saved = $0 }
@@ -149,7 +150,7 @@ import AppKit
         try expect(editor.string == "\u{fffc}")
         let badge = editor.textStorage?.attribute(.attachment, at: 0, effectiveRange: nil) as? ComposerPasteAttachment
         try expect(badge?.text == raw)
-        try expect((badge?.attachmentCell as? NSTextAttachmentCell)?.stringValue == "300 pasted characters")
+        try expect((badge?.attachmentCell as? NSTextAttachmentCell)?.stringValue == "100 pasted words")
         let width: CGFloat = 360
         let size = badge?.attachmentCell?.cellSize() ?? .zero
         try expect(size.width > 0 && size.width < width && size.height > 0)
