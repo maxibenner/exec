@@ -1,9 +1,7 @@
 Features
-- Continue investigations in a new sessions
-- Gallery navigation for expanded images
+- Direct connection from the remote app over WebRTC when possible
+- Connect multiple accounts from the same provider
+- Added remote image previews
 
 Updates
-- UI improvements for the ivnestigation popup
-- Added additional logging to sessions failures
-- Window listings appear only in the activity indicator on success, and screenshots stay inside expanded tool cards unless explicitly shown.
-- Refined confirmation copy and form layouts, and kept image gallery placeholders the size of the image area.
+- Create a new folder in the workspace picker
