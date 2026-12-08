@@ -15,7 +15,7 @@ import UniformTypeIdentifiers
 
     private static let sourceLimit = 64
     // Shared by the decoded thumbnails and their original compressed bytes.
-    private static let cacheByteLimit = 48 * 1024 * 1024
+    private static let cacheByteLimit = 480 * 1024 * 1024
     private var conversationID: UUID?
     private var states: [MarkdownImageSource: State] = [:]
     @ObservationIgnored private var transport: (any AgentTransport)?
