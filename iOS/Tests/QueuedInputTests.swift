@@ -132,6 +132,9 @@ private struct QueuedInputTransport: RemoteTransport {
         try await untilWaiting(transport, "POST", steer)
         let rowID = try XCTUnwrap(store.queuedMessages(for: id).last?.id)
         await transport.base.setSnapshot(snapshot(pending: [transport.sentID], committed: [existingID], state: "running"))
+        await store.open(id).value // Host queue update races ahead of the steer ACK.
+        XCTAssertEqual(store.queuedMessages(for: id).map(\.id), [transport.sentID])
+        XCTAssertFalse(store.canCancelQueuedMessage(rowID: transport.sentID, conversationID: id))
         await transport.base.release("POST", steer)
         await sending.value
         XCTAssertEqual(store.queuedMessages(for: id).map(\.id), [rowID])

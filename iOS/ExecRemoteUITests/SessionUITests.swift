@@ -574,27 +574,25 @@ import UIKit
         let originalHeight = controls.frame.height
         app.buttons["Send"].tap()
 
-        let pending = queuedBubbles(app).firstMatch
+        let pending = localTranscriptBubbles(app).firstMatch
         XCTAssertTrue(pending.waitForExistence(timeout: 5))
         let firstID = pending.identifier
-        XCTAssertEqual(pending.value as? String, original)
-        let queuedLayout = try stableLayout(app, matching: [firstID: .textView, "chat-composer-controls": .any])
+        XCTAssertEqual(pending.textViews.firstMatch.value as? String, original)
+        let queuedLayout = try stableLayout(app, matching: [firstID: .cell, "chat-composer-controls": .any])
         let queuedComposer = try frame("chat-composer-controls", in: queuedLayout)
         XCTAssertEqual(queuedComposer.height, originalHeight, accuracy: 1)
         XCTAssertLessThanOrEqual(pending.frame.maxY, queuedComposer.minY)
         wait(NSPredicate { _, _ in lastMessage.frame.maxY <= pending.frame.minY }, on: lastMessage)
-        XCTAssertEqual(localTranscriptBubbles(app).count, 0, "Buffered input must not be a transcript cell")
+        XCTAssertEqual(queuedBubbles(app).count, 0)
         XCTAssertFalse(app.buttons["Stop"].exists, "Unsent display must not invent a running operation")
-        try assertBubbleFill(app, bubble: pending, queued: true)
-        pending.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 30, dy: 16)).press(forDuration: 1)
-        XCTAssertTrue(app.menuItems["Copy"].waitForExistence(timeout: 2), "Queued text should retain native selection")
+        try assertBubbleFill(app, bubble: pending.textViews.firstMatch, queued: false)
         composer.tap()
         composer.typeText(newer)
         wait(NSPredicate(format: "value == %@", newer), on: composer)
-        XCTAssertEqual(queuedBubbles(app).count, 1)
-        XCTAssertFalse(app.buttons["Send"].isEnabled, "Only one unsent message may be buffered.")
-        capture("offline-queued-message", app: app)
-        cancelQueuedBubble(pending, app: app)
+        XCTAssertEqual(localTranscriptBubbles(app).count, 1)
+        XCTAssertFalse(app.buttons["Send"].exists, "Only one unsent message may be buffered.")
+        capture("offline-transcript-message", app: app)
+        app.buttons["Cancel Unsent Message"].tap()
         wait(NSPredicate(format: "exists == false"), on: pending)
         let restored = original + "\n\n" + newer
         wait(NSPredicate(format: "value == %@", restored), on: composer)
@@ -607,7 +605,7 @@ import UIKit
 
         // Leaving the session also returns a NEW unsent bubble to that session's draft.
         app.buttons["Send"].tap()
-        let next = queuedBubbles(app).firstMatch
+        let next = localTranscriptBubbles(app).firstMatch
         XCTAssertTrue(next.waitForExistence(timeout: 5))
         XCTAssertNotEqual(next.identifier, firstID)
         app.navigationBars["Session 1"].buttons.firstMatch.tap()
@@ -622,7 +620,7 @@ import UIKit
     func testColdOfflineQueuedBubbleExpiresAndNewQueueCanBeCancelled() throws {
         try checkQueuedExpiry(cold: true)
     }
-    func testCachedOfflineQueuedBubbleExpiresAndNewQueueCanBeCancelled() throws {
+    func testCachedOfflineTranscriptBubbleExpiresAndNewQueueCanBeCancelled() throws {
         try checkQueuedExpiry(cold: false)
     }
     private func checkQueuedExpiry(cold: Bool) throws {
@@ -635,10 +633,11 @@ import UIKit
         composer.tap(); composer.typeText("Expiry fixture")
         let originalHeight = element("chat-composer-controls", in: app).frame.height
         app.buttons["Send"].tap()
-        let pending = queuedBubbles(app).firstMatch
+        let localRows = cold ? queuedBubbles(app) : localTranscriptBubbles(app)
+        let pending = localRows.firstMatch
         XCTAssertTrue(pending.waitForExistence(timeout: 3))
         let firstID = pending.identifier
-        let queuedLayout = try stableLayout(app, matching: [firstID: .textView, "chat-composer-controls": .any])
+        let queuedLayout = try stableLayout(app, matching: [firstID: cold ? .textView : .cell, "chat-composer-controls": .any])
         let queuedComposer = try frame("chat-composer-controls", in: queuedLayout)
         XCTAssertEqual(queuedComposer.height, originalHeight, accuracy: 1)
         XCTAssertLessThanOrEqual(pending.frame.maxY, queuedComposer.minY)
@@ -646,17 +645,18 @@ import UIKit
         composer.tap(); composer.typeText("Newer")
         wait(NSPredicate(format: "value == %@", "Expiry fixture\n\nNewer"), on: composer, timeout: 20)
         wait(NSPredicate(format: "exists == false"), on: pending)
-        XCTAssertEqual(queuedBubbles(app).count, 0, "Expiry must clear queued bubbles even without a snapshot")
+        XCTAssertEqual(localRows.count, 0, "Expiry must clear the local bubble")
         XCTAssertFalse(element("session-notice", in: app).exists, "Expiry returns text to the composer without a red notice or toast")
         XCTAssertTrue(app.buttons["Send"].isEnabled)
         XCTAssertTrue(connectionBanner(app).exists)
         if cold { XCTAssertEqual(app.tables["native-transcript"].cells.count, 0, "No retained fake snapshot ghost") }
         capture(cold ? "cold-queue-expired-no-ghost" : "cached-queue-expired", app: app)
         app.buttons["Send"].tap()
-        let next = queuedBubbles(app).firstMatch
+        let next = localRows.firstMatch
         XCTAssertTrue(next.waitForExistence(timeout: 3))
         XCTAssertNotEqual(next.identifier, firstID)
-        cancelQueuedBubble(next, app: app)
+        if cold { cancelQueuedBubble(next, app: app) }
+        else { app.buttons["Cancel Unsent Message"].tap() }
         wait(NSPredicate(format: "value == %@", "Expiry fixture\n\nNewer"), on: composer)
         XCTAssertEqual(queuedBubbles(app).count, 0)
         XCTAssertFalse(element("session-notice", in: app).exists, "Cancellation must stay silent")
@@ -675,7 +675,7 @@ import UIKit
         let queuedText = "Queued first line\nQueued second line\nQueued third line\nQueued fourth line"
         composer.typeText(queuedText)
         app.buttons["Send"].tap()
-        XCTAssertTrue(queuedBubbles(app).firstMatch.waitForExistence(timeout: 3))
+        XCTAssertTrue(localTranscriptBubbles(app).firstMatch.waitForExistence(timeout: 3))
         composer.tap(); composer.typeText("Newer\nNewer again")
         wait(NSPredicate(format: "value == %@", queuedText + "\n\nNewer\nNewer again"), on: composer, timeout: 20)
         XCTAssertEqual(queuedBubbles(app).count, 0)

@@ -429,7 +429,7 @@ private actor ObservationClock {
         store.drafts["session"] = "Sent once"
         await store.send()
         XCTAssertTrue(store.awaitingSendSnapshot)
-        XCTAssertEqual(store.displaySnapshot["pendingInput"].array.first?["text"].string, "Sent once")
+        XCTAssertEqual(store.displaySnapshot["messages"].array.last?["text"].string, "Sent once")
         await transport.setConversation(.object([
             "id": .string("session"), "title": .string("After send"),
             "operation": .object(["id": .string("sent-operation"), "state": .string("completed")]),

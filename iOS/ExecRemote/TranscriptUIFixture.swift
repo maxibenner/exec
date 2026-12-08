@@ -86,10 +86,13 @@ import ExecRemote
         }
         if let turn = turns[id] {
             let interval = ProcessInfo.processInfo.arguments.contains("--transcript-follow") ? 0.45 : 0.3
-            let count = min(60, max(1, Int(Date().timeIntervalSince(turn.started) / interval) + 1))
+            // The reconnect check samples the reconciled bubble, not streaming.
+            // Buffered sends do not pin, so keep that reply inside the viewport.
+            let limit = ProcessInfo.processInfo.arguments.contains("--offline-reconnect-fixture") ? 1 : 60
+            let count = min(limit, max(1, Int(Date().timeIntervalSince(turn.started) / interval) + 1))
             let text = (1...count).map { "Response paragraph \($0). This synthetic answer grows while the reader keeps a stable viewport." }.joined(separator: "\n\n")
             messages += [.object(["id": .string("submitted-user"), "role": .string("user"), "text": .string(turn.text)]),
-                         .object(["id": .string("streaming-answer"), "role": .string("assistant"), "text": .string(text), "status": .string(count < 60 ? "streaming" : "completed")])]
+                         .object(["id": .string("streaming-answer"), "role": .string("assistant"), "text": .string(text), "status": .string(count < limit ? "streaming" : "completed")])]
         }
         return messages
     }
