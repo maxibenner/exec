@@ -219,11 +219,6 @@ import Observation
         let searchProviders = Set(connections.filter { $0.webSearch == .model }.map(\.id))
         return models.filter { provider.providerID(for: $0.id).map(searchProviders.contains) == true }
     }
-    func modelPickerLabel(for model: ChatModel) -> String {
-        let groups = modelGroups
-        return groups.first { $0.id == provider.providerID(for: model.id) }?
-            .label(for: model, showProvider: groups.count > 1) ?? model.name
-    }
     var currentSessionID: UUID? { current.currentSessionID }
     var sidebarSelectionID: UUID? { openingSessionID ?? currentSessionID }
     var canNavigate: Bool { !removingProvider && (!navigating || openingSessionID != nil) }
@@ -387,10 +382,6 @@ import Observation
             name = nil
         }
         accountOperation(.adding) { try await self.provider.connect(id: providerID, credential: credential, displayName: name) }
-    }
-    func reconnectProvider(_ id: String, credential: String? = nil) {
-        guard connections.contains(where: { $0.id == id && $0.kind != nil && $0.manageable }) else { return }
-        accountOperation(.adding) { try await self.provider.connect(id: id, credential: credential, displayName: nil) }
     }
     func renameProvider(_ id: String, displayName: String) {
         guard let name = ProviderConnection.validDisplayName(displayName),

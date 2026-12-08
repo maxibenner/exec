@@ -93,8 +93,9 @@ extension ProviderAdditionTests {
         library.connect(providerID: add.id, credential: "test-key", displayName: " DeepSeek 2 ")
         try await SessionLifecycleTests.wait("additional account models") { library.models == models }
         try expect(library.suggestedProviderName(for: add) == "DeepSeek 3")
-        try expect(library.modelGroups.map(\.id) == ["deepseek", id])
-        try expect(library.modelPickerLabel(for: models[1]) == "Chat — DeepSeek 2")
+        let groups = library.modelGroups
+        try expect(groups.map(\.id) == ["deepseek", id])
+        try expect(groups.last?.label(for: models[1], showProvider: groups.count > 1) == "Chat — DeepSeek 2")
         try expect(provider.connections.last?.authentication == .apiKey && provider.connections.last?.balanceIdentity == id)
 
         let panel = ChatPanel(library: library, conversation: library.current)
@@ -103,13 +104,12 @@ extension ProviderAdditionTests {
         // PATCH returns the new list; the GET fixture deliberately still has the old name.
         try await transport.reply("/v1/providers/\(id)", .array([primary, status(id, "Research")]))
         library.renameProvider(id, displayName: "Research")
-        try await SessionLifecycleTests.wait("renamed model label") { library.modelPickerLabel(for: models[1]) == "Chat — Research" }
-        try expect(panel.selectedModel == models[1].id && library.current.requestModelID == models[1].id)
+        try await SessionLifecycleTests.wait("renamed model group") { library.modelGroups.last?.name == "Research" }
+        try expect(library.connectionError == nil && panel.selectedModel == models[1].id && library.current.requestModelID == models[1].id)
 
         try await transport.reply("/v1/providers", .array([primary, status(id, "Research")]))
-        library.reconnectProvider(id, credential: "replacement-test-key")
-        try await SessionLifecycleTests.wait("reconnect settled") { !library.accountBusy }
-        try expect(library.connectionError == nil && provider.isModelAvailable(models[0].id) && provider.isModelAvailable(models[1].id))
+        try await provider.connect(id: id, credential: "replacement-test-key", displayName: nil)
+        try expect(provider.isModelAvailable(models[0].id) && provider.isModelAvailable(models[1].id))
         let writes = await transport.requests.filter { $0.method != "GET" }
         try expect(writes.map(\.method) == ["PUT", "PATCH", "PUT"])
         try expect(writes.map(\.path) == ["/v1/providers/deepseek", "/v1/providers/\(id)", "/v1/providers/\(id)"])

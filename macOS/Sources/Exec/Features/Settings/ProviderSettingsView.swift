@@ -10,8 +10,7 @@ struct ProviderSettingsView: View {
 
     private struct ConnectionRequest: Identifiable {
         let connection: ProviderConnection
-        var suggestedName: String? = nil
-        var reconnect = false
+        let suggestedName: String?
         var id: String { connection.id }
     }
 
@@ -29,8 +28,11 @@ struct ProviderSettingsView: View {
                     Text("No providers connected").foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity).padding(12)
                 } else {
-                    ScrollView { providerList }
-                        .scrollBounceBehavior(.basedOnSize)
+                    ViewThatFits(in: .vertical) {
+                        providerList.fixedSize(horizontal: false, vertical: true)
+                        ScrollView { providerList }
+                            .scrollBounceBehavior(.basedOnSize)
+                    }
                 }
             }
             .background(.background.secondary, in: shape)
@@ -45,14 +47,11 @@ struct ProviderSettingsView: View {
         }
         .sheet(item: $connectionRequest) { request in
             let connection = request.connection
-            let canConnect = request.reconnect
-                ? store.canManageProviders && store.connections.contains { $0.id == connection.id && $0.manageable }
-                : (request.suggestedName == nil ? store.connectableProviders : available).contains { $0.id == connection.id }
-            ProviderConnectionSheet(providerName: request.reconnect ? connection.name : (connection.kind?.name ?? connection.name),
+            let candidates = request.suggestedName == nil ? store.connectableProviders : available
+            ProviderConnectionSheet(providerName: connection.kind?.name ?? connection.name,
                                     authentication: connection.authentication, suggestedName: request.suggestedName,
-                                    canConnect: canConnect) { key, name in
-                if request.reconnect { store.reconnectProvider(connection.id, credential: key) }
-                else { store.connect(providerID: connection.id, credential: key, displayName: name) }
+                                    canConnect: candidates.contains { $0.id == connection.id }) { key, name in
+                store.connect(providerID: connection.id, credential: key, displayName: name)
             }
         }
         .alert("Rename Provider", isPresented: Binding(
@@ -127,6 +126,18 @@ struct ProviderSettingsView: View {
         HStack {
             Spacer(minLength: 0)
             ControlGroup {
+                Group {
+                    if store.canManageProviders, let account = selectedAccount {
+                        Menu {
+                            Button("Rename…") { displayName = account.name; renaming = account }
+                        } label: { moreProviderLabel }
+                        .menuIndicator(.hidden)
+                    } else {
+                        Button {} label: { moreProviderLabel }.disabled(true)
+                    }
+                }
+                .help("Provider Actions")
+                .accessibilityLabel("Provider Actions")
                 Button {
                     guard let selection else { return }
                     store.disconnect(providerID: selection)
@@ -156,25 +167,6 @@ struct ProviderSettingsView: View {
                 }
                 .help("Add Provider")
                 .accessibilityLabel("Add Provider")
-                Group {
-                    if store.canManageProviders, let account = selectedAccount {
-                        Menu {
-                            Button("Rename…") { displayName = account.name; renaming = account }
-                            if account.manageable, account.kind != nil {
-                                Button("Reconnect") {
-                                    if account.authentication == .apiKey {
-                                        connectionRequest = ConnectionRequest(connection: account, reconnect: true)
-                                    } else { store.reconnectProvider(account.id) }
-                                }
-                            }
-                        } label: { moreProviderLabel }
-                        .menuIndicator(.hidden)
-                    } else {
-                        Button {} label: { moreProviderLabel }.disabled(true)
-                    }
-                }
-                .help("Provider Actions")
-                .accessibilityLabel("Provider Actions")
             }
             .fixedSize()
         }

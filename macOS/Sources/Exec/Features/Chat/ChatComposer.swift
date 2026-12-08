@@ -41,9 +41,7 @@ struct ChatComposer: View {
         return command?.query ?? ""
     }
     private var modelName: String {
-        if let prompt = store.modelPickerPrompt { return prompt }
-        guard let model = store.models.first(where: { $0.id == store.selectedModel }) else { return "" }
-        return store.library.modelPickerLabel(for: model)
+        store.modelPickerPrompt ?? store.models.first { $0.id == store.selectedModel }?.name ?? ""
     }
     private var efforts: [ChatEffort] { store.current.model?.efforts ?? [] }
     private var activeEffort: ChatEffort? {
