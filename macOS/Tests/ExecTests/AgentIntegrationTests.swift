@@ -253,7 +253,7 @@ actor FakeAgentTransport: AgentTransport {
         try await wait { replies == [false] }
         try expect(library.hasRunningOperations && shutdowns == 0)
         try expect(alertTitle == "Quit Exec?" && buttonTitles == ["Quit", "Cancel"])
-        try expect(alertText == "Active operations in all conversations will be stopped. Saved conversations will be kept.")
+        try expect(alertText == "Active operations in all conversations will be stopped.")
         try expect(delegate.applicationShouldTerminate(NSApplication.shared) == .terminateCancel)
         try await wait { decision != nil }
         decision?.resume(returning: .alertFirstButtonReturn); decision = nil

@@ -1,5 +1,5 @@
+import AppKit
 import ExecTranscript
-import Foundation
 
 /// A snapshot for one open preview. Indexing never mounts rows, decodes images,
 /// or asks the direct loader to fetch anything.
@@ -76,15 +76,21 @@ import Foundation
         let source = reference.source
         if case .asset(let id) = source {
             guard let attachment = images.attachment(id), !attachment.data.isEmpty else { return nil }
-            return .attachment(attachment, label: reference.alt.isEmpty ? attachment.name : reference.alt)
+            return .attachment(attachment, label: reference.alt.isEmpty ? attachment.name : reference.alt,
+                               aspectRatio: images.references[id]?.aspectRatio)
         }
+        let aspectRatio: CGFloat?
         switch images.direct.state(for: source) {
-        case .loaded: break
-        case .available, .loading: guard allowsReads else { return nil }
+        case let .loaded(image, _):
+            let size = image.size
+            aspectRatio = size.width > 0 && size.height > 0 ? size.width / size.height : nil
+        case .available, .loading:
+            guard allowsReads else { return nil }
+            aspectRatio = nil
         case .unavailable: return nil
         }
         return .direct(source, label: reference.alt.isEmpty ? "Image" : reference.alt,
-                       loader: images.direct, allowsRead: allowsReads)
+                       loader: images.direct, allowsRead: allowsReads, aspectRatio: aspectRatio)
     }
 
     private static func toolItem(_ output: Message.ToolOutput) -> ChatImageGalleryItem? {

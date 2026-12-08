@@ -66,10 +66,10 @@ struct ProviderSettingsView: View {
             get: { store.pendingProviderRemoval != nil },
             set: { if !$0 { store.cancelProviderRemoval() } }
         ), titleVisibility: .visible, presenting: store.pendingProviderRemoval) { removal in
-            Button("Stop Sessions and Remove Provider", role: .destructive) { store.confirmProviderRemoval(providerID: removal.id) }
+            Button("Remove Provider", role: .destructive) { store.confirmProviderRemoval(providerID: removal.id) }
             Button("Cancel", role: .cancel) { store.cancelProviderRemoval() }
         } message: { _ in
-            Text("This stops ALL running sessions using this provider, including sessions in other windows or devices. Sessions using other providers continue. Conversation history is kept, and you can choose another provider’s model later.")
+            Text("This stops ALL running sessions using this provider. Conversation history is kept, and you can choose another provider's model later.")
         }
         .alert("Provider Connection", isPresented: Binding(
             get: { store.connectionError != nil },

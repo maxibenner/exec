@@ -30,8 +30,8 @@ struct ChatImageGallery {
 }
 
 enum ChatImageGalleryItem {
-    case attachment(ImageAttachment, label: String, published: Bool = false)
-    case direct(MarkdownImageSource, label: String, loader: DirectMarkdownImages, allowsRead: Bool)
+    case attachment(ImageAttachment, label: String, published: Bool = false, aspectRatio: CGFloat? = nil)
+    case direct(MarkdownImageSource, label: String, loader: DirectMarkdownImages, allowsRead: Bool, aspectRatio: CGFloat? = nil)
 }
 
 enum ChatImageOrigin {
@@ -78,7 +78,7 @@ enum ChatImageOrigin {
     }
 
     fileprivate var imageState: ImageState {
-        if case let .direct(source, label, loader, _) = gallery?.items[index] {
+        if case let .direct(source, label, loader, _, _) = gallery?.items[index] {
             switch loader.state(for: source) {
             case let .loaded(image, data): return .ready(ChatImagePreview(direct: image, label: label, data: data))
             case .loading: return .loading
@@ -87,6 +87,14 @@ enum ChatImageOrigin {
         }
         if let localPreview { return .ready(localPreview) }
         return .unavailable
+    }
+
+    fileprivate var placeholderSize: CGSize {
+        let ratio: CGFloat? = switch gallery?.items[index] {
+        case let .attachment(_, _, _, ratio), let .direct(_, _, _, _, ratio): ratio
+        case nil: nil
+        }
+        return CGSize(width: ratio ?? MarkdownImageLayout.fallbackAspectRatio, height: 1)
     }
 
     var hasNavigation: Bool { gallery != nil }
@@ -99,7 +107,7 @@ enum ChatImageOrigin {
         guard !overflow, gallery.items.indices.contains(target) else { return }
         index = target
         switch gallery.items[target] {
-        case let .attachment(attachment, label, published):
+        case let .attachment(attachment, label, published, _):
             if published {
                 localPreview = ChatImagePreview(published: attachment, label: label)
             } else {
@@ -107,7 +115,7 @@ enum ChatImageOrigin {
                     ChatImagePreview(attachment: attachment, image: $0, label: label)
                 }
             }
-        case let .direct(source, _, loader, allowsRead):
+        case let .direct(source, _, loader, allowsRead, _):
             localPreview = nil
             // Explicit selection is the only gallery action that starts a request.
             if allowsRead { loader.display(source) }
@@ -150,6 +158,10 @@ extension EnvironmentValues {
 
 struct ChatMediaOverlay: View {
     private static let galleryFooterHeight: CGFloat = 36
+    private static let unavailableSymbol: String = {
+        let symbol = "photo.badge.exclamationmark"
+        return NSImage(systemSymbolName: symbol, accessibilityDescription: nil) == nil ? "photo" : symbol
+    }()
 
     let preview: ChatMediaPreview
     /// Full presenter viewport. The outer margin is a fit constraint, not part of the card.
@@ -166,11 +178,12 @@ struct ChatMediaOverlay: View {
         let area = CGRect(x: 0, y: 0, width: max(0, availableSize.width - 2 * (margin + inset)),
                           height: max(0, availableSize.height - 2 * (margin + inset) - spacing - footerHeight))
         let state = preview.imageState
-        let size = if case let .ready(image) = state {
-            NSImage.imageRect(fitting: image.image.size, in: area).size
+        let imageSize = if case let .ready(image) = state {
+            image.image.size
         } else {
-            CGSize.zero
+            preview.placeholderSize
         }
+        let size = NSImage.imageRect(fitting: imageSize, in: area).size
 
         VStack(spacing: spacing) {
             imageBody(state, size: size)
@@ -225,10 +238,19 @@ struct ChatMediaOverlay: View {
                 .frame(width: size.width, height: size.height)
                 .clipShape(.rect(cornerRadius: ChatImageAppearance.cornerRadius))
                 .accessibilityLabel(Text(verbatim: image.label))
-        case .loading:
-            ProgressView().accessibilityLabel("Loading Image")
-        case .unavailable:
-            Label("Image Unavailable", systemImage: "photo").foregroundStyle(.secondary)
+        case .loading, .unavailable:
+            RoundedRectangle(cornerRadius: ChatImageAppearance.cornerRadius)
+                .fill(Color(nsColor: .quaternarySystemFill))
+                .frame(width: size.width, height: size.height)
+                .overlay {
+                    if case .unavailable = state {
+                        let iconSize = min(24, min(size.width, size.height) / 2)
+                        Image(systemName: Self.unavailableSymbol).resizable().scaledToFit()
+                            .frame(width: iconSize, height: iconSize)
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("Image Unavailable")
+                    }
+                }
         }
     }
 

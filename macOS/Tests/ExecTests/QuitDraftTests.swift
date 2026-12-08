@@ -40,7 +40,7 @@ import AppKit
                 try await SessionLifecycleTests.wait("cancel idle draft quit") { replies == [false] }
                 try expect(confirmations == 1 && shutdowns == 0 && draft.hasUnsentDraft)
                 try expect(title == "Quit Exec?")
-                try expect(warning == "Unsent text and attachments in all conversations will be discarded. Saved conversations will be kept.")
+                try expect(warning == "Unsent text and attachments in all conversations will be discarded.")
                 try expect(draft.draft == (content == "text" ? "Do not discard silently" : ""))
                 try expect(draft.draftImages.count == (content == "image" ? 1 : 0))
                 try expect(draft.draftFiles.count == (content == "file" ? 1 : 0))

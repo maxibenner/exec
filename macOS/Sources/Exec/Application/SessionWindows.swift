@@ -12,8 +12,8 @@ import Observation
     @ObservationIgnored private var controllers: [UUID: DetachedSessionController] = [:]
     @ObservationIgnored private var presentations: [ObjectIdentifier: TranscriptState] = [:]
     @ObservationIgnored private(set) var isConfirmingDeletion = false
-    @ObservationIgnored var confirmSessionDeletion: @MainActor (NSAlert, NSWindow?) async -> NSApplication.ModalResponse = {
-        await SessionDeletionConfirmation.present($0, in: $1)
+    @ObservationIgnored var confirmSessionDeletion: @MainActor (SessionDeletionConfirmation, NSWindow?) async -> NSApplication.ModalResponse = {
+        await $0.makePanel().present(in: $1)
     }
 
     private(set) var composerFocusRequest = 0
@@ -93,15 +93,14 @@ import Observation
             library.deleteSession(id)
             return
         }
-        let alert = confirmation.makeAlert()
         let window = NSApplication.shared.keyWindow ?? controllers[id]?.window ?? mainWindow
         // Reserve the decision before yielding so shortcuts and other windows
-        // cannot stack alerts or replace the original deletion target.
+        // cannot stack dialogs or replace the original deletion target.
         isConfirmingDeletion = true
         Task {
             defer { isConfirmingDeletion = false }
-            let response = await confirmSessionDeletion(alert, window)
-            guard response == .alertFirstButtonReturn else { return }
+            let response = await confirmSessionDeletion(confirmation, window)
+            guard response == .OK else { return }
             // Navigation or automatic cleanup may have changed the catalog while
             // the sheet was open. The library revalidates this exact ID.
             library.deleteSession(id)

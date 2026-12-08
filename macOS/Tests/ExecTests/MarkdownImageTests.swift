@@ -482,6 +482,27 @@ private actor SuspendedMarkdownImageTransport: AgentTransport {
         preview.move(-1); preview.move(1)
         let revisited = await transport.requests
         try expect(revisited.count == 1 && preview.content?.label == "Offscreen", "Stepping back and forth reuses the bounded image cache")
+
+        _ = NSApplication.shared
+        await transport.failNext(endpoint)
+        let next = MarkdownImageSource.https("https://example.invalid/next.png")
+        preview.move(1)
+        guard case .loading = assets.direct.state(for: next) else {
+            throw CheckFailure(description: "The next image should start loading on selection")
+        }
+        func cardSize() -> CGSize {
+            let overlay = ChatMediaOverlay(preview: preview, availableSize: .init(width: 440, height: 600))
+            return NSHostingView(rootView: overlay).fittingSize
+        }
+        // A 360-by-270 placeholder plus padding, gap, and gallery footer.
+        let loading = cardSize()
+        try expect(abs(loading.width - 392) < 1 && abs(loading.height - 350) < 1 && preview.content == nil,
+                   "The 4:3 loading placeholder should fit the gallery and have no download content")
+        try await SessionLifecycleTests.wait("selected gallery image unavailable") {
+            if case .unavailable = assets.direct.state(for: next) { true } else { false }
+        }
+        try expect(cardSize() == loading && preview.content == nil,
+                   "An unavailable image should keep the placeholder size and have no download content")
     }
 
     func directImagesCancelInFlightAndDropQueuedDraws() async throws {

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import CoreImage.CIFilterBuiltins
 
@@ -7,7 +8,7 @@ struct RemoteAccessSettingsView: View {
     @State private var invitation: PairingQRCode?
     @State private var error: String?
     @State private var busy = false
-    @State private var revoking: String?
+    @State private var revokePrompt = DeviceRevocationPrompt()
     private var api: AgentAPI { settings.api }
     private var status: AgentJSON { settings.status }
     var body: some View {
@@ -41,7 +42,7 @@ struct RemoteAccessSettingsView: View {
                         HStack {
                             Text(device["name"].string ?? "Device")
                             Spacer()
-                            Button("Revoke") { revoking = device["id"].string }
+                            Button("Revoke") { requestRevocation(of: device["id"].string) }
                         }
                     }
                 } header: {
@@ -63,17 +64,9 @@ struct RemoteAccessSettingsView: View {
         }
         .formStyle(.grouped)
         .disabled(busy || settings.saving || !settings.loaded)
+        .background(WindowReference { revokePrompt.window = $0 })
         .mediaPopup(item: { invitation }, dismiss: { invitation = nil }) { code, _ in
             PairingQRCodePopup(code: code) { invitation = nil }
-        }
-        .confirmationDialog("Revoke this device?", isPresented: Binding(get: { revoking != nil }, set: { if !$0 { revoking = nil } })) {
-            Button("Revoke", role: .destructive) {
-                guard let id = revoking else { return }; revoking = nil
-                perform {
-                    _ = try await api.request("DELETE", "/v1/remote/devices/\(id)")
-                    try await settings.refresh()
-                }
-            }
         }
         .task {
             do {
@@ -92,11 +85,49 @@ struct RemoteAccessSettingsView: View {
                 }
             } catch is CancellationError {} catch { if !Task.isCancelled { self.error = error.localizedDescription } }
         }
-        .onDisappear { invitation = nil }
+        .onDisappear {
+            invitation = nil
+            revokePrompt.cancel()
+        }
     }
+
+    private func requestRevocation(of id: String?) {
+        guard let id, !busy, !settings.saving, settings.loaded else { return }
+        revokePrompt.present {
+            perform {
+                _ = try await api.request("DELETE", "/v1/remote/devices/\(id)")
+                try await settings.refresh()
+            }
+        }
+    }
+
     private func perform(_ action: @escaping @MainActor () async throws -> Void) {
         busy = true; error = nil
         Task { defer { busy = false }; do { try await action() } catch { self.error = error.localizedDescription } }
+    }
+}
+
+@MainActor private final class DeviceRevocationPrompt {
+    weak var window: NSWindow?
+    private var panel: DialogPanel?
+
+    func present(onConfirm: @escaping @MainActor () -> Void) {
+        guard panel == nil, let window, window.isVisible, window.attachedSheet == nil else { return }
+        let panel = DialogPanel(title: "Revoke this device?",
+                                content: NSTextField(wrappingLabelWithString: "This will disconnect the device."),
+                                confirmTitle: "Revoke", destructive: true)
+        self.panel = panel
+        window.beginSheet(panel) { [weak self] response in
+            guard let self, self.panel === panel else { return }
+            self.panel = nil
+            if response == .OK { onConfirm() }
+        }
+    }
+
+    func cancel() {
+        guard let panel else { return }
+        self.panel = nil
+        panel.dismiss()
     }
 }
 

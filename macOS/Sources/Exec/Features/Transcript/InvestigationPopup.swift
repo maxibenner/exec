@@ -163,8 +163,8 @@ private struct InvestigationContent: View {
                     .keyboardShortcut(.defaultAction)
                     .disabled(draft.allSatisfy(\.isWhitespace))
             case .loading:
-                cancelButton
                 Spacer(minLength: 0)
+                cancelButton
                 continueButton
             case .failed, .answer:
                 Spacer(minLength: 0)

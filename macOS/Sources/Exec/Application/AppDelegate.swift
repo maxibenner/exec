@@ -58,7 +58,6 @@ import AppKit
         }
         if store.hasUnsavedChanges { reasons.append("Changes that could not be saved will be discarded.") }
         if store.hasUnsentDrafts { reasons.append("Unsent text and attachments in all conversations will be discarded.") }
-        reasons.append("Saved conversations will be kept.")
         alert.informativeText = reasons.joined(separator: " ")
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Quit")
