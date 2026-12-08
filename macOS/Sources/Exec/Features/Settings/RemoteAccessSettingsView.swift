@@ -29,7 +29,7 @@ struct RemoteAccessSettingsView: View {
                     Text(settings.connection).foregroundStyle(settings.connectionColor)
                 }
             } footer: {
-                Text("Exec must remain open and the Mac awake. The default relay is shared and provided as a courtesy. For increased usage consider [hosting your own](https://github.com/maxibenner/exec/tree/main/relay).")
+                Text("Exec must remain open and the Mac awake. Exec attempts to connect devices directly using WebRTC, with a relay as fallback. You can also [host your own relay](https://github.com/maxibenner/exec/tree/main/relay)")
                     .tint(AppColors.systemAccent)
             }
             if status["enabled"].bool || !status["devices"].array.isEmpty {
