@@ -124,9 +124,24 @@ private final class RelayRequestCancellation: @unchecked Sendable {
     }
 }
 
-/// One socket, one ordered receive pump, and sequential requests. Nothing is retried.
+// Keep native peer creation injectable without exposing it in the public API.
+struct RelayPeerOffer: Sendable {
+    let socket: any RelaySocket
+    let sdp: String
+    let accept: @Sendable (String) async throws -> Void
+
+    static func prepare() async throws -> Self {
+        let (peer, sdp) = try await DirectPeer.offer()
+        return Self(socket: peer, sdp: sdp, accept: { try await peer.accept(answer: $0) })
+    }
+}
+
+/// One ordered API pump and sequential requests. Nothing is retried.
 public actor RelayClient {
     private let makeSocket: @Sendable (URL) -> any RelaySocket
+    private let prepareOffer: @Sendable () async throws -> RelayPeerOffer
+    private var relay: (any RelaySocket)?
+    private var relayMonitor: Task<Void, Never>?
     private let beforeDispatch: @Sendable () -> Void
     private var socket: (any RelaySocket)?
     private var channel: SecureChannel?
@@ -165,6 +180,7 @@ public actor RelayClient {
     public init() {
         livenessTimeout = .seconds(70)
         requestTimeout = .seconds(45)
+        prepareOffer = RelayPeerOffer.prepare
         beforeDispatch = {}
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil; configuration.urlCache = nil
@@ -172,23 +188,27 @@ public actor RelayClient {
         let session = URLSession(configuration: configuration, delegate: RelaySessionDelegate(), delegateQueue: nil)
         makeSocket = { WebSocketTransport(session: session, url: $0) }
     }
-    init(livenessTimeout: Duration = .seconds(70), requestTimeout: Duration = .seconds(45), beforeDispatch: @escaping @Sendable () -> Void = {}, makeSocket: @escaping @Sendable (URL) -> any RelaySocket) {
+    init(livenessTimeout: Duration = .seconds(70), requestTimeout: Duration = .seconds(45), beforeDispatch: @escaping @Sendable () -> Void = {}, prepareOffer: @escaping @Sendable () async throws -> RelayPeerOffer = RelayPeerOffer.prepare, makeSocket: @escaping @Sendable (URL) -> any RelaySocket) {
         precondition(livenessTimeout > .zero && requestTimeout > .zero)
         self.livenessTimeout = livenessTimeout
         self.requestTimeout = requestTimeout
         self.beforeDispatch = beforeDispatch
+        self.prepareOffer = prepareOffer
         self.makeSocket = makeSocket
     }
     deinit {
+        relayMonitor?.cancel(); relay?.close()
         socket?.close(); pump?.cancel(); timeout?.cancel(); watchdog?.cancel()
         observation?.continuation.finish()
     }
 
+    var usesDirectTransport: Bool { isConnected && relay != nil }
     public var isConnected: Bool { socket != nil && channel != nil }
     public func disconnect() { endConnection(RemoteFailure("Disconnected. Pending requests were not retried.")) }
 
     private func endConnection(_ error: any Error) {
         generation = UUID()
+        relayMonitor?.cancel(); relayMonitor = nil; relay?.close(); relay = nil
         socket?.close(); socket = nil; channel = nil; connecting = false
         pump?.cancel(); pump = nil; timeout?.cancel(); timeout = nil
         watchdog?.cancel(); watchdog = nil; supportsChanges = false
@@ -249,7 +269,7 @@ public actor RelayClient {
         try host.invitation.validate()
         guard let url = URL(string: host.invitation.relay.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/v1/client/" + host.invitation.route) else { throw RemoteFailure("Invalid relay URL.") }
         let socket = makeSocket(url), expected = generation
-        self.socket = socket; connecting = true
+        self.relay = socket; connecting = true
         let deadline = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(25)) } catch { return }
             await self?.expireHandshake(generation: expected)
@@ -276,11 +296,21 @@ public actor RelayClient {
                     guard case .bool(let enabled) = capability else { throw Self.interrupted }
                     supportsChanges = enabled
                 }
+                if let capability = fields["directWebRTC"] {
+                    guard case .bool(let enabled) = capability else { throw Self.interrupted }
+                    if enabled {
+                        try await negotiate(relay: socket, channel: &channel, generation: expected)
+                    }
+                }
+                try checkHandshake(expected)
+                let selected = self.socket ?? socket
+                if self.socket == nil { self.relay = nil } // transfer ownership to the API pump
+                self.socket = selected
                 self.channel = channel; connecting = false
                 pump = Task { [weak self] in
                     do {
                         while !Task.isCancelled {
-                            let packet = try await Self.receive(socket)
+                            let packet = try await Self.receive(selected)
                             guard let self else { return }
                             guard try await self.accept(packet, generation: expected) else { return }
                         }
@@ -295,6 +325,44 @@ public actor RelayClient {
             if Task.isCancelled || error is CancellationError { throw CancellationError() }
             throw RemoteFailure("Could not connect or authenticate. Handshake v2 requires an updated agent and client. Check that the agent and relay are running; create a new invitation if this device is not paired.")
         }
+    }
+
+    private func checkHandshake(_ expected: UUID) throws {
+        try Task.checkCancellation()
+        guard generation == expected else { throw CancellationError() }
+    }
+
+    private func negotiate(relay: any RelaySocket, channel: inout SecureChannel, generation expected: UUID) async throws {
+        // Preparation is the only pre-answer fallback. Once an offer leaves, both
+        // sides must agree on selection before either can start dispatching API frames.
+        guard let offer = try? await prepareOffer() else { return }
+        do { try checkHandshake(expected) } catch { offer.socket.close(); throw error }
+        socket = offer.socket // owned even while accept is waiting for open
+        try await relay.send(Self.text(channel.seal(.object(["transportOffer": .string(offer.sdp)]))))
+        try checkHandshake(expected)
+        let answer = try channel.open(await Self.receive(relay))
+        try checkHandshake(expected)
+        guard case .object(let fields) = answer, fields.count == 1,
+              let value = fields["transportAnswer"] else { throw Self.interrupted }
+
+        // No more frames are legal on the relay after the answer if direct wins.
+        var direct = false
+        switch value {
+        case .null: break
+        case .string(let sdp):
+            do { try await offer.accept(sdp); direct = true } catch { }
+        default: throw Self.interrupted
+        }
+        try checkHandshake(expected)
+        if direct {
+            relayMonitor = Task { [weak self] in
+                _ = try? await relay.receive()
+                await self?.fail(Self.interrupted, generation: expected)
+            }
+        } else {
+            offer.socket.close(); socket = nil
+        }
+        try await relay.send(Self.text(channel.seal(.object(["transportSelect": .string(direct ? "direct" : "relay")]))))
     }
 
     public func request(_ method: String, _ path: String, body: RemoteJSON? = nil) async throws -> RemoteJSON {

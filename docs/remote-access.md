@@ -19,6 +19,12 @@ The local HTTP listener and its ephemeral administrator/native credentials are u
 
 Remote routes are deny-by-default: health, models, library reads/targeted patches, conversation list/create/read/delete, directory-only workspace browsing, text turns/steering/cancel/approvals and selected per-conversation metadata/settings writes. No remote provider management, native registration/desktop grants, pairing administration, file-content browsing or arbitrary HTTP proxying. Pairing grants significant control of the backend, not a separate OS boundary. Shell uses the [execution restrictions of the backend platform](api.md#shell-filesystem-access).
 
+### Message transport
+
+Pairing and signaling always use the configured relay. When authenticated ready advertises `directWebRTC`, the client attempts an ordered, reliable WebRTC data channel before sending its first API request. The SDP offer, answer and final transport choice are encrypted. API commands, replies and change notifications then use only the selected transport, with the same HPKE contexts and authorization rules. Older peers, failed setup and an ICE connection that does not open before the deadline use relay messaging.
+
+No external STUN or TURN servers are configured. Direct connections therefore need mutually reachable host candidates (for example, on the same LAN); many NAT-separated devices will use the relay. The relay socket stays open for session lifetime and revocation. Losing either the selected channel or the control connection ends the session; an in-flight command is never resent over the other path.
+
 ### Protocol and deployment compatibility
 
 - **Upgrade both agent and Swift client together.** Wire v1 is rejected; there is no downgrade or legacy fallback. A v2 client rejects v1/unknown challenges before sending its hello; a v2 host cannot authenticate a v1 hello. Authenticated ready must also declare v2.

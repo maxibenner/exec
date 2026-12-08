@@ -75,6 +75,8 @@ final class RemoteTests: XCTestCase, @unchecked Sendable {
         var host = PairedHost(invitation:invitation,deviceName:"Integration fixture")
         let client = RelayClient()
         try await client.connect(host)
+        let direct = await client.usesDirectTransport
+        XCTAssertTrue(direct, "Local paired peers should use WebRTC, not silently fall back.")
         let health = try await client.request("GET","/v1/health")
         XCTAssertEqual(health["version"].number,1)
         // Two healthy encrypted clients survive an unpaired route-knowing peer

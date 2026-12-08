@@ -97,6 +97,10 @@ xcrun actool "$PWD/Resources/Glass_Icon.icon" \
 # SwiftPM links the binary framework but does not assemble a distributable app.
 framework="$built/Contents/Frameworks/Sparkle.framework"
 mkdir -p "$built/Contents/Frameworks"
+webrtc=.build/artifacts/webrtc/WebRTC/WebRTC.xcframework
+ditto "$webrtc/macos-x86_64_arm64/WebRTC.framework" "$built/Contents/Frameworks/WebRTC.framework"
+cp "$webrtc/LICENSE" "$built/Contents/Resources/WebRTC-LICENSE.txt"
+codesign "${options[@]}" --sign "$identity" "$built/Contents/Frameworks/WebRTC.framework"
 ditto .build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework "$framework"
 cp .build/artifacts/sparkle/Sparkle/LICENSE "$built/Contents/Resources/Sparkle-LICENSE.txt"
 # Sign inside out, including Sparkle's helpers, with the same identity as Exec.

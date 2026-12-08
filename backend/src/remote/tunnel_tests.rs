@@ -75,6 +75,7 @@ impl Fixture {
         assert_eq!(frame.client, id);
         let challenge: Value = serde_json::from_str(&frame.data).unwrap();
         assert_eq!(challenge["version"], crypto::VERSION);
+        assert!(challenge.get("directWebRTC").is_none());
         challenge["challenge"].as_str().unwrap().to_owned()
     }
     async fn hello(
@@ -83,7 +84,7 @@ impl Fixture {
         private: &str,
         challenge: &str,
         invitation: Option<&str>,
-    ) -> String {
+    ) -> (String, Sender) {
         let public = crypto::public_key(private).unwrap();
         // Invitation-pinned public identity remains available to peers even
         // while the host's private configuration mutex is held by persistence.
@@ -108,11 +109,19 @@ impl Fixture {
             .unwrap(),
         )
         .await;
-        crypto::response_context(challenge, &enc)
+        (crypto::response_context(challenge, &enc), sender)
     }
     async fn authenticate(&mut self, id: &str, private: &str, invitation: Option<&str>) -> String {
+        self.session(id, private, invitation).await.0
+    }
+    async fn session(
+        &mut self,
+        id: &str,
+        private: &str,
+        invitation: Option<&str>,
+    ) -> (String, Sender, Receiver) {
         let challenge = self.open(id).await;
-        let context = self.hello(id, private, &challenge, invitation).await;
+        let (context, sender) = self.hello(id, private, &challenge, invitation).await;
         let frame = self.frame().await;
         assert_eq!(frame.kind, "data");
         assert_eq!(frame.client, id);
@@ -129,7 +138,12 @@ impl Fixture {
             serde_json::from_slice(&crypto::open(&mut receiver, &packet.ciphertext).unwrap())
                 .unwrap();
         assert_eq!(ready["ready"], true);
-        ready["deviceID"].as_str().unwrap().to_owned()
+        assert_eq!(ready["directWebRTC"], true);
+        (
+            ready["deviceID"].as_str().unwrap().to_owned(),
+            sender,
+            receiver,
+        )
     }
     fn pause_next_write(&self) -> Arc<WritePause> {
         let pause = Arc::new(WritePause::default());
@@ -189,6 +203,61 @@ impl Fixture {
             .unwrap()
             .unwrap();
     }
+}
+
+fn data(sender: &mut Sender, value: Value) -> String {
+    serde_json::to_string(&Packet {
+        ciphertext: crypto::seal(sender, &serde_json::to_vec(&value).unwrap()).unwrap(),
+        encapsulated_key: None,
+        public_key: None,
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn failed_offer_requires_selection_and_cannot_be_replayed() {
+    let mut fixture = Fixture::new().await;
+    let (private, _) = crypto::keypair();
+    let invitation = fixture.remote.invite().await.unwrap();
+    for selection in [Some("direct"), Some("relay"), None] {
+        let (_, mut sender, mut receiver) = fixture
+            .session("peer", &private, invitation["secret"].as_str())
+            .await;
+        let offer = data(&mut sender, json!({"transportOffer":"invalid SDP"}));
+        fixture.send("data", "peer", offer.clone()).await;
+        let answer = fixture.frame().await;
+        assert_eq!(answer.kind, "data");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&open_data(&mut receiver, &answer.data).unwrap())
+                .unwrap(),
+            json!({"transportAnswer":null})
+        );
+        if let Some(selected) = selection {
+            fixture
+                .send(
+                    "data",
+                    "peer",
+                    data(&mut sender, json!({"transportSelect":selected})),
+                )
+                .await;
+            if selected == "relay" {
+                // An independent open confirms there was no ack or premature close.
+                fixture.open("probe").await;
+                fixture.send("close", "probe", String::new()).await;
+                fixture.send("data", "peer", offer).await;
+            }
+        } else {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(13)).await;
+            tokio::time::resume();
+        }
+        let closed = fixture.frame().await;
+        assert_eq!(
+            (closed.kind.as_str(), closed.client.as_str()),
+            ("close", "peer")
+        );
+    }
+    fixture.finish().await;
 }
 
 #[tokio::test]

@@ -1,4 +1,5 @@
 mod crypto;
+mod direct;
 mod tunnel;
 use crate::{Error, Result, core::valid_id};
 use rand::RngCore;

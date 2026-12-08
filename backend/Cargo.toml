@@ -28,6 +28,7 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+webrtc = "0.14"
 
 [dev-dependencies]
 tempfile = "3"
