@@ -145,18 +145,11 @@ private struct IllustrationPreview: View {
                 Label("This illustration couldn’t be displayed offline.", systemImage: "photo")
                     .font(.callout).foregroundStyle(.secondary)
             } else if let rules {
-                ScrollView(.vertical) {
-                    IllustrationWebView(source: source, rules: rules, mode: mode, height: $height,
-                                        onReady: imageNames.isEmpty ? nil : { receiver = $0 }) {
-                        if mode == .interactive { mode = .readOnly } else { failed = true }
-                    }
-                    .id(mode).frame(height: min(height, 4096)).allowsHitTesting(mode == .interactive)
-                    if height > 4096 {
-                        Text("Illustration clipped for preview.").font(.caption).foregroundStyle(.secondary)
-                    }
+                IllustrationWebView(source: source, rules: rules, mode: mode, height: $height,
+                                    onReady: imageNames.isEmpty ? nil : { receiver = $0 }) {
+                    if mode == .interactive { mode = .readOnly } else { failed = true }
                 }
-                .scrollDisabled(height <= 480)
-                .frame(height: min(height, 480))
+                .id(mode).frame(height: height).allowsHitTesting(mode == .interactive)
                 if mode == .interactive, let receiver, !imageNames.isEmpty, imageNames.count <= 4,
                    Set(imageNames).count == imageNames.count {
                     IllustrationImages(names: imageNames, load: loadImage, receiver: receiver).id(receiver.id)
@@ -374,7 +367,7 @@ private struct IllustrationWebView: UIViewRepresentable {
 
         private func setHeight(_ h: CGFloat) {
             guard view != nil, h.isFinite else { return }
-            let height = min(4097, max(96, ceil(h)))
+            let height = max(96, ceil(h))
             if owner.height != height { owner.height = height }
         }
 
@@ -458,8 +451,8 @@ private struct IllustrationWebView: UIViewRepresentable {
                     const range = document.createRange(); range.selectNodeContents(body);
                     bottom = range.getBoundingClientRect().bottom;
                   }
-                  h = Math.min(4097, Math.ceil(scrollY + Math.max(document.documentElement.getBoundingClientRect().bottom,
-                    Math.max(rect.bottom, bottom) + (parseFloat(getComputedStyle(body).marginBottom) || 0))));
+                  h = Math.ceil(scrollY + Math.max(document.documentElement.getBoundingClientRect().bottom,
+                    Math.max(rect.bottom, bottom) + (parseFloat(getComputedStyle(body).marginBottom) || 0)));
                 } finally { if (backCompat) document.adoptedStyleSheets.pop(); }
                 if (h !== previous) { previous = h; webkit.messageHandlers.height.postMessage(h); }
               }

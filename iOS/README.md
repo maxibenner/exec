@@ -62,7 +62,9 @@ Store tests additionally use a manually released thinking-delay clock and fake c
 
 Tap the center download button on an attachment, generated image, or supported Markdown image to display it. These previews reuse cached bytes and do not download on scroll. If dimensions are unknown for a public HTTPS image, a placeholder uses a fallback ratio until download. Long-press a displayed image and choose **Save Image to Files** to export the original without downloading again. The device cache (64 MiB total) is cleared for a deleted conversation or forgotten host; exported files are independent.
 
-Published HTML is the exception: when an interactive illustration is visible and the app is active, it automatically loads its declared PNG/JPEG images. Cache hits display first; missing images are requested by publication ID and source name from the paired host. Loading is one-shot, not polling. HTML itself cannot access the network or filesystem. External libraries, text feeds and streams are not delivered on iOS. Interactive rendering requires iOS 18.4 or later and falls back to a static preview if the offline sandbox is unavailable.
+HTML illustrations expand to their full content height, so vertical swipes scroll the transcript rather than a separate preview.
+
+Published HTML is the exception to on-demand image loading: when an interactive illustration is visible and the app is active, it automatically loads its declared PNG/JPEG images. Cache hits display first; missing images are requested by publication ID and source name from the paired host. Loading is one-shot, not polling. HTML itself cannot access the network or filesystem. External libraries, text feeds and streams are not delivered on iOS. Interactive rendering requires iOS 18.4 or later and falls back to a static preview if the offline sandbox is unavailable.
 
 ## Settings
 

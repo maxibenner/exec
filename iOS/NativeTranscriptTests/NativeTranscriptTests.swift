@@ -1,9 +1,16 @@
+import CryptoKit
 import XCTest
 import UIKit
 import SwiftUI
 import WebKit
 import ExecRemote
 import ExecTranscript
+
+@MainActor private func webView(in view: UIView) -> WKWebView? {
+    if let web = view as? WKWebView { return web }
+    for child in view.subviews { if let web = webView(in: child) { return web } }
+    return nil
+}
 
 /// Logic-test runner only: this target compiles the transcript, not the app,
 /// RemoteStore or DeviceStore. No account, network, user defaults or screenshots.
@@ -87,6 +94,50 @@ import ExecTranscript
         XCTAssertEqual(table.bounds.width, 280, accuracy: 0.5)
         XCTAssertEqual(footer.frame.maxX, table.bounds.width * 0.9, accuracy: 0.5)
         XCTAssertEqual(footer.frame.height, height, accuracy: 0.5, "A long status must remain on one line")
+    }
+
+    func testTallHTMLIllustrationFillsTranscriptRowWithoutNestedScrolling() async throws {
+        let (window, table, coordinator) = mount()
+        defer { coordinator.detach(table); window.isHidden = true }
+        let height = 6000
+        let html = "<!doctype html><body style='margin:0'><main style='height:\(height)px'>Tall illustration</main></body>"
+        let revision = SHA256.hash(data: Data(html.utf8)).map { String(format: "%02x", $0) }.joined()
+        let args: RemoteJSON = .object(["path": .string("tall.html"), "revision": .string(revision),
+                                        "title": .string("Tall illustration"), "summary": .string("Full height")])
+        let call: RemoteJSON = .object(["id": .string("show"), "name": .string("show_file"), "arguments": args])
+        let details: RemoteJSON = .object(["type": .string("html"), "version": .number(1), "name": .string("tall.html"),
+                                           "revision": .string(revision), "source": .string(html)])
+        let messages: [RemoteJSON] = [
+            .object(["id": .string("plan"), "role": .string("assistant"), "calls": .array([call])]),
+            .object(["id": .string("result"), "role": .string("tool"), "callID": .string("show"),
+                     "outcome": .string("completed"), "text": .string("Full height"), "details": details])
+        ]
+        coordinator.update(conversationID: "fixture", snapshot: .object(["id": .string("fixture"), "messages": .array(messages)]),
+                           showsThinkingIndicator: false, viewState: TranscriptViewState(generation: 0), table: table)
+
+        // WebKit measures asynchronously; the table then has to remeasure its hosted row.
+        let path = IndexPath(row: 0, section: 0), expected = CGFloat(height)
+        let deadline = ContinuousClock.now + .seconds(10)
+        repeat {
+            table.layoutIfNeeded()
+            if let cell = table.cellForRow(at: path), let web = webView(in: cell),
+               web.bounds.height >= expected, table.rectForRow(at: path).height >= expected { break }
+            try await Task.sleep(for: .milliseconds(50))
+        } while ContinuousClock.now < deadline
+        let cell = try XCTUnwrap(table.cellForRow(at: path))
+        let web = try XCTUnwrap(webView(in: cell), "Expected a rendered show_file publication")
+        XCTAssertEqual(web.bounds.height, expected, accuracy: 1)
+        let frame = web.convert(web.bounds, to: table), row = table.rectForRow(at: path)
+        XCTAssertGreaterThanOrEqual(frame.minY, row.minY - 1)
+        XCTAssertLessThanOrEqual(frame.maxY, row.maxY + 1, "The transcript must allocate room for the entire illustration")
+
+        XCTAssertFalse(web.scrollView.isScrollEnabled)
+        var ancestor = web.superview
+        while let view = ancestor, view !== table {
+            if let scroll = view as? UIScrollView { XCTAssertFalse(scroll.isScrollEnabled, "Only the transcript should scroll") }
+            ancestor = view.superview
+        }
+        XCTAssertTrue(ancestor === table && table.isScrollEnabled)
     }
 
     func testManagedMarkdownTilesWrapAndRemeasureWhenDimensionsArrive() async throws {
@@ -498,11 +549,6 @@ import ExecTranscript
     }
 
     private func waitForText(_ text: String, in window: UIWindow) async throws -> WKWebView {
-        func webView(in view: UIView) -> WKWebView? {
-            if let web = view as? WKWebView { return web }
-            for child in view.subviews { if let web = webView(in: child) { return web } }
-            return nil
-        }
         var observed = "No loaded WebKit view"
         let deadline = ContinuousClock.now + .seconds(10)
         repeat {
