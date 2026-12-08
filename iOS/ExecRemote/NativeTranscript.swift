@@ -1055,8 +1055,11 @@ enum TranscriptMessageStyle {
         text.adjustsFontForContentSizeCategory = true
         text.textContainer.lineFragmentPadding = 0
         text.dataDetectorTypes = []
-        text.layer.cornerRadius = 10
-        text.layer.cornerCurve = .continuous
+    }
+
+    @MainActor static func roundBubble(_ view: UIView) {
+        view.layer.cornerRadius = 10
+        view.layer.cornerCurve = .continuous
     }
 }
 
@@ -1137,6 +1140,7 @@ private struct QueuedMessageText: UIViewRepresentable {
         text.backgroundColor = .clear
         text.configurePasteRendering()
         text.tintColor = AppColors.nativeBlue
+        TranscriptMessageStyle.roundBubble(text)
         text.accessibilityHint = "Queued message"
         return text
     }
@@ -1163,18 +1167,19 @@ private struct QueuedMessageText: UIViewRepresentable {
 
 private typealias BindImage = (TranscriptImageTile, MarkdownImageSource, String, CGFloat?) -> Void
 
-/// Attachments and publications use the same fixed-height, wrapping geometry as Markdown images.
+/// Outgoing attachments form a column inside the bubble. Publications keep Markdown's wrapping layout.
 @MainActor private final class ManagedImageGroup: UIView {
     private var tiles: [TranscriptImageTile] = []
+    private var outgoing = false
     private var layoutWidth: CGFloat = 0
-    private var height: CGFloat = 0
+    private var measuredSize = CGSize.zero
 
     func reset() {
         tiles.forEach { $0.reset(); $0.removeFromSuperview() }
         tiles.removeAll(); isHidden = true; measure()
     }
 
-    func update(_ images: [RemoteTranscriptRow.ManagedImage], width: CGFloat, bind: BindImage) {
+    func update(_ images: [RemoteTranscriptRow.ManagedImage], outgoing: Bool, width: CGFloat, bind: BindImage) {
         while tiles.count > images.count {
             let tile = tiles.removeLast()
             tile.reset()
@@ -1185,6 +1190,7 @@ private typealias BindImage = (TranscriptImageTile, MarkdownImageSource, String,
             tiles.append(tile); addSubview(tile)
         }
         isHidden = images.isEmpty
+        self.outgoing = outgoing
         layoutWidth = width
         for (tile, image) in zip(tiles, images) {
             bind(tile, .asset(image.id), image.name ?? "Image", image.aspectRatio)
@@ -1193,16 +1199,34 @@ private typealias BindImage = (TranscriptImageTile, MarkdownImageSource, String,
         measure()
     }
 
+    func setLayoutWidth(_ width: CGFloat) {
+        guard width != layoutWidth else { return }
+        layoutWidth = width; measure()
+    }
+
     private func measure() {
-        let layout = MarkdownImageLayout.layout(aspectRatios: tiles.map { $0.aspectRatio }, availableWidth: layoutWidth)
-        for (tile, frame) in zip(tiles, layout.frames) { tile.frame = frame }
-        if height != layout.height { height = layout.height; invalidateIntrinsicContentSize() }
+        let size: CGSize
+        if outgoing {
+            // Bound tall screenshots without reducing the deferred download target below 44 pt.
+            let maxHeight: CGFloat = 320
+            var column = CGSize.zero
+            for tile in tiles {
+                let ratio = tile.aspectRatio
+                let width = min(layoutWidth, max(44, maxHeight * ratio))
+                let height = min(maxHeight, max(44, width / ratio))
+                if column.height > 0 { column.height += MarkdownImageLayout.spacing }
+                tile.frame = CGRect(x: 0, y: column.height, width: width, height: height)
+                column.width = max(column.width, width); column.height += height
+            }
+            size = column
+        } else {
+            let layout = MarkdownImageLayout.layout(aspectRatios: tiles.map { $0.aspectRatio }, availableWidth: layoutWidth)
+            for (tile, frame) in zip(tiles, layout.frames) { tile.frame = frame }
+            size = CGSize(width: UIView.noIntrinsicMetric, height: layout.height)
+        }
+        if measuredSize != size { measuredSize = size; invalidateIntrinsicContentSize() }
     }
-    override var intrinsicContentSize: CGSize { CGSize(width: UIView.noIntrinsicMetric, height: height) }
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        if bounds.width > 0, layoutWidth != bounds.width { layoutWidth = bounds.width; measure() }
-    }
+    override var intrinsicContentSize: CGSize { measuredSize }
 }
 
 @MainActor private final class MessageCell: UITableViewCell {
@@ -1211,7 +1235,8 @@ private typealias BindImage = (TranscriptImageTile, MarkdownImageSource, String,
     private let markdownBody = UIKitMarkdownView()
     private let body = UIStackView()
     private let attachments = ManagedImageGroup()
-    private var textWidth: NSLayoutConstraint!
+    private var bodyWidth: NSLayoutConstraint!
+    private var attachmentWidth: CGFloat { bodyWidth.constant - body.layoutMargins.left - body.layoutMargins.right }
     private var sourceText: String?
     private var pasteRuns: [MessagePasteRun] = []
     private var markdown = false
@@ -1225,20 +1250,23 @@ private typealias BindImage = (TranscriptImageTile, MarkdownImageSource, String,
         TranscriptMessageStyle.configure(text)
         text.backgroundColor = .clear
         text.configurePasteRendering()
+        text.textContainerInset = .zero
         text.translatesAutoresizingMaskIntoConstraints = false
         body.axis = .vertical
+        TranscriptMessageStyle.roundBubble(body)
+        body.insetsLayoutMarginsFromSafeArea = false
         body.translatesAutoresizingMaskIntoConstraints = false
         body.addArrangedSubview(text); body.addArrangedSubview(markdownBody)
         body.spacing = MarkdownImageLayout.spacing
         body.addArrangedSubview(attachments)
         contentView.addSubview(body)
-        textWidth = body.widthAnchor.constraint(equalToConstant: 100)
+        bodyWidth = body.widthAnchor.constraint(equalToConstant: 100)
         NSLayoutConstraint.activate([
             body.leadingAnchor.constraint(greaterThanOrEqualTo: contentView.leadingAnchor, constant: TranscriptMessageStyle.rowInset),
             body.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -TranscriptMessageStyle.rowInset),
             body.topAnchor.constraint(equalTo: contentView.topAnchor, constant: Self.verticalContentInset),
             body.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -Self.verticalContentInset),
-            textWidth
+            bodyWidth
         ])
     }
     required init?(coder: NSCoder) { fatalError("Use init(style:reuseIdentifier:)") }
@@ -1257,7 +1285,8 @@ private typealias BindImage = (TranscriptImageTile, MarkdownImageSource, String,
         let width = TranscriptMessageStyle.contentWidth(in: contentView.bounds.width)
         if sourceText != nil, abs(width - renderedWidth) > 1 {
             renderedWidth = width
-            textWidth.constant = isUser ? TranscriptMessageStyle.outgoingWidth(in: width) : width
+            bodyWidth.constant = isUser ? TranscriptMessageStyle.outgoingWidth(in: width) : width
+            attachments.setLayoutWidth(attachmentWidth)
             if markdown { markdownBody.setLayoutWidth(width) }
         }
         super.layoutSubviews()
@@ -1267,7 +1296,6 @@ private typealias BindImage = (TranscriptImageTile, MarkdownImageSource, String,
         let content = images.isEmpty ? TranscriptMessageStyle.plainText(message) : (message["text"].string ?? "")
         let useMarkdown = message["role"].string == "assistant"
         let user = message["role"].string == "user"
-        attachments.update(images, width: user ? TranscriptMessageStyle.outgoingWidth(in: width) : width, bind: bind)
         let pastes = user ? MessagePasteRun.resolve(message["pasteRanges"], in: message["text"].string ?? "") : []
         let contentChanged = sourceText?.utf8.elementsEqual(content.utf8) != true || pasteRuns != pastes || markdown != useMarkdown || isUser != user
         if contentChanged {
@@ -1276,11 +1304,16 @@ private typealias BindImage = (TranscriptImageTile, MarkdownImageSource, String,
             imageIDs = TranscriptMarkdownImages.assetIDs(in: blocks)
             markdownBody.isHidden = !useMarkdown
             if !useMarkdown { markdownBody.reset() }
-            text.backgroundColor = user ? AppColors.nativeBlue : .clear
+            body.backgroundColor = user ? AppColors.nativeBlue : .clear
+            body.isLayoutMarginsRelativeArrangement = user
+            body.layoutMargins = user ? TranscriptMessageStyle.outgoingInsets : .zero
             text.tintColor = user ? .white : AppColors.nativeBlue
-            text.textContainerInset = user ? TranscriptMessageStyle.outgoingInsets : .zero
         }
         text.isHidden = useMarkdown || (content.isEmpty && !images.isEmpty)
+        bodyWidth.constant = user ? TranscriptMessageStyle.outgoingWidth(in: width) : width
+        // Without a caption the widest tile, plus the bubble margins, determines the width.
+        bodyWidth.isActive = !(user && text.isHidden)
+        attachments.update(images, outgoing: user, width: attachmentWidth, bind: bind)
         var ratios: [UUID: CGFloat] = [:]
         for id in imageIDs { ratios[id] = imageAspectRatios[id] }
         if useMarkdown {
@@ -1297,7 +1330,6 @@ private typealias BindImage = (TranscriptImageTile, MarkdownImageSource, String,
     private func render(width: CGFloat) {
         guard let sourceText else { return }
         renderedWidth = width
-        textWidth.constant = isUser ? TranscriptMessageStyle.outgoingWidth(in: width) : width
         if markdown {
             markdownBody.update(blocks, source: sourceText, width: renderedWidth, imageAspectRatios: imageAspectRatios)
         } else {
