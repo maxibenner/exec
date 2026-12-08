@@ -1,4 +1,5 @@
 use super::crypto::{Packet, Receiver, Sender};
+use super::direct::DirectPeer;
 use super::*;
 use crate::{core::ChangeNotification, service::Host};
 use axum::{
@@ -115,6 +116,71 @@ struct Command {
     method: String,
     path: String,
     body: Option<Value>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Offer {
+    transport_offer: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Selection {
+    transport_select: Selected,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Selected {
+    Direct,
+    Relay,
+}
+
+enum Transport<'a> {
+    Relay(&'a ClientOutput),
+    Direct {
+        peer: DirectPeer,
+        remote: &'a RemoteAccess,
+        device: &'a str,
+    },
+}
+impl Transport<'_> {
+    async fn receive(&mut self, incoming: &mut mpsc::Receiver<String>) -> Result<Option<String>> {
+        match self {
+            Self::Relay(_) => Ok(incoming.recv().await),
+            Self::Direct { peer, .. } => peer.receive().await.map(Some),
+        }
+    }
+    async fn send(&self, packet: Value) -> Result<()> {
+        match self {
+            Self::Relay(out) => send(out, packet).await,
+            Self::Direct {
+                peer,
+                remote,
+                device,
+            } => {
+                // Direct writes bypass the relay writer's per-frame revocation gate.
+                if !remote.device_exists(device).await {
+                    return Err(Error::Internal);
+                }
+                tokio::time::timeout(Duration::from_secs(10), peer.send(&packet.to_string()))
+                    .await
+                    .map_err(|_| Error::Internal)?
+            }
+        }
+    }
+    fn relay_closed(&self, incoming: &mpsc::Receiver<String>) -> bool {
+        matches!(self, Self::Relay(_)) && incoming.is_closed()
+    }
+}
+
+fn open_data(receiver: &mut Receiver, text: &str) -> Result<Vec<u8>> {
+    if text.len() > 300_000 {
+        return Err(Error::Internal);
+    }
+    let packet: Packet = serde_json::from_str(text).map_err(|_| Error::Internal)?;
+    if packet.encapsulated_key.is_some() || packet.public_key.is_some() {
+        return Err(Error::Internal);
+    }
+    crypto::open(receiver, &packet.ciphertext)
 }
 // One watch value per opted-in client, not an event/HTTP-body queue. No task owns
 // a second HPKE sender: replies and notices are sealed by the client loop below.
@@ -312,7 +378,8 @@ impl RemoteAccess {
                                 }
                                 "data" => {
                                     if let Some(client) = clients.get(&frame.client)
-                                        && client.incoming.try_send(frame.data).is_err()
+                                        // A closed input is intentional after selecting direct.
+                                        && matches!(client.incoming.try_send(frame.data), Err(mpsc::error::TrySendError::Full(_)))
                                     {
                                         // Backpressure belongs to this peer, not to the
                                         // shared host socket and all its other clients.
@@ -337,6 +404,54 @@ impl RemoteAccess {
         }
         // Dropping JoinSet aborts observers/handshakes. Accepted API and pairing
         // mutations are separately tracked and settle if the socket disappears.
+    }
+    async fn select_transport<'a>(
+        &'a self,
+        out: &'a ClientOutput,
+        device: &'a str,
+        offer: Offer,
+        incoming: &mut mpsc::Receiver<String>,
+        sender: &mut Sender,
+        receiver: &mut Receiver,
+    ) -> Result<Transport<'a>> {
+        let answer = tokio::time::timeout(
+            Duration::from_secs(4),
+            DirectPeer::answer(&offer.transport_offer),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok);
+        let data = json!({"transportAnswer": answer.as_ref().map(|(_, sdp)| sdp)});
+        encrypted(
+            &Transport::Relay(out),
+            sender,
+            &serde_json::to_vec(&data).unwrap(),
+        )
+        .await?;
+        // Commit only on an explicit relay selection packet. Never retry a
+        // command, even when the candidate fails or the client disappears.
+        let text = tokio::time::timeout(Duration::from_secs(12), incoming.recv())
+            .await
+            .map_err(|_| Error::Internal)?
+            .ok_or(Error::Internal)?;
+        if incoming.is_closed() || !self.device_exists(device).await {
+            return Err(Error::Internal);
+        }
+        let selection: Selection =
+            serde_json::from_slice(&open_data(receiver, &text)?).map_err(|_| Error::Internal)?;
+        match selection.transport_select {
+            Selected::Relay => Ok(Transport::Relay(out)),
+            Selected::Direct => {
+                let (peer, _) = answer.ok_or(Error::Internal)?;
+                // Ignore further relay data. The parent still aborts the task on relay close.
+                incoming.close();
+                Ok(Transport::Direct {
+                    peer,
+                    remote: self,
+                    device,
+                })
+            }
+        }
     }
     async fn client(
         self: &Arc<Self>,
@@ -375,7 +490,7 @@ impl RemoteAccess {
         let ready = crypto::seal(
             &mut sender,
             &serde_json::to_vec(
-                &json!({"ready":true,"version":crypto::VERSION,"deviceID":device,"changeNotifications":true}),
+                &json!({"ready":true,"version":crypto::VERSION,"deviceID":device,"changeNotifications":true,"directWebRTC":true}),
             )
             .unwrap(),
         )?;
@@ -390,9 +505,11 @@ impl RemoteAccess {
         )
         .await?;
         let mut observation = None;
+        let mut transport = Transport::Relay(out);
+        let mut first_packet = true;
         loop {
             // Discard buffered commands after a peer closes; never start a new mutation.
-            if incoming.is_closed() {
+            if transport.relay_closed(&incoming) {
                 break;
             }
             let text = tokio::select! { biased;
@@ -402,30 +519,41 @@ impl RemoteAccess {
                     continue;
                 },
                 notice = next_notice(&mut observation) => {
-                    if incoming.is_closed() || !self.device_exists(&device).await { break; }
+                    if transport.relay_closed(&incoming) || !self.device_exists(&device).await { break; }
                     let value = serde_json::to_vec(&json!({"notification": notice?}))
                         .map_err(|_| Error::Internal)?;
                     // Unfragmented notices must fit the relay's 1 MiB frame limit,
                     // including base64/envelope overhead. Oversize fails closed.
                     if value.len() > 512 * 1024 { return Err(Error::Internal); }
-                    encrypted(out, &mut sender, &value).await?;
+                    encrypted(&transport, &mut sender, &value).await?;
                     continue;
                 }
-                text = incoming.recv() => {
-                    let Some(text) = text else { break; };
+                text = transport.receive(&mut incoming) => {
+                    let Some(text) = text? else { break; };
                     text
                 }
             };
-            if text.len() > 300_000 || !self.device_exists(&device).await {
+            if !self.device_exists(&device).await {
                 return Err(Error::Internal);
             }
-            let packet: Packet = serde_json::from_str(&text).map_err(|_| Error::Internal)?;
-            if packet.encapsulated_key.is_some() || packet.public_key.is_some() {
-                return Err(Error::Internal);
+            let plaintext = open_data(&mut receiver, &text)?;
+            if std::mem::take(&mut first_packet)
+                && let Ok(offer) = serde_json::from_slice::<Offer>(&plaintext)
+            {
+                transport = self
+                    .select_transport(
+                        out,
+                        &device,
+                        offer,
+                        &mut incoming,
+                        &mut sender,
+                        &mut receiver,
+                    )
+                    .await?;
+                continue;
             }
             let command: Command =
-                serde_json::from_slice(&crypto::open(&mut receiver, &packet.ciphertext)?)
-                    .map_err(|_| Error::Internal)?;
+                serde_json::from_slice(&plaintext).map_err(|_| Error::Internal)?;
             if uuid::Uuid::parse_str(&command.id).is_err() {
                 return Err(Error::Internal);
             }
@@ -461,10 +589,10 @@ impl RemoteAccess {
                     .map_err(|_| Error::Internal)?;
                 (status, bytes)
             };
-            if incoming.is_closed() || !self.device_exists(&device).await {
+            if transport.relay_closed(&incoming) || !self.device_exists(&device).await {
                 break;
             }
-            reply_body(out, &mut sender, &command.id, status, &bytes).await?;
+            reply_body(&transport, &mut sender, &command.id, status, &bytes).await?;
         }
         Ok(())
     }
@@ -487,7 +615,7 @@ async fn send(out: &ClientOutput, data: Value) -> Result<()> {
     .await
 }
 async fn reply_body(
-    out: &ClientOutput,
+    out: &Transport<'_>,
     sender: &mut Sender,
     id: &str,
     status: u16,
@@ -506,7 +634,7 @@ async fn reply_body(
     Ok(())
 }
 async fn reply(
-    out: &ClientOutput,
+    out: &Transport<'_>,
     sender: &mut Sender,
     id: &str,
     status: u16,
@@ -516,9 +644,8 @@ async fn reply(
     let value = json!({"id":id,"status":status,"body":crypto::encode(body),"done":done});
     encrypted(out, sender, &serde_json::to_vec(&value).unwrap()).await
 }
-async fn encrypted(out: &ClientOutput, sender: &mut Sender, plaintext: &[u8]) -> Result<()> {
-    send(
-        out,
+async fn encrypted(out: &Transport<'_>, sender: &mut Sender, plaintext: &[u8]) -> Result<()> {
+    out.send(
         serde_json::to_value(Packet {
             ciphertext: crypto::seal(sender, plaintext)?,
             encapsulated_key: None,
@@ -605,6 +732,7 @@ mod tests {
             crypto::receiver(&peer_private, &public, &enc, "challenge", "host").unwrap();
         let (out, mut frames) = mpsc::channel(16);
         let out = ClientOutput::new("client".into(), out);
+        let out = Transport::Relay(&out);
         let id = uuid::Uuid::new_v4().to_string();
         let body = vec![b'x'; 48 * 1024 + 10];
         reply_body(&out, &mut sender, &id, 200, &body)

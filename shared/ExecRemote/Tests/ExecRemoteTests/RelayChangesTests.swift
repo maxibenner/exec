@@ -11,6 +11,7 @@ private final class FramePipe: @unchecked Sendable {
     private var simultaneousReaders = false
     let delayClose: Bool
     init(delayClose: Bool = false) { self.delayClose = delayClose }
+    var isClosed: Bool { lock.withLock { closed } }
     var hadConcurrentReads: Bool { lock.withLock { simultaneousReaders } }
     func push(_ text: String) {
         lock.withLock {
@@ -45,6 +46,12 @@ private final class FakeSocket: RelaySocket, Sendable {
     func receive() async throws -> String { try await host.pipe.receive() }
     func close() { host.pipe.close() }
 }
+private struct FakeDirectSocket: RelaySocket {
+    let host: FakeHost
+    func send(_ text: String) async throws { try await host.receive(text, direct: true) }
+    func receive() async throws -> String { try await host.directPipe.receive() }
+    func close() { host.directPipe.close() }
+}
 private final class SocketFactory: @unchecked Sendable {
     let sockets: [FakeSocket]
     private let lock = NSLock()
@@ -57,6 +64,8 @@ private final class SocketFactory: @unchecked Sendable {
 }
 private actor FakeHost {
     nonisolated let pipe: FramePipe
+    nonisolated let directPipe = FramePipe()
+    private(set) var directCommands: [RemoteJSON] = []
     nonisolated let paired: PairedHost
     nonisolated let challengeFrame: String
     private(set) var readyFrame: String?
@@ -79,7 +88,7 @@ private actor FakeHost {
         challengeFrame = String(decoding: try JSONEncoder().encode(RemoteJSON.object(["version": .number(2), "challenge": .string(challenge)])), as: UTF8.self)
         pipe.push(challengeFrame)
     }
-    func receive(_ text: String) async throws {
+    func receive(_ text: String, direct: Bool = false) async throws {
         let packet = try JSONDecoder().decode(RemoteJSON.self, from: Data(text.utf8))
         if recipient == nil {
             let peer = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: Data(base64Encoded: packet["publicKey"].string!)!)
@@ -97,6 +106,7 @@ private actor FakeHost {
         } else {
             let plaintext = try recipient!.open(Data(base64Encoded: packet["ciphertext"].string!)!)
             let command = try JSONDecoder().decode(RemoteJSON.self, from: plaintext)
+            if direct { directCommands.append(command) }
             commands.append(command)
             if let waiter { self.waiter = nil; waiter.resume(returning: command) }
             else { pending.append(command) }
@@ -115,13 +125,13 @@ private actor FakeHost {
         if !pending.isEmpty { return pending.removeFirst() }
         return await withCheckedContinuation { waiter = $0 }
     }
-    func frame(_ value: RemoteJSON, initial: Bool = false) throws {
+    func frame(_ value: RemoteJSON, initial: Bool = false, direct: Bool = false) throws {
         let ciphertext = try sender!.seal(JSONEncoder().encode(value))
         var packet: [String: RemoteJSON] = ["ciphertext": .string(ciphertext.base64EncodedString())]
         if initial { packet["encapsulatedKey"] = .string(sender!.encapsulatedKey.base64EncodedString()) }
         let text = String(decoding: try JSONEncoder().encode(RemoteJSON.object(packet)), as: UTF8.self)
         if initial { readyFrame = text }
-        pipe.push(text)
+        (direct ? directPipe : pipe).push(text)
     }
     func reply(_ command: RemoteJSON, _ value: RemoteJSON = .object(["ok": .bool(true)]), status: Int = 200) throws {
         try chunk(command, JSONEncoder().encode(value), status: status)
@@ -196,6 +206,76 @@ final class RelayChangesTests: XCTestCase, @unchecked Sendable {
         catch {
             XCTAssertEqual((error as? RemoteFailure)?.kind, kind, "\(error)", file: file, line: line)
             if let message { XCTAssertEqual(error.localizedDescription, message, file: file, line: line) }
+        }
+    }
+
+    func testTransportSelectionAndRevocation() async throws {
+        for (answer, open) in [(RemoteJSON.null, false), (.string("answer"), false), (.string("answer"), true)] {
+            let host = try FakeHost(readyFields: ["directWebRTC": .bool(true)])
+            let client = RelayClient(prepareOffer: {
+                RelayPeerOffer(socket: FakeDirectSocket(host: host), sdp: "offer", accept: { sdp in
+                    XCTAssertEqual(answer, .string(sdp))
+                    if !open { throw RemoteFailure("Peer did not open") }
+                })
+            }, makeSocket: { _ in FakeSocket(host) })
+            let connect = Task { try await client.connect(host.paired) }
+            let offer = await host.nextCommand()
+            XCTAssertEqual(offer, .object(["transportOffer": .string("offer")]))
+            try await host.frame(.object(["transportAnswer": answer]))
+            try await connect.value // no ack
+            let select = await host.nextCommand()
+            XCTAssertEqual(select, .object(["transportSelect": .string(open ? "direct" : "relay")]))
+            XCTAssertEqual(host.directPipe.isClosed, !open)
+            if open {
+                let request = Task { try await client.request("GET", "/v1/health") }
+                let cmd = await host.nextCommand()
+                try await host.frame(.object(["id": cmd["id"], "status": .number(200), "body": .string(Data("true".utf8).base64EncodedString()), "done": .bool(true)]), direct: true)
+                let result = try await request.value
+                XCTAssertEqual(result, .bool(true))
+                let pending = Task { try await client.request("POST", "/v1/conversations") }
+                let post = await host.nextCommand()
+                host.pipe.close() // revocation must also interrupt the direct request
+                await assertFailure(pending, kind: .uncertain)
+                XCTAssertTrue(host.directPipe.isClosed)
+                let sent = await host.directCommands
+                XCTAssertEqual(sent, [cmd, post]) // signaling used relay; no replay
+            } else {
+                try await health(client, host)
+                let sent = await host.directCommands
+                XCTAssertTrue(sent.isEmpty)
+            }
+            await client.disconnect()
+        }
+    }
+
+    func testOfferPreparationFailureSkipsSignaling() async throws {
+        let host = try FakeHost(readyFields: ["directWebRTC": .bool(true)])
+        let client = RelayClient(prepareOffer: { throw RemoteFailure("Unavailable") }, makeSocket: { _ in FakeSocket(host) })
+        try await client.connect(host.paired)
+        let commands = await host.commands
+        XCTAssertTrue(commands.isEmpty)
+        try await health(client, host)
+        await client.disconnect()
+    }
+
+    func testInvalidAnswerOrCancellationClosesBothSocketsWithoutSelection() async throws {
+        for mode in 0..<4 {
+            let host = try FakeHost(readyFields: ["directWebRTC": .bool(true)])
+            let client = RelayClient(prepareOffer: {
+                RelayPeerOffer(socket: FakeDirectSocket(host: host), sdp: "offer", accept: { _ in XCTFail("Invalid answer accepted") })
+            }, makeSocket: { _ in FakeSocket(host) })
+            let connect = Task { try await client.connect(host.paired) }
+            _ = await host.nextCommand()
+            switch mode {
+            case 0: try await host.frame(.object([:])) // missing is not null
+            case 1: try await host.frame(.object(["transportAnswer": .number(1)]))
+            case 2: host.pipe.push("{\"transportAnswer\":null}") // unauthenticated
+            default: connect.cancel()
+            }
+            do { try await connect.value; XCTFail("Handshake succeeded") } catch { }
+            let commands = await host.commands
+            XCTAssertEqual(commands.count, 1)
+            XCTAssertTrue(host.pipe.isClosed && host.directPipe.isClosed)
         }
     }
 
