@@ -392,6 +392,9 @@ pub(crate) fn permits(method: &str, path: &str) -> bool {
     if let ["", "v1", "conversations", cid, "images", image_id] = parts.as_slice() {
         return method == "GET" && valid_id(cid) && valid_id(image_id);
     }
+    if let ["", "v1", "conversations", cid, "message-image"] = parts.as_slice() {
+        return method == "POST" && valid_id(cid);
+    }
     if parts.len() < 4
         || parts[1] != "v1"
         || parts[2] != "conversations"

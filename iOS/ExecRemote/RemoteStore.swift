@@ -1,5 +1,6 @@
 import SwiftUI
 import ExecRemote
+import ExecTranscript
 
 /// A short OS assertion, not a background socket/service. Nil means no time granted.
 @MainActor protocol SendBackgroundTime {
@@ -236,7 +237,7 @@ extension RelayClient: RemoteTransport {}
     var isLoadingEarlierMessages: Bool { selected.map { loadingEarlier[$0] != nil } ?? false }
     var hasEarlierMessages: Bool { selected.flatMap { syncStates[$0]?.hasEarlier } ?? false }
     private var hostGeneration = 0
-    private var connectionGeneration = 0
+    private var connectionGeneration = 0 { didSet { imageRatios.removeAll() } }
     private var catalogReadTicket = 0
     private var toolAvailabilityRevision = 0
     fileprivate struct ToolAvailabilityContext: Equatable {
@@ -259,6 +260,28 @@ extension RelayClient: RemoteTransport {}
     private(set) var lastChangeNotification: RemoteChangeNotification?
     private(set) var reconnectDelay = 1.5
     private let sleep: @Sendable (Double) async throws -> Void
+    private enum ImageMode: Hashable { case cacheOnly, download, metadata }
+    private struct ImageID: Hashable {
+        let conversation: UUID
+        let messageID: String
+        let key: RemoteImageCache.Key
+    }
+    private struct ImageRequest: Hashable {
+        let image: ImageID
+        let mode: ImageMode
+    }
+    private struct ImageResult: Sendable {
+        var bytes: (Data, String)?
+        var ratio: CGFloat?
+    }
+    private struct ImageFlight {
+        let owner: UUID
+        let connection: Int
+        let task: Task<ImageResult, Error>
+    }
+    @ObservationIgnored private var imageFlights: [ImageRequest: ImageFlight] = [:]
+    // Presence with a nil value records a checked but unavailable ratio.
+    @ObservationIgnored private var imageRatios: [ImageID: CGFloat?] = [:]
     private let imageCache: RemoteImageCache
     @ObservationIgnored private var imageReads: [UUID: UUID] = [:]
     @ObservationIgnored private var imageCatalog: Set<UUID>?
@@ -427,7 +450,26 @@ extension RelayClient: RemoteTransport {}
             if !state.snapshot["messages"].array.contains(where: { $0.id == messageID }) { immediateSend = nil }
         }
     }
-    func downloadImage(_ conversationID: String, _ imageID: UUID) async throws -> (Data, String) {
+    func imageData(_ conversationID: String, _ messageID: String, _ source: MarkdownImageSource,
+                   _ cacheOnly: Bool) async throws -> (Data, String)? {
+        try await resolveImage(conversationID, messageID, source, cacheOnly ? .cacheOnly : .download).bytes
+    }
+
+    func imageRatio(_ conversationID: String, _ messageID: String, _ source: MarkdownImageSource) async -> CGFloat? {
+        try? await resolveImage(conversationID, messageID, source, .metadata).ratio
+    }
+
+    private func rememberRatio(_ ratio: CGFloat?, for id: ImageID) {
+        // A late empty metadata reply must not replace dimensions from a full download.
+        if ratio == nil, imageRatios[id] != nil { return }
+        if imageRatios.count >= 2048, imageRatios[id] == nil, let first = imageRatios.keys.first {
+            imageRatios.removeValue(forKey: first)
+        }
+        imageRatios.updateValue(ratio, forKey: id)
+    }
+
+    private func resolveImage(_ conversationID: String, _ messageID: String, _ source: MarkdownImageSource,
+                              _ mode: ImageMode) async throws -> ImageResult {
         guard conversationID.utf8.count == 36, let cid = UUID(uuidString: conversationID) else {
             throw RemoteFailure("Invalid conversation identifier.")
         }
@@ -447,23 +489,95 @@ extension RelayClient: RemoteTransport {}
                   self.host.map(RemoteImageCache.Namespace.init) == namespace else { throw CancellationError() }
         }
         try checkCurrent()
-        let cached = await imageCache.read(namespace, cid, imageID)
+        let id = ImageID(conversation: cid, messageID: messageID, key: .init(messageID: messageID, source: source))
+        if mode == .metadata {
+            if let memo = imageRatios[id] { return ImageResult(ratio: memo) }
+            // A remote URL would require downloading bytes just to measure it.
+            if case .https = source { return ImageResult() }
+            guard connected else { return ImageResult() }
+        }
+        let request = ImageRequest(image: id, mode: mode)
+        let task: Task<ImageResult, Error>
+        if let flight = imageFlights[request], flight.connection == connection, imageReads[flight.owner] == cid {
+            task = flight.task
+        } else {
+            task = Task { @MainActor in
+                try checkCurrent()
+                if mode != .metadata {
+                    let cached = await imageCache.read(namespace, cid, id.key)
+                    try checkCurrent()
+                    if cached != nil || mode == .cacheOnly { return ImageResult(bytes: cached) }
+                }
+                guard connected else { throw RemoteFailure(Self.hostConnectionRequiredMessage) }
+                let response: RemoteJSON
+                do { response = try await requestImage(id, source: source, metadataOnly: mode == .metadata) }
+                catch {
+                    try checkCurrent()
+                    if mode == .metadata { rememberRatio(nil, for: id) }
+                    throw error
+                }
+                try checkCurrent()
+                let ratio = Self.aspectRatio(response)
+                if mode == .metadata {
+                    rememberRatio(ratio, for: id)
+                    return ImageResult(ratio: ratio)
+                }
+                let bytes = try await imageCache.store(response, namespace, cid, id.key)
+                try checkCurrent()
+                if let ratio { rememberRatio(ratio, for: id) }
+                return ImageResult(bytes: bytes, ratio: ratio)
+            }
+            imageFlights[request] = ImageFlight(owner: token, connection: connection, task: task)
+        }
+        defer { if imageFlights[request]?.owner == token { imageFlights.removeValue(forKey: request) } }
+        // One recycled cell must not cancel another reader's request. Each waiter still
+        // verifies its own cancellation and host/conversation lifetime before returning.
+        let result = await task.result
         try checkCurrent()
-        if let cached { return cached }
-        guard connected else { throw RemoteFailure(Self.hostConnectionRequiredMessage) }
-        let path = "/v1/conversations/\(cid.uuidString.lowercased())/images/\(imageID.uuidString.lowercased())"
-        let response: RemoteJSON
-        do { response = try await client.request("GET", path) }
-        catch { try checkCurrent(); throw error }
-        try checkCurrent()
-        let result = try await imageCache.store(response, namespace, cid, imageID)
-        try checkCurrent()
-        return result
+        if mode == .download, selected == conversationID, case let .failure(failure) = result,
+           !(failure is CancellationError) {
+            // Tiles have a retry state; show the actionable reason only for an explicit tap.
+            error = failure.localizedDescription
+        }
+        return try result.get()
+    }
+
+    private static func aspectRatio(_ response: RemoteJSON) -> CGFloat? {
+        guard let width = response["width"].number, let height = response["height"].number,
+              width.isFinite, height.isFinite, width > 0, height > 0 else { return nil }
+        let ratio = CGFloat(width / height)
+        return ratio.isFinite && ratio > 0 ? ratio : nil
+    }
+
+    private func requestImage(_ id: ImageID, source: MarkdownImageSource, metadataOnly: Bool) async throws -> RemoteJSON {
+        let base = "/v1/conversations/\(id.conversation.uuidString.lowercased())"
+        let value: String
+        switch source {
+        case let .asset(asset):
+            let uuid = asset.uuidString.lowercased()
+            if !metadataOnly { return try await client.request("GET", "\(base)/images/\(uuid)") }
+            value = "asset:" + uuid
+        case let .workspace(path):
+            guard !path.contains("://") else { throw RemoteFailure("Invalid workspace image path.") }
+            value = path
+        case let .https(url):
+            guard url.prefix(8).lowercased() == "https://" else { throw RemoteFailure("Invalid HTTPS image URL.") }
+            value = url
+        }
+        do {
+            return try await client.request("POST", "\(base)/message-image", body: .object([
+                "messageID": .string(id.messageID), "source": .string(value), "metadataOnly": .bool(metadataOnly)
+            ]))
+        } catch let failure as RemoteFailure where failure.statusCode == 403
+                  && failure.message == "This operation is unavailable to remote devices." {
+            throw RemoteFailure("Update and relaunch Exec on your Mac to preview this image.",
+                                kind: failure.kind, statusCode: failure.statusCode)
+        }
     }
 
     /// Call on the discarded store after the saved-host directory commits a forget.
     func purgeCachedImages() {
-        imageReads.removeAll(); imageCatalog = nil
+        imageReads.removeAll(); imageRatios.removeAll(); imageCatalog = nil
         if let host { imageCache.purge(.init(host)) }
     }
 
@@ -848,6 +962,7 @@ extension RelayClient: RemoteTransport {}
             if retained != imageCatalog {
                 imageCatalog = retained
                 imageReads = imageReads.filter { retained.contains($0.value) }
+                imageRatios = imageRatios.filter { retained.contains($0.key.conversation) }
                 imageCache.retain(retained, on: .init(host))
             }
         }
@@ -1232,6 +1347,7 @@ extension RelayClient: RemoteTransport {}
             deletions.accept(id)
             if let host, let cid = UUID(uuidString: id) {
                 imageReads = imageReads.filter { $0.value != cid }
+                imageRatios = imageRatios.filter { $0.key.conversation != cid }
                 imageCatalog?.remove(cid)
                 imageCache.purge(.init(host), conversation: cid)
             }

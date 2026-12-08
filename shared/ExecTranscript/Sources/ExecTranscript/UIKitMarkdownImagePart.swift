@@ -2,34 +2,58 @@
 import UIKit
 
 @MainActor final class MarkdownImagePart: MarkdownPartView {
-    private var placeholders: [MarkdownImagePlaceholder] = []
-    private var ratios: [CGFloat] = []
+    typealias Handler = (TranscriptImageTile, MarkdownImageReference) -> Void
+    private(set) var references: [MarkdownImageReference] = []
+    private var previews: [UIView] = []
+    private var hints: [CGFloat?] = []
+    var onLayoutChange: (() -> Void)?
 
-    func update(_ references: [MarkdownImageReference], aspectRatios: [UUID: CGFloat]) {
-        let nextRatios = references.map { reference in
-            if case .asset(let id) = reference.source, let ratio = aspectRatios[id] { return ratio }
-            return MarkdownImageLayout.fallbackAspectRatio
+    func update(_ references: [MarkdownImageReference], aspectRatios: [UUID: CGFloat], handler: Handler?) {
+        if let first = previews.first, (first is TranscriptImageTile) != (handler != nil) { reset() }
+        while previews.count > references.count { removeLast() }
+        hints = references.map {
+            if case .asset(let id) = $0.source { return aspectRatios[id] }
+            return nil
         }
-        if ratios != nextRatios {
-            ratios = nextRatios
-            measuredWidth = -1
+        for (index, reference) in references.enumerated() {
+            if index == previews.count {
+                let view: UIView = handler == nil ? MarkdownImagePlaceholder() : TranscriptImageTile()
+                previews.append(view); addSubview(view)
+            }
+            if let tile = previews[index] as? TranscriptImageTile, let handler {
+                if self.references.indices.contains(index), self.references[index].source != reference.source { tile.reset() }
+                tile.invalidateImageLayout = nil
+                tile.layoutHint = hints[index]
+                handler(tile, reference)
+                tile.invalidateImageLayout = { [weak self] in
+                    self?.measuredWidth = -1
+                    self?.onLayoutChange?()
+                }
+            } else {
+                let alt = reference.alt.trimmingCharacters(in: .whitespacesAndNewlines)
+                previews[index].accessibilityLabel = alt.isEmpty ? "Image" : alt
+            }
         }
-        while placeholders.count > references.count { placeholders.removeLast().removeFromSuperview() }
-        while placeholders.count < references.count {
-            let placeholder = MarkdownImagePlaceholder()
-            addSubview(placeholder); placeholders.append(placeholder)
-        }
-        for (placeholder, reference) in zip(placeholders, references) {
-            let alt = reference.alt.trimmingCharacters(in: .whitespacesAndNewlines)
-            placeholder.accessibilityLabel = alt.isEmpty ? "Image" : alt
-        }
+        self.references = references
+        measuredWidth = -1
+    }
+
+    private func removeLast() {
+        let preview = previews.removeLast()
+        (preview as? TranscriptImageTile)?.reset()
+        preview.removeFromSuperview()
+    }
+    func reset() {
+        while !previews.isEmpty { removeLast() }
+        references = []; hints = []; measuredWidth = -1
     }
 
     override func height(for width: CGFloat) -> CGFloat {
         if measuredWidth != width {
             measuredWidth = width
+            let ratios = zip(previews, hints).map { ($0 as? TranscriptImageTile)?.aspectRatio ?? $1 ?? MarkdownImageLayout.fallbackAspectRatio }
             let layout = MarkdownImageLayout.layout(aspectRatios: ratios, availableWidth: width)
-            for (placeholder, frame) in zip(placeholders, layout.frames) { placeholder.frame = frame }
+            for (preview, frame) in zip(previews, layout.frames) { preview.frame = frame }
             measuredHeight = layout.height
         }
         return measuredHeight

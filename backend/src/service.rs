@@ -46,6 +46,7 @@ pub use crate::service_auth::HttpAccess;
 
 mod illustration_source;
 mod markdown_image;
+mod message_image;
 #[cfg(test)]
 mod read_test_support;
 use markdown_image::MarkdownImages;
@@ -733,7 +734,7 @@ async fn handle(
     }
     // Acquire inside the tracked handler, after authorization and before body
     // allocation or effects. Disconnects cannot release an accepted write's slot.
-    // Local read-only POSTs have their own bounded admission budgets.
+    // Read-only POSTs have their own bounded admission budgets.
     let read_action = request
         .uri()
         .path()
@@ -744,7 +745,13 @@ async fn handle(
     let _mutation_permit = if request.method() == "GET"
         || matches!(
             read_action,
-            Some("markdown-image" | "illustration-source" | "illustration-stream" | "investigate")
+            Some(
+                "markdown-image"
+                    | "message-image"
+                    | "illustration-source"
+                    | "illustration-stream"
+                    | "investigate"
+            )
         ) {
         None
     } else {
@@ -1188,6 +1195,16 @@ async fn handle(
         )
         .await;
     }
+    if read_action == Some("message-image") {
+        return message_image::read_response(
+            &host,
+            parts[0],
+            request,
+            &request_cancel,
+            remote_client,
+        )
+        .await;
+    }
     if read_action == Some("markdown-image") {
         return markdown_image::read_response(&host, parts[0], request, &request_cancel).await;
     }
@@ -1204,7 +1221,7 @@ async fn handle(
             .ok_or_else(|| ApiError::rejected(404, "Image not found."))?;
         return Ok(json_response(
             200,
-            json!({"data":image.base64,"mediaType":image.media_type}),
+            json!({"data":image.base64,"mediaType":image.image.media_type}),
         ));
     }
     if method == "DELETE" && parts.len() == 3 && parts[1] == "images" {

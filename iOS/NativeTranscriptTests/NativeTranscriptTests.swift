@@ -89,7 +89,7 @@ import ExecTranscript
         XCTAssertEqual(footer.frame.height, height, accuracy: 0.5, "A long status must remain on one line")
     }
 
-    func testManagedMarkdownPlaceholdersWrapAndRemeasureWhenDimensionsArrive() async throws {
+    func testManagedMarkdownTilesWrapAndRemeasureWhenDimensionsArrive() async throws {
         let (window, table, coordinator) = mount()
         defer { coordinator.detach(table); window.isHidden = true }
         let imported = "00000000-0000-4000-8000-00000000001a"
@@ -122,8 +122,8 @@ import ExecTranscript
             return (cell, try XCTUnwrap(descendants(cell).compactMap { $0 as? UIKitMarkdownView }.first))
         }
         func previews(_ body: UIKitMarkdownView) throws -> (first: UIView, second: UIView) {
-            let views = descendants(body).filter { $0.accessibilityIdentifier == "markdown-image-placeholder" }
-            XCTAssertEqual(views.count, 2, "Inline and unsupported references should not have placeholders")
+            let views = descendants(body).compactMap { $0 as? TranscriptImageTile }
+            XCTAssertEqual(views.count, 2, "Inline and unsupported references should not have tiles")
             return (try XCTUnwrap(views.first), try XCTUnwrap(views.dropFirst().first))
         }
 
@@ -141,13 +141,8 @@ import ExecTranscript
         for view in [before.first, before.second] {
             XCTAssertEqual(view.frame.height, 160, accuracy: 0.5)
             XCTAssertTrue(view.isAccessibilityElement)
-            XCTAssertEqual(view.accessibilityTraits, .image)
-            XCTAssertEqual(view.accessibilityValue, "Preview unavailable")
-            XCTAssertTrue(view.gestureRecognizers?.isEmpty ?? true)
-            let glyph = try XCTUnwrap(view.subviews.first as? UIImageView)
-            XCTAssertNotNil(glyph.image)
-            XCTAssertEqual(glyph.center.x, view.bounds.midX, accuracy: 0.5)
-            XCTAssertEqual(glyph.center.y, view.bounds.midY, accuracy: 0.5)
+            XCTAssertTrue(view.accessibilityTraits.contains(.button))
+            XCTAssertTrue(view.accessibilityTraits.contains(.image))
         }
         let text = descendants(initial.body).compactMap { ($0 as? UITextView)?.text }.joined(separator: "\n")
         XCTAssertTrue(text.contains("Before inline."))
@@ -166,6 +161,60 @@ import ExecTranscript
         updated.body.setLayoutWidth(250)
         XCTAssertEqual(after.second.frame.minY - after.first.frame.minY, rowHeight + gap, accuracy: 0.5)
         updated.body.setLayoutWidth(updated.body.bounds.width)
+    }
+
+    func testImageRowsUseLocalCacheAndScopedMetadataUntilActivated() async throws {
+        let (window, table, coordinator) = mount()
+        defer { coordinator.detach(table); window.isHidden = true }
+        let id = UUID(), asset = MarkdownImageSource.asset(id)
+        let workspace = MarkdownImageSource.workspace("docs/chart.png")
+        let messages: [RemoteJSON] = [
+            .object(["id": .string("input"), "role": .string("user"), "images": .array([.object([
+                "id": .string(id.uuidString), "name": .string("Upload"), "width": .number(120), "height": .number(160)
+            ])])]),
+            .object(["id": .string("reply"), "role": .string("assistant"), "text": .string(
+                "![Echo](asset:\(id.uuidString)) ![Chart](docs/chart.png)")])
+        ]
+        var cacheChecks: [String: Set<MarkdownImageSource>] = [:]
+        var downloads: [MarkdownImageSource] = [], metadata: [MarkdownImageSource] = []
+        var cancelled = false
+        coordinator.imageData = { cid, message, source, cacheOnly in
+            XCTAssertEqual(cid, "fixture")
+            if cacheOnly { cacheChecks[message, default: []].insert(source); return nil }
+            XCTAssertEqual(message, "reply"); downloads.append(source)
+            defer { cancelled = Task.isCancelled }
+            try await Task.sleep(for: .seconds(30))
+            return nil
+        }
+        coordinator.imageRatio = { cid, message, source in
+            XCTAssertEqual(cid, "fixture"); XCTAssertEqual(message, "reply")
+            metadata.append(source); return 0.5
+        }
+        coordinator.update(conversationID: "fixture", snapshot: .object(["id": .string("fixture"), "messages": .array(messages)]),
+                           showsThinkingIndicator: false, viewState: TranscriptViewState(generation: 0), table: table)
+        try await settle(table)
+        func tiles(_ view: UIView) -> [TranscriptImageTile] {
+            if let tile = view as? TranscriptImageTile { return [tile] }
+            return view.subviews.flatMap(tiles)
+        }
+        let input = try XCTUnwrap(table.visibleCells.first { $0.accessibilityIdentifier == "transcript-message-input" })
+        let reply = try XCTUnwrap(table.visibleCells.first { $0.accessibilityIdentifier == "transcript-message-reply" })
+        XCTAssertEqual(tiles(input).map(\.frame.width), [120])
+        XCTAssertEqual(tiles(reply).map(\.frame.width), [120, 80], "The markdown asset has no duplicate footer tile")
+        XCTAssertEqual(cacheChecks, ["input": [asset], "reply": [asset, workspace]])
+        XCTAssertEqual(Set(metadata), [workspace]); XCTAssertTrue(downloads.isEmpty)
+        let oldTile = try XCTUnwrap(tiles(reply).last)
+        XCTAssertTrue(oldTile.accessibilityActivate())
+        try await settle(table)
+        XCTAssertEqual(downloads, [workspace])
+
+        // The same message and source in a new generation must not inherit the pending load.
+        coordinator.update(conversationID: "fixture", snapshot: .object(["id": .string("fixture"), "messages": .array(messages)]),
+                           showsThinkingIndicator: false, viewState: TranscriptViewState(generation: 1), table: table)
+        try await settle(table)
+        XCTAssertTrue(cancelled)
+        XCTAssertFalse(oldTile.accessibilityActivate())
+        XCTAssertEqual(downloads, [workspace])
     }
 
     func testWorkspaceAndHTTPSMarkdownShowFallbackPlaceholders() {

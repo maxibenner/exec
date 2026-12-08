@@ -145,10 +145,12 @@ final class TranscriptProjectionTests: XCTestCase {
         }
     }
 
-    func testDownloadsUseOnlyKnownPublicImagesAndDoNotTrustMarkdownOrInspectionIDs() {
+    func testManagedRowsBindPublicImagesWithoutDuplicatingMarkdownReferences() {
         let uploaded = UUID(), generated = UUID(), shown = UUID(), other = UUID()
         let revision = String(repeating: "a", count: 64)
-        func image(_ id: UUID) -> RemoteJSON { .object(["id": .string(id.uuidString), "sha256": .string(revision)]) }
+        func image(_ id: UUID) -> RemoteJSON {
+            .object(["id": .string(id.uuidString), "sha256": .string(revision), "width": .number(320), "height": .number(160)])
+        }
         func details(_ id: UUID, _ type: String, _ origin: String = "") -> RemoteJSON {
             .object(["type": .string(type), "origin": .string(origin), "image": image(id)])
         }
@@ -160,7 +162,9 @@ final class TranscriptProjectionTests: XCTestCase {
                         plan("private", tool: "inspect_file"), result("private", details: details(other, "image", "generated")),
                         plan("mismatch", tool: "show_file", arguments: args), result("mismatch", details: details(other, "shown_image")),
                         plan("reply", tool: "shell", text: md)]
-        XCTAssertEqual(rows(messages).map { $0.downloads.map(\.id) }, [[uploaded], [generated], [shown], [], [shown, uploaded, generated]])
+        let images = rows(messages).map(\.images)
+        XCTAssertEqual(images.map { $0.map(\.id) }, [[uploaded], [generated], [shown], [], []])
+        XCTAssertEqual(images.flatMap { $0 }.map(\.aspectRatio), [2, 2, 2])
     }
 
     func testScreenshotListingsAreActivityOnlyAndCapturesStayInToolCards() {

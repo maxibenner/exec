@@ -1,9 +1,10 @@
 import CryptoKit
 import Foundation
 import ExecRemote
+import ExecTranscript
 
-/// Private Caches storage: <host digest>/<conversation UUID>/<image UUID>.
-/// Assets are immutable. Derive MIME from the bytes rather than trusting a sidecar.
+/// Private Caches storage: <host digest>/<conversation UUID>/<asset UUID or message digest>.
+/// Derive MIME from the bytes rather than trusting a sidecar.
 struct RemoteImageCache: Sendable {
     static let standard = Self(root: URL.cachesDirectory.appending(path: "ExecRemote/Images-v1"))
     let root: URL
@@ -14,13 +15,28 @@ struct RemoteImageCache: Sendable {
     struct Namespace: Equatable, Sendable {
         fileprivate let digest: String
         init(_ host: PairedHost) {
-            var hash = SHA256()
-            for field in [host.invitation.relay, host.invitation.route, host.invitation.hostKey] {
-                hash.update(data: Data("\(field.utf8.count):".utf8))
-                hash.update(data: Data(field.utf8))
-            }
-            digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+            digest = RemoteImageCache.digest([host.invitation.relay, host.invitation.route, host.invitation.hostKey])
         }
+    }
+
+    struct Key: Hashable, Sendable {
+        fileprivate let filename: String
+        init(messageID: String, source: MarkdownImageSource) {
+            switch source {
+            case let .asset(id): filename = id.uuidString // Preserve existing downloads.
+            case let .workspace(path): filename = "message-" + RemoteImageCache.digest([messageID, "workspace", path])
+            case let .https(url): filename = "message-" + RemoteImageCache.digest([messageID, "https", url])
+            }
+        }
+    }
+
+    private static func digest(_ fields: [String]) -> String {
+        var hash = SHA256()
+        for field in fields {
+            hash.update(data: Data("\(field.utf8.count):".utf8))
+            hash.update(data: Data(field.utf8))
+        }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     private static func mediaType(_ data: Data) -> String? {
@@ -29,13 +45,13 @@ struct RemoteImageCache: Sendable {
         return nil
     }
 
-    private func file(_ host: Namespace, _ conversation: UUID, _ image: UUID) -> URL {
-        root.appending(path: host.digest).appending(path: conversation.uuidString).appending(path: image.uuidString)
+    private func file(_ host: Namespace, _ conversation: UUID, _ image: Key) -> URL {
+        root.appending(path: host.digest).appending(path: conversation.uuidString).appending(path: image.filename)
     }
 
     // Submit reads/writes from the store's isolation, in order with invalidations;
     // no unstructured task can enqueue an obsolete write after a purge.
-    @MainActor func read(_ host: Namespace, _ conversation: UUID, _ image: UUID) async -> (Data, String)? {
+    @MainActor func read(_ host: Namespace, _ conversation: UUID, _ image: Key) async -> (Data, String)? {
         let url = file(host, conversation, image)
         return await withCheckedContinuation { continuation in
             Self.io.async {
@@ -54,7 +70,7 @@ struct RemoteImageCache: Sendable {
         }
     }
 
-    @MainActor func store(_ response: RemoteJSON, _ host: Namespace, _ conversation: UUID, _ image: UUID) async throws -> (Data, String) {
+    @MainActor func store(_ response: RemoteJSON, _ host: Namespace, _ conversation: UUID, _ image: Key) async throws -> (Data, String) {
         let url = file(host, conversation, image)
         return try await withCheckedThrowingContinuation { continuation in
             Self.io.async {

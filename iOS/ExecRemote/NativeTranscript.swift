@@ -20,9 +20,10 @@ struct NativeTranscript: UIViewControllerRepresentable {
     let bottomPadding: CGFloat
     let hasEarlier: Bool
     let loadEarlier: @MainActor () async -> Void
-    var downloadImage: @MainActor (String, UUID) async throws -> (Data, String) = { _, _ in
-        throw RemoteFailure("Image download is unavailable.")
-    }
+    typealias ImageData = @MainActor (String, String, MarkdownImageSource, Bool) async throws -> (Data, String)?
+    typealias ImageRatio = @MainActor (String, String, MarkdownImageSource) async -> CGFloat?
+    var imageData: ImageData = { _, _, _, _ in nil }
+    var imageRatio: ImageRatio = { _, _, _ in nil }
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeUIViewController(context: Context) -> UITableViewController {
         let controller = TranscriptViewController(style: .plain)
@@ -48,7 +49,8 @@ struct NativeTranscript: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: UITableViewController, context: Context) {
         guard let table = controller.tableView as? TranscriptTableView else { return }
         context.coordinator.imageExporter.presenter = controller
-        context.coordinator.imageExporter.download = downloadImage
+        context.coordinator.imageData = imageData
+        context.coordinator.imageRatio = imageRatio
         table.contentInset.bottom = bottomPadding + 12
         table.verticalScrollIndicatorInsets.bottom = bottomPadding
         table.configureEarlierHistory(conversationID: conversationID, hasEarlier: hasEarlier, loadEarlier: loadEarlier)
@@ -71,6 +73,8 @@ struct NativeTranscript: UIViewControllerRepresentable {
             }
             let viewState: TranscriptViewState?
         }
+        var imageData: ImageData = { _, _, _, _ in nil }
+        var imageRatio: ImageRatio = { _, _, _ in nil }
         fileprivate let imageExporter = TranscriptImageExporter()
         private var source: UITableViewDiffableDataSource<Int, String>?
         private var items: [String: RemoteTranscriptRow] = [:]
@@ -144,12 +148,11 @@ struct NativeTranscript: UIViewControllerRepresentable {
                 case .message(let message):
                     guard let cell = table.dequeueReusableCell(withIdentifier: "message", for: path) as? MessageCell else { return UITableViewCell() }
                     cell.accessibilityIdentifier = "transcript-message-\(id)"
-                    cell.configure(message, width: TranscriptMessageStyle.contentWidth(in: table.bounds.width),
-                                   imageAspectRatios: self.imageAspectRatios)
                     let scope = self.currentUpdate?.exportScope
-                    cell.configureDownloads(item.downloads) { [weak self] image in
-                        guard let self, let scope, self.items[id]?.downloads.contains(image) == true else { return }
-                        self.imageExporter.save(image, in: scope)
+                    cell.configure(message, images: item.images, width: TranscriptMessageStyle.contentWidth(in: table.bounds.width),
+                                   imageAspectRatios: self.imageAspectRatios) { [weak self] tile, source, label, ratio in
+                        guard let self, let scope else { return }
+                        self.configure(tile, source: source, label: label, ratio: ratio, messageID: id, scope: scope)
                     }
                     return cell
                 case let .illustration(html, revision, caption):
@@ -184,6 +187,32 @@ struct NativeTranscript: UIViewControllerRepresentable {
                 }
             }
         }
+        private func configure(_ tile: TranscriptImageTile, source: MarkdownImageSource, label: String, ratio: CGFloat?,
+                               messageID: String, scope: UUID) {
+            guard imageExporter.scope == scope, let cid = imageExporter.conversationID else { tile.reset(); return }
+            // A message may be reconfigured without being dequeued. Include the owner generation,
+            // message and typed source so a reused tile never keeps another reference's bytes.
+            let key = "\(scope):\(messageID.utf8.count):\(messageID):\(source)"
+            let current = { [weak self] in !Task.isCancelled && self?.imageExporter.scope == scope }
+            tile.configure(key: key, label: label, aspectRatio: ratio, cached: { [weak self] in
+                guard current() else { return nil }
+                let bytes = try? await self?.imageData(cid, messageID, source, true)
+                return current() ? bytes : nil
+            }, load: { [weak self] in
+                guard current() else { throw CancellationError() }
+                let bytes = try await self?.imageData(cid, messageID, source, false)
+                guard current() else { throw CancellationError() }
+                guard let bytes else { throw RemoteFailure("Image is unavailable.") }
+                return bytes
+            }, save: { [weak self, weak tile] data, mime in
+                guard let self, tile?.window != nil, self.items[messageID] != nil else { return }
+                self.imageExporter.save(data, mime: mime, in: scope)
+            }, metadata: { [weak self] in
+                guard current(), ratio == nil else { return nil }
+                let measured = await self?.imageRatio(cid, messageID, source)
+                return current() ? measured : nil
+            })
+        }
         private func setExpanded(_ value: Bool, rowID: String, table: TranscriptTableView) {
             guard items[rowID] != nil, expanded.contains(rowID) != value else { return }
             table.beginDisclosure(rowID: rowID)
@@ -196,7 +225,11 @@ struct NativeTranscript: UIViewControllerRepresentable {
                     viewState: TranscriptViewState?, table: TranscriptTableView) {
             // Revoke old buttons and in-flight work immediately, even when a diff is deferred.
             let owner = snapshot["id"].string == conversationID ? conversationID : nil
+            let previousScope = imageExporter.scope
             imageExporter.setOwner(owner, generation: viewState?.generation)
+            if previousScope != imageExporter.scope {
+                for case let cell as MessageCell in table.visibleCells { cell.resetImages() }
+            }
             let update = Update(conversationID: conversationID, exportScope: imageExporter.scope, snapshot: snapshot, sendPin: sendPin,
                                 showsThinkingIndicator: showsThinkingIndicator, viewState: viewState)
             pendingUpdate = update
@@ -327,6 +360,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
         func detach(_ table: TranscriptTableView) {
             savePresentation(table)
             imageExporter.setOwner(nil, generation: nil)
+            for case let cell as MessageCell in table.visibleCells { cell.resetImages() }
             attached = false
             pendingUpdate = nil; currentUpdate = nil; source = nil; saveViewState = nil
             table.stopEarlierHistory()
@@ -375,61 +409,50 @@ struct NativeTranscript: UIViewControllerRepresentable {
 }
 
 /// Own the temporary copy only while Files is exporting it. Neither transcript
-/// projection, cell configuration nor a Markdown URL can initiate a transfer.
+/// projection nor the picker initiates an image download.
 @MainActor fileprivate final class TranscriptImageExporter: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
     weak var presenter: UIViewController?
-    var download: (@MainActor (String, UUID) async throws -> (Data, String))?
-    private var conversationID: String?
+    private(set) var conversationID: String?
     private var generation: Int?
     private(set) var scope = UUID()
-    private var task: Task<Void, Never>?
     private weak var panel: UIViewController?
     private var directory: URL?
 
     func setOwner(_ id: String?, generation: Int?) {
         guard conversationID != id || self.generation != generation else { return }
         conversationID = id; self.generation = generation; scope = UUID()
-        task?.cancel(); task = nil
         panel?.dismiss(animated: false); panel = nil
         discardCopy()
     }
 
-    func save(_ image: RemoteTranscriptRow.ImageDownload, in scope: UUID) {
-        guard self.scope == scope, let conversationID, let download, task == nil,
+    func save(_ data: Data, mime: String, in scope: UUID) {
+        guard self.scope == scope, conversationID != nil,
               let presenter, presenter.viewIfLoaded?.window != nil, presenter.presentedViewController == nil else { return }
-        task = Task { [weak self, weak presenter] in
-            defer { if self?.scope == scope { self?.task = nil } }
-            do {
-                try Task.checkCancellation()
-                let (data, mime) = try await download(conversationID, image.id)
-                guard let self, self.scope == scope, let presenter, presenter.viewIfLoaded?.window != nil else { return }
-                let suffix: String
-                switch mime {
-                case "image/png": suffix = "png"
-                case "image/jpeg": suffix = "jpg"
-                default: throw RemoteFailure("Unsupported image type.")
-                }
-                guard !data.isEmpty else { throw RemoteFailure("The image is empty.") }
-                // Never use a host-supplied path or extension on the filesystem.
-                let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-                self.directory = directory
-                let file = directory.appendingPathComponent("Image-\(image.id.uuidString).\(suffix)")
-                try data.write(to: file, options: .atomic)
-                let picker = UIDocumentPickerViewController(forExporting: [file], asCopy: true)
-                picker.delegate = self
-                self.panel = picker
-                presenter.present(picker, animated: true)
-                picker.presentationController?.delegate = self
-            } catch {
-                guard let self, self.scope == scope else { return }
-                self.discardCopy()
-                guard let presenter, presenter.viewIfLoaded?.window != nil else { return }
-                let alert = UIAlertController(title: "Couldn’t Save Image", message: error.localizedDescription, preferredStyle: .alert)
-                alert.addAction(UIAlertAction(title: "OK", style: .default))
-                self.panel = alert
-                presenter.present(alert, animated: true)
+        do {
+            let suffix: String
+            switch mime {
+            case "image/png": suffix = "png"
+            case "image/jpeg": suffix = "jpg"
+            default: throw RemoteFailure("Unsupported image type.")
             }
+            guard !data.isEmpty else { throw RemoteFailure("The image is empty.") }
+            // Never use a host-supplied path or extension on the filesystem.
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            self.directory = directory
+            let file = directory.appendingPathComponent("Image-\(UUID().uuidString).\(suffix)")
+            try data.write(to: file, options: .atomic)
+            let picker = UIDocumentPickerViewController(forExporting: [file], asCopy: true)
+            picker.delegate = self
+            self.panel = picker
+            presenter.present(picker, animated: true)
+            picker.presentationController?.delegate = self
+        } catch {
+            discardCopy()
+            let alert = UIAlertController(title: "Couldn’t Save Image", message: error.localizedDescription, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "OK", style: .default))
+            self.panel = alert
+            presenter.present(alert, animated: true)
         }
     }
 
@@ -985,18 +1008,15 @@ private enum TranscriptMarkdownImages {
     static func aspectRatios(in snapshot: RemoteJSON) -> [UUID: CGFloat] {
         var ratios: [UUID: CGFloat] = [:]
         func add(_ image: RemoteJSON) {
-            guard let identifier = image["id"].string, let id = UUID(uuidString: identifier),
-                  let width = image["width"].number, let height = image["height"].number,
-                  width > 0, height > 0 else { return }
-            let ratio = CGFloat(width / height)
-            if ratio.isFinite, ratio > 0 { ratios[id] = ratio }
+            guard let image = RemoteTranscriptRow.ManagedImage(image), let ratio = image.aspectRatio else { return }
+            ratios[image.id] = ratio
         }
         for message in snapshot["messages"].array {
             switch message["role"].string {
             case "user": message["images"].array.forEach(add)
             case "tool":
                 let details = message["details"]
-                if details["type"].string == "image" { add(details["image"]) }
+                if ["image", "shown_image"].contains(details["type"].string) { add(details["image"]) }
             default: break
             }
         }
@@ -1141,12 +1161,56 @@ private struct QueuedMessageText: UIViewRepresentable {
     }
 }
 
+private typealias BindImage = (TranscriptImageTile, MarkdownImageSource, String, CGFloat?) -> Void
+
+/// Attachments and publications use the same fixed-height, wrapping geometry as Markdown images.
+@MainActor private final class ManagedImageGroup: UIView {
+    private var tiles: [TranscriptImageTile] = []
+    private var layoutWidth: CGFloat = 0
+    private var height: CGFloat = 0
+
+    func reset() {
+        tiles.forEach { $0.reset(); $0.removeFromSuperview() }
+        tiles.removeAll(); isHidden = true; measure()
+    }
+
+    func update(_ images: [RemoteTranscriptRow.ManagedImage], width: CGFloat, bind: BindImage) {
+        while tiles.count > images.count {
+            let tile = tiles.removeLast()
+            tile.reset()
+            tile.removeFromSuperview()
+        }
+        while tiles.count < images.count {
+            let tile = TranscriptImageTile()
+            tiles.append(tile); addSubview(tile)
+        }
+        isHidden = images.isEmpty
+        layoutWidth = width
+        for (tile, image) in zip(tiles, images) {
+            bind(tile, .asset(image.id), image.name ?? "Image", image.aspectRatio)
+            tile.onAspectRatioChange = { [weak self] in self?.measure() }
+        }
+        measure()
+    }
+
+    private func measure() {
+        let layout = MarkdownImageLayout.layout(aspectRatios: tiles.map { $0.aspectRatio }, availableWidth: layoutWidth)
+        for (tile, frame) in zip(tiles, layout.frames) { tile.frame = frame }
+        if height != layout.height { height = layout.height; invalidateIntrinsicContentSize() }
+    }
+    override var intrinsicContentSize: CGSize { CGSize(width: UIView.noIntrinsicMetric, height: height) }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if bounds.width > 0, layoutWidth != bounds.width { layoutWidth = bounds.width; measure() }
+    }
+}
+
 @MainActor private final class MessageCell: UITableViewCell {
     static let verticalContentInset: CGFloat = 10
     private let text = MessagePasteTextView()
     private let markdownBody = UIKitMarkdownView()
     private let body = UIStackView()
-    private let downloadButtons = UIStackView()
+    private let attachments = ManagedImageGroup()
     private var textWidth: NSLayoutConstraint!
     private var sourceText: String?
     private var pasteRuns: [MessagePasteRun] = []
@@ -1165,9 +1229,8 @@ private struct QueuedMessageText: UIViewRepresentable {
         body.axis = .vertical
         body.translatesAutoresizingMaskIntoConstraints = false
         body.addArrangedSubview(text); body.addArrangedSubview(markdownBody)
-        downloadButtons.axis = .vertical
-        downloadButtons.alignment = .leading
-        body.addArrangedSubview(downloadButtons)
+        body.spacing = MarkdownImageLayout.spacing
+        body.addArrangedSubview(attachments)
         contentView.addSubview(body)
         textWidth = body.widthAnchor.constraint(equalToConstant: 100)
         NSLayoutConstraint.activate([
@@ -1183,7 +1246,12 @@ private struct QueuedMessageText: UIViewRepresentable {
         super.prepareForReuse()
         sourceText = nil; pasteRuns = []; blocks = []; imageIDs = []; imageAspectRatios = [:]
         text.resetPasteRendering()
+        attachments.reset()
         markdownBody.reset()
+    }
+    func resetImages() {
+        markdownBody.configureImages(nil)
+        attachments.reset()
     }
     override func layoutSubviews() {
         let width = TranscriptMessageStyle.contentWidth(in: contentView.bounds.width)
@@ -1194,39 +1262,34 @@ private struct QueuedMessageText: UIViewRepresentable {
         }
         super.layoutSubviews()
     }
-    func configureDownloads(_ images: [RemoteTranscriptRow.ImageDownload], save: @escaping (RemoteTranscriptRow.ImageDownload) -> Void) {
-        downloadButtons.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        downloadButtons.isHidden = images.isEmpty
-        for (index, image) in images.enumerated() {
-            var config = UIButton.Configuration.plain()
-            config.image = UIImage(systemName: "square.and.arrow.down")
-            config.imagePadding = 6
-            config.title = images.count == 1 ? "Save Image to Files" : "Save Image \(index + 1) to Files"
-            let button = UIButton(configuration: config)
-            button.addAction(UIAction { _ in save(image) }, for: .primaryActionTriggered)
-            button.accessibilityIdentifier = "save-image-\(image.id.uuidString.lowercased())"
-            button.accessibilityValue = image.name
-            downloadButtons.addArrangedSubview(button)
-        }
-    }
-    func configure(_ message: RemoteJSON, width: CGFloat, imageAspectRatios: [UUID: CGFloat]) {
-        let content = TranscriptMessageStyle.plainText(message)
+    func configure(_ message: RemoteJSON, images: [RemoteTranscriptRow.ManagedImage], width: CGFloat,
+                   imageAspectRatios: [UUID: CGFloat], bind: @escaping BindImage) {
+        let content = images.isEmpty ? TranscriptMessageStyle.plainText(message) : (message["text"].string ?? "")
         let useMarkdown = message["role"].string == "assistant"
         let user = message["role"].string == "user"
+        attachments.update(images, width: user ? TranscriptMessageStyle.outgoingWidth(in: width) : width, bind: bind)
         let pastes = user ? MessagePasteRun.resolve(message["pasteRanges"], in: message["text"].string ?? "") : []
         let contentChanged = sourceText?.utf8.elementsEqual(content.utf8) != true || pasteRuns != pastes || markdown != useMarkdown || isUser != user
         if contentChanged {
             sourceText = content; pasteRuns = pastes; markdown = useMarkdown; isUser = user
             blocks = useMarkdown ? MarkdownDocument.parse(content) : []
             imageIDs = TranscriptMarkdownImages.assetIDs(in: blocks)
-            text.isHidden = useMarkdown; markdownBody.isHidden = !useMarkdown
+            markdownBody.isHidden = !useMarkdown
             if !useMarkdown { markdownBody.reset() }
             text.backgroundColor = user ? AppColors.nativeBlue : .clear
             text.tintColor = user ? .white : AppColors.nativeBlue
             text.textContainerInset = user ? TranscriptMessageStyle.outgoingInsets : .zero
         }
+        text.isHidden = useMarkdown || (content.isEmpty && !images.isEmpty)
         var ratios: [UUID: CGFloat] = [:]
         for id in imageIDs { ratios[id] = imageAspectRatios[id] }
+        if useMarkdown {
+            markdownBody.configureImages { [ratios] tile, reference in
+                let ratio: CGFloat? = if case .asset(let id) = reference.source { ratios[id] } else { nil }
+                let alt = reference.alt.trimmingCharacters(in: .whitespacesAndNewlines)
+                bind(tile, reference.source, alt.isEmpty ? "Image" : alt, ratio)
+            }
+        }
         guard contentChanged || self.imageAspectRatios != ratios else { return }
         self.imageAspectRatios = ratios
         render(width: width)

@@ -1,9 +1,20 @@
 import XCTest
 import ExecRemote
+import ExecTranscript
 @testable import ExecRemoteStore
+
+private extension RemoteStore {
+    func downloadImage(_ cid: String, _ asset: UUID) async throws -> (Data, String) {
+        let bytes = try await imageData(cid, "", .asset(asset), false)
+        return try XCTUnwrap(bytes)
+    }
+}
 
 @MainActor private final class ImagePeer: RemoteTransport {
     let base = FakeTransport()
+    var messageRequests: [RemoteJSON] = []
+    var metadata: RemoteJSON = .object([:])
+    var rejection: RemoteFailure?
     var image: RemoteJSON
     init(_ data: Data) { image = .object(["data": .string(data.base64EncodedString()), "mediaType": .string("image/png")]) }
     var isConnected: Bool { get async { await base.isConnected } }
@@ -11,6 +22,11 @@ import ExecRemote
     func disconnect() async { await base.disconnect() }
     func request(_ method: String, _ path: String, body: RemoteJSON?) async throws -> RemoteJSON {
         let response = try await base.request(method, path, body: body)
+        if path.hasSuffix("/message-image") {
+            messageRequests.append(body ?? .null)
+            if let rejection { throw rejection }
+            return body?["metadataOnly"].bool == true ? metadata : image
+        }
         return path.contains("/images/") ? image : response
     }
 }
@@ -33,6 +49,7 @@ import ExecRemote
         ]).decoded(PairingInvitation.self)
         return PairedHost(invitation: invitation, deviceName: "Test device")
     }
+    private func assetKey(_ id: UUID) -> RemoteImageCache.Key { .init(messageID: "", source: .asset(id)) }
     private func setup(_ cache: RemoteImageCache) async throws -> (RemoteStore, ImagePeer, PairedHost) {
         let peer = ImagePeer(png), credential = try host()
         let store = RemoteStore(client: peer, imageCache: cache, loadHost: { credential })
@@ -78,19 +95,112 @@ import ExecRemote
         XCTAssertEqual(requests, afterOffline)
     }
 
+    func testMessageDownloadsAreScopedCoalescedAndRestoredWithoutNetwork() async throws {
+        let cache = cache(), (store, peer, credential) = try await setup(cache)
+        let message = UUID().uuidString, other = UUID().uuidString
+        let url = "https://example.invalid/screen.png", workspace = "docs/screen shot.png"
+        let endpoint = "/v1/conversations/\(id)/message-image"
+        let initial = await peer.base.requests
+        let missing = try await store.imageData(id, message, .workspace(workspace), true)
+        let noRatio = await store.imageRatio(id, message, .https(url))
+        let afterMount = await peer.base.requests
+        XCTAssertNil(missing); XCTAssertNil(noRatio); XCTAssertEqual(initial, afterMount)
+
+        let conversation = id
+        async let first = store.imageData(conversation, message, .workspace(workspace), false)
+        async let second = store.imageData(conversation, message, .workspace(workspace), false)
+        let both = try await (first, second)
+        XCTAssertEqual(both.0?.0, png); XCTAssertEqual(both.1?.0, png)
+        _ = try await store.imageData(id, message, .https(url), false)
+        let requests = await peer.base.requests
+        XCTAssertEqual(Array(requests.dropFirst(initial.count)), Array(repeating: "POST \(endpoint)", count: 2))
+        XCTAssertEqual(peer.messageRequests, [workspace, url].map { .object([
+            "messageID": .string(message), "source": .string($0), "metadataOnly": .bool(false)
+        ]) })
+
+        let offline = RemoteStore(client: peer, imageCache: cache, loadHost: { credential })
+        for source in [MarkdownImageSource.workspace(workspace), .https(url)] {
+            let restored = try await offline.imageData(id, message, source, true)
+            let different = try await offline.imageData(id, other, source, true)
+            XCTAssertEqual(restored?.0, png); XCTAssertEqual(restored?.1, "image/png"); XCTAssertNil(different)
+        }
+        let afterRestore = await peer.base.requests
+        XCTAssertEqual(afterRestore, requests)
+    }
+
+    func testMetadataMemoizesHitsAndMissesAndTapSupersedesMiss() async throws {
+        let (store, peer, _) = try await setup(cache()), message = UUID().uuidString
+        let local = MarkdownImageSource.workspace("image.png")
+        let absent = await store.imageRatio(id, message, local)
+        let stillAbsent = await store.imageRatio(id, message, local)
+        XCTAssertNil(absent); XCTAssertNil(stillAbsent)
+        peer.metadata = .object(["width": .number(9), "height": .number(6)])
+        for _ in 0..<2 {
+            let ratio = await store.imageRatio(id, message, .asset(asset))
+            XCTAssertEqual(ratio, 1.5)
+        }
+        XCTAssertEqual(peer.messageRequests, ["image.png", "asset:" + asset.uuidString.lowercased()].map { .object([
+            "messageID": .string(message), "source": .string($0), "metadataOnly": .bool(true)
+        ]) })
+        peer.image = .object(["data": .string(png.base64EncodedString()), "mediaType": .string("image/png"),
+                              "width": .number(6), "height": .number(9)])
+        _ = try await store.imageData(id, message, local, false)
+        let loaded = await store.imageRatio(id, message, local)
+        XCTAssertEqual(loaded, CGFloat(6) / 9); XCTAssertEqual(peer.messageRequests.count, 3)
+    }
+
+    func testOldHostDenialIsActionableWithoutFallback() async throws {
+        let (store, peer, _) = try await setup(cache()), message = UUID().uuidString
+        store.selected = id
+        let initial = await peer.base.requests
+        peer.rejection = RemoteFailure("This operation is unavailable to remote devices.", kind: .rejected, statusCode: 403)
+        _ = await store.imageRatio(id, message, .workspace("image.png"))
+        XCTAssertNil(store.visibleError, "Mount-time metadata failure should stay silent")
+        do {
+            _ = try await store.imageData(id, message, .workspace("image.png"), false)
+            XCTFail("Expected rejection")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("Update and relaunch Exec on your Mac"))
+            XCTAssertEqual(store.visibleError, error.localizedDescription)
+        }
+        let requests = await peer.base.requests
+        XCTAssertEqual(Array(requests.dropFirst(initial.count)), Array(repeating: "POST /v1/conversations/\(id)/message-image", count: 2))
+    }
+
+    func testLateMetadataCannotRepopulateAfterCredentialReplacement() async throws {
+        let (store, peer, credential) = try await setup(cache()), message = UUID().uuidString
+        peer.metadata = .object(["width": .number(5), "height": .number(2)])
+        let source = MarkdownImageSource.workspace("image.png")
+        await peer.base.holdNextRequest("POST", "/v1/conversations/\(id)/message-image")
+        let pending = Task { await store.imageRatio(id, message, source) }
+        for _ in 0..<10_000 {
+            if await peer.base.waitingForRequest { break }
+            await Task.yield()
+        }
+        let held = await peer.base.waitingForRequest
+        guard held else { throw RemoteFailure("Metadata request did not reach the transport.") }
+        store.replaceCredential(credential)
+        await peer.base.releaseRequest()
+        let stale = await pending.value
+        XCTAssertNil(stale)
+        peer.metadata = .object(["width": .number(6), "height": .number(2)])
+        let fresh = await store.imageRatio(id, message, source)
+        XCTAssertEqual(fresh, 3); XCTAssertEqual(peer.messageRequests.count, 2)
+    }
+
     func testFailedDeleteKeepsBytesButConfirmedDeletePurgesAndRejectsLateReply() async throws {
         let cache = cache(), (store, peer, host) = try await setup(cache), first = UUID()
         _ = try await store.downloadImage(id, first)
         await peer.base.failNext("DELETE", "/v1/conversations/\(id)", disconnect: false)
         await store.deleteConversation(id)
-        let retained = await cache.read(.init(host), cid, first)
+        let retained = await cache.read(.init(host), cid, assetKey(first))
         XCTAssertEqual(retained?.0, png)
         let download = try await heldDownload(store, peer)
         await store.deleteConversation(id)
         await peer.base.releaseRequest()
         await expectFailure { _ = try await download.value }
         for image in [first, asset] {
-            let deleted = await cache.read(.init(host), cid, image)
+            let deleted = await cache.read(.init(host), cid, assetKey(image))
             XCTAssertNil(deleted)
         }
     }
@@ -105,7 +215,7 @@ import ExecRemote
         await peer.base.releaseRequest()
         await expectFailure { _ = try await download.value }
         for image in [first, asset] {
-            let deleted = await cache.read(.init(host), cid, image)
+            let deleted = await cache.read(.init(host), cid, assetKey(image))
             XCTAssertNil(deleted)
         }
     }
@@ -117,15 +227,15 @@ import ExecRemote
         await store.deactivateHost(); store.activateHost()
         await peer.base.releaseRequest()
         await expectFailure { _ = try await download.value }
-        let stale = await cache.read(.init(host), cid, asset)
+        let stale = await cache.read(.init(host), cid, assetKey(asset))
         XCTAssertNil(stale)
         _ = try await store.downloadImage(id, first)
         store.replaceCredential(host)
-        let removed = await cache.read(.init(host), cid, first)
+        let removed = await cache.read(.init(host), cid, assetKey(first))
         XCTAssertNil(removed)
         await store.connect(); _ = try await store.downloadImage(id, first)
         await store.forget()
-        let forgotten = await cache.read(.init(host), cid, first)
+        let forgotten = await cache.read(.init(host), cid, assetKey(first))
         XCTAssertNil(forgotten)
     }
 
@@ -147,7 +257,7 @@ import ExecRemote
         fresh.invitation.secret = String(repeating: "0", count: 64)
         let unconfirmed = RemoteStore(client: peer, imageCache: cache, loadHost: { fresh })
         await expectFailure { _ = try await unconfirmed.downloadImage(id, asset) }
-        let prior = await cache.read(.init(credential), cid, asset)
+        let prior = await cache.read(.init(credential), cid, assetKey(asset))
         XCTAssertNil(prior)
     }
 
@@ -158,7 +268,7 @@ import ExecRemote
                                 ("image/png", String(repeating: "A", count: ((RemoteImageCache.imageLimit + 2) / 3) * 4 + 1))] {
             peer.image = .object(["mediaType": .string(type), "data": .string(encoded)])
             await expectFailure { _ = try await store.downloadImage(id, asset) }
-            let missing = await cache.read(.init(host), cid, asset)
+            let missing = await cache.read(.init(host), cid, assetKey(asset))
             XCTAssertNil(missing)
         }
         let jpeg = Data([255, 216, 255, 224])
@@ -166,8 +276,8 @@ import ExecRemote
         let saved = try await store.downloadImage(id, asset)
         XCTAssertEqual(saved.0, jpeg); XCTAssertEqual(saved.1, "image/jpeg")
         let other = try self.host(key: 42)
-        _ = try await cache.store(ImagePeer(png).image, .init(other), cid, asset)
-        let evicted = await cache.read(.init(host), cid, asset), present = await cache.read(.init(other), cid, asset)
+        _ = try await cache.store(ImagePeer(png).image, .init(other), cid, assetKey(asset))
+        let evicted = await cache.read(.init(host), cid, assetKey(asset)), present = await cache.read(.init(other), cid, assetKey(asset))
         XCTAssertNil(evicted); XCTAssertEqual(present?.0, png)
     }
 }

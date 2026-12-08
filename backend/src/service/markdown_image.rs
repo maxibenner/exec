@@ -55,7 +55,13 @@ pub(super) async fn read_response(
     let workspace = host.options.manager.conversation_workspace(id)?;
     let (json, permit) = host
         .markdown_images
-        .load(input.source, workspace, cancel, permit)
+        .load(
+            input.source,
+            workspace,
+            cancel,
+            permit,
+            ImageResponse::Desktop,
+        )
         .await
         .map_err(|error| match error {
             Error::Cancelled => ApiError::rejected(408, "Request interrupted."),
@@ -109,15 +115,23 @@ impl MarkdownImages {
             .map_err(|_| Error::Busy)
     }
 
-    async fn load(
+    pub(super) async fn load(
         &self,
         source: String,
         workspace: String,
         cancel: &CancellationToken,
         permit: OwnedSemaphorePermit,
+        output: ImageResponse,
     ) -> Result<(Vec<u8>, OwnedSemaphorePermit)> {
         check_cancel(cancel)?;
         let source = Source::parse(source, self.workspace_tools)?;
+        if matches!(
+            (&source, output),
+            (Source::Https(_), ImageResponse::Dimensions)
+        ) {
+            // No resolver, request (including HEAD), or redirect for passive layout.
+            return Ok((b"{}".to_vec(), permit));
+        }
         enum Input {
             Local(PathBuf),
             Downloaded(Vec<u8>),
@@ -143,7 +157,7 @@ impl MarkdownImages {
                 Input::Downloaded(bytes) => bytes,
             };
             check_cancel(&worker_cancel)?;
-            validate_image(&bytes).map_err(|_| {
+            let (media, width, height) = validate_image(&bytes).map_err(|_| {
                 Error::Invalid(
                     "Image must be a valid non-animated PNG or JPEG within image limits.",
                 )
@@ -153,9 +167,20 @@ impl MarkdownImages {
             struct Payload {
                 base64: String,
             }
-            let json = serde_json::to_vec(&Payload {
-                base64: STANDARD.encode(bytes),
-            })?;
+            let json = match output {
+                ImageResponse::Desktop => serde_json::to_vec(&Payload {
+                    base64: STANDARD.encode(bytes),
+                })?,
+                ImageResponse::Dimensions => {
+                    serde_json::to_vec(&serde_json::json!({"width":width,"height":height}))?
+                }
+                ImageResponse::Full => serde_json::to_vec(&ImagePayload {
+                    data: STANDARD.encode(bytes),
+                    media_type: media,
+                    width,
+                    height,
+                })?,
+            };
             Ok(json)
         })
         .await
@@ -184,6 +209,27 @@ pub(super) async fn encode_with_permit(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ImageResponse {
+    Desktop,
+    Dimensions,
+    Full,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ImagePayload<'a> {
+    pub data: String,
+    pub media_type: &'a str,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub(super) fn is_https(text: &str) -> bool {
+    text.get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+}
+
 enum Source {
     Https(String),
     Local(PathBuf),
@@ -196,10 +242,7 @@ impl Source {
         }
         let invalid_url =
             || Error::Invalid("Use a public HTTPS image URL without credentials on port 443.");
-        if text
-            .get(..8)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
-        {
+        if is_https(&text) {
             if text.contains('\\') {
                 return Err(invalid_url());
             }

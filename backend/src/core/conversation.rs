@@ -53,6 +53,8 @@ impl ConversationOptions {
     }
 }
 struct Active {
+    // Reply text from this turn may be finalized in memory before its checkpoint.
+    prior_history_len: usize,
     cancel: CancellationToken,
     finishing: bool,
     compact_only: bool,
@@ -386,6 +388,52 @@ impl Conversation {
         if state.disposed || state.storage_error.is_some() {
             return false;
         }
+        self.read_tools_enabled(state, &["show_file", reader])
+    }
+    /// Resolve against settled transcript history, never pending input, streaming
+    /// output, a client-supplied message, or an ambiguous historical UUID.
+    pub(crate) fn message_image_workspace(
+        &self,
+        id: &str,
+        reader: Option<&str>,
+        references: impl FnOnce(&str) -> bool,
+    ) -> Option<String> {
+        let state = self.state();
+        if state.disposed
+            || state.updating
+            || state.storage_error.is_some()
+            || reader.is_some_and(|name| !self.read_tools_enabled(&state, &[name]))
+        {
+            return None;
+        }
+        let mut matches = state
+            .record
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.id().eq_ignore_ascii_case(id));
+        let (
+            index,
+            Message::Assistant {
+                text,
+                status: MessageStatus::Completed,
+                ..
+            },
+        ) = matches.next()?
+        else {
+            return None;
+        };
+        if matches.next().is_some()
+            || state
+                .active
+                .as_ref()
+                .is_some_and(|a| index >= a.prior_history_len)
+        {
+            return None;
+        }
+        references(text).then(|| state.record.workspace.clone())
+    }
+    fn read_tools_enabled(&self, state: &State, tools: &[&str]) -> bool {
         let record = &state.record;
         let Some(config) = &record.configuration else {
             return false;
@@ -403,7 +451,7 @@ impl Conversation {
                     tool.available(&context) && (name != "read_file" || tool.supports_workspace())
                 })
         };
-        enabled("show_file") && enabled(reader)
+        tools.iter().all(|tool| enabled(tool))
     }
     /// Read and validate a cursor under one lock, cloning only the requested page.
     pub fn sync(&self, cursor: SyncCursor<'_>) -> Result<ConversationSync> {
@@ -567,8 +615,11 @@ impl Conversation {
     pub(crate) fn has_public_image(&self, id: &str) -> bool {
         self.state().record.has_public_image(id)
     }
-    pub(crate) async fn download_image(&self, id: &str) -> Result<Option<ImageInput>> {
-        let Some(image) = self.state().record.downloadable_image(id).cloned() else {
+    pub(crate) fn downloadable_image(&self, id: &str) -> Option<ImageRef> {
+        self.state().record.downloadable_image(id).cloned()
+    }
+    pub(crate) async fn download_image(&self, id: &str) -> Result<Option<ImageData>> {
+        let Some(image) = self.downloadable_image(id) else {
             return Ok(None);
         };
         let reader = self
@@ -577,7 +628,11 @@ impl Conversation {
             .unwrap()
             .clone()
             .ok_or(Error::Invalid("Image storage is unavailable."))?;
-        reader.load(&image).await.map(Some)
+        let pixels = reader.load(&image).await?;
+        Ok(Some(ImageData {
+            image,
+            base64: pixels.base64,
+        }))
     }
     pub fn resources(&self) -> Vec<ResourceRef> {
         self.state().record.resources.clone()
@@ -1243,6 +1298,7 @@ impl Conversation {
         let operation_id = new_id();
         let cancel = CancellationToken::new();
         s.active = Some(Active {
+            prior_history_len: s.record.messages.len(),
             cancel: cancel.clone(),
             finishing: false,
             compact_only: false,
@@ -1292,6 +1348,7 @@ impl Conversation {
         let operation_id = new_id();
         let cancel = CancellationToken::new();
         s.active = Some(Active {
+            prior_history_len: s.record.messages.len(),
             cancel: cancel.clone(),
             finishing: false,
             compact_only: true,

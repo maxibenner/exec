@@ -14,19 +14,25 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
         case tool(call: RemoteJSON, result: RemoteJSON, expanded: Bool, first: Bool = true, last: Bool = true)
     }
 
-    public struct ImageDownload: Equatable, Sendable {
+    public struct ManagedImage: Equatable, Sendable {
         public let id: UUID
         public let name: String?
 
-        fileprivate init?(_ image: RemoteJSON) {
+        public let aspectRatio: CGFloat?
+
+        public init?(_ image: RemoteJSON) {
             guard let raw = image["id"].string, let id = UUID(uuidString: raw) else { return nil }
             self.id = id
             self.name = image["name"].string
+            if let width = image["width"].number, let height = image["height"].number, width > 0, height > 0,
+               (width / height).isFinite, width / height > 0 {
+                aspectRatio = CGFloat(width / height)
+            } else { aspectRatio = nil }
         }
     }
 
     public let content: Content
-    public private(set) var downloads: [ImageDownload] = []
+    public private(set) var images: [ManagedImage] = []
     public var message: RemoteJSON {
         if case .message(let value) = content { return value }
         return .null
@@ -78,7 +84,6 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
 
         let messages = snapshot["messages"].array
         var planIndex: Int?
-        var knownImages: [UUID: ImageDownload] = [:]
         for (index, message) in messages.enumerated() {
             if message["role"].string != "tool" { planIndex = message["role"].string == "assistant" ? index : nil }
             guard let id = message["id"].string, !id.isEmpty, seen.insert(id).inserted else { continue }
@@ -86,27 +91,13 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
             case "user":
                 finishRun()
                 calls.removeAll(keepingCapacity: true)
-                let images = message["images"].array.compactMap(ImageDownload.init)
-                for image in images { knownImages[image.id] = image }
-                rows.append(Self(id: id, content: .message(message), downloads: images))
+                let images = message["images"].array.compactMap(ManagedImage.init)
+                rows.append(Self(id: id, content: .message(message), images: images))
             case "assistant":
                 let text = message["text"].string ?? ""
                 if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !message["images"].array.isEmpty {
                     finishRun()
-                    var downloads: [ImageDownload] = []
-                    if !knownImages.isEmpty, text.contains("!["), text.contains("asset:") {
-                        var used: Set<UUID> = []
-                        func collect(_ block: MarkdownBlock) {
-                            for ref in block.imageReferences {
-                                if case .asset(let id) = ref.source, let image = knownImages[id], used.insert(id).inserted {
-                                    downloads.append(image)
-                                }
-                            }
-                            block.children.forEach(collect)
-                        }
-                        MarkdownDocument.parse(text).forEach(collect)
-                    }
-                    rows.append(Self(id: id, content: .message(message), downloads: downloads))
+                    rows.append(Self(id: id, content: .message(message)))
                 }
                 for call in message["calls"].array {
                     if let id = call["id"].string, !id.isEmpty { calls[id] = call }
@@ -141,9 +132,8 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
                         rows.append(Self(id: id, content: illustration))
                     } else {
                         let image = bound ? managedImage(name: name, call: call, result: message) : nil
-                        if let image { knownImages[image.id] = image }
                         let metadata: RemoteJSON = .object(["id": .string(id), "role": .string("tool"), "text": .string(text)])
-                        rows.append(Self(id: id, content: .message(metadata), downloads: image.map { [$0] } ?? []))
+                        rows.append(Self(id: id, content: .message(metadata), images: image.map { [$0] } ?? []))
                     }
                 }
             default: continue
@@ -153,7 +143,7 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
         return rows
     }
 
-    private static func managedImage(name: String, call: RemoteJSON, result: RemoteJSON) -> ImageDownload? {
+    private static func managedImage(name: String, call: RemoteJSON, result: RemoteJSON) -> ManagedImage? {
         let details = result["details"], image = details["image"], args = call["arguments"]
         switch (name, details["type"].string, details["origin"].string) {
         case ("generate_image", "image", "generated"): break
@@ -163,7 +153,7 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
                   args["revision"].string == revision else { return nil }
         default: return nil
         }
-        return ImageDownload(image)
+        return ManagedImage(image)
     }
 
     private static func verifiedHTML(name: String, call: RemoteJSON, result: RemoteJSON, caption: String) -> Content? {

@@ -16,6 +16,7 @@ import UIKit
     private var blocks: [MarkdownBlock] = []
     private var source = ""
     private var imageAspectRatios: [UUID: CGFloat] = [:]
+    private var imageHandler: MarkdownImagePart.Handler?
     private var layoutWidth: CGFloat = 0
     private var contentHeight: CGFloat = 0
 
@@ -26,6 +27,17 @@ import UIKit
         }
     }
     required init?(coder: NSCoder) { fatalError("Use init(frame:)") }
+
+    /// Applies to current and future image-only paragraphs. Pass nil for static placeholders.
+    public func configureImages(_ handler: ((TranscriptImageTile, MarkdownImageReference) -> Void)?) {
+        imageHandler = handler
+        for entry in entries {
+            if let part = entry.view as? MarkdownImagePart {
+                part.update(part.references, aspectRatios: imageAspectRatios, handler: handler)
+            }
+        }
+        setLayoutWidth(layoutWidth)
+    }
 
     public func update(_ blocks: [MarkdownBlock], source: String, width: CGFloat, imageAspectRatios: [UUID: CGFloat] = [:]) {
         self.blocks = blocks; self.source = source; self.imageAspectRatios = imageAspectRatios
@@ -51,7 +63,11 @@ import UIKit
                 part = view
             case .images:
                 let view = previous[key]?.view as? MarkdownImagePart ?? MarkdownImagePart()
-                view.update(elements.flatMap(\.block.imageReferences), aspectRatios: imageAspectRatios)
+                view.onLayoutChange = { [weak self] in
+                    guard let self else { return }
+                    self.setLayoutWidth(self.layoutWidth)
+                }
+                view.update(elements.flatMap(\.block.imageReferences), aspectRatios: imageAspectRatios, handler: imageHandler)
                 part = view
             }
             let marker: UILabel?
@@ -75,7 +91,10 @@ import UIKit
         append(run)
         let retained = Dictionary(uniqueKeysWithValues: next.map { ($0.key, $0) })
         for old in entries {
-            if retained[old.key] == nil { old.view.removeFromSuperview() }
+            if retained[old.key] == nil {
+                (old.view as? MarkdownImagePart)?.reset()
+                old.view.removeFromSuperview()
+            }
             if let marker = old.marker, retained[old.key]?.marker !== marker { marker.removeFromSuperview() }
         }
         entries = next
@@ -108,7 +127,11 @@ import UIKit
         if contentHeight != y { contentHeight = y; invalidateIntrinsicContentSize() }
     }
     public func reset() {
-        entries.forEach { $0.view.removeFromSuperview(); $0.marker?.removeFromSuperview() }
+        imageHandler = nil
+        for entry in entries {
+            (entry.view as? MarkdownImagePart)?.reset()
+            entry.view.removeFromSuperview(); entry.marker?.removeFromSuperview()
+        }
         entries = []; blocks = []; source = ""; imageAspectRatios = [:]; contentHeight = 0
         accessibilityCustomActions = nil
         invalidateIntrinsicContentSize()

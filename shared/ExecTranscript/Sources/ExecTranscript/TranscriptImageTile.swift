@@ -1,0 +1,188 @@
+#if canImport(UIKit)
+import ImageIO
+import UIKit
+import UniformTypeIdentifiers
+
+/// Inline transcript preview. The key must identify immutable bytes within the host/session.
+@MainActor public final class TranscriptImageTile: UIView, UIContextMenuInteractionDelegate {
+    private typealias Payload = (Data, String)
+    private enum State { case unavailable, ready, loading, failed, displayed }
+    private var state = State.unavailable { didSet { render() } }
+    private var key: String?
+    private var generation = UUID()
+    private var task: Task<Void, Never>?
+    private var load: (@MainActor () async throws -> Payload)?
+    private var save: (@MainActor (Data, String) -> Void)?
+    private var original: Payload?
+    private var providedRatio: CGFloat?
+    private var metadataRatio: CGFloat?
+    private var decodedRatio: CGFloat?
+    var layoutHint: CGFloat?
+    var invalidateImageLayout: (() -> Void)?
+    public var aspectRatio: CGFloat {
+        decodedRatio ?? providedRatio ?? Self.valid(layoutHint) ?? metadataRatio ?? MarkdownImageLayout.fallbackAspectRatio
+    }
+    public var onAspectRatioChange: (() -> Void)?
+
+    private let preview = UIImageView()
+    private let download = UIButton(type: .system)
+    private let spinner = UIActivityIndicatorView(style: .medium)
+    private static let saveTitle = "Save Image to Files"
+
+    public override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .secondarySystemBackground
+        layer.cornerRadius = 8; layer.cornerCurve = .continuous; clipsToBounds = true
+        preview.contentMode = .scaleAspectFit
+        preview.isAccessibilityElement = false
+        download.backgroundColor = .tertiarySystemFill
+        download.isAccessibilityElement = false // The entire tile is one VoiceOver target.
+        download.addTarget(self, action: #selector(startLoading), for: .primaryActionTriggered)
+        addSubview(preview); addSubview(download); addSubview(spinner)
+        addInteraction(UIContextMenuInteraction(delegate: self))
+        isAccessibilityElement = true
+        accessibilityIdentifier = "transcript-image-tile"
+        render()
+    }
+    required init?(coder: NSCoder) { fatalError("Use init(frame:)") }
+    deinit { task?.cancel() }
+
+    /// `cached` must only read local bytes. On a miss, `metadata` may request dimensions only.
+    /// `load` runs only on activation; `save` receives the original bytes and MIME type, not the thumbnail.
+    public func configure(key: String, label: String, aspectRatio: CGFloat?,
+                          cached: @escaping @MainActor () async -> (Data, String)?,
+                          load: @escaping @MainActor () async throws -> (Data, String),
+                          save: @escaping @MainActor (Data, String) -> Void,
+                          metadata: @escaping @MainActor () async -> CGFloat?) {
+        let oldRatio = self.aspectRatio
+        defer { notifyRatioChange(from: oldRatio) }
+        let alt = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        accessibilityLabel = alt.isEmpty ? "Image" : alt
+        self.load = load; self.save = save; providedRatio = Self.valid(aspectRatio)
+        guard self.key != key else { return } // A streaming update isn't a new mount.
+        task?.cancel(); generation = UUID(); self.key = key
+        original = nil; decodedRatio = nil; metadataRatio = nil; preview.image = nil; state = .ready
+        task = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            if let payload = await cached(), !Task.isCancelled,
+               let thumb = await TranscriptThumbnailDecoder.shared.decode(payload), !Task.isCancelled {
+                self?.display(thumb, payload: payload)
+                return
+            }
+            guard !Task.isCancelled, self?.providedRatio == nil, Self.valid(self?.layoutHint) == nil,
+                  let ratio = Self.valid(await metadata()), !Task.isCancelled, let self else { return }
+            let oldRatio = self.aspectRatio
+            self.metadataRatio = ratio
+            self.notifyRatioChange(from: oldRatio)
+        }
+    }
+
+    public func reset() {
+        task?.cancel(); task = nil; generation = UUID(); key = nil
+        original = nil; preview.image = nil; load = nil; save = nil
+        providedRatio = nil; decodedRatio = nil; metadataRatio = nil; layoutHint = nil
+        invalidateImageLayout = nil; onAspectRatioChange = nil
+        accessibilityLabel = nil; state = .unavailable
+    }
+
+    @objc private func startLoading() {
+        guard state == .ready || state == .failed, let load else { return }
+        task?.cancel(); state = .loading
+        task = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            do {
+                let payload = try await load()
+                guard !Task.isCancelled else { return }
+                if let thumb = await TranscriptThumbnailDecoder.shared.decode(payload), !Task.isCancelled {
+                    self?.display(thumb, payload: payload)
+                } else if !Task.isCancelled { self?.state = .failed }
+            } catch { if !Task.isCancelled { self?.state = .failed } }
+        }
+    }
+
+    private func display(_ thumb: TranscriptThumbnailDecoder.Thumbnail, payload: Payload) {
+        let oldRatio = aspectRatio
+        original = payload; decodedRatio = thumb.ratio
+        preview.image = UIImage(cgImage: thumb.image); state = .displayed
+        notifyRatioChange(from: oldRatio)
+    }
+    private func notifyRatioChange(from oldRatio: CGFloat) {
+        guard aspectRatio != oldRatio else { return }
+        invalidateImageLayout?()
+        onAspectRatioChange?()
+    }
+    private static func valid(_ ratio: CGFloat?) -> CGFloat? {
+        guard let ratio, ratio.isFinite, ratio > 0 else { return nil }
+        return ratio
+    }
+
+    private func render() {
+        download.isHidden = state != .ready && state != .failed
+        if state == .loading { spinner.startAnimating() } else { spinner.stopAnimating() }
+        accessibilityTraits = download.isHidden ? .image : [.button, .image]
+        accessibilityCustomActions = nil
+        switch state {
+        case .unavailable: accessibilityValue = "Preview unavailable"
+        case .ready:
+            download.setImage(UIImage(systemName: "arrow.down.to.line"), for: .normal)
+            accessibilityValue = "Download image"
+        case .failed:
+            download.setImage(UIImage(systemName: "arrow.clockwise"), for: .normal)
+            accessibilityValue = "Download failed. Retry download"
+        case .loading: accessibilityValue = "Loading image"
+        case .displayed:
+            accessibilityValue = nil
+            accessibilityCustomActions = [UIAccessibilityCustomAction(name: Self.saveTitle) { [weak self, generation] _ in
+                self?.saveOriginal(generation) ?? false
+            }]
+        }
+    }
+    public override func accessibilityActivate() -> Bool {
+        guard state == .ready || state == .failed else { return false }
+        startLoading(); return true
+    }
+    public override func layoutSubviews() {
+        super.layoutSubviews()
+        preview.frame = bounds
+        let side = min(44, bounds.width, bounds.height)
+        download.bounds.size = CGSize(width: side, height: side); download.layer.cornerRadius = side / 2
+        download.center = CGPoint(x: bounds.midX, y: bounds.midY); spinner.center = download.center
+    }
+
+    @discardableResult private func saveOriginal(_ generation: UUID) -> Bool {
+        guard self.generation == generation, let original, let save else { return false }
+        save(original.0, original.1); return true
+    }
+    public func contextMenuInteraction(_ interaction: UIContextMenuInteraction, configurationForMenuAtLocation location: CGPoint) -> UIContextMenuConfiguration? {
+        guard state == .displayed else { return nil }
+        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self, generation] _ in
+            UIMenu(children: [UIAction(title: Self.saveTitle, image: UIImage(systemName: "square.and.arrow.down")) { _ in
+                self?.saveOriginal(generation)
+            }])
+        }
+    }
+}
+
+/// Serialize ImageIO work off the UI actor; also bound the input and raster size of each job.
+private actor TranscriptThumbnailDecoder {
+    static let shared = TranscriptThumbnailDecoder()
+    struct Thumbnail { let image: CGImage; let ratio: CGFloat }
+    func decode(_ payload: (Data, String)) -> Thumbnail? {
+        let (data, mime) = payload
+        guard !Task.isCancelled, !data.isEmpty, data.count <= 8 * 1024 * 1024,
+              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let type = CGImageSourceGetType(source) as String?,
+              (mime == "image/png" && type == UTType.png.identifier) || (mime == "image/jpeg" && type == UTType.jpeg.identifier),
+              CGImageSourceGetCount(source) == 1,
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int,
+              (1...8192).contains(w), (1...8192).contains(h), w * h <= 32_000_000,
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 1024, kCGImageSourceShouldCacheImmediately: true
+              ] as CFDictionary) else { return nil }
+        let rotated = (5...8).contains(props[kCGImagePropertyOrientation] as? Int ?? 1)
+        return Thumbnail(image: image, ratio: rotated ? CGFloat(h) / CGFloat(w) : CGFloat(w) / CGFloat(h))
+    }
+}
+#endif
