@@ -535,6 +535,23 @@ struct Search {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Connect {
     api_key: String,
+    #[serde(
+        rename = "display_name",
+        default,
+        deserialize_with = "optional_provider_display_name"
+    )]
+    display_name: Option<String>,
+}
+// If present, require a string rather than accidentally treating null as a reconnect.
+fn optional_provider_display_name<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenameProvider {
+    display_name: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -987,13 +1004,20 @@ async fn handle(
         struct Authenticate {
             #[serde(default)]
             method: ConnectionMethod,
+            #[serde(default, deserialize_with = "optional_provider_display_name")]
+            display_name: Option<String>,
         }
         let input: Authenticate = body(request, &request_cancel).await?;
         return Ok(json_response(
             202,
             options
                 .manager
-                .connect_with_method(options.provider.clone(), id, input.method)
+                .connect_account(
+                    options.provider.clone(),
+                    id,
+                    input.method,
+                    input.display_name,
+                )
                 .await?,
         ));
     }
@@ -1022,10 +1046,24 @@ async fn handle(
         }
         let result = match method.as_str() {
             "PUT" => {
-                let credential = body::<Connect>(request, &request_cancel).await?.api_key;
+                let input: Connect = body(request, &request_cancel).await?;
+                if let Some(name) = input.display_name {
+                    options
+                        .manager
+                        .add_key_account(options.provider.clone(), id, input.api_key, name)
+                        .await
+                } else {
+                    options
+                        .manager
+                        .set_credential(options.provider.clone(), id, Some(input.api_key))
+                        .await
+                }
+            }
+            "PATCH" => {
+                let input: RenameProvider = body(request, &request_cancel).await?;
                 options
                     .manager
-                    .set_credential(options.provider.clone(), id, Some(credential))
+                    .rename_provider(options.provider.clone(), id, input.display_name)
                     .await
             }
             "DELETE" => {
@@ -1049,6 +1087,9 @@ async fn handle(
             _ => return Err(ApiError::rejected(404, "Route not found.")),
         };
         let connections = result.map_err(|error| match error {
+            Error::Invalid("Unknown provider.") if method == "PATCH" => {
+                ApiError::rejected(404, "Provider not found.")
+            }
             Error::ProviderInUse => {
                 // This gate runs under the catalog lock, before cancellation or any write.
                 let mut error = ApiError::rejected(409, error.to_string());

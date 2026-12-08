@@ -166,7 +166,11 @@ impl PrivateJson {
         Ok(Self { path, lock })
     }
     pub async fn lease(&self, provider: &str) -> Result<Lease> {
-        if provider.is_empty() || !provider.bytes().all(|b| b.is_ascii_lowercase()) {
+        if provider.is_empty()
+            || !provider
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
             return Err(error());
         }
         let path = lock_path(&self.path, &format!(".{provider}.lock"))?;
@@ -200,6 +204,13 @@ impl PrivateJson {
         .map_err(|_| error())?
     }
     pub async fn update(&self, key: String, value: Option<Value>) -> Result<()> {
+        self.modify(key, |_| Ok(value)).await
+    }
+    pub async fn modify(
+        &self,
+        key: String,
+        transform: impl FnOnce(Option<Value>) -> Result<Option<Value>> + Send + 'static,
+    ) -> Result<()> {
         let lock = self.lock.clone().lock_owned().await;
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
@@ -207,10 +218,8 @@ impl PrivateJson {
             // Serialize read/modify/rename across processes, preserving other providers.
             let _file_lock = file_lock(&lock_path(&path, ".lock")?, true)?;
             let mut doc = read(&path)?;
-            if let Some(value) = value {
+            if let Some(value) = transform(doc.remove(&key))? {
                 doc.insert(key, value);
-            } else {
-                doc.remove(&key);
             }
             write(&path, &doc)
         })

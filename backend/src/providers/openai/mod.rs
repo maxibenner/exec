@@ -605,6 +605,11 @@ impl OpenAIProvider {
             auth::Authentication::open(path, environment, transport.clone()).await?;
         Ok(Self::new(authentication, transport))
     }
+    pub(super) async fn configured_slot(slot: super::accounts::AccountSlot) -> Result<Self> {
+        let transport = Arc::new(transport::Http::new()?);
+        let authentication = auth::Authentication::open_slot(slot, None, transport.clone()).await?;
+        Ok(Self::new(authentication, transport))
+    }
     async fn request(
         &self,
         endpoint: Endpoint,
@@ -788,7 +793,7 @@ impl ChatProvider for OpenAIProvider {
         challenge: tokio::sync::oneshot::Sender<AuthenticationChallenge>,
         cancel: CancellationToken,
     ) -> Result<()> {
-        if id != "openai" {
+        if id != self.authentication.id() {
             return Err(invalid());
         }
         let result = self.authentication.connect(method, challenge, cancel).await;
@@ -799,7 +804,7 @@ impl ChatProvider for OpenAIProvider {
         self.authentication.settle().await;
     }
     async fn set_credential(&self, id: &str, credential: Option<String>) -> Result<()> {
-        if id != "openai" || credential.is_some() {
+        if id != self.authentication.id() || credential.is_some() {
             return Err(Error::Invalid(
                 "Use sign-in for the OpenAI subscription provider.",
             ));
@@ -1087,7 +1092,7 @@ impl ChatProvider for OpenAIProvider {
         Err(invalid())
     }
     async fn account_usage(&self, id: &str, cancel: CancellationToken) -> Result<AccountUsage> {
-        if id != "openai" {
+        if id != self.authentication.id() {
             return Err(invalid());
         }
         let response = self.request(Endpoint::Usage, None, cancel).await?;

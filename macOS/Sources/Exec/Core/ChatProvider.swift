@@ -107,9 +107,24 @@ struct ContextUsage: Codable, Equatable, Sendable {
 struct ProviderConnection: Identifiable, Equatable {
     enum Authentication { case browser, apiKey }
     enum WebSearch: Equatable { case unavailable, model, service(String) }
+    static func validDisplayName(_ name: String) -> String? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 128,
+              !name.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
+        return trimmed
+    }
+
     let id: String
     let name: String
     let account: String?
+    var manageable = true
+    var needsReconnect = false
+    // The service uses the base ID or a base ID with a generated account suffix.
+    var kind: Kind? { Kind(rawValue: String(id.prefix { $0 != "-" })) }
+    enum Kind: String {
+        case deepseek, openai
+        var name: String { self == .deepseek ? "DeepSeek" : "OpenAI" }
+    }
     var authentication: Authentication = .browser
     var webSearch: WebSearch = .unavailable
     var supportsImageGeneration = false
@@ -124,7 +139,8 @@ struct ProviderConnection: Identifiable, Equatable {
     var account: String? { get }
     func refreshConnections() async throws
     func models() async throws -> [ChatModel]
-    func connect(id: String, credential: String?) async throws
+    func connect(id: String, credential: String?, displayName: String?) async throws
+    func rename(id: String, displayName: String) async throws
     func disconnect(id: String, stopRunning: Bool) async throws
     func cancelConnection() async
     func isModelAvailable(_ model: String) -> Bool

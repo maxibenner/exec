@@ -14,3 +14,5 @@ pub use registry::ProviderRegistry;
 
 pub mod openai;
 mod private_json;
+
+mod accounts;

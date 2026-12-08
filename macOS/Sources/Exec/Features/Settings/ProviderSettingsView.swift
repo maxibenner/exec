@@ -1,42 +1,67 @@
 import SwiftUI
 
-/// Standard macOS account list. Removing and adding a provider is the only
-/// credential replacement flow; credential entry stays in a transient sheet.
+/// Account selection is keyed by routing ID; credentials stay in a transient sheet.
 struct ProviderSettingsView: View {
     let store: ChatLibrary
     @State private var selection: String?
-    @State private var adding: ProviderConnection?
+    @State private var connectionRequest: ConnectionRequest?
+    @State private var renaming: ProviderConnection?
+    @State private var displayName = ""
 
-    private var connected: [ProviderConnection] { store.connectedProviders }
-    private var available: [ProviderConnection] { store.connectableProviders }
+    private struct ConnectionRequest: Identifiable {
+        let connection: ProviderConnection
+        var suggestedName: String? = nil
+        var reconnect = false
+        var id: String { connection.id }
+    }
+
+    private var accounts: [ProviderConnection] {
+        store.connections.filter { $0.account != nil || $0.needsReconnect || ($0.kind != nil && $0.kind?.rawValue != $0.id) }
+    }
+    private var available: [ProviderConnection] { store.addableProviders }
+    private var selectedAccount: ProviderConnection? { accounts.first { $0.id == selection } }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         VStack(alignment: .leading, spacing: 8) {
             Group {
-                if connected.isEmpty {
+                if accounts.isEmpty {
                     Text("No providers connected").foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity).padding(12)
                 } else {
-                    providerList
+                    ScrollView { providerList }
+                        .scrollBounceBehavior(.basedOnSize)
                 }
             }
             .background(.background.secondary, in: shape)
             .clipShape(shape)
             providerControls
                 .padding(.horizontal, 12)
-            Spacer(minLength: 0)
         }
         .padding(20)
         .background(.background)
-        .onChange(of: connected.map(\.id)) { _, ids in
+        .onChange(of: accounts.map(\.id), initial: true) { _, ids in
             if !ids.contains(selection ?? "") { selection = ids.first }
         }
-        .sheet(item: $adding) { connection in
-            ProviderConnectionSheet(providerName: connection.name, authentication: connection.authentication,
-                                    canConnect: available.contains { $0.id == connection.id }) { key in
-                store.connect(providerID: connection.id, credential: key)
+        .sheet(item: $connectionRequest) { request in
+            let connection = request.connection
+            let canConnect = request.reconnect
+                ? store.canManageProviders && store.connections.contains { $0.id == connection.id && $0.manageable }
+                : (request.suggestedName == nil ? store.connectableProviders : available).contains { $0.id == connection.id }
+            ProviderConnectionSheet(providerName: request.reconnect ? connection.name : (connection.kind?.name ?? connection.name),
+                                    authentication: connection.authentication, suggestedName: request.suggestedName,
+                                    canConnect: canConnect) { key, name in
+                if request.reconnect { store.reconnectProvider(connection.id, credential: key) }
+                else { store.connect(providerID: connection.id, credential: key, displayName: name) }
             }
+        }
+        .alert("Rename Provider", isPresented: Binding(
+            get: { renaming != nil }, set: { if !$0 { renaming = nil } }
+        ), presenting: renaming) { connection in
+            TextField("Name", text: $displayName)
+            Button("Cancel", role: .cancel) {}
+            Button("Rename") { store.renameProvider(connection.id, displayName: displayName) }
+                .disabled(ProviderConnection.validDisplayName(displayName) == nil)
         }
         .confirmationDialog("Remove \(store.pendingProviderRemoval?.name ?? "Provider")?", isPresented: Binding(
             get: { store.pendingProviderRemoval != nil },
@@ -58,10 +83,8 @@ struct ProviderSettingsView: View {
     }
 
     private var providerList: some View {
-        // This short account list sizes itself from its rows, including padding.
-        // There is no scroll container or separate height to keep in sync.
         VStack(spacing: 0) {
-            ForEach(connected) { connection in
+            ForEach(accounts) { connection in
                 Button { selection = connection.id } label: {
                     HStack(spacing: 10) {
                         Image(systemName: connection.authentication == .apiKey ? "key" : "person.crop.circle")
@@ -70,7 +93,9 @@ struct ProviderSettingsView: View {
                             .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(connection.name)
-                            if connection.authentication == .browser, let account = connection.account, !account.isEmpty {
+                            if connection.account == nil {
+                                Text("Disconnected").font(.caption).foregroundStyle(.secondary)
+                            } else if connection.authentication == .browser, let account = connection.account, !account.isEmpty {
                                 Text(verbatim: account).font(.caption).foregroundStyle(.secondary)
                                     .lineLimit(1).truncationMode(.middle)
                             }
@@ -87,11 +112,15 @@ struct ProviderSettingsView: View {
             }
         }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Connected providers")
+        .accessibilityLabel("Provider accounts")
     }
 
     private var addProviderLabel: some View {
         Image(systemName: "plus").frame(width: 16, height: 18)
+    }
+
+    private var moreProviderLabel: some View {
+        Image(systemName: "ellipsis").frame(width: 16, height: 18)
     }
 
     private var providerControls: some View {
@@ -102,7 +131,7 @@ struct ProviderSettingsView: View {
                     guard let selection else { return }
                     store.disconnect(providerID: selection)
                 } label: { Image(systemName: "minus").frame(width: 16, height: 18) }
-                .disabled(!store.canManageProviders || !connected.contains { $0.id == selection })
+                .disabled(!store.canManageProviders || selectedAccount?.manageable != true)
                 .help("Remove Provider")
                 .accessibilityLabel("Remove Provider")
                 Group {
@@ -114,9 +143,11 @@ struct ProviderSettingsView: View {
                     } else {
                         Menu {
                             ForEach(available) { connection in
-                                Button(connection.name) {
-                                    if connection.authentication == .apiKey { adding = connection }
-                                    else { store.connect(providerID: connection.id) }
+                                Button(connection.kind?.name ?? connection.name) {
+                                    let suggestion = store.suggestedProviderName(for: connection)
+                                    if suggestion != nil || connection.authentication == .apiKey {
+                                        connectionRequest = ConnectionRequest(connection: connection, suggestedName: suggestion)
+                                    } else { store.connect(providerID: connection.id) }
                                 }
                             }
                         } label: { addProviderLabel }
@@ -125,6 +156,25 @@ struct ProviderSettingsView: View {
                 }
                 .help("Add Provider")
                 .accessibilityLabel("Add Provider")
+                Group {
+                    if store.canManageProviders, let account = selectedAccount {
+                        Menu {
+                            Button("Rename…") { displayName = account.name; renaming = account }
+                            if account.manageable, account.kind != nil {
+                                Button("Reconnect") {
+                                    if account.authentication == .apiKey {
+                                        connectionRequest = ConnectionRequest(connection: account, reconnect: true)
+                                    } else { store.reconnectProvider(account.id) }
+                                }
+                            }
+                        } label: { moreProviderLabel }
+                        .menuIndicator(.hidden)
+                    } else {
+                        Button {} label: { moreProviderLabel }.disabled(true)
+                    }
+                }
+                .help("Provider Actions")
+                .accessibilityLabel("Provider Actions")
             }
             .fixedSize()
         }
@@ -142,20 +192,31 @@ private struct ProviderRowButtonStyle: ButtonStyle {
 
 struct ProviderConnectionSheet: View {
     let providerName: String
-    var authentication: ProviderConnection.Authentication = .apiKey
-    var canConnect = true
-    let connect: (String?) -> Void
+    let authentication: ProviderConnection.Authentication
+    let suggestedName: String?
+    let canConnect: Bool
+    let connect: (String?, String?) -> Void
     @State private var key = ""
-    @FocusState private var focused: Bool
+    @State private var name = ""
+    private enum Field { case name, key }
+    @FocusState private var focus: Field?
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             Text("Connect \(providerName)").font(.headline)
+            if suggestedName != nil {
+                LabeledContent("Name") {
+                    TextField("Name", text: $name)
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .focused($focus, equals: .name)
+                }
+            }
             if authentication == .apiKey {
                 SecureField("API key", text: $key)
                     .textFieldStyle(.roundedBorder)
-                    .focused($focused)
+                    .focused($focus, equals: .key)
                     .autocorrectionDisabled()
                     .accessibilityLabel("API key")
             }
@@ -165,18 +226,24 @@ struct ProviderConnectionSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Button(authentication == .apiKey ? "Connect" : "Continue") {
                     guard canConnect else { return }
+                    let displayName = suggestedName == nil ? nil : ProviderConnection.validDisplayName(name)
+                    guard suggestedName == nil || displayName != nil else { return }
                     let credential = authentication == .apiKey ? key : nil
                     key = ""
                     dismiss()
-                    connect(credential)
+                    connect(credential, displayName)
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(!canConnect || (authentication == .apiKey && key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                .disabled(!canConnect || (suggestedName != nil && ProviderConnection.validDisplayName(name) == nil) ||
+                          (authentication == .apiKey && key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
             }
         }
         .padding(24)
         .frame(width: 360)
-        .onAppear { focused = authentication == .apiKey }
+        .onAppear {
+            name = suggestedName ?? ""
+            focus = authentication == .apiKey ? .key : .name
+        }
         .onDisappear { key = "" }
     }
 }

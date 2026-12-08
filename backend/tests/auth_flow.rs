@@ -6,7 +6,7 @@ use exec_agent::{
 use futures_util::stream::BoxStream;
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 struct Provider {
     finish_login: tokio::sync::Notify,
     connected: AtomicBool,
+    named: Mutex<Vec<(String, String)>>,
 }
 #[async_trait::async_trait]
 impl ChatProvider for Provider {
@@ -33,6 +34,19 @@ impl ChatProvider for Provider {
             manageable: true,
             blocked: false,
         }]
+    }
+    async fn add_sign_in_account(
+        &self,
+        kind: &str,
+        id: &str,
+        name: String,
+        method: ConnectionMethod,
+        challenge: tokio::sync::oneshot::Sender<AuthenticationChallenge>,
+        cancel: CancellationToken,
+    ) -> Result<()> {
+        assert_eq!(kind, "openai");
+        self.named.lock().unwrap().push((id.into(), name));
+        self.connect(id, method, challenge, cancel).await
     }
     async fn connect(
         &self,
@@ -214,6 +228,65 @@ async fn device_login_is_explicit_and_keeps_the_existing_browser_wire_contract()
     assert_eq!(manager.connection_attempt().unwrap().state, "running");
     service.close().await.unwrap();
     assert_eq!(manager.connection_attempt().unwrap().state, "interrupted");
+}
+
+#[tokio::test]
+async fn named_device_sign_in_returns_a_fresh_account_id_without_replacing_the_default() {
+    let manager = Arc::new(AgentManager::default());
+    let provider = Arc::new(Provider::default());
+    provider.connected.store(true, Ordering::SeqCst);
+    let service = start_service(ServiceOptions {
+        access: support::http_access(),
+        manager: manager.clone(),
+        provider: provider.clone(),
+        tools: vec![],
+        address: "127.0.0.1:0".parse().unwrap(),
+    })
+    .await
+    .unwrap();
+    let client = AgentClient::new(service.address).unwrap();
+    let start = "/v1/providers/openai/connect";
+    assert!(matches!(
+        client
+            .call(
+                "POST",
+                start,
+                Some(serde_json::json!({"method":"device_code", "display_name":null}))
+            )
+            .await,
+        Err(Error::Api(400))
+    ));
+    for _ in 0..2 {
+        let response = client
+            .call(
+                "POST",
+                start,
+                Some(serde_json::json!({"method":"device_code", "display_name":" Work "})),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response["deviceCode"]["userCode"], "TEST-CODE");
+        let target = response["attempt"]["provider"].as_str().unwrap();
+        assert!(target.starts_with("openai-"));
+        assert_eq!(
+            provider.named.lock().unwrap().last().unwrap(),
+            &(target.into(), "Work".into())
+        );
+        let attempt = response["attempt"]["id"].as_str().unwrap();
+        manager.cancel_connection(attempt).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while manager.connection_attempt().unwrap().state == "running" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(manager.connection_attempt().unwrap().state, "interrupted");
+    }
+    let names = provider.named.lock().unwrap().clone();
+    assert_ne!(names[0].0, names[1].0);
+    assert!(provider.connections()[0].connected);
+    service.close().await.unwrap();
 }
 
 struct FailedStartup {

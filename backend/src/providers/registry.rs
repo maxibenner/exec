@@ -1,4 +1,5 @@
 //! Provider-owned routing and discovery. Context is carried by each request, never shared.
+use super::accounts::{AccountSlot, account_kind};
 use super::summary_compaction::{self, SummaryState};
 use crate::{Error, Result, check_cancel, core::*};
 use async_trait::async_trait;
@@ -7,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
 };
 use tokio_util::sync::CancellationToken;
 #[derive(Default, Serialize, Deserialize)]
@@ -92,11 +93,27 @@ struct Discovery {
 }
 pub struct ProviderRegistry {
     default: String,
-    providers: BTreeMap<String, Arc<dyn ChatProvider>>,
+    registered: RwLock<BTreeMap<String, Registered>>,
+    image_provider: Option<String>,
+    accounts: Option<super::private_json::PrivateJson>,
     discovery: Mutex<Discovery>,
-    access: BTreeMap<String, Arc<tokio::sync::RwLock<()>>>,
     disconnecting: Arc<Mutex<HashSet<String>>>,
     cache: Option<super::private_json::PrivateJson>,
+}
+#[derive(Clone)]
+struct Registered {
+    provider: Arc<dyn ChatProvider>,
+    access: Arc<tokio::sync::RwLock<()>>,
+    name: Option<String>,
+}
+impl Registered {
+    fn new(provider: Arc<dyn ChatProvider>, name: Option<String>) -> Self {
+        Self {
+            provider,
+            access: Arc::default(),
+            name,
+        }
+    }
 }
 struct DisconnectReservation {
     id: String,
@@ -136,15 +153,106 @@ impl ProviderRegistry {
         }
         Ok(Self {
             default: default.into(),
-            access: providers
-                .keys()
-                .map(|id| (id.clone(), Arc::new(tokio::sync::RwLock::new(()))))
-                .collect(),
-            providers,
+            image_provider: providers
+                .iter()
+                .find(|(_, p)| p.supports_image_generation())
+                .map(|(id, _)| id.clone()),
+            registered: RwLock::new(
+                providers
+                    .into_iter()
+                    .map(|(id, provider)| (id, Registered::new(provider, None)))
+                    .collect(),
+            ),
+            accounts: None,
             discovery: Mutex::new(Discovery::default()),
             disconnecting: Arc::default(),
             cache: None,
         })
+    }
+    pub async fn with_accounts(mut self, path: std::path::PathBuf) -> Result<Self> {
+        let file = super::private_json::PrivateJson::new(path)?;
+        let document = file.load().await?;
+        for (id, value) in document {
+            let name = value.get("displayName").map(|name| {
+                name.as_str()
+                    .ok_or(Error::Invalid("Invalid stored provider display name."))
+                    .and_then(provider_display_name)
+            });
+            if let Some(entry) = self.registered.get_mut().unwrap().get_mut(&id) {
+                entry.name = name.transpose()?;
+            } else if let Some(kind) = account_kind(&id)
+                && self.entry(kind).is_some()
+            {
+                let name =
+                    name.ok_or(Error::Invalid("Missing stored provider display name."))??;
+                self.check_new_account(kind, &id)?;
+                let provider =
+                    Self::open_account(kind, AccountSlot::new(file.clone(), &id, None)).await?;
+                self.insert_account(id, provider, name);
+            }
+        }
+        self.accounts = Some(file);
+        Ok(self)
+    }
+    fn entry(&self, id: &str) -> Option<Registered> {
+        self.registered.read().unwrap().get(id).cloned()
+    }
+    fn require_entry(&self, id: &str) -> Result<Registered> {
+        self.entry(id).ok_or(Error::Invalid("Unknown provider."))
+    }
+    fn providers(&self) -> Vec<(String, Arc<dyn ChatProvider>)> {
+        self.registered
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(id, entry)| (id.clone(), entry.provider.clone()))
+            .collect()
+    }
+    fn image_provider(&self) -> Option<Arc<dyn ChatProvider>> {
+        Some(self.entry(self.image_provider.as_deref()?)?.provider)
+    }
+    fn check_new_account(&self, kind: &str, id: &str) -> Result<()> {
+        let registered = self.registered.read().unwrap();
+        if account_kind(id) != Some(kind)
+            || !registered.contains_key(kind)
+            || registered.contains_key(id)
+        {
+            return Err(Error::Invalid("Invalid new provider account."));
+        }
+        if registered.len() >= 32 {
+            return Err(Error::Invalid("At most 32 provider slots are supported."));
+        }
+        Ok(())
+    }
+    async fn open_account(kind: &str, slot: AccountSlot) -> Result<Arc<dyn ChatProvider>> {
+        match kind {
+            "deepseek" => Ok(Arc::new(super::DeepSeekProvider::managed(
+                super::credential_store::DeepSeekCredentials::open_slot(slot, None).await?,
+            )?)),
+            "openai" => Ok(Arc::new(
+                super::openai::OpenAIProvider::configured_slot(slot).await?,
+            )),
+            _ => Err(Error::Invalid("Unsupported provider account type.")),
+        }
+    }
+    async fn new_account(&self, kind: &str, id: &str, name: &str) -> Result<Arc<dyn ChatProvider>> {
+        self.check_new_account(kind, id)?;
+        let file = self.accounts.clone().ok_or(Error::Invalid(
+            "Provider account storage is not configured.",
+        ))?;
+        Self::open_account(
+            kind,
+            AccountSlot::new(file, id, Some(provider_display_name(name)?)),
+        )
+        .await
+    }
+    fn insert_account(&self, id: String, provider: Arc<dyn ChatProvider>, name: String) {
+        self.registered
+            .write()
+            .unwrap()
+            .insert(id, Registered::new(provider, Some(name)));
+        let mut discovery = self.discovery.lock().unwrap();
+        discovery.generation = discovery.generation.wrapping_add(1);
     }
     pub async fn with_cache(mut self, path: std::path::PathBuf) -> Result<Self> {
         let cache = super::private_json::PrivateJson::new(path)?;
@@ -156,7 +264,7 @@ impl ProviderRegistry {
                 return Ok(self);
             }
         };
-        for (id, provider) in &self.providers {
+        for (id, provider) in &self.providers() {
             if let Some(identity) = provider.metadata_identity(id)
                 && let Some(entry) = doc.get(id).filter(|v| v["identity"] == identity)
                 && let Ok(mut entry) = serde_json::from_value::<CachedMetadata>(entry.clone())
@@ -235,10 +343,8 @@ impl ProviderRegistry {
         if disconnecting.contains(id) {
             return Err(Error::Busy);
         }
-        self.access
-            .get(id)
-            .ok_or(Error::Invalid("Unknown provider."))?
-            .clone()
+        self.require_entry(id)?
+            .access
             .try_read_owned()
             .map_err(|_| Error::Busy)
     }
@@ -253,9 +359,8 @@ impl ProviderRegistry {
         Ok((
             id.into(),
             model.into(),
-            self.providers
-                .get(id)
-                .cloned()
+            self.entry(id)
+                .map(|entry| entry.provider)
                 .ok_or(Error::Invalid("Unknown model provider."))?,
         ))
     }
@@ -266,7 +371,7 @@ impl ProviderRegistry {
                 ..Contexts::default()
             }),
             Some(state) if state.get("registry_version").is_some() => {
-                let contexts: Contexts = serde_json::from_value(state)
+                let mut contexts: Contexts = serde_json::from_value(state)
                     .map_err(|_| Error::Invalid("Invalid provider context."))?;
                 if contexts.registry_version != 1
                     || contexts.contexts.len() > 32
@@ -274,6 +379,15 @@ impl ProviderRegistry {
                 {
                     return Err(Error::Invalid("Unsupported provider context."));
                 }
+                // Removed IDs can never be reused. Drop their state so replacing accounts
+                // over time does not exhaust the per-conversation context limit.
+                let registered = self.registered.read().unwrap();
+                contexts
+                    .contexts
+                    .retain(|id, _| !account_kind(id).is_some() || registered.contains_key(id));
+                contexts
+                    .summaries
+                    .retain(|id, _| !account_kind(id).is_some() || registered.contains_key(id));
                 for summary in contexts.summaries.values() {
                     summary.validate()?;
                 }
@@ -293,10 +407,7 @@ impl ChatProvider for ProviderRegistry {
         self.route(model).ok().map(|(id, _, _)| id)
     }
     fn image_generation_provider_id(&self) -> Option<String> {
-        self.providers
-            .iter()
-            .find(|(_, p)| p.supports_image_generation())
-            .map(|(id, _)| id.clone())
+        self.image_provider.clone()
     }
     async fn prepare_model(&self, model: &str, cancel: CancellationToken) -> Result<()> {
         let (id, bare, provider) = self.route(model)?;
@@ -349,20 +460,14 @@ impl ChatProvider for ProviderRegistry {
         provider.accepts_images(&bare, cancel).await
     }
     fn supports_image_generation(&self) -> bool {
-        self.providers
-            .values()
-            .any(|p| p.supports_image_generation())
+        self.image_provider.is_some()
     }
     fn max_image_generation_inputs(&self) -> usize {
-        self.providers
-            .values()
-            .find(|p| p.supports_image_generation())
+        self.image_provider()
             .map_or(0, |p| p.max_image_generation_inputs())
     }
     fn image_generation_available(&self) -> bool {
-        self.providers
-            .values()
-            .find(|p| p.supports_image_generation())
+        self.image_provider()
             .is_some_and(|p| p.image_generation_available())
     }
     async fn generate_image(
@@ -374,10 +479,13 @@ impl ChatProvider for ProviderRegistry {
             .image_generation_provider_id()
             .ok_or(Error::Provider(crate::ProviderFailure::Unsupported))?;
         let _access = self.read_access(&id)?;
-        self.providers[&id].generate_image(input, cancel).await
+        self.require_entry(&id)?
+            .provider
+            .generate_image(input, cancel)
+            .await
     }
     fn metadata_identity(&self, id: &str) -> Option<String> {
-        self.providers.get(id)?.metadata_identity(id)
+        self.entry(id)?.provider.metadata_identity(id)
     }
     fn context_window(&self, model: &str) -> Option<u64> {
         let (id, bare, provider) = self.route(model).ok()?;
@@ -430,7 +538,7 @@ impl ChatProvider for ProviderRegistry {
         serde_json::to_value(contexts).map_err(|_| Error::Internal)
     }
     async fn settle(&self) {
-        for p in self.providers.values() {
+        for (_, p) in self.providers() {
             p.settle().await;
         }
     }
@@ -441,16 +549,15 @@ impl ChatProvider for ProviderRegistry {
         challenge: tokio::sync::oneshot::Sender<AuthenticationChallenge>,
         cancel: CancellationToken,
     ) -> Result<()> {
-        let provider = self
-            .providers
-            .get(id)
-            .ok_or(Error::Invalid("Unknown provider."))?;
+        let Registered {
+            provider, access, ..
+        } = self.require_entry(id)?;
         // Cancelling before the challenge must not wait for an in-flight target request.
         // Once the provider starts, it owns cancellation and settlement of any exchange.
         let _access = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(Error::Cancelled),
-            access = self.access[id].write() => access,
+            access = access.write() => access,
         };
         self.invalidate(id);
         let result = provider.connect(id, method, challenge, cancel).await;
@@ -458,13 +565,47 @@ impl ChatProvider for ProviderRegistry {
         self.save_cache(id).await?;
         result
     }
+    async fn add_sign_in_account(
+        &self,
+        kind: &str,
+        id: &str,
+        name: String,
+        method: ConnectionMethod,
+        challenge: tokio::sync::oneshot::Sender<AuthenticationChallenge>,
+        cancel: CancellationToken,
+    ) -> Result<()> {
+        let provider = self.new_account(kind, id, &name).await?;
+        provider.connect(id, method, challenge, cancel).await?;
+        self.insert_account(id.into(), provider, name);
+        Ok(())
+    }
+    async fn add_key_account(&self, kind: &str, id: &str, name: String, key: String) -> Result<()> {
+        let provider = self.new_account(kind, id, &name).await?;
+        provider.set_credential(id, Some(key)).await?;
+        self.insert_account(id.into(), provider, name);
+        Ok(())
+    }
+    async fn rename_account(&self, id: &str, name: String) -> Result<()> {
+        self.require_entry(id)?;
+        let file = self.accounts.clone().ok_or(Error::Invalid(
+            "Provider account storage is not configured.",
+        ))?;
+        let name = provider_display_name(&name)?;
+        AccountSlot::new(file, id, None)
+            .rename(name.clone())
+            .await?;
+        self.registered
+            .write()
+            .unwrap()
+            .get_mut(id)
+            .ok_or(Error::Invalid("Unknown provider."))?
+            .name = Some(name);
+        Ok(())
+    }
     async fn account_usage(&self, id: &str, cancel: CancellationToken) -> Result<AccountUsage> {
         check_cancel(&cancel)?;
         let _access = self.read_access(id)?;
-        let provider = self
-            .providers
-            .get(id)
-            .ok_or(Error::Invalid("Unknown provider."))?;
+        let provider = self.require_entry(id)?.provider;
         let identity = provider
             .metadata_identity(id)
             .ok_or(Error::Provider(crate::ProviderFailure::Authentication))?;
@@ -518,7 +659,7 @@ impl ChatProvider for ProviderRegistry {
     fn metadata_freshness(&self) -> Vec<MetadataFreshness> {
         let d = self.discovery.lock().unwrap();
         let now = SessionMetadata::activity();
-        self.providers
+        self.providers()
             .iter()
             .map(|(id, p)| {
                 let entry = d
@@ -548,9 +689,19 @@ impl ChatProvider for ProviderRegistry {
             .collect()
     }
     fn connections(&self) -> Vec<ProviderConnection> {
-        self.providers
+        self.registered
+            .read()
+            .unwrap()
             .values()
-            .flat_map(|p| p.connections())
+            .flat_map(|entry| {
+                let mut connections = entry.provider.connections();
+                if let Some(name) = &entry.name {
+                    for connection in &mut connections {
+                        connection.name.clone_from(name);
+                    }
+                }
+                connections
+            })
             .collect()
     }
     fn model_warnings(&self) -> Vec<String> {
@@ -562,7 +713,9 @@ impl ChatProvider for ProviderRegistry {
         warnings
     }
     fn supports_web_search(&self) -> bool {
-        self.providers.values().any(|p| p.supports_web_search())
+        self.providers()
+            .iter()
+            .any(|(_, p)| p.supports_web_search())
     }
     fn web_search_availability(&self, model: &str) -> RuntimeToolAvailability {
         if model.is_empty() {
@@ -580,7 +733,7 @@ impl ChatProvider for ProviderRegistry {
         provider.web_search_availability(&model)
     }
     fn reserve_disconnect(&self, id: &str) -> Result<Box<dyn Send>> {
-        if !self.providers.contains_key(id) {
+        if self.entry(id).is_none() {
             return Err(Error::Invalid("Unknown provider."));
         }
         if !self.disconnecting.lock().unwrap().insert(id.into()) {
@@ -592,15 +745,11 @@ impl ChatProvider for ProviderRegistry {
         }))
     }
     async fn set_credential(&self, id: &str, credential: Option<String>) -> Result<()> {
-        let gate = self
-            .access
-            .get(id)
-            .ok_or(Error::Invalid("Unknown provider."))?;
-        let _access = gate.write().await;
-        let provider = self
-            .providers
-            .get(id)
-            .ok_or(Error::Invalid("Unknown provider."))?;
+        let Registered {
+            provider, access, ..
+        } = self.require_entry(id)?;
+        let _access = access.write().await;
+        let removing = credential.is_none();
         {
             let mut discovery = self.discovery.lock().unwrap();
             discovery.generation = discovery.generation.wrapping_add(1);
@@ -618,6 +767,16 @@ impl ChatProvider for ProviderRegistry {
             discovery.observations.remove(id);
             discovery.stale.remove(id);
             discovery.warnings.clear();
+        }
+        if removing
+            && account_kind(id).is_some()
+            && (result.is_ok()
+                || provider
+                    .connections()
+                    .iter()
+                    .any(|c| !c.connected && !c.blocked))
+        {
+            self.registered.write().unwrap().remove(id);
         }
         result
     }
@@ -638,10 +797,7 @@ impl ChatProvider for ProviderRegistry {
     ) -> Result<Vec<AccountBalance>> {
         check_cancel(&cancel)?;
         let _access = self.read_access(id)?;
-        let provider = self
-            .providers
-            .get(id)
-            .ok_or(Error::Invalid("Unknown provider."))?;
+        let provider = self.require_entry(id)?.provider;
         let Some(identity) = provider.metadata_identity(id) else {
             return provider.account_balances(id, cancel).await;
         };
@@ -709,14 +865,14 @@ impl ChatProvider for ProviderRegistry {
     ) -> Result<Option<Value>> {
         let mut contexts = self.contexts(Some(state))?;
         for (id, state) in std::mem::take(&mut contexts.contexts) {
-            if let Some(provider) = self.providers.get(&id)
+            if let Some(provider) = self.entry(&id).map(|entry| entry.provider)
                 && let Some(state) = provider.fork_state(state, message_ids, messages)?
             {
                 contexts.contexts.insert(id, state);
             }
         }
         contexts.summaries.retain(|id, summary| {
-            self.providers.contains_key(id) && summary.retain_for_fork(message_ids, messages)
+            self.entry(id).is_some() && summary.retain_for_fork(message_ids, messages)
         });
         Ok(Some(serde_json::to_value(contexts)?))
     }
@@ -751,7 +907,7 @@ impl ChatProvider for ProviderRegistry {
         let mut warnings = Vec::new();
         let mut failure = None;
         let mut saves = Vec::new();
-        for (id, provider) in &self.providers {
+        for (id, provider) in &self.providers() {
             check_cancel(&cancel)?;
             let _access = self.read_access(id)?;
             let connections = provider.connections();

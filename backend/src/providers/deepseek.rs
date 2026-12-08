@@ -569,7 +569,12 @@ impl ChatProvider for DeepSeekProvider {
         provider: &str,
         cancel: CancellationToken,
     ) -> Result<Vec<AccountBalance>> {
-        if provider != "deepseek" {
+        if provider
+            != self
+                .authentication
+                .as_ref()
+                .map_or("deepseek", |auth| auth.id())
+        {
             return Err(Error::Invalid("Unknown provider."));
         }
         super::deepseek_services::balances(self.json_service("user/balance", None, cancel).await?)
@@ -598,7 +603,12 @@ impl ChatProvider for DeepSeekProvider {
             .unwrap_or_default()
     }
     async fn set_credential(&self, provider: &str, key: Option<String>) -> Result<()> {
-        if provider != "deepseek" {
+        if provider
+            != self
+                .authentication
+                .as_ref()
+                .map_or("deepseek", |auth| auth.id())
+        {
             return Err(Error::Invalid("Unknown provider."));
         }
         self.authentication

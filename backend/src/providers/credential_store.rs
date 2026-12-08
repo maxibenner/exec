@@ -1,4 +1,5 @@
 //! Provider-owned JSON/environment authentication. Secrets never enter conversation records.
+use super::accounts::AccountSlot;
 use crate::{Error, ProviderFailure, Result, check_cancel, core::ProviderConnection};
 use std::{
     path::PathBuf,
@@ -11,7 +12,7 @@ struct State {
     blocked: bool,
 }
 pub struct DeepSeekCredentials {
-    file: super::private_json::PrivateJson,
+    slot: AccountSlot,
     state: Arc<Mutex<State>>,
     writer: Arc<tokio::sync::Mutex<()>>,
 }
@@ -28,13 +29,21 @@ impl DeepSeekCredentials {
             return Err(failure());
         }
         let file = super::private_json::PrivateJson::new(path)?;
+        Self::open_slot(AccountSlot::new(file, "deepseek", None), environment).await
+    }
+    pub(super) async fn open_slot(
+        slot: AccountSlot,
+        environment: Option<String>,
+    ) -> Result<Arc<Self>> {
         let from_environment = environment.is_some();
         let key = if let Some(key) = environment {
             Some(validate_key(&key)?)
         } else {
-            let document = file.load().await.map_err(|_| failure())?;
+            let document = slot.file.load().await.map_err(|_| failure())?;
             document
-                .get("deepseek")
+                .get(&slot.id)
+                .cloned()
+                .and_then(|entry| slot.credential(entry))
                 .map(|value| {
                     let key = value
                         .get("apiKey")
@@ -45,7 +54,7 @@ impl DeepSeekCredentials {
                 .transpose()?
         };
         Ok(Arc::new(Self {
-            file,
+            slot,
             state: Arc::new(Mutex::new(State {
                 key,
                 environment: from_environment,
@@ -57,7 +66,7 @@ impl DeepSeekCredentials {
     pub fn connection(&self) -> ProviderConnection {
         let state = self.state.lock().unwrap();
         ProviderConnection {
-            id: "deepseek".into(),
+            id: self.slot.id.clone(),
             name: "DeepSeek".into(),
             connected: state.key.is_some() && !state.blocked,
             email: None,
@@ -82,6 +91,9 @@ impl DeepSeekCredentials {
             .clone()
             .ok_or(Error::Provider(ProviderFailure::Authentication))
     }
+    pub(super) fn id(&self) -> &str {
+        &self.slot.id
+    }
     pub async fn set(&self, key: Option<String>) -> Result<()> {
         let key = key.map(|key| validate_key(&key)).transpose()?;
         let writer = self.writer.clone().lock_owned().await;
@@ -96,16 +108,13 @@ impl DeepSeekCredentials {
                 return Err(Error::Storage);
             }
         }
-        let file = self.file.clone();
+        let slot = self.slot.clone();
         let state = self.state.clone();
         // Own the write and state settlement even if the caller detaches.
         tokio::spawn(async move {
             let _writer = writer;
-            let result = file
-                .update(
-                    "deepseek".into(),
-                    key.as_ref().map(|key| serde_json::json!({"apiKey":key})),
-                )
+            let result = slot
+                .save(key.as_ref().map(|key| serde_json::json!({"apiKey":key})))
                 .await;
             let mut state = state.lock().unwrap();
             if result.is_ok() {

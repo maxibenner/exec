@@ -121,9 +121,10 @@ async fn run() -> Result<()> {
     let mut terminate = signal(SignalKind::terminate())?;
     unblock_shutdown_signals()?;
     let provider = Arc::new(configured_deepseek_provider(&profile, credentials.clone()).await?);
+    let credentials = credentials.unwrap_or_else(|| profile.join("credentials.json"));
     let openai = Arc::new(
         exec_agent::providers::openai::OpenAIProvider::configured(
-            credentials.unwrap_or_else(|| profile.join("credentials.json")),
+            credentials.clone(),
             match std::env::var("OPENAI_SESSION_JSON") {
                 Ok(value) => Some(value),
                 Err(std::env::VarError::NotPresent) => None,
@@ -137,6 +138,8 @@ async fn run() -> Result<()> {
             "deepseek",
             vec![("deepseek".into(), provider), ("openai".into(), openai)],
         )?
+        .with_accounts(credentials)
+        .await?
         .with_cache(profile.join("metadata.json"))
         .await?,
     );

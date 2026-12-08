@@ -41,7 +41,9 @@ struct ChatComposer: View {
         return command?.query ?? ""
     }
     private var modelName: String {
-        store.modelPickerPrompt ?? store.models.first { $0.id == store.selectedModel }?.name ?? ""
+        if let prompt = store.modelPickerPrompt { return prompt }
+        guard let model = store.models.first(where: { $0.id == store.selectedModel }) else { return "" }
+        return store.library.modelPickerLabel(for: model)
     }
     private var efforts: [ChatEffort] { store.current.model?.efforts ?? [] }
     private var activeEffort: ChatEffort? {
@@ -70,8 +72,12 @@ struct ChatComposer: View {
                      Choice(id: "finder", title: "finder", detail: "Open workspace in Finder", enabled: store.workspace != nil),
                      Choice(id: "terminal", title: "terminal", detail: "Open workspace in Terminal", enabled: store.workspace != nil)]
         case .model:
+            let groups = store.library.modelGroups
+            let providerNames = groups.count > 1 ? Dictionary(uniqueKeysWithValues: groups.flatMap { group in
+                group.models.map { ($0.id, group.name) }
+            }) : [:]
             items = store.models.map {
-                Choice(id: $0.id, title: $0.name, detail: store.library.modelGroups.count > 1 ? store.library.providerName(for: $0.id) : "",
+                Choice(id: $0.id, title: $0.name, detail: providerNames[$0.id] ?? "",
                        selected: $0.id == store.selectedModel, enabled: canSelectModel)
             }
         case .effort:
@@ -85,6 +91,7 @@ struct ChatComposer: View {
         return items.filter {
             if page == nil { return ComposerCommand.Page(rawValue: $0.id)?.matches(query) == true }
             return query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) || $0.id.localizedCaseInsensitiveContains(query)
+                || (page == .model && $0.detail.localizedCaseInsensitiveContains(query))
         }
     }
 

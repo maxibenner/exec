@@ -41,7 +41,6 @@ import Observation
         canNavigate && current.hasUsableModel && modelPickerPrompt == nil && !isChoosingWorkspace
     }
     var account: String? { current.account }
-    var accountUsage: AccountUsage? { library.accountUsage }
     var workspace: Workspace? { current.workspace }
     var autoApproveTools: Bool { current.autoApproveTools }
     var canCompact: Bool { canNavigate && current.canCompact }

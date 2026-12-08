@@ -394,6 +394,16 @@ pub struct ProviderConnection {
     pub manageable: bool,
     pub blocked: bool,
 }
+pub(crate) fn provider_display_name(value: &str) -> Result<String> {
+    let name = value.trim();
+    if name.is_empty() || name.len() > 128 || value.chars().any(char::is_control) {
+        return Err(crate::Error::Invalid(
+            "Use a provider display name of 1–128 UTF-8 bytes without control characters.",
+        ));
+    }
+    Ok(name.into())
+}
+
 #[async_trait]
 pub trait ChatProvider: Send + Sync {
     /// Local routing identity, including adapters accepting unqualified model IDs.
@@ -455,6 +465,33 @@ pub trait ChatProvider: Send + Sync {
         _cancel: CancellationToken,
     ) -> Result<()> {
         Err(crate::Error::Provider(crate::ProviderFailure::Unsupported))
+    }
+    async fn add_sign_in_account(
+        &self,
+        _kind: &str,
+        _id: &str,
+        _name: String,
+        _method: super::ConnectionMethod,
+        _challenge: tokio::sync::oneshot::Sender<super::AuthenticationChallenge>,
+        _cancel: CancellationToken,
+    ) -> Result<()> {
+        Err(crate::Error::Invalid(
+            "Named sign-in accounts are not supported.",
+        ))
+    }
+    async fn add_key_account(
+        &self,
+        _kind: &str,
+        _id: &str,
+        _name: String,
+        _key: String,
+    ) -> Result<()> {
+        Err(crate::Error::Invalid(
+            "Named API-key accounts are not supported.",
+        ))
+    }
+    async fn rename_account(&self, _id: &str, _name: String) -> Result<()> {
+        Err(crate::Error::Invalid("Provider rename is not supported."))
     }
     async fn settle(&self) {}
     async fn account_usage(

@@ -1,4 +1,5 @@
 //! OIDC browser/device sign-in and single-flight rotating credentials.
+use super::super::accounts::AccountSlot;
 use super::transport::{self, Endpoint, Request, Transport};
 use crate::{
     Error, ProviderFailure, Result, check_cancel,
@@ -70,7 +71,7 @@ struct State {
     blocked: bool,
 }
 pub struct Authentication {
-    file: super::super::private_json::PrivateJson,
+    slot: AccountSlot,
     state: Arc<Mutex<State>>,
     gate: Arc<tokio::sync::Mutex<()>>,
     environment: bool,
@@ -211,14 +212,28 @@ impl Authentication {
         transport: Arc<dyn Transport>,
     ) -> Result<Arc<Self>> {
         let file = super::super::private_json::PrivateJson::new(path)?;
+        Self::open_slot(
+            AccountSlot::new(file, "openai", None),
+            environment,
+            transport,
+        )
+        .await
+    }
+    pub(in crate::providers) async fn open_slot(
+        slot: AccountSlot,
+        environment: Option<String>,
+        transport: Arc<dyn Transport>,
+    ) -> Result<Arc<Self>> {
         let external = environment.is_some();
         let session = if let Some(value) = environment {
             Some(serde_json::from_str::<Session>(&value).map_err(|_| failure())?)
         } else {
-            file.load()
+            slot.file
+                .load()
                 .await?
-                .get("openai")
+                .get(&slot.id)
                 .cloned()
+                .and_then(|entry| slot.credential(entry))
                 .map(serde_json::from_value::<Session>)
                 .transpose()
                 .map_err(|_| failure())?
@@ -227,7 +242,7 @@ impl Authentication {
             session.validate()?;
         }
         Ok(Arc::new(Self {
-            file,
+            slot,
             state: Arc::new(Mutex::new(State {
                 session,
                 blocked: false,
@@ -246,10 +261,13 @@ impl Authentication {
             .filter(|s| !state.blocked && !s.requires_reconnect)
             .map(super::identity)
     }
+    pub(super) fn id(&self) -> &str {
+        &self.slot.id
+    }
     pub fn connection(&self) -> ProviderConnection {
         let state = self.state.lock().unwrap();
         ProviderConnection {
-            id: "openai".into(),
+            id: self.slot.id.clone(),
             name: "OpenAI (ChatGPT subscription)".into(),
             connected: state
                 .session
@@ -280,11 +298,12 @@ impl Authentication {
         if self.environment {
             return Ok(None);
         }
-        let lease = self.file.lease("openai").await?;
-        let result = self.file.load().await.and_then(|document| {
+        let lease = self.slot.file.lease(&self.slot.id).await?;
+        let result = self.slot.file.load().await.and_then(|document| {
             let session = document
-                .get("openai")
+                .get(&self.slot.id)
                 .cloned()
+                .and_then(|entry| self.slot.credential(entry))
                 .map(serde_json::from_value::<Session>)
                 .transpose()
                 .map_err(|_| failure())?;
@@ -306,11 +325,8 @@ impl Authentication {
     }
     async fn save(&self, session: Option<Session>) -> Result<()> {
         let result = self
-            .file
-            .update(
-                "openai".into(),
-                session.as_ref().map(serde_json::to_value).transpose()?,
-            )
+            .slot
+            .save(session.as_ref().map(serde_json::to_value).transpose()?)
             .await;
         let mut state = self.state.lock().unwrap();
         if result.is_ok() {

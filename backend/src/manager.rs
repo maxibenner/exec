@@ -132,6 +132,15 @@ struct Catalog {
     images: Option<Arc<crate::images::ImageStore>>,
     files: Option<Arc<crate::files::FileStore>>,
 }
+fn named_account_id(kind: &str, expected: &str) -> Result<String> {
+    if kind != expected {
+        return Err(Error::Invalid(
+            "Add named accounts using the base provider ID.",
+        ));
+    }
+    let random = uuid::Uuid::new_v4().simple().to_string();
+    Ok(format!("{kind}-{}", &random[..23]))
+}
 impl CredentialEdit {
     fn for_connection(statuses: &[ProviderConnection], id: &str) -> Self {
         // Missing status, external credentials, or a reconnect are not proof of a first add.
@@ -442,10 +451,28 @@ impl AgentManager {
         id: &str,
         method: ConnectionMethod,
     ) -> Result<ConnectionChallenge> {
+        self.connect_account(provider, id, method, None).await
+    }
+    pub async fn connect_account(
+        self: &Arc<Self>,
+        provider: Arc<dyn ChatProvider>,
+        kind_or_id: &str,
+        method: ConnectionMethod,
+        display_name: Option<String>,
+    ) -> Result<ConnectionChallenge> {
+        let name = display_name
+            .as_deref()
+            .map(provider_display_name)
+            .transpose()?;
+        let id = if name.is_some() {
+            named_account_id(kind_or_id, "openai")?
+        } else {
+            kind_or_id.to_owned()
+        };
         let cancel = tokio_util::sync::CancellationToken::new();
         let attempt = ConnectionAttempt {
             id: new_id(),
-            provider: id.into(),
+            provider: id.clone(),
             state: "running".into(),
             error: None,
         };
@@ -454,7 +481,11 @@ impl AgentManager {
             if c.closed || c.credential_edit.is_some() {
                 return Err(Error::Busy);
             }
-            let edit = CredentialEdit::for_connection(&provider.connections(), id);
+            let edit = if name.is_some() {
+                CredentialEdit::Adding
+            } else {
+                CredentialEdit::for_connection(&provider.connections(), &id)
+            };
             if edit == CredentialEdit::Exclusive
                 && (!c.mutating.is_empty()
                     || c.forking > 0
@@ -468,13 +499,33 @@ impl AgentManager {
         }
         let (challenge, receiver) = tokio::sync::oneshot::channel();
         let manager = self.clone();
-        let id = id.to_owned();
+        let kind = kind_or_id.to_owned();
         let startup_cancel = cancel.clone();
         tokio::spawn(async move {
-            let result = AssertUnwindSafe(provider.connect(&id, method, challenge, cancel.clone()))
-                .catch_unwind()
-                .await
-                .unwrap_or(Err(Error::Internal));
+            let result = AssertUnwindSafe(async {
+                match name {
+                    Some(name) => {
+                        provider
+                            .add_sign_in_account(
+                                &kind,
+                                &id,
+                                name,
+                                method,
+                                challenge,
+                                cancel.clone(),
+                            )
+                            .await
+                    }
+                    None => {
+                        provider
+                            .connect(&id, method, challenge, cancel.clone())
+                            .await
+                    }
+                }
+            })
+            .catch_unwind()
+            .await
+            .unwrap_or(Err(Error::Internal));
             let mut c = manager.catalog.lock().unwrap();
             c.set_credential_edit(None);
             c.connection_cancel = None;
@@ -517,6 +568,78 @@ impl AgentManager {
     }
     pub fn connections(&self, provider: &dyn ChatProvider) -> Vec<ProviderConnection> {
         provider.connections()
+    }
+    pub async fn add_key_account(
+        self: &Arc<Self>,
+        provider: Arc<dyn ChatProvider>,
+        kind: &str,
+        key: String,
+        name: String,
+    ) -> Result<Vec<ProviderConnection>> {
+        let id = named_account_id(kind, "deepseek")?;
+        let name = provider_display_name(&name)?;
+        let kind = kind.to_owned();
+        let adapter = provider.clone();
+        self.edit_provider_accounts(provider, true, async move {
+            adapter.add_key_account(&kind, &id, name, key).await
+        })
+        .await
+    }
+    pub async fn rename_provider(
+        self: &Arc<Self>,
+        provider: Arc<dyn ChatProvider>,
+        id: &str,
+        name: String,
+    ) -> Result<Vec<ProviderConnection>> {
+        let name = provider_display_name(&name)?;
+        let id = id.to_owned();
+        let adapter = provider.clone();
+        self.edit_provider_accounts(provider, false, async move {
+            adapter.rename_account(&id, name).await
+        })
+        .await
+    }
+    async fn edit_provider_accounts(
+        self: &Arc<Self>,
+        provider: Arc<dyn ChatProvider>,
+        changes_credentials: bool,
+        edit: impl std::future::Future<Output = Result<()>> + Send + 'static,
+    ) -> Result<Vec<ProviderConnection>> {
+        {
+            let mut catalog = self.catalog.lock().unwrap();
+            if catalog.closed {
+                return Err(Error::Closed);
+            }
+            if catalog.credential_edit.is_some() {
+                return Err(Error::Busy);
+            }
+            if changes_credentials {
+                catalog.set_credential_edit(Some(CredentialEdit::Adding));
+            } else {
+                // Serialize labels with account creation/removal without changing the account epoch.
+                catalog.credential_edit = Some(CredentialEdit::Adding);
+            }
+        }
+        let manager = self.clone();
+        tokio::spawn(async move {
+            let result = AssertUnwindSafe(edit)
+                .catch_unwind()
+                .await
+                .unwrap_or(Err(Error::Internal));
+            let mut catalog = manager.catalog.lock().unwrap();
+            if changes_credentials {
+                catalog.set_credential_edit(None);
+            } else {
+                catalog.credential_edit = None;
+            }
+            if result.is_ok() || changes_credentials {
+                manager.changes.provider_metadata_changed();
+            }
+            result?;
+            Ok(provider.connections())
+        })
+        .await
+        .map_err(|_| Error::Internal)?
     }
     pub async fn set_credential(
         self: &Arc<Self>,

@@ -244,6 +244,7 @@ import Foundation
         let config = try JSONDecoder().decode(AgentJSON.self, from: JSONEncoder().encode(AgentLibraryConfiguration()))
         try await transport.reply("/v1/library", config)
         try await transport.reply("/v1/providers", .array([.object(["id": .string("openai"), "name": .string("OpenAI"), "connected": .bool(true)])]))
+        try await transport.reply("/v1/conversations", .array([]))
         let suite = "exec-usage-settings-\(UUID().uuidString)"
         let preferences = UserDefaults(suiteName: suite)!
         defer { preferences.removePersistentDomain(forName: suite) }
@@ -258,8 +259,8 @@ import Foundation
         try await transport.reply("/v1/providers/openai/usage", .object([
             "fetchedAt": .number(Date().timeIntervalSince1970 * 1000),
             "windows": .array([.object(["durationSeconds": .number(18000), "usedPercent": .number(25), "resetsAt": .number(Date().timeIntervalSince1970 + 3600)])])]))
-        library.refreshAccountUsage()
-        try await wait { library.displayedAccountUsage != nil }
+        await library.refreshAccountUsage(for: "openai")
+        try await wait { library.accountUsageReport(for: "openai")?.usage != nil }
         let after = await transport.requests.filter { $0.path.hasSuffix("/usage") }
         try expect(after.count == 1)
 
@@ -271,8 +272,8 @@ import Foundation
         try await provider.refreshConnections()
         let relaunched = ChatLibrary(provider: provider, preferences: preferences)
         defer { relaunched.closePresentations() }
-        try expect(relaunched.displayedAccountUsage == library.displayedAccountUsage)
-        try expect(relaunched.accountUsageFetchedAt == library.accountUsageFetchedAt)
+        try expect(relaunched.accountUsageReport(for: "openai")?.usage == library.accountUsageReport(for: "openai")?.usage)
+        try expect(relaunched.accountUsageReport(for: "openai")?.fetchedAt == library.accountUsageReport(for: "openai")?.fetchedAt)
         try await transport.reply("/v1/providers/deepseek/balance", .array([
             .object(["amount": .string("12.50"), "currency": .string("USD")])]))
         await relaunched.refreshAccountBalance(for: "deepseek")
@@ -284,9 +285,9 @@ import Foundation
         try await transport.reply("/v1/providers/openai/usage", .object([
             "fetchedAt": .number(Date().timeIntervalSince1970 * 1000),
             "windows": .array([.object(["durationSeconds": .number(18000), "usedPercent": .number(40), "resetsAt": .number(Date().timeIntervalSince1970 + 3600)])])]))
-        nextLaunch.refreshAccountUsage()
-        try expect(nextLaunch.displayedAccountUsage?.windows.first?.usedPercent == 25)
-        try await wait { nextLaunch.displayedAccountUsage?.windows.first?.usedPercent == 40 }
+        try expect(nextLaunch.accountUsageReport(for: "openai")?.usage.windows.first?.usedPercent == 25)
+        await nextLaunch.refreshAccountUsage(for: "openai")
+        try expect(nextLaunch.accountUsageReport(for: "openai")?.usage.windows.first?.usedPercent == 40)
         await transport.fail("/v1/providers/deepseek/balance")
         await nextLaunch.refreshAccountBalance(for: "deepseek")
         try expect(nextLaunch.accountBalance(for: "deepseek") == relaunched.accountBalance(for: "deepseek"))
@@ -296,7 +297,7 @@ import Foundation
             .object(["id": .string("openai"), "name": .string("OpenAI"), "connected": .bool(true), "email": .string("other@example.test")]),
             .object(["id": .string("deepseek"), "name": .string("DeepSeek"), "connected": .bool(false)])]))
         try await provider.refreshConnections()
-        try expect(nextLaunch.displayedAccountUsage == nil && nextLaunch.accountUsage == nil)
+        try expect(nextLaunch.accountUsageReport(for: "openai") == nil)
         try expect(nextLaunch.accountBalance(for: "deepseek").isEmpty)
     }
 

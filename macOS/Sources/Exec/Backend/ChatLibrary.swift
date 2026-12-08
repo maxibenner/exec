@@ -11,9 +11,9 @@ import Observation
     private(set) var pendingProviderRemoval: ProviderConnection?
     private(set) var openingSessionID: UUID?
     private(set) var navigating = false
-    private enum ProviderChange { case adding, removing }
+    private enum ProviderChange { case adding, removing, renaming }
     private var providerChange: ProviderChange?
-    var authenticating: Bool { providerChange != nil }
+    var authenticating: Bool { providerChange == .adding || providerChange == .removing }
     var removingProvider: Bool { providerChange == .removing }
     private var navigationError: String?
     private var modelRefreshError: String?
@@ -52,16 +52,17 @@ import Observation
     let remoteAccessSettings: RemoteAccessSettings
     private struct UsageCache: Codable {
         var accounts: [String: String] = [:]
-        var usage: CachedAccountUsage?
+        var usage: CachedAccountUsage? // Legacy default OpenAI report.
+        var usageByProvider: [String: CachedAccountUsage]?
         var balances: [String: [AccountBalance]] = [:]
     }
     private static let usageCacheKey = "chat.accountUsage"
     private var usageAccounts: [String: String] = [:]
-    private var cachedUsage: CachedAccountUsage?
+    private var cachedUsage: [String: CachedAccountUsage] = [:]
     private var balances: [String: [AccountBalance]] = [:]
-    var accountUsage: AccountUsage? { displayedAccountUsage == nil ? nil : cachedUsage?.current() }
-    var displayedAccountUsage: AccountUsage? { matchesUsageAccount("openai") ? cachedUsage?.usage : nil }
-    var accountUsageFetchedAt: Date? { displayedAccountUsage == nil ? nil : cachedUsage?.fetchedAt }
+    func accountUsageReport(for providerID: String) -> CachedAccountUsage? {
+        matchesUsageAccount(providerID) ? cachedUsage[providerID] : nil
+    }
     var systemPrompt = "" { didSet { guard !restoringDefaults else { return }; saveDefaults(); for item in openConversations { item.systemPrompt = systemPrompt; item.scheduleSave() } } }
     var defaultModel = "" { didSet { if defaultModel != oldValue { defaultEffort = nil }; saveDefaults() } }
     var defaultEffort: String? { didSet { saveDefaults() } }
@@ -85,7 +86,7 @@ import Observation
     }
     var effectiveDefaultModel: String { defaultModel.isEmpty ? "" : defaultSessionModel?.id ?? "" }
     var effectiveDefaultEffort: String? { defaultSessionModel?.efforts.contains { $0.id == defaultEffort } == true ? defaultEffort : nil }
-    var effectiveSearchModel: String { searchModels.first { $0.id == searchModel }?.id ?? searchModels.first?.id ?? "" }
+    var effectiveSearchModel: String { searchModels.contains { $0.id == searchModel } ? searchModel : "" }
     func setDefaultEffort(_ effort: String?) { defaultEffort = effort }
 
     init(provider: any ChatProvider, preferences: UserDefaults = .standard, residentLimit: Int = 8,
@@ -105,7 +106,8 @@ import Observation
         if let data = preferences.data(forKey: Self.usageCacheKey),
            let cached = try? JSONDecoder().decode(UsageCache.self, from: data) {
             usageAccounts = cached.accounts
-            cachedUsage = cached.usage
+            cachedUsage = cached.usageByProvider ?? [:]
+            if let legacy = cached.usage, cachedUsage["openai"] == nil { cachedUsage["openai"] = legacy }
             balances = cached.balances
         }
         observe(current)
@@ -200,25 +202,47 @@ import Observation
     var connectedProviders: [ProviderConnection] { connections.filter { $0.account != nil } }
     var hasConnectedProvider: Bool { !connectedProviders.isEmpty }
     var account: String? { provider.account }
-    var usageConnection: ProviderConnection? { connectedProviders.first { $0.id == "openai" } }
-    var modelGroups: [ProviderModelGroup] {
-        connections.compactMap { connection in
-            let available = models.filter { provider.providerID(for: $0.id) == connection.id }
-            return available.isEmpty ? nil : ProviderModelGroup(id: connection.id, name: connection.name, models: available)
+    var modelGroups: [ProviderModelGroup] { groupedModels(models) }
+    func groupedModels(_ catalog: [ChatModel]) -> [ProviderModelGroup] {
+        let byProvider = Dictionary(grouping: catalog) { provider.providerID(for: $0.id) }
+        return connections.compactMap { connection in
+            guard let available = byProvider[connection.id] else { return nil }
+            return ProviderModelGroup(id: connection.id, name: providerPickerName(connection), models: available)
         }
     }
-    var searchModels: [ChatModel] { models.filter { provider.providerID(for: $0.id) == "openai" } }
-    func searchModels(for providerID: String) -> [ChatModel] { searchModels.filter { provider.providerID(for: $0.id) == providerID } }
-    func providerName(for model: String) -> String { connections.first { $0.id == provider.providerID(for: model) }?.name ?? "" }
+    private func providerPickerName(_ connection: ProviderConnection) -> String {
+        let matching = connectedProviders.filter { $0.name.caseInsensitiveCompare(connection.name) == .orderedSame }
+        guard matching.count > 1, let index = matching.firstIndex(where: { $0.id == connection.id }) else { return connection.name }
+        return "\(connection.name) (\(index + 1))"
+    }
+    var searchModels: [ChatModel] {
+        let searchProviders = Set(connections.filter { $0.webSearch == .model }.map(\.id))
+        return models.filter { provider.providerID(for: $0.id).map(searchProviders.contains) == true }
+    }
+    func modelPickerLabel(for model: ChatModel) -> String {
+        let groups = modelGroups
+        return groups.first { $0.id == provider.providerID(for: model.id) }?
+            .label(for: model, showProvider: groups.count > 1) ?? model.name
+    }
     var currentSessionID: UUID? { current.currentSessionID }
     var sidebarSelectionID: UUID? { openingSessionID ?? currentSessionID }
     var canNavigate: Bool { !removingProvider && (!navigating || openingSessionID != nil) }
     var canModify: Bool { !navigating && !removingProvider }
     var canReorderSessions: Bool { canModify }
-    var accountBusy: Bool { authenticating || defaultsTask != nil }
+    var accountBusy: Bool { providerChange != nil || defaultsTask != nil }
     var canManageProviders: Bool { !navigating && !accountBusy && pendingProviderRemoval == nil }
+    var addableProviders: [ProviderConnection] {
+        canManageProviders ? connections.filter { $0.kind?.rawValue == $0.id && ($0.manageable || $0.account != nil) } : []
+    }
     var connectableProviders: [ProviderConnection] {
-        canManageProviders ? connections.filter { $0.account == nil } : []
+        canManageProviders ? connections.filter { $0.kind != nil && $0.manageable && $0.account == nil } : []
+    }
+    func suggestedProviderName(for connection: ProviderConnection) -> String? {
+        guard let kind = connection.kind, connectedProviders.contains(where: { $0.kind == kind }) else { return nil }
+        let names = Set(connections.map { $0.name.lowercased() })
+        var number = 2
+        while names.contains("\(kind.name) \(number)".lowercased()) { number += 1 }
+        return "\(kind.name) \(number)"
     }
     var hasUnsavedChanges: Bool { conversations.contains { $0.hasUnsavedChanges } }
     var hasUnsentDrafts: Bool { conversations.contains { $0.hasUnsentDraft } }
@@ -351,10 +375,27 @@ import Observation
         connectionError = nil
         return true
     }
-    func connect(providerID: String, credential: String? = nil) {
+    func connect(providerID: String, credential: String? = nil, displayName: String? = nil) {
         // A menu or credential sheet can outlive the status it was opened with.
-        guard connectableProviders.contains(where: { $0.id == providerID }) else { return }
-        accountOperation(.adding) { try await self.provider.connect(id: providerID, credential: credential) }
+        let name: String?
+        if let displayName {
+            guard addableProviders.contains(where: { $0.id == providerID }),
+                  let validName = ProviderConnection.validDisplayName(displayName) else { return }
+            name = validName
+        } else {
+            guard connectableProviders.contains(where: { $0.id == providerID }) else { return }
+            name = nil
+        }
+        accountOperation(.adding) { try await self.provider.connect(id: providerID, credential: credential, displayName: name) }
+    }
+    func reconnectProvider(_ id: String, credential: String? = nil) {
+        guard connections.contains(where: { $0.id == id && $0.kind != nil && $0.manageable }) else { return }
+        accountOperation(.adding) { try await self.provider.connect(id: id, credential: credential, displayName: nil) }
+    }
+    func renameProvider(_ id: String, displayName: String) {
+        guard let name = ProviderConnection.validDisplayName(displayName),
+              connections.contains(where: { $0.id == id && $0.name != name }) else { return }
+        accountOperation(.renaming) { try await self.provider.rename(id: id, displayName: name) }
     }
     func disconnect(providerID: String) {
         removeProvider(providerID, stopRunning: false)
@@ -382,17 +423,26 @@ import Observation
     private func accountOperation(_ change: ProviderChange, _ operation: @escaping @MainActor () async throws -> Void) {
         guard canManageProviders else { return }
         providerChange = change
-        accountGeneration += 1
-        modelTask?.cancel()
+        if change != .renaming {
+            accountGeneration += 1
+            modelTask?.cancel()
+        }
         connectionError = nil
         accountTask = Task {
-            defer { providerChange = nil; accountTask = nil; refreshModels() }
+            defer {
+                providerChange = nil; accountTask = nil
+                if change != .renaming { refreshModels() }
+            }
             do { try await operation() }
-            catch { connectionError = error.localizedDescription }
+            catch {
+                connectionError = error.localizedDescription
+                if change == .renaming { try? await provider.refreshConnections() }
+            }
+            guard change != .renaming else { return }
             try? await provider.refreshConnections()
             models = models.filter { provider.isModelAvailable($0.id) }
             cacheModels()
-            balances = [:]; cachedUsage = nil; usageAccounts = [:]
+            balances = [:]; cachedUsage = [:]; usageAccounts = [:]
             preferences.removeObject(forKey: Self.usageCacheKey)
             for item in conversations { applyModels(to: item) }
         }
@@ -437,7 +487,7 @@ import Observation
         return usageAccounts[providerID] == account
     }
     private func cacheAccountReports() {
-        let cache = UsageCache(accounts: usageAccounts, usage: cachedUsage, balances: balances)
+        let cache = UsageCache(accounts: usageAccounts, usageByProvider: cachedUsage, balances: balances)
         if let data = try? JSONEncoder().encode(cache) { preferences.set(data, forKey: Self.usageCacheKey) }
     }
     func accountBalance(for providerID: String) -> [AccountBalance] {
@@ -459,22 +509,21 @@ import Observation
             cacheAccountReports()
         } catch { /* Keep the last report; account observations must not fail a chat. */ }
     }
-    func refreshAccountUsage() {
-        guard !authenticating, let account = usageConnection?.account else { return }
+    func refreshAccountUsage(for providerID: String) async {
+        guard !authenticating, let account = connectedProviders.first(where: { $0.id == providerID && $0.kind == .openai })?.account else { return }
         let generation = accountGeneration
-        Task {
-            guard let value = try? await provider.api.get("/v1/providers/openai/usage") else { return }
-            guard generation == accountGeneration, !authenticating, usageConnection?.account == account else { return }
-            let windows = value["windows"].array.compactMap { item -> AccountUsage.Window? in
-                guard let duration = item["durationSeconds"].number, let used = item["usedPercent"].number,
-                      let resets = item["resetsAt"].number else { return nil }
-                return .init(durationSeconds: Int(duration), usedPercent: used, resetsAt: Date(timeIntervalSince1970: resets))
-            }
-            if !windows.isEmpty {
-                cachedUsage = CachedAccountUsage(usage: AccountUsage(windows: windows), fetchedAt: Date(timeIntervalSince1970: (value["fetchedAt"].number ?? 0) / 1000))
-                usageAccounts["openai"] = account
-                cacheAccountReports()
-            }
+        guard let value = try? await provider.api.get("/v1/providers/\(providerID)/usage"), !Task.isCancelled,
+              generation == accountGeneration, !authenticating,
+              connectedProviders.first(where: { $0.id == providerID })?.account == account else { return }
+        let windows = value["windows"].array.compactMap { item -> AccountUsage.Window? in
+            guard let duration = item["durationSeconds"].number, let used = item["usedPercent"].number,
+                  let resets = item["resetsAt"].number else { return nil }
+            return .init(durationSeconds: Int(duration), usedPercent: used, resetsAt: Date(timeIntervalSince1970: resets))
+        }
+        if !windows.isEmpty {
+            cachedUsage[providerID] = CachedAccountUsage(usage: AccountUsage(windows: windows), fetchedAt: Date(timeIntervalSince1970: (value["fetchedAt"].number ?? 0) / 1000))
+            usageAccounts[providerID] = account
+            cacheAccountReports()
         }
     }
     /// Window ownership never creates a second runner or restores a resident provider.

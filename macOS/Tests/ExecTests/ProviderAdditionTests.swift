@@ -68,3 +68,100 @@ import Foundation
         }
     }
 }
+
+extension ProviderAdditionTests {
+    private func status(_ id: String, _ name: String, connected: Bool = true) -> AgentJSON {
+        .object(["id": .string(id), "name": .string(name), "connected": .bool(connected), "manageable": .bool(true)])
+    }
+
+    func namedAccountsKeepModelRouting() async throws {
+        let transport = FakeAgentTransport()
+        let provider = AgentAccounts(api: AgentAPI(transport: transport))
+        let suite = "exec-provider-accounts-\(UUID())", preferences = UserDefaults(suiteName: suite)!
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let library = ChatLibrary(provider: provider, preferences: preferences)
+        defer { library.closePresentations() }
+        let id = "deepseek-0123456789abcdef0123456"
+        let primary = status("deepseek", "DeepSeek")
+        try await transport.reply("/v1/providers", .array([primary]))
+        try await provider.refreshConnections()
+        guard let add = library.addableProviders.first else { throw CheckFailure(description: "Missing add action") }
+        try expect(library.suggestedProviderName(for: add) == "DeepSeek 2")
+        let models = [ChatModel(id: "deepseek/chat", name: "Chat"), ChatModel(id: "\(id)/chat", name: "Chat")]
+        try await transport.reply("/v1/models", .array(models.map { .object(["id": .string($0.id), "name": .string($0.name)]) }))
+        try await transport.reply("/v1/providers", .array([primary, status(id, "DeepSeek 2")]))
+        library.connect(providerID: add.id, credential: "test-key", displayName: " DeepSeek 2 ")
+        try await SessionLifecycleTests.wait("additional account models") { library.models == models }
+        try expect(library.suggestedProviderName(for: add) == "DeepSeek 3")
+        try expect(library.modelGroups.map(\.id) == ["deepseek", id])
+        try expect(library.modelPickerLabel(for: models[1]) == "Chat — DeepSeek 2")
+        try expect(provider.connections.last?.authentication == .apiKey && provider.connections.last?.balanceIdentity == id)
+
+        let panel = ChatPanel(library: library, conversation: library.current)
+        panel.selectedModel = models[1].id
+        try expect(library.current.requestModelID == models[1].id)
+        // PATCH returns the new list; the GET fixture deliberately still has the old name.
+        try await transport.reply("/v1/providers/\(id)", .array([primary, status(id, "Research")]))
+        library.renameProvider(id, displayName: "Research")
+        try await SessionLifecycleTests.wait("renamed model label") { library.modelPickerLabel(for: models[1]) == "Chat — Research" }
+        try expect(panel.selectedModel == models[1].id && library.current.requestModelID == models[1].id)
+
+        try await transport.reply("/v1/providers", .array([primary, status(id, "Research")]))
+        library.reconnectProvider(id, credential: "replacement-test-key")
+        try await SessionLifecycleTests.wait("reconnect settled") { !library.accountBusy }
+        try expect(library.connectionError == nil && provider.isModelAvailable(models[0].id) && provider.isModelAvailable(models[1].id))
+        let writes = await transport.requests.filter { $0.method != "GET" }
+        try expect(writes.map(\.method) == ["PUT", "PATCH", "PUT"])
+        try expect(writes.map(\.path) == ["/v1/providers/deepseek", "/v1/providers/\(id)", "/v1/providers/\(id)"])
+        try expect(try writes.map { try JSONDecoder().decode(AgentJSON.self, from: $0.body ?? Data()) } == [
+            .object(["apiKey": .string("test-key"), "display_name": .string("DeepSeek 2")]),
+            .object(["display_name": .string("Research")]), .object(["apiKey": .string("replacement-test-key")])
+        ])
+    }
+
+    func browserAccountsWaitForCompletion() async throws {
+        let transport = FakeAgentTransport()
+        let provider = AgentAccounts(api: AgentAPI(transport: transport), openBrowser: { _ in true })
+        let id = "openai-0123456789abcdef0123456", attempt = UUID().uuidString
+        let primary = status("openai", "OpenAI"), duplicate = status(id, "Work")
+        let state = "/v1/connection-attempt", challenge = AgentJSON.object([
+            "attempt": .object(["id": .string(attempt)]), "authorizationUrl": .string("https://example.test/authorize")
+        ])
+        try await transport.reply("/v1/providers", .array([primary]))
+        try await transport.reply("/v1/providers/openai/connect", challenge)
+        try await transport.reply(state, .object(["id": .string(attempt), "state": .string("running")]))
+        try await provider.refreshConnections()
+        let connecting = Task { try await provider.connect(id: "openai", credential: nil, displayName: "Work") }
+        defer { connecting.cancel() }
+        try await SessionLifecycleTests.wait("OAuth polling") { await transport.requests.contains { $0.path == state } }
+        try expect(provider.connections.map(\.id) == ["openai"])
+        try await transport.reply("/v1/providers", .array([primary, duplicate]))
+        try await transport.reply(state, .object(["id": .string(attempt), "state": .string("completed")]))
+        try await connecting.value
+        try expect(provider.connections.map(\.id) == ["openai", id])
+        try expect(provider.connections.last?.supportsImageGeneration == true && provider.connections.last?.webSearch == .model)
+
+        try await transport.reply("/v1/providers/\(id)/connect", challenge)
+        try await provider.connect(id: id, credential: nil, displayName: nil)
+        let posts = await transport.requests.filter { $0.method == "POST" }
+        try expect(posts.map(\.path) == ["/v1/providers/openai/connect", "/v1/providers/\(id)/connect"])
+        try expect(try posts.map { try JSONDecoder().decode(AgentJSON.self, from: $0.body ?? Data()) } == [
+            .object(["display_name": .string("Work")]), .object([:])
+        ])
+        try expect(provider.effectiveSearchModel("openai/chat", for: "\(id)/chat") == nil)
+        try expect(provider.effectiveSearchModel("\(id)/search", for: "\(id)/chat") == "\(id)/search")
+
+        let suite = "exec-provider-usage-\(UUID())", preferences = UserDefaults(suiteName: suite)!
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let library = ChatLibrary(provider: provider, preferences: preferences)
+        defer { library.closePresentations() }
+        for (accountID, percent) in [("openai", 10.0), (id, 80.0)] {
+            try await transport.reply("/v1/providers/\(accountID)/usage", .object(["windows": .array([.object([
+                "durationSeconds": .number(18000), "usedPercent": .number(percent), "resetsAt": .number(1234)
+            ])])]))
+            await library.refreshAccountUsage(for: accountID)
+        }
+        try expect(library.accountUsageReport(for: "openai")?.usage.windows.first?.usedPercent == 10)
+        try expect(library.accountUsageReport(for: id)?.usage.windows.first?.usedPercent == 80)
+    }
+}

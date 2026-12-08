@@ -109,7 +109,7 @@ import os
         defer { library.closePresentations() }
         try await library.restore()
         let defaults = library.defaultToolAvailabilityQuery
-        try expect(defaults == preview && library.effectiveSearchModel == "openai/chat")
+        try expect(defaults == preview && library.effectiveSearchModel.isEmpty)
         library.newConversation()
         guard let next = library.pendingNewConversation else { throw CheckFailure(description: "Missing new conversation preview") }
         try expect(next.toolAvailabilityQuery == defaults && next.searchModel == "openai/not-in-catalog")

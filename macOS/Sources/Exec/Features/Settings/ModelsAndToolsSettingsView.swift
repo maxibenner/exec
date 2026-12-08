@@ -50,37 +50,32 @@ struct ModelsAndToolsSettingsView: View {
             }
             if !connected.isEmpty {
                 Section {
-                    ForEach(connected) { connection in
-                        searchSettings(connection)
+                    ForEach(connected.filter { $0.webSearch != .model }) { connection in
+                        if case .service(let name) = connection.webSearch {
+                            LabeledContent(connection.name, value: name)
+                        } else {
+                            LabeledContent(connection.name, value: "Unavailable")
+                        }
+                    }
+                    if connected.contains(where: { $0.webSearch == .model }) {
+                        if store.searchModels.isEmpty {
+                            LabeledContent("Search model", value: "Unavailable")
+                        } else {
+                            Picker("Search model", selection: Binding(
+                                get: { store.effectiveSearchModel }, set: { store.searchModel = $0 }
+                            )) {
+                                Text("Automatic").tag("")
+                                ModelPickerOptions(groups: store.groupedModels(store.searchModels))
+                            }
+                        }
                     }
                 } header: {
                     Text("Web Search")
                 } footer: {
-                    Text("Uses the provider selected in each chat.")
+                    Text("A search model override only applies to chats using the same account.")
                 }
             }
         }
         .disabled(store.authenticating || connected.isEmpty)
-    }
-
-    @ViewBuilder private func searchSettings(_ connection: ProviderConnection) -> some View {
-        switch connection.webSearch {
-        case .unavailable:
-            LabeledContent(connection.name, value: "Unavailable")
-        case .service(let name):
-            LabeledContent(connection.name, value: name)
-        case .model:
-            let models = store.searchModels(for: connection.id)
-            if models.isEmpty {
-                LabeledContent(connection.name, value: "Unavailable")
-            } else {
-                Picker(connection.name, selection: Binding(
-                    get: { models.first { $0.id == store.searchModel }?.id ?? models[0].id },
-                    set: { store.searchModel = $0 }
-                )) {
-                    ForEach(models) { Text($0.name).tag($0.id) }
-                }
-            }
-        }
     }
 }
