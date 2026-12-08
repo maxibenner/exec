@@ -1,8 +1,7 @@
 import SwiftUI
 import ExecTranscript
 
-/// The same disclosure and selectable detail surfaces as individual tool rows.
-/// Inline media belongs solely to the original, typed publication row.
+/// A collapsible tool card within a transcript run. Publications have separate rows.
 struct ToolHistoryCard: View {
     let call: ToolCall
     let message: Message
@@ -89,6 +88,10 @@ struct ToolHistoryCard: View {
                     } else if isFileRead {
                         DiffView(source: presentation.output, isFileRead: true)
                             .toolInvestigationSurface("file")
+                    } else if isExpanded, call.name == "take_screenshot", message.status == .complete,
+                              result?.outcome == "completed", let attachment = result?.screenshot,
+                              let preview = ChatImagePreview(published: attachment, label: "Captured screenshot") {
+                        ToolImageView(preview: preview)
                     } else if result != nil, presentation.showsOutput {
                         ToolTextSection(title: presentation.outputTitle, text: presentation.output, emptyText: "No output")
                             .toolInvestigationSurface("output")

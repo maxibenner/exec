@@ -212,7 +212,7 @@ struct TranscriptLayout {
 extension Message {
     enum ToolOutput {
         case compaction, visual(VisualWidget), shown(ToolResult.ShownImage)
-        case generated(ImageAttachment), screenshot(ImageAttachment)
+        case generated(ImageAttachment)
     }
 
     // Use only typed result artifacts supplied by the snapshot reader. Never
@@ -228,7 +228,6 @@ extension Message {
             if let visual = result.visual { return .visual(visual) }
             return result.shownImage.map(ToolOutput.shown)
         case "generate_image": return result.generatedImage.map(ToolOutput.generated)
-        case "take_screenshot": return result.screenshot.map(ToolOutput.screenshot)
         default: return nil
         }
     }

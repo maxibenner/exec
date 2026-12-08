@@ -7,7 +7,7 @@ public enum ToolActivity {
         generatingToolArguments && generatingIllustration ? label(name: "create_illustration", description: nil) : nil
     }
 
-    public static func label(name: String, description: String?) -> String {
+    public static func label(name: String, description: String?, target: String? = nil) -> String {
         switch name {
         case "create_illustration": return "Creating illustration"
         case "shell":
@@ -17,7 +17,7 @@ public enum ToolActivity {
             }
             return "Running shell command"
         case "generate_image": return "Generating image"
-        case "take_screenshot": return "Taking screenshot"
+        case "take_screenshot": return target == "list_windows" ? "Listing windows" : "Taking screenshot"
         case "read_file", "read_html": return "Reading file"
         case "edit_file", "write_html": return "Editing file"
         case "list_files": return "Listing files"

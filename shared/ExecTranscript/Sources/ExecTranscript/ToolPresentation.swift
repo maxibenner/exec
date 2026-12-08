@@ -166,6 +166,8 @@ public struct ToolPresentation: Sendable {
         case "take_screenshot":
             summary = Self.screenshotSummary(rawArguments)
             outputTitle = nil
+            // The expanded card prefers the capture itself. Do not show the model's image instructions as output.
+            if result?.outcome == "completed" { output = "Screenshot preview unavailable." }
 
         case "web_search":
             summary = result?.searchQuery ?? arguments?.query

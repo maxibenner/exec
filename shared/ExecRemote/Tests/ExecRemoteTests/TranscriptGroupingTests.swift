@@ -124,18 +124,28 @@ final class TranscriptProjectionTests: XCTestCase {
         }
     }
 
-    func testScreenshotWindowEnumerationIsAnActionButCapturesHaveALabeledFallback() {
+    func testScreenshotListingsAreActivityOnlyAndCapturesStayInToolCards() {
         for target in ["list_windows", "desktop", "window"] {
+            let isListing = target == "list_windows"
             let assistant = plan("capture", tool: "take_screenshot", arguments: .object(["target": .string(target)]))
-            let output = result("capture", details: .object(["type": .string(target == "list_windows" ? "windows" : "image"), "origin": .string("screenshot")]))
+            let active: RemoteJSON = .object(["messages": .array([assistant]),
+                "operation": .object(["state": .string("running")]), "activeToolCallID": .string("capture")])
+            XCTAssertEqual(RemoteTranscriptRow.toolActivityLabel(in: active), isListing ? "Listing windows" : "Taking screenshot")
+            XCTAssertTrue(RemoteTranscriptRow.project(active).isEmpty)
+
+            let output = result("capture", details: .object(["type": .string(isListing ? "windows" : "image"), "origin": .string("screenshot")]))
             let projected = rows([assistant, output], expanded: ["tool-run:result-capture", "tool:result-capture"])
-            if target == "list_windows" {
+            if isListing {
+                XCTAssertTrue(projected.isEmpty)
+                XCTAssertEqual(rows([assistant, result("capture", outcome: "failed")]).map(\.content),
+                               [.toolRun(count: 1, expanded: false)])
+            } else {
+                XCTAssertEqual(rows([assistant, output]).map(\.content), [.toolRun(count: 1, expanded: false)])
                 XCTAssertEqual(projected.map(\.content), [.toolRun(count: 1, expanded: true),
                     .tool(call: assistant["calls"].array[0], result: output, expanded: true)])
-            } else {
-                XCTAssertEqual(projected.map(\.id), ["result-capture"])
-                XCTAssertEqual(projected.first?.message["text"].string, "Screenshot — preview unavailable")
             }
         }
+        let olderListing = result("capture", details: .object(["type": .string("windows")]))
+        XCTAssertTrue(rows([plan("capture", tool: "take_screenshot"), olderListing]).isEmpty)
     }
 }

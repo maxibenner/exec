@@ -131,7 +131,14 @@ struct TranscriptProjection: RandomAccessCollection {
                     calls.append(entry)
                     continue
                 }
-                switch ToolDisplayMetadata(name: call.name).transcriptStyle {
+                let target: String?
+                if call.name == "take_screenshot" {
+                    struct Capture: Decodable { let target: String }
+                    target = (try? CodingTools.decode(Capture.self, call))?.target
+                } else {
+                    target = nil
+                }
+                switch ToolDisplayMetadata(name: call.name).transcriptStyle(target: target) {
                 case .activityOnly:
                     // A normal transcript elides directory listings. When explicitly cited,
                     // the very same completed result belongs in the earlier-calls disclosure.
@@ -142,7 +149,7 @@ struct TranscriptProjection: RandomAccessCollection {
                         flush()
                         rows.append(.message(index))
                     } else if result.outcome == "completed" {
-                        // Window lists and older results with no typed artifact remain inspectable.
+                        // Older results without a typed artifact remain inspectable.
                         calls.append(entry)
                     }
                 }

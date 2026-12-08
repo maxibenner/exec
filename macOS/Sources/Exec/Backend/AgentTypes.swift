@@ -473,7 +473,8 @@ extension AgentSnapshot {
         }
         for message in messages.reversed() where message.role == "assistant" {
             if let call = message.calls?.first(where: { $0.matchesID(id) }) {
-                return ToolActivity.label(name: call.name, description: call.arguments["description"].string)
+                return ToolActivity.label(name: call.name, description: call.arguments["description"].string,
+                                          target: call.arguments["target"].string)
             }
         }
         return ToolActivity.label(name: activeToolName ?? "", description: nil)

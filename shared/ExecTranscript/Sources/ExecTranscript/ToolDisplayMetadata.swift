@@ -10,10 +10,11 @@ public struct ToolDisplayMetadata: Equatable, Identifiable, Sendable {
     public enum TranscriptStyle: Sendable { case action, activityOnly, publication }
 
     /// Successful calls only. Failure and approval visibility never depend on this style.
-    public var transcriptStyle: TranscriptStyle {
+    public func transcriptStyle(target: String?, resultType: String? = nil) -> TranscriptStyle {
         switch name {
         case "list_files", "inspect_file", "inspect_html", "create_illustration", "wait": .activityOnly
-        case "show_file", "show_html", "show_visual", "generate_image", "take_screenshot": .publication
+        case "take_screenshot" where target == "list_windows" || resultType == "windows": .activityOnly
+        case "show_file", "show_html", "show_visual", "generate_image": .publication
         default: .action
         }
     }

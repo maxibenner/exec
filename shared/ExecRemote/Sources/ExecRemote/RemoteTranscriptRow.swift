@@ -34,7 +34,8 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
         let call = activeCall(in: snapshot)
         // The executing call can be outside the loaded page.
         return ToolActivity.label(name: call?["name"].string ?? snapshot["activeToolName"].string ?? "",
-                                  description: call?["arguments"]["description"].string)
+                                  description: call?["arguments"]["description"].string,
+                                  target: call?["arguments"]["target"].string)
     }
 
     public static func project(_ snapshot: RemoteJSON, expanded: Set<String> = [], preservingRunIDs: Set<String> = []) -> [Self] {
@@ -89,12 +90,8 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
                 guard let call = calls.removeValue(forKey: callID) else { continue }
                 let name = call["name"].string ?? "Tool"
                 if name == "compact", callID.hasPrefix("compaction:") { continue }
-                var style = ToolDisplayMetadata(name: name).transcriptStyle
-                if name == "take_screenshot" {
-                    style = call["arguments"]["target"].string == "list_windows" || message["details"]["type"].string == "windows"
-                        ? .action : .publication
-                }
-                switch style {
+                switch ToolDisplayMetadata(name: name).transcriptStyle(target: call["arguments"]["target"].string,
+                                                                        resultType: message["details"]["type"].string) {
                 case .activityOnly: continue
                 case .action: actions.append((id, call, message))
                 case .publication:
@@ -115,7 +112,6 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
         switch (name, details["type"].string) {
         case ("generate_image", "image") where details["origin"].string == "generated":
             return result["details"]["image"]["name"].string.map { "Generated image: \($0)" } ?? "Generated image"
-        case ("take_screenshot", _): return "Screenshot — preview unavailable"
         case ("show_file", "html"), ("show_file", "svg"), ("show_file", "shown_image"), ("show_html", "html"), ("show_visual", "visual"):
             let parts = [call["arguments"]["title"].string, result["text"].string].compactMap { $0 }.filter { !$0.isEmpty }
             return parts.isEmpty ? "Published result" : parts.joined(separator: "\n")

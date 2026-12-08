@@ -93,8 +93,6 @@ import Foundation
         switch output {
         case .generated(let attachment) where !attachment.data.isEmpty:
             return .attachment(attachment, label: GeneratedImageView.previewLabel)
-        case .screenshot(let attachment) where !attachment.data.isEmpty:
-            return .attachment(attachment, label: ToolMessageView.screenshotLabel)
         case .shown(let shown):
             guard let attachment = shown.attachment, !attachment.data.isEmpty,
                   attachment.mediaType == "image/png" || attachment.mediaType == "image/jpeg" else { return nil }
