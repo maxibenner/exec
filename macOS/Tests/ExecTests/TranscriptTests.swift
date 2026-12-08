@@ -578,7 +578,7 @@ import SwiftUI
             }
             try expect(abs(view.contentView.bounds.maxY - view.documentView!.bounds.height) < 1)
         }
-        // Text and failures remain visible; stopping adds no label or empty row.
+        // Stopping or failing preserves partial text without adding an empty row.
         messages.append(Message(role: .assistant, text: "", status: .streaming))
         update()
         let count = state.layout.ids.count
@@ -588,12 +588,12 @@ import SwiftUI
         messages[messages.count - 1].status = .interrupted
         update()
         try expect(state.layout.ids.last == messages.last!.id)
-        messages[messages.count - 1].text = ""
-        update()
-        try expect(state.layout.ids.count == count)
         messages[messages.count - 1].status = .failed
         update()
         try expect(state.layout.ids.last == messages.last!.id)
+        messages[messages.count - 1].text = ""
+        update()
+        try expect(state.layout.ids.count == count)
     }
 
     func mountsBoundedRowsAndRestoresPosition() async throws {

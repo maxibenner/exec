@@ -293,7 +293,7 @@ import AppKit
 
         blank.status = .failed
         update([edit, blank], thinking: false)
-        try expect(state.layout.ids == [traceID, blank.id] && state.layout.heights.last! > 1)
+        try expect(state.layout.ids == [traceID] && view.thinkingIndicatorFrame == nil)
     }
 
     private func snapshotJSON(text: String = "", state: String = "running",

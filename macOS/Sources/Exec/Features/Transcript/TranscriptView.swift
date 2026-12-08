@@ -1164,15 +1164,7 @@ private struct MessageView: View, Equatable {
         } else if message.role == .user {
             UserMessageBubble(message: message)
         } else {
-            VStack(alignment: .leading, spacing: 8) {
-                if message.status == .failed {
-                    Label("Failed", systemImage: "exclamationmark.circle")
-                        .font(.caption).foregroundStyle(.red)
-                }
-                if Message.hasNonWhitespaceText(message.text) {
-                    MarkdownView(source: message.text, cache: state.markdown, isStreaming: message.status == .streaming)
-                }
-            }
+            MarkdownView(source: message.text, cache: state.markdown, isStreaming: message.status == .streaming)
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityElement(children: .contain).accessibilityLabel("Assistant reply")
         }

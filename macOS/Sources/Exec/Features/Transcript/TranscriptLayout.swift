@@ -237,7 +237,7 @@ extension Message {
         switch role {
         case .tool: return transcriptToolOutput != nil
         case .user: return true
-        case .assistant: return (status == .failed && toolCalls.isEmpty) || Self.hasNonWhitespaceText(text)
+        case .assistant: return Self.hasNonWhitespaceText(text)
         }
     }
 }
