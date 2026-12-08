@@ -135,7 +135,7 @@ import Observation
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
-        panel.canCreateDirectories = false
+        panel.canCreateDirectories = true
         panel.directoryURL = directory
         panel.prompt = "Choose Workspace"
         panel.accessoryView = makeWorkspacePickerExplanation()
