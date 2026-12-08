@@ -55,7 +55,16 @@ extension RelayClient: RemoteTransport {}
         case inputCancellation(conversation: String, request: UUID)
     }
     private var mutations: Set<MutationScope> = []
-    private var sending: [String: UUID] = [:]
+    private enum SendFlight {
+        case reserved(PendingMessage), dispatched(UUID)
+        var id: UUID {
+            switch self {
+            case .reserved(let message): message.id
+            case .dispatched(let id): id
+            }
+        }
+    }
+    private var sending: [String: SendFlight] = [:]
     private var acceptedOperations: [String: String] = [:]
     let thinking: ThinkingIndicatorLifecycle
     // A local Stop hides activity before its acknowledgement. Other writes
@@ -83,6 +92,7 @@ extension RelayClient: RemoteTransport {}
         let expiresAt: ContinuousClock.Instant
         let conversationID: String
         let text: String
+        let placement: RemoteOptimisticMessages.Placement
         fileprivate var target: MessageTarget
         var rowID: String { "local-\(id.uuidString)" }
         // Transient transcript input only; never an authoritative snapshot.
@@ -182,7 +192,12 @@ extension RelayClient: RemoteTransport {}
     private var snapshotGeneration = 0
     var displaySnapshot: RemoteJSON {
         guard let selected else { return snapshot }
-        return optimisticMessages[selected]?.project(snapshot) ?? snapshot
+        let projected = optimisticMessages[selected]?.project(snapshot) ?? snapshot
+        guard projected.id == selected, case .object(var fields) = projected else { return projected }
+        let local = predispatchMessages(for: selected).filter { $0.placement == .transcript }
+        guard !local.isEmpty else { return projected }
+        fields["messages"] = .array(projected["messages"].array + local.map(\.transcriptMessage))
+        return .object(fields)
     }
     var awaitingSendSnapshot: Bool { selected.flatMap { optimisticMessages[$0]?.awaitingSnapshot } ?? false }
     private var recentConversations = RecentConversationCache()
@@ -1379,7 +1394,7 @@ extension RelayClient: RemoteTransport {}
         catch { if generation == hostGeneration { await reportReadFailure(error, connection: connection) } }
     }
     private func messageTarget(_ id: String) -> MessageTarget {
-        if let flight = sending[id] { return .afterSend(flight) }
+        if let flight = sending[id] { return .afterSend(flight.id) }
         if let operation = acceptedOperations[id] { return .operation(operation) }
         let value = syncStates[id]?.snapshot ?? conversations.first(where: { $0.id == id }) ?? .null
         guard value["id"].string == id else { return .unresolved }
@@ -1393,13 +1408,17 @@ extension RelayClient: RemoteTransport {}
     @discardableResult func beginSend() -> Task<Void, Never>? {
         guard !sceneIsBackground, canSend, let id = selected, let text = drafts[id] else { return nil }
         let target = messageTarget(id)
+        // A catalog entry can guide validation, but is not a resident transcript.
+        // Capture appearance once; later validation must not recolor or reroute input.
+        let placement: RemoteOptimisticMessages.Placement = target == .newTurn && snapshot.id == id
+            && !RemoteMessageSubmission.isActive(snapshot) ? .transcript : .queue
         let message = PendingMessage(expiresAt: bufferNow().advanced(by: .seconds(30)),
-                                     conversationID: id, text: text, target: target)
+                                     conversationID: id, text: text, placement: placement, target: target)
         beginSendIntent(message.id)
         drafts[id] = ""
         if canModifyHost, conversationConnections[id] == connectionGeneration, sending[id] == nil, target != .unresolved {
             // Reserve the slot synchronously so a second button action depends on it.
-            sending[id] = message.id
+            sending[id] = .reserved(message)
             if target == .newTurn, let baseline = syncStates[id] {
                 immediateSend = ImmediateSend(conversationID: id, rowID: message.rowID, text: text, baseline: baseline)
             }
@@ -1422,11 +1441,11 @@ extension RelayClient: RemoteTransport {}
     private func performSend(_ message: PendingMessage, target: MessageTarget) async {
         let id = message.conversationID, text = message.text, intent = message.id
         defer { finishSendIntent(intent) }
-        guard !Task.isCancelled, bufferNow() < message.expiresAt, connected, sending[id] == intent,
+        guard !Task.isCancelled, bufferNow() < message.expiresAt, connected, sending[id]?.id == intent,
               !sceneIsBackground || backgroundEnd != nil,
               !isUpdatingConversation(id), !isCancelling(id) else {
             if immediateSend?.rowID == message.rowID { immediateSend = nil }
-            if sending[id] == intent { sending.removeValue(forKey: id) }
+            if sending[id]?.id == intent { sending.removeValue(forKey: id) }
             if pendingMessage?.target == .afterSend(intent) { cancelPendingMessage() }
             restoreDraft(text, for: id); return
         }
@@ -1441,9 +1460,9 @@ extension RelayClient: RemoteTransport {}
             restoreDraft(text, for: id); return
         }
         let flight = intent, generation = hostGeneration, connection = connectionGeneration
-        sending[id] = flight; error = nil; snapshotGeneration += 1
+        sending[id] = .dispatched(flight); error = nil; snapshotGeneration += 1
         let localID = optimisticMessages[id, default: RemoteOptimisticMessages()].begin(
-            text: text, snapshot: syncStates[id]?.snapshot ?? snapshot, id: message.rowID)
+            text: text, snapshot: syncStates[id]?.snapshot ?? snapshot, placement: message.placement, id: message.rowID)
         do {
             let response = try await client.request("POST", path, body: body)
             guard generation == hostGeneration else { return }
@@ -1500,13 +1519,20 @@ extension RelayClient: RemoteTransport {}
         let newer = drafts[id] ?? ""
         drafts[id] = newer.isEmpty ? text : text + "\n\n" + newer
     }
+    // Include the synchronous button action / task handoff as well as a
+    // buffered follow-up. Neither is part of the reconciliation baseline.
+    private func predispatchMessages(for id: String) -> [PendingMessage] {
+        var messages: [PendingMessage] = []
+        if case .reserved(let message) = sending[id] { messages.append(message) }
+        if let pendingMessage, pendingMessage.conversationID == id { messages.append(pendingMessage) }
+        return messages
+    }
+
     func queuedMessages(for conversationID: String) -> [RemoteJSON] {
         guard selected == conversationID else { return [] }
         let value = displaySnapshot
         var rows = value.id == conversationID ? value["pendingInput"].array : []
-        if let pendingMessage, pendingMessage.conversationID == conversationID {
-            rows.append(pendingMessage.transcriptMessage)
-        }
+        rows += predispatchMessages(for: conversationID).filter { $0.placement == .queue }.map(\.transcriptMessage)
         guard !rows.isEmpty else { return [] }
         var seen = Set(value.id == conversationID ? value["messages"].array.map(\.id) : [])
         return rows.filter { !$0.id.isEmpty && seen.insert($0.id).inserted }
@@ -1651,7 +1677,7 @@ extension RelayClient: RemoteTransport {}
                     pendingMessage = nil
                     bufferDeadline?.cancel(); bufferDeadline = nil
                     bufferTask = nil; bufferTaskID = nil
-                    sending[pending.conversationID] = pending.id
+                    sending[pending.conversationID] = .reserved(pending)
                     let task = Task {
                         await performSend(pending, target: target)
                     }

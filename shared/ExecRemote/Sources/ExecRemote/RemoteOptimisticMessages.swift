@@ -3,6 +3,10 @@ import Foundation
 /// Display-only input. Authoritative snapshots and operation IDs still control
 /// execution; local rows never enter the recent-snapshot cache.
 public struct RemoteOptimisticMessages {
+    public enum Placement: String {
+        case transcript = "messages", queue = "pendingInput"
+    }
+
     private struct Read {
         let snapshot: RemoteJSON
         let reset: Bool
@@ -11,8 +15,10 @@ public struct RemoteOptimisticMessages {
     private struct Pending {
         let id: String
         let text: String
+        let placement: Placement
         let previousMessageIDs: Set<String>
         let previousLastMessageID: String?
+        let previousTranscriptTail: String?
         let previousOperation: RemoteJSON
         var accepted = false
         var operationID: String?
@@ -20,6 +26,20 @@ public struct RemoteOptimisticMessages {
         // A read may arrive before the command acknowledgement. Remember it so
         // accepting a late reply cannot resurrect input already cleared by the host.
         var latestRead: Read?
+
+        // A read can expose the submitted row before its receipt. Prefer the
+        // host's placement, but don't assign its identity on text alone. Rows
+        // prepended before our original transcript tail aren't possible echoes.
+        func hasPossibleEcho(in snapshot: RemoteJSON) -> Bool {
+            func matches(_ row: RemoteJSON) -> Bool {
+                guard let id = row["id"].string, !previousMessageIDs.contains(id) else { return false }
+                return row["role"].string == "user" && row["text"].string == text
+            }
+            let history = snapshot["messages"].array
+            let tail = previousTranscriptTail.flatMap { id in history.firstIndex { $0["id"].string == id } }
+            return history.dropFirst(tail.map { $0 + 1 } ?? 0).contains(where: matches)
+                || snapshot["pendingInput"].array.contains(where: matches)
+        }
     }
     private var pending: [Pending] = []
     private var rowIDs: [String: String] = [:]
@@ -27,11 +47,12 @@ public struct RemoteOptimisticMessages {
     public init() {}
 
     @discardableResult
-    public mutating func begin(text: String, snapshot: RemoteJSON, id: String = "local-\(UUID().uuidString)") -> String {
+    public mutating func begin(text: String, snapshot: RemoteJSON, placement: Placement, id: String = "local-\(UUID().uuidString)") -> String {
         let messages = Self.messages(snapshot)
-        pending.append(Pending(id: id, text: text,
+        pending.append(Pending(id: id, text: text, placement: placement,
                                previousMessageIDs: Set(messages.compactMap { $0["id"].string }),
                                previousLastMessageID: messages.last?["id"].string,
+                               previousTranscriptTail: snapshot["messages"].array.last?["id"].string,
                                previousOperation: snapshot["operation"]))
         return id
     }
@@ -121,9 +142,13 @@ public struct RemoteOptimisticMessages {
                 return .object(fields)
             })
         }
-        value["pendingInput"] = .array((value["pendingInput"]?.array ?? []) + pending.map {
-            .object(["id": .string($0.id), "role": .string("user"), "text": .string($0.text)])
-        })
+        for input in pending {
+            if !input.accepted, let read = input.latestRead, input.hasPossibleEcho(in: read.snapshot) { continue }
+            let key = input.placement.rawValue
+            value[key] = .array((value[key]?.array ?? []) + [
+                .object(["id": .string(input.id), "role": .string("user"), "text": .string(input.text)])
+            ])
+        }
         // A spinner is only a bridge over the unchanged pre-send snapshot.
         // Never replace a canonical newer, terminal or cleared operation.
         if !RemoteMessageSubmission.isActive(snapshot), pending.contains(where: {

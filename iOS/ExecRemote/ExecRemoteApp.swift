@@ -588,19 +588,22 @@ private struct RemoteChatComposer: View {
             .allowsHitTesting(false)
     }
     private var action: some View {
-        Button {
-            let stopping = stopping
-            if stopping { Task { await store.stop() } }
+        // A buffered transcript bubble has no queue-row cancel button. The
+        // otherwise disabled send slot cancels only this still-unsent intent.
+        let unsent = store.pendingMessage.flatMap { $0.placement == .transcript ? $0.rowID : nil }
+        return Button {
+            if let unsent { store.cancelPendingMessage(rowID: unsent) }
+            else if stopping { Task { await store.stop() } }
             else { store.beginSend() }
         } label: {
-            Image(systemName: stopping ? "stop.fill" : "arrow.up")
+            Image(systemName: unsent != nil ? "xmark" : stopping ? "stop.fill" : "arrow.up")
                 .font(.body.weight(.semibold))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Capsule())
         }
-        .accessibilityLabel(stopping ? "Stop" : (store.active ? "Queue Message" : "Send"))
+        .accessibilityLabel(unsent != nil ? "Cancel Unsent Message" : stopping ? "Stop" : (store.active ? "Queue Message" : "Send"))
         .buttonBorderShape(.capsule)
-        .disabled(stopping ? !store.canStop : !store.canSend)
+        .disabled(unsent == nil && !(stopping ? store.canStop : store.canSend))
     }
     var body: some View {
         Group {

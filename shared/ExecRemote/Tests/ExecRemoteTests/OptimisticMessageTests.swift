@@ -16,12 +16,12 @@ final class OptimisticMessageTests: XCTestCase {
     func testSendShowsMessageAndSpinnerBeforeAnyResponseAndKeepsRowIdentity() {
         let initial = snapshot(messages: [user("earlier")])
         var display = RemoteOptimisticMessages()
-        let localID = display.begin(text: "Hello", snapshot: initial, id: "local-already-visible-queue")
-        XCTAssertEqual(localID, "local-already-visible-queue")
+        let localID = display.begin(text: "Hello", snapshot: initial, placement: .transcript, id: "local-from-tap")
+        XCTAssertEqual(localID, "local-from-tap")
         let projected = display.project(initial)
         XCTAssertTrue(RemoteMessageSubmission.isActive(projected))
-        XCTAssertEqual(projected["pendingInput"].array.compactMap { $0["id"].string }, [localID])
-        XCTAssertEqual(RemoteTranscriptRow.project(projected).map(\.id), ["earlier"])
+        XCTAssertTrue(projected["pendingInput"].array.isEmpty)
+        XCTAssertEqual(RemoteTranscriptRow.project(projected).map(\.id), ["earlier", localID])
         display.accept(localID, response: acceptance())
         display.reconcile(initial) // An old poll must not match the earlier identical text.
         XCTAssertTrue(display.awaitingSnapshot)
@@ -35,7 +35,7 @@ final class OptimisticMessageTests: XCTestCase {
     func testQueuedMessageUsesExactIDAndSurvivesInjectionWithoutDuplicates() {
         let initial = snapshot("running")
         var display = RemoteOptimisticMessages()
-        let id = display.begin(text: "Hello", snapshot: initial)
+        let id = display.begin(text: "Hello", snapshot: initial, placement: .queue)
         display.accept(id, response: acceptance("old", message: "queued"))
         display.reconcile(snapshot("running", messages: [user("another-device")]))
         XCTAssertTrue(display.awaitingSnapshot)
@@ -50,21 +50,21 @@ final class OptimisticMessageTests: XCTestCase {
     func testAcceptedSendSurvivesMissingRefreshAndFailureRemovesOnlyLocalRow() {
         let initial = snapshot()
         var display = RemoteOptimisticMessages()
-        let id = display.begin(text: "Hello", snapshot: initial)
+        let id = display.begin(text: "Hello", snapshot: initial, placement: .transcript)
         display.accept(id, response: acceptance())
         XCTAssertTrue(display.awaitingSnapshot)
         XCTAssertTrue(RemoteMessageSubmission.isActive(display.project(initial)))
-        XCTAssertEqual(display.project(initial)["pendingInput"].array.compactMap { $0["id"].string }, [id])
+        XCTAssertEqual(display.project(initial)["messages"].array.compactMap { $0["id"].string }, [id])
         display.remove(id)
         XCTAssertFalse(display.awaitingSnapshot)
         XCTAssertFalse(RemoteMessageSubmission.isActive(display.project(initial)))
-        XCTAssertTrue(display.project(initial)["pendingInput"].array.isEmpty)
+        XCTAssertTrue(display.project(initial)["messages"].array.isEmpty)
     }
 
     func testTerminalHostStateRemovesSpinnerEvenForFastTurnsAndErrors() {
         for state in ["completed", "failed", "cancelled", "interrupted"] {
             var display = RemoteOptimisticMessages()
-            let id = display.begin(text: "Hello", snapshot: snapshot())
+            let id = display.begin(text: "Hello", snapshot: snapshot(), placement: .transcript)
             display.accept(id, response: acceptance())
             let terminal = snapshot(state, operation: "new", messages: [user("accepted")])
             XCTAssertFalse(RemoteMessageSubmission.isActive(display.project(terminal)))
@@ -76,7 +76,7 @@ final class OptimisticMessageTests: XCTestCase {
 
     func testReconnectionCanReconcileAfterAnotherDeviceStartsANewerTurn() {
         var display = RemoteOptimisticMessages()
-        let id = display.begin(text: "Hello", snapshot: snapshot(messages: [user("earlier")]))
+        let id = display.begin(text: "Hello", snapshot: snapshot(messages: [user("earlier")]), placement: .transcript)
         display.accept(id, response: acceptance())
         let later = snapshot(operation: "later-operation", messages: [user("earlier"), user("accepted"), user("later")])
         display.reconcile(later)
@@ -95,7 +95,7 @@ final class OptimisticMessageTests: XCTestCase {
         let cleared: RemoteJSON = .object(["id": .string("chat"), "messages": .array([]), "operation": .null])
         for steering in [false, true] {
             var display = RemoteOptimisticMessages()
-            let id = display.begin(text: "Hello", snapshot: snapshot(steering ? "running" : "completed"))
+            let id = display.begin(text: "Hello", snapshot: snapshot(steering ? "running" : "completed"), placement: steering ? .queue : .transcript)
             display.accept(id, response: acceptance(steering ? "old" : "new", message: steering ? "queued" : nil))
             display.reconcile(try RemoteTranscriptSync.initial(page(cleared)))
             XCTAssertFalse(display.awaitingSnapshot)
@@ -108,7 +108,7 @@ final class OptimisticMessageTests: XCTestCase {
 
     func testResetSuffixRetiresMissingInputAndPreservesExactIdentityForEarlierPages() throws {
         var display = RemoteOptimisticMessages()
-        let id = display.begin(text: "Hello", snapshot: snapshot("running"))
+        let id = display.begin(text: "Hello", snapshot: snapshot("running"), placement: .queue)
         display.accept(id, response: acceptance("old", message: "queued"))
         let suffix = snapshot("running", messages: [user("later", "Later input")])
         display.reconcile(try RemoteTranscriptSync.initial(page(suffix, offset: 10, total: 11)))
@@ -122,7 +122,7 @@ final class OptimisticMessageTests: XCTestCase {
 
     func testNewTurnIdentityCannotMatchOlderIdenticalTextLoadedAfterSend() {
         var display = RemoteOptimisticMessages()
-        let id = display.begin(text: "Hello", snapshot: snapshot(messages: [user("tail", "Before")]))
+        let id = display.begin(text: "Hello", snapshot: snapshot(messages: [user("tail", "Before")]), placement: .transcript)
         display.accept(id, response: acceptance())
         let expanded = snapshot("running", operation: "new", messages: [
             user("older", "Hello"), user("tail", "Before"), user("accepted", "Hello")
@@ -135,7 +135,7 @@ final class OptimisticMessageTests: XCTestCase {
     func testResetSuffixCannotBorrowLaterSteeringMessageIdentityForANewTurn() throws {
         for baseline in [snapshot(), snapshot(messages: [user("tail", "Before")])] {
             var display = RemoteOptimisticMessages()
-            let id = display.begin(text: "Hello", snapshot: baseline)
+            let id = display.begin(text: "Hello", snapshot: baseline, placement: .transcript)
             display.accept(id, response: acceptance())
             let suffix = snapshot("running", operation: "new", messages: [user("later-steer", "Hello")])
             display.reconcile(try RemoteTranscriptSync.initial(page(suffix, offset: 10, total: 11)))
@@ -148,7 +148,7 @@ final class OptimisticMessageTests: XCTestCase {
         for state in ["running", "completed", "failed", "cancelled", "interrupted"] {
             var display = RemoteOptimisticMessages()
             let initial = snapshot(messages: [user("earlier")])
-            let id = display.begin(text: "Hello", snapshot: initial)
+            let id = display.begin(text: "Hello", snapshot: initial, placement: .transcript)
             display.accept(id, response: acceptance())
             let replacement = snapshot(state, operation: "replacement", messages: [user("unrelated")])
             XCTAssertEqual(display.project(replacement)["operation"], replacement["operation"])
@@ -163,7 +163,7 @@ final class OptimisticMessageTests: XCTestCase {
         let cleared: RemoteJSON = .object(["id": .string("chat"), "messages": .array([])])
         for host in [cleared, snapshot("running", operation: "new", messages: [user("queued")])] {
             var display = RemoteOptimisticMessages()
-            let id = display.begin(text: "Hello", snapshot: snapshot())
+            let id = display.begin(text: "Hello", snapshot: snapshot(), placement: .transcript)
             display.reconcile(try RemoteTranscriptSync.initial(page(host)))
             XCTAssertEqual(display.project(host)["operation"], host["operation"])
             XCTAssertFalse(display.accept(id, response: acceptance(message: "queued")), "The existing authoritative read wins over a late reply")
@@ -173,12 +173,29 @@ final class OptimisticMessageTests: XCTestCase {
         }
     }
 
+    func testReadBeforeReceiptPrefersHostQueueButNotOlderMatchingHistory() throws {
+        let tail = user("tail", "Before"), older = user("older")
+        var display = RemoteOptimisticMessages()
+        let id = display.begin(text: "Hello", snapshot: snapshot(messages: [tail]), placement: .transcript)
+        let expanded = snapshot(messages: [older, tail])
+        display.reconcile(try RemoteTranscriptSync.initial(page(expanded)))
+        XCTAssertEqual(RemoteTranscriptRow.project(display.project(expanded)).map(\.id), ["older", "tail", id])
+
+        let queued = snapshot("running", operation: "new", messages: [older, tail], pending: [user("queued")])
+        display.reconcile(try RemoteTranscriptSync.initial(page(queued)))
+        XCTAssertEqual(display.project(queued)["messages"], queued["messages"])
+        XCTAssertEqual(display.project(queued)["pendingInput"], queued["pendingInput"])
+        display.accept(id, response: acceptance(message: "queued"))
+        XCTAssertEqual(display.project(queued)["pendingInput"].array.first?["id"].string, id)
+        XCTAssertFalse(display.awaitingSnapshot)
+    }
+
     func testIncrementalOperationTransitionRetiresInputButSameRunningOperationKeepsIt() throws {
         for state in ["running", "completed"] {
             var display = RemoteOptimisticMessages()
             let initial = snapshot("running", messages: [user("anchor", "Before")])
             let sync = try RemoteTranscriptSync.initial(page(initial))
-            let id = display.begin(text: "Hello", snapshot: initial)
+            let id = display.begin(text: "Hello", snapshot: initial, placement: .queue)
             display.accept(id, response: acceptance("old", message: "queued"))
             let current = snapshot(state, messages: [user("anchor", "Before")])
             display.reconcile(try sync.refreshed(page(current, reset: false)))
