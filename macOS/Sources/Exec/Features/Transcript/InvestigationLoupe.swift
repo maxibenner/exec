@@ -71,29 +71,16 @@ private struct InvestigationLoupeHost: NSViewRepresentable {
     static let entranceTravel: CGFloat = 2
     static let buttonBounds = CGRect(x: 0, y: 0, width: side, height: side)
     let id = UUID()
-    let release: CGPoint
-    let highlights: [CGRect]
+    let endpoint: CGPoint
     let size: CGSize
     let investigate: () -> Void
 
     var center: CGPoint {
         let inset = Self.side / 2 + 4
-        let x = min(max(release.x, inset), size.width - inset)
-        let line = highlights.min { distanceToRelease($0) < distanceToRelease($1) }
-        // Place the glass face, not its larger cursor region, just above the highlight.
-        let radius = Self.faceRadius
-        let clearance = radius + Self.highlightGap
-        var y = (line?.minY ?? release.y) - clearance
-        for rect in highlights.sorted(by: { $0.minY > $1.minY }) {
-            let path = CGRect(x: x - radius, y: y - radius,
-                              width: 2 * radius, height: 2 * radius + Self.entranceTravel)
-            if rect.intersects(path) { y = rect.minY - clearance }
-        }
+        let x = min(max(endpoint.x, inset), size.width - inset)
+        // Stay next to the active line even when an earlier line is also highlighted.
+        let y = endpoint.y - Self.faceRadius - Self.highlightGap
         return CGPoint(x: x, y: min(max(y, inset), size.height - inset))
-    }
-
-    private func distanceToRelease(_ rect: CGRect) -> CGFloat {
-        max(rect.minY - release.y, release.y - rect.maxY, 0)
     }
 
     func contains(_ point: CGPoint) -> Bool {
@@ -129,13 +116,12 @@ private struct SelectionLoupeButton: View {
     @ObservationIgnored fileprivate weak var host: NSView?
     @ObservationIgnored private var monitor: Any?
 
-    func offer(in window: NSWindow, release: CGPoint, highlights: [CGRect], investigate: @escaping () -> Void) {
+    func offer(in window: NSWindow, endpoint: CGPoint, investigate: @escaping () -> Void) {
         guard let host, host.window === window else { return }
-        let point = host.convert(release, from: nil)
+        let point = host.convert(endpoint, from: nil)
         guard host.bounds.contains(point) else { return }
         dismiss()
-        selection = SelectionLoupe(release: point, highlights: highlights.map { host.convert($0, from: nil) },
-                                   size: host.bounds.size, investigate: investigate)
+        selection = SelectionLoupe(endpoint: point, size: host.bounds.size, investigate: investigate)
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown,
                                                              .otherMouseDown, .scrollWheel, .keyDown]) { [weak self] event in
             guard let self, let selection = self.selection, let host = self.host,

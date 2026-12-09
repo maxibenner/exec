@@ -21,7 +21,7 @@ struct SelectionLoupeDemo: View {
     var body: some View {
         let controller = transcript.investigations
         VStack(spacing: 0) {
-            Text("Select text, then click the magnifying glass above where you released.")
+            Text("Drag across wrapped text in either direction, or release in the blank space after a line.")
                 .foregroundStyle(.secondary)
                 .font(.subheadline)
                 .frame(maxWidth: .infinity, alignment: .leading)

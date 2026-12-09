@@ -58,8 +58,12 @@ extension EnvironmentValues {
         } else {
             release = window.mouseLocationOutsideOfEventStream
         }
-        let highlights = selectionHighlightRects().map { convert($0, to: nil) }
-        scope.controller.loupe.offer(in: window, release: release, highlights: highlights) { [weak self, weak window, weak controller = scope.controller] in
+        let releaseIndex = characterIndexForInsertion(at: convert(release, from: nil))
+        let start = anchor.range.location
+        let end = NSMaxRange(anchor.range)
+        let backward = releaseIndex <= start || (releaseIndex < end && releaseIndex - start < end - releaseIndex)
+        guard let endpoint = loupeEndpoint(in: anchor.range, backward: backward) else { return }
+        scope.controller.loupe.offer(in: window, endpoint: convert(endpoint, to: nil)) { [weak self, weak window, weak controller = scope.controller] in
             guard let self, let window, self.window === window, let controller,
                   self.investigationScope?.controller === controller else { return }
             self.investigateSelection(anchor)
@@ -81,14 +85,28 @@ extension EnvironmentValues {
         setSelectedRange(NSRange(location: anchor.range.location, length: 0))
     }
 
-    func selectionHighlightRects() -> [CGRect] {
-        guard let layout = layoutManager, let container = textContainer else { return [] }
-        let glyphs = layout.glyphRange(forCharacterRange: selectedRange(), actualCharacterRange: nil)
-        let origin = textContainerOrigin
-        var rects: [CGRect] = []
-        layout.enumerateEnclosingRects(forGlyphRange: glyphs, withinSelectedGlyphRange: glyphs, in: container) { rect, _ in
-            rects.append(rect.offsetBy(dx: origin.x, dy: origin.y))
+    private func loupeEndpoint(in range: NSRange, backward: Bool) -> CGPoint? {
+        guard let textStorage, let layout = layoutManager, let container = textContainer else { return nil }
+        let text = textStorage.string as NSString
+        // Skip whitespace only at the active edge; the investigation still receives the full quote.
+        let options: NSString.CompareOptions = backward ? [] : .backwards
+        let visible = text.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.inverted,
+                                            options: options, range: range)
+        guard visible.location != NSNotFound else { return nil }
+        let character = text.rangeOfComposedCharacterSequence(at: visible.location)
+        let glyphs = layout.glyphRange(forCharacterRange: character, actualCharacterRange: nil)
+        guard glyphs.length > 0 else { return nil }
+        let glyph = NSRange(location: glyphs.location, length: 1)
+        let line = layout.lineFragmentRect(forGlyphAt: glyph.location, effectiveRange: nil)
+        var rect = CGRect.null
+        layout.enumerateEnclosingRects(forGlyphRange: glyphs, withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0), in: container) { bounds, _ in
+            rect = rect.union(bounds)
         }
-        return rects
+        guard !rect.isNull else { return nil }
+        var bidiLevel: UInt8 = 0
+        _ = layout.getGlyphs(in: glyph, glyphs: nil, properties: nil, characterIndexes: nil, bidiLevels: &bidiLevel)
+        let useLeftEdge = backward != (bidiLevel % 2 == 1)
+        return CGPoint(x: (useLeftEdge ? rect.minX : rect.maxX) + textContainerOrigin.x,
+                       y: line.minY + textContainerOrigin.y)
     }
 }
