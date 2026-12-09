@@ -48,26 +48,47 @@ extension EnvironmentValues {
         return unquotable || quote.allSatisfy(\.isWhitespace) ? nil : quote
     }
 
-    func investigationMenuItem(at index: Int) -> NSMenuItem? {
-        guard let scope = investigationScope,
-              let range = selectedRanges.map(\.rangeValue).first(where: { NSLocationInRange(index, $0) }),
-              let quote = investigationQuote(in: range) else { return nil }
-        let anchor = InvestigationAnchor(messageID: scope.messageID, surface: scope.surface, range: range, quote: quote)
-        let item = NSMenuItem(title: "Investigate…", action: #selector(beginInvestigation(_:)), keyEquivalent: "")
-        item.target = self
-        item.representedObject = (scope, anchor)
-        return item
+    func offerInvestigation(after event: NSEvent) {
+        guard !event.modifierFlags.contains(.control), let window, window.firstResponder === self,
+              let scope = investigationScope, scope.controller.canOfferLoupe,
+              let anchor = investigationAnchor() else { return }
+        let release: NSPoint
+        if let up = NSApp.currentEvent, up.type == .leftMouseUp, up.window === window {
+            release = up.locationInWindow
+        } else {
+            release = window.mouseLocationOutsideOfEventStream
+        }
+        let highlights = selectionHighlightRects().map { convert($0, to: nil) }
+        scope.controller.loupe.offer(in: window, release: release, highlights: highlights) { [weak self, weak window, weak controller = scope.controller] in
+            guard let self, let window, self.window === window, let controller,
+                  self.investigationScope?.controller === controller else { return }
+            self.investigateSelection(anchor)
+        }
     }
 
-    @objc private func beginInvestigation(_ sender: NSMenuItem) {
-        guard let (scope, anchor) = sender.representedObject as? (InvestigationScope, InvestigationAnchor),
-              scope == investigationScope else { return }
+    func investigationAnchor() -> InvestigationAnchor? {
+        let range = selectedRange()
+        guard let scope = investigationScope, let quote = investigationQuote(in: range) else { return nil }
+        return InvestigationAnchor(messageID: scope.messageID, surface: scope.surface, range: range, quote: quote)
+    }
+
+    func investigateSelection(_ anchor: InvestigationAnchor) {
+        guard let scope = investigationScope, let current = investigationAnchor(), current == anchor,
+              current.quote.utf16.elementsEqual(anchor.quote.utf16) else { return }
         scope.controller.begin(anchor)
-        // The popup now owns the quote. Clear the captured native selection so
-        // AppKit doesn't paint its inactive outline in the source transcript.
-        guard scope.controller.presentation?.anchor == anchor,
-              selectedRanges.contains(where: { $0.rangeValue == anchor.range }),
-              investigationQuote(in: anchor.range)?.utf16.elementsEqual(anchor.quote.utf16) == true else { return }
+        // The popup now owns the quote; don't leave an inactive highlight behind.
+        guard scope.controller.presentation?.anchor == anchor else { return }
         setSelectedRange(NSRange(location: anchor.range.location, length: 0))
+    }
+
+    func selectionHighlightRects() -> [CGRect] {
+        guard let layout = layoutManager, let container = textContainer else { return [] }
+        let glyphs = layout.glyphRange(forCharacterRange: selectedRange(), actualCharacterRange: nil)
+        let origin = textContainerOrigin
+        var rects: [CGRect] = []
+        layout.enumerateEnclosingRects(forGlyphRange: glyphs, withinSelectedGlyphRange: glyphs, in: container) { rect, _ in
+            rects.append(rect.offsetBy(dx: origin.x, dy: origin.y))
+        }
+        return rects
     }
 }

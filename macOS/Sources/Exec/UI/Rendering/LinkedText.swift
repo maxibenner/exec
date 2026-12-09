@@ -528,11 +528,16 @@ struct LinkedText: NSViewRepresentable {
             return CGSize(width: bounds.width, height: ceil(layoutManager.usedRect(for: container).height))
         }
 
+        override func mouseDown(with event: NSEvent) {
+            // TextKit handles the drag and mouse-up before returning.
+            super.mouseDown(with: event)
+            offerInvestigation(after: event)
+        }
+
         override func menu(for event: NSEvent) -> NSMenu? {
             // AppKit selects the word under a context click in super.menu(for:).
-            // Resolve the original hit and capture the quote *before* that happens.
+            // Capture the original code hit before that happens.
             let index = linkedTextCharacter(at: event)
-            let investigate = index.flatMap(investigationMenuItem(at:))
             let code = index.flatMap { textStorage?.attribute(MarkdownText.codeSnippet, at: $0, effectiveRange: nil) as? String }
             let menu = super.menu(for: event) ?? NSMenu()
             LinkedTextMenu.keepReadingActions(in: menu)
@@ -542,7 +547,6 @@ struct LinkedText: NSViewRepresentable {
                 item.representedObject = code
                 menu.insertItem(item, at: 0)
             }
-            if let investigate { menu.insertItem(investigate, at: 0) }
             return menu
         }
 

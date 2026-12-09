@@ -61,13 +61,11 @@ import AppKit
         let blank = NSPoint(x: frame.maxX - 1, y: finalLetter.y)
         try expect(view.menu(for: event(.rightMouseDown, blank))?.item(withTitle: "Investigate…") == nil)
         view.setSelectedRange(word)
-        let menu = view.menu(for: contextClick)!
-        guard let item = menu.item(withTitle: "Investigate…"), let action = item.action else {
-            throw CheckFailure(description: "Missing investigation on the final selected character")
-        }
+        try expect(view.menu(for: contextClick)?.item(withTitle: "Investigate…") == nil)
         let anchor = InvestigationAnchor(messageID: scope.messageID, surface: scope.surface, range: word, quote: "apple")
         let originalText = NSAttributedString(attributedString: storage)
-        try expect(NSApp.sendAction(action, to: item.target, from: item))
+        try expect(view.investigationAnchor() == anchor)
+        view.investigateSelection(anchor)
         try expect(controller.presentation?.anchor == anchor)
         try expect(view.selectedRanges.allSatisfy { $0.rangeValue.length == 0 })
         controller.submit("Why?")
@@ -111,12 +109,12 @@ import AppKit
         press(pearMiddle, count: 2)
         try expect(view.selectedRange() == pear && !controller.isPresented)
 
-        // A stale menu item retains the original quote without clearing a newer selection.
+        // A stale loupe must not investigate or clear a newer selection.
         view.update(NSAttributedString(string: "🌱 other pear\nnext"))
         let currentSelection = view.selectedRange()
         try expect(currentSelection.length > 0)
-        try expect(NSApp.sendAction(action, to: item.target, from: item))
-        try expect(controller.presentation?.anchor == anchor && view.selectedRange() == currentSelection)
+        view.investigateSelection(anchor)
+        try expect(controller.presentation == nil && view.selectedRange() == currentSelection)
         controller.dismiss()
 
         let badge = ComposerDraft(parts: [.text("<"), .paste("original\n🌱"), .text(">")]).attributedString(font: .systemFont(ofSize: 13))
@@ -193,7 +191,7 @@ import AppKit
             let extras = tracking.displayed.subtracting(tracking.model).subtracting([""])
             guard extras.isEmpty else { throw CheckFailure(description: "AppKit added items during native menu tracking: \(extras)") }
             try expect(!tracking.displayed.contains(where: { $0.localizedCaseInsensitiveContains("Siri") }))
-            try expect(tracking.displayed.contains("Investigate…") == existing && tracking.displayed.contains("Copy Code") == existing)
+            try expect(!tracking.displayed.contains("Investigate…") && tracking.displayed.contains("Copy Code") == existing)
         }
     }
 }

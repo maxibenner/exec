@@ -144,6 +144,7 @@ struct ConversationView: View {
                 .environment(\.showChatImage, { presentation.showImage($0, origin: $1) })
             }
             .ignoresSafeArea(.container, edges: .top)
+            .investigationLoupe(transcript: presentation)
     }
 
     private var composerAccessories: some View {

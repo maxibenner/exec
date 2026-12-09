@@ -45,8 +45,8 @@ import AppKit
         exit(EXIT_SUCCESS)
     }
 
-    private static func textViews(in view: NSView) -> [SelectionLoupeTextView] {
-        if let text = view as? SelectionLoupeTextView { return [text] }
+    private static func textViews(in view: NSView) -> [LinkedText.TextView] {
+        if let text = view as? LinkedText.TextView { return [text] }
         return view.subviews.flatMap { textViews(in: $0) }
     }
 

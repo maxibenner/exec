@@ -22,21 +22,13 @@ mkdir -p "$bundle/Contents/MacOS" dist
 
 # Like the transcript benchmark, use the real message row without changing its production visibility.
 sed 's/^private struct MessageView:/struct MessageView:/' Sources/Exec/Features/Transcript/TranscriptView.swift > "$staging/TranscriptView.swift"
-linked_text=Sources/Exec/UI/Rendering/LinkedText.swift
-if [[ "$bundle_id" == "local.exec.selection-loupe-test" ]]; then
-    # Substitute a demo-only subclass to observe when TextKit's drag tracking returns.
-    sed -e 's/final class TextView: NSTextView/class TextView: NSTextView/' \
-        -e 's/let view = TextView(frame:/let view = SelectionLoupeTextView(frame:/' \
-        "$linked_text" > "$staging/LinkedText.swift"
-    linked_text="$staging/LinkedText.swift"
-fi
 sources=()
 while IFS= read -r file; do sources+=("$file"); done < <(
     find Sources/Exec ../shared/ExecRemote/Sources/ExecRemote -name '*.swift' \
-        ! -name ExecApp.swift ! -name ChatView.swift ! -name SparkleUpdater.swift ! -name TranscriptView.swift ! -name LinkedText.swift | sort
+        ! -name ExecApp.swift ! -name ChatView.swift ! -name SparkleUpdater.swift ! -name TranscriptView.swift | sort
 )
 swiftc -swift-version 6 -parse-as-library -whole-module-optimization ${demo_flags[@]+"${demo_flags[@]}"} "${exec_transcript_flags[@]}" \
-    "${sources[@]}" "$linked_text" "$staging/TranscriptView.swift" Tools/TranscriptLibrary/*.swift \
+    "${sources[@]}" "$staging/TranscriptView.swift" Tools/TranscriptLibrary/*.swift \
     -o "$bundle/Contents/MacOS/TranscriptComponentLibrary"
 copy_exec_transcript_resources "$bundle/Contents/Resources"
 ditto Tools/TranscriptLibrary/PreviewWorkspace "$bundle/Contents/Resources/PreviewWorkspace"

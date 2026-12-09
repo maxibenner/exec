@@ -17,6 +17,9 @@ import Observation
         var phase: Phase
     }
 
+    let loupe = InvestigationLoupeState()
+    var canOfferLoupe: Bool { sessionID != nil && presentation == nil }
+
     private(set) var presentation: Presentation?
     // Native sheet bindings can dismiss, but only begin can present content.
     var isPresented: Bool {
@@ -61,6 +64,7 @@ import Observation
     }
 
     func dismiss() {
+        loupe.dismiss()
         task?.cancel()
         task = nil
         presentation = nil
