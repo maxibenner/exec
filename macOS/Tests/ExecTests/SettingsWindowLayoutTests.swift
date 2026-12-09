@@ -87,6 +87,88 @@ import SwiftUI
         try expect(abs(form.convert(form.bounds, to: nil).maxY - windowTop) < 1)
     }
 
+    func systemPromptSavesOnlyOnClickAndKeepsItsViewport() async throws {
+        let saved = "First line of the prompt.\n" + String(repeating: "Another line.\n", count: 40)
+        let transport = CatalogRecoveryTransport()
+        await transport.setRemotePrompt(saved)
+        try await transport.notifications.responses.reply("/v1/conversations", .array([]))
+        let suite = "exec-system-prompt-settings-\(UUID())"
+        let preferences = UserDefaults(suiteName: suite)!
+        let store = ChatLibrary(provider: AgentAccounts(api: AgentAPI(transport: transport)), preferences: preferences)
+        try await store.refreshSharedState()
+        store.settingsTab = .systemPrompt
+        let root = SettingsView(store: store, canCheckForUpdates: false, checkForUpdates: {})
+            .defaultAppStorage(preferences)
+        let window = NSWindow(contentViewController: NSHostingController(rootView: root))
+        window.isReleasedWhenClosed = false
+        window.animationBehavior = .none
+        window.setContentSize(NSSize(width: 800, height: 560))
+        window.alphaValue = 0
+        window.makeKeyAndOrderFront(nil)
+        defer {
+            window.close()
+            store.closePresentations()
+            preferences.removePersistentDomain(forName: suite)
+        }
+
+        func settle() async throws {
+            for _ in 0..<3 {
+                try await Task.sleep(for: .milliseconds(40))
+                window.contentView?.layoutSubtreeIfNeeded()
+            }
+        }
+        try await settle()
+        guard let content = window.contentView, let editor = find(NSTextView.self, in: content),
+              let scroll = editor.enclosingScrollView else {
+            throw CheckFailure(description: "Missing System Prompt editor")
+        }
+        try expect(scroll.enclosingScrollView == nil && editor.string == saved)
+        let viewport = scroll.convert(scroll.bounds, to: nil)
+        let clip = scroll.contentView.bounds
+        let textOrigin = editor.textContainerOrigin
+        func clickSave() async throws {
+            // Below the editor's 10-point inset and 8-point footer gap.
+            let point = NSPoint(x: viewport.maxX - 16, y: viewport.minY - 30)
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)!
+                NSApp.postEvent(event, atStart: false)
+            }
+            try await settle()
+        }
+        try await clickSave()
+        try expect(window.makeFirstResponder(editor))
+        editor.setSelectedRange(NSRange(location: 5, length: 0))
+        let sessionPrompt = store.current.systemPrompt
+        // Ordinary mid-line typing, then enough text to wrap, without entering a newline.
+        for insertion in ["new ", String(repeating: "more text ", count: 12)] {
+            editor.insertText(insertion, replacementRange: NSRange(location: NSNotFound, length: 0))
+            let selection = editor.selectedRange()
+            try expect(scroll.contentView.bounds == clip)
+            try await settle()
+            try expect(scroll.contentView.bounds == clip && scroll.convert(scroll.bounds, to: nil) == viewport)
+            try expect(editor.textContainerOrigin == textOrigin && editor.selectedRange() == selection)
+        }
+        let draft = "Firstnew " + String(repeating: "more text ", count: 12) + saved.dropFirst(5)
+        let beforeSave = await transport.patches
+        try expect(editor.string == draft && store.systemPrompt == saved && store.current.systemPrompt == sessionPrompt)
+        try expect(beforeSave.isEmpty)
+
+        await transport.holdNextWrite()
+        try await clickSave()
+        try await SessionLifecycleTests.wait("Save button submits the prompt") { await transport.waiting }
+        let promptWhileSaving = store.systemPrompt
+        await transport.finish()
+        try await SessionLifecycleTests.wait("prompt save is acknowledged") { !store.savingSystemPrompt }
+        try expect(promptWhileSaving == saved && store.systemPrompt == draft && store.current.systemPrompt == draft)
+        try await settle()
+        try expect(editor.string == draft)
+        try await clickSave()
+        let patches = await transport.patches
+        try expect(patches == [.object(["settings": .object(["systemPrompt": .string(draft)])])])
+    }
+
     private func findIcons(in view: NSView) -> [SettingsSidebarImageView] {
         if let icon = view as? SettingsSidebarImageView { return [icon] }
         return view.subviews.flatMap { findIcons(in: $0) }

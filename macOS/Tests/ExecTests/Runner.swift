@@ -33,6 +33,7 @@ import Foundation
                 ("Live illustration fits a delayed map across width changes and remount", { try await LiveIllustrationTests().delayedMapFitsAcrossWidthAndRemount() }),
                 ("Live illustration forwards the capped map's wheel to the transcript", { try await VisualWheelTests().routesInlineEvents(verifiedLive: true) }),
                 ("Show file routes native wheel and click events", { try await VisualWheelTests().routesInlineEvents() }),
+                ("System Prompt keeps its viewport and saves only on click", { try await SettingsWindowLayoutTests().systemPromptSavesOnlyOnClickAndKeepsItsViewport() }),
                 ("Fork native event routing control", {
                     try await ForkComposerRoutingTests().postedKeysFollowTheKeyWindow()
                 }),

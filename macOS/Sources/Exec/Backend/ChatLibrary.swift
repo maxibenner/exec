@@ -63,7 +63,8 @@ import Observation
     func accountUsageReport(for providerID: String) -> CachedAccountUsage? {
         matchesUsageAccount(providerID) ? cachedUsage[providerID] : nil
     }
-    var systemPrompt = "" { didSet { guard !restoringDefaults else { return }; saveDefaults(); for item in openConversations { item.systemPrompt = systemPrompt; item.scheduleSave() } } }
+    private(set) var systemPrompt = ""
+    private(set) var savingSystemPrompt = false
     var defaultModel = "" { didSet { if defaultModel != oldValue { defaultEffort = nil }; saveDefaults() } }
     var defaultEffort: String? { didSet { saveDefaults() } }
     var automaticTitles = true { didSet { saveDefaults() } }
@@ -136,6 +137,17 @@ import Observation
         }
         refreshModels()
     }
+    func saveSystemPrompt(_ prompt: String) async throws {
+        guard prompt != systemPrompt, !savingSystemPrompt else { return }
+        savingSystemPrompt = true
+        defer { savingSystemPrompt = false }
+        try await sessions.update { $0.settings.systemPrompt = prompt }
+        systemPrompt = sessions.configuration.settings.systemPrompt
+        for item in openConversations {
+            item.systemPrompt = systemPrompt
+            item.scheduleSave()
+        }
+    }
     private func saveDefaults() {
         guard !restoringDefaults else { return }
         defaultsRevision += 1
@@ -146,7 +158,6 @@ import Observation
             while true {
                 let revision = defaultsRevision
                 let model = defaultModel.isEmpty ? nil : defaultModel
-                let prompt = systemPrompt
                 let effort = defaultEffort
                 let autoApprove = defaultAutoApproveTools
                 let titles = automaticTitles
@@ -156,7 +167,6 @@ import Observation
                         $0.defaultModel = model
                         $0.automaticTitles = titles
                         $0.defaultDisabledTools = disabledTools
-                        $0.settings.systemPrompt = prompt
                         $0.settings.effort = effort
                         $0.settings.autoApprove = autoApprove
                     }
@@ -344,7 +354,7 @@ import Observation
     }
     func refreshSharedState() async throws { _ = try await catchUpSharedState() }
     private func catchUpSharedState() async throws -> Bool {
-        guard !navigating, defaultsTask == nil else { return false }
+        guard !navigating, defaultsTask == nil, !savingSystemPrompt else { return false }
         let revision = defaultsRevision
         do {
             guard try await sessions.restore() else { return false }
@@ -352,7 +362,7 @@ import Observation
             return false // The backend write has not settled; keep this catchup pending.
         }
         try Task.checkCancellation()
-        guard defaultsTask == nil, revision == defaultsRevision else { return false }
+        guard defaultsTask == nil, revision == defaultsRevision, !savingSystemPrompt else { return false }
         let config = sessions.configuration
         restoringDefaults = true
         defaultModel = config.defaultModel ?? ""

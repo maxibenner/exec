@@ -1,6 +1,6 @@
 import Foundation
 
-private actor CatalogRecoveryTransport: AgentTransport {
+actor CatalogRecoveryTransport: AgentTransport {
     enum Failure { case validation, ambiguous, unsettled }
     nonisolated let notifications = NotificationTestTransport(notice: .init(epoch: "catalog-recovery", catalog: "1", conversations: [:]))
     private var configuration = AgentLibraryConfiguration()
