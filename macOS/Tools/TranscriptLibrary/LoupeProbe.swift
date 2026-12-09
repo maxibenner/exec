@@ -28,9 +28,10 @@ import AppKit
                 fail("Loupe did not exclude the transcript cursor")
             }
             let highlights = row.selectionHighlightRects().map { row.convert($0, to: nil) }
-            guard abs(region.midX - end.x) < 1, region.minY > end.y,
-                  !highlights.contains(where: { $0.intersects(region) }) else {
-                fail("Loupe is not above and clear of the highlight")
+            let face = region.insetBy(dx: 5, dy: 5)
+            guard let highlightTop = highlights.map(\.maxY).max(), abs(face.midX - end.x) < 1,
+                  (1...3).contains(face.minY - highlightTop) else {
+                fail("Loupe face is not just above the highlight")
             }
             let button = NSPoint(x: region.midX, y: region.midY)
             post(.leftMouseDown, at: button, in: window)

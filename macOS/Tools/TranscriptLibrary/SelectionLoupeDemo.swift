@@ -48,7 +48,7 @@ struct SelectionLoupeDemo: View {
                     .onHover { if $0 { NSCursor.arrow.set() } }
                     .position(selection.center)
                     .id(selection.id)
-                    .transition(.asymmetric(insertion: reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 5)),
+                    .transition(.asymmetric(insertion: reduceMotion ? .opacity : .opacity.combined(with: .offset(y: SelectionLoupe.entranceTravel)),
                                             removal: .identity))
                 }
             }
@@ -125,6 +125,9 @@ final class SelectionLoupeTextView: LinkedText.TextView {
 @MainActor private struct SelectionLoupe: Identifiable {
     static let didSelect = Notification.Name("SelectionLoupeTest.didSelect")
     static let side: CGFloat = 38
+    static let faceRadius: CGFloat = 14
+    static let highlightGap: CGFloat = 2
+    static let entranceTravel: CGFloat = 2
     static let buttonBounds = CGRect(x: 0, y: 0, width: side, height: side)
     let id = UUID()
     let controller: InvestigationController
@@ -135,17 +138,17 @@ final class SelectionLoupeTextView: LinkedText.TextView {
     let investigate: () -> Void
 
     var center: CGPoint {
-        let radius = Self.side / 2
-        let inset = radius + 4
+        let inset = Self.side / 2 + 4
         let x = min(max(release.x, inset), size.width - inset)
         let line = highlights.min { distanceToRelease($0) < distanceToRelease($1) }
-        // Clear the selected line, then step over any earlier highlighted line
-        // that is in the loupe’s path, including the 5 pt entrance motion.
-        var y = (line?.minY ?? release.y) - 7 - radius
+        // Place the glass face, not its larger cursor region, just above the highlight.
+        let radius = Self.faceRadius
+        let clearance = radius + Self.highlightGap
+        var y = (line?.minY ?? release.y) - clearance
         for rect in highlights.sorted(by: { $0.minY > $1.minY }) {
-            let path = Self.buttonBounds.offsetBy(dx: x - radius, dy: y - radius)
-                .union(Self.buttonBounds.offsetBy(dx: x - radius, dy: y - radius + 5))
-            if rect.intersects(path) { y = rect.minY - 7 - radius }
+            let path = CGRect(x: x - radius, y: y - radius,
+                              width: 2 * radius, height: 2 * radius + Self.entranceTravel)
+            if rect.intersects(path) { y = rect.minY - clearance }
         }
         return CGPoint(x: x, y: min(max(y, inset), size.height - inset))
     }
