@@ -2,10 +2,11 @@ import AppKit
 import SwiftUI
 
 private enum SampleTool: String, CaseIterable {
-    case search = "Searching files", read = "Reading file", edit = "Editing file", shell = "Running command"
+    case illustration = "Creating illustration", search = "Searching files", read = "Reading file", edit = "Editing file", shell = "Running command"
 
     var symbol: String {
         switch self {
+        case .illustration: "chart.xyaxis.line"
         case .search: "magnifyingglass"
         case .read: "doc.text"
         case .edit: "pencil"
@@ -14,59 +15,73 @@ private enum SampleTool: String, CaseIterable {
     }
 }
 
-private enum Phase: String, CaseIterable { case tool = "Tool active", reasoning = "Reasoning" }
-
 private struct Demo: View {
-    @State private var tool = SampleTool.search
-    @State private var phase = Phase.tool
-    @State private var handoff: Task<Void, Never>?
+    @State private var tool = SampleTool.illustration
+    @State private var playing: SignalStyle?
+    @State private var reasoning: SignalStyle?
+    @State private var start = Date()
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Letter wave").font(.title2.bold())
+                Text("Tool activity studies").font(.title2.bold())
                 Spacer()
                 Picker("Tool", selection: $tool) {
                     ForEach(SampleTool.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }.fixedSize()
             }
-            ZStack {
-                if phase == .tool {
-                    HStack(spacing: 7) {
-                        Image(systemName: tool.symbol).foregroundStyle(Color.accentColor)
-                        LetterWave(label: tool.rawValue)
+            VStack(alignment: .leading, spacing: 0) {
+                Text("CURRENT   /   LETTER WAVE").font(.caption.bold()).foregroundStyle(.secondary)
+                HStack(spacing: 7) {
+                    Image(systemName: tool.symbol).foregroundStyle(Color.accentColor)
+                    LetterWave(label: tool.rawValue)
+                }.frame(maxWidth: .infinity, minHeight: 40, maxHeight: 40, alignment: .leading)
+            }.padding(.horizontal, 12).padding(.top, 8).background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                    ForEach(SignalStyle.allCases, id: \.self) { style in
+                        Button {
+                            // Clicking again returns immediately to the selected tool.
+                            if playing == style { playing = nil } else { playing = style }
+                            reasoning = nil
+                        } label: {
+                            VStack(alignment: .leading, spacing: 0) {
+                                HStack {
+                                    Text(String(format: "%02d", style.rawValue + 1)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                    Text(style.name).font(.headline)
+                                    Spacer()
+                                    Text(String(format: "%.1f s", style.period)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                }
+                                Group {
+                                    if reasoning == style {
+                                        WorkingIndicator().frame(width: 28, height: 16).accessibilityLabel("Reasoning")
+                                    } else {
+                                        TimelineView(.animation(minimumInterval: 1.0 / 24, paused: reduced)) { tick in
+                                            let time = reduced ? 0.3 : tick.date.timeIntervalSince(start)
+                                            SignalRow(style: style, label: tool.rawValue, symbol: tool.symbol,
+                                                      phase: (time / style.period).truncatingRemainder(dividingBy: 1), dark: scheme == .dark)
+                                        }
+                                    }
+                                }.frame(maxWidth: .infinity, minHeight: 40, maxHeight: 40, alignment: .leading)
+                            }.padding(.horizontal, 12).padding(.top, 8)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
+                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(playing == style ? Color.accentColor : Color.primary.opacity(0.12)))
+                            .contentShape(Rectangle())
+                        }.buttonStyle(.plain).help("Preview the handoff for " + style.name)
                     }
-                    .accessibilityElement(children: .ignore).accessibilityLabel(tool.rawValue)
-                } else {
-                    WorkingIndicator().frame(width: 28, height: 16)
-                        .accessibilityElement(children: .ignore).accessibilityLabel("Reasoning")
-                }
+                }.padding(2)
             }
-            .frame(maxWidth: .infinity, minHeight: 78)
-            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 9))
-            HStack {
-                Picker("Phase", selection: Binding(get: { phase }, set: selectPhase)) {
-                    ForEach(Phase.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }.labelsHidden().pickerStyle(.segmented).fixedSize()
-                Spacer()
-                Button("Play handoff", systemImage: "play.fill") {
-                    selectPhase(.tool)
-                    handoff = Task {
-                        try? await Task.sleep(for: .seconds(3.3))
-                        guard !Task.isCancelled else { return }
-                        phase = .reasoning
-                    }
-                }
-            }
+            Text("Click a study to see its handoff to reasoning dots. Click again to return.")
+                .font(.caption).foregroundStyle(.secondary)
+        }.padding(16).frame(minWidth: 500, minHeight: 340)
+        .task(id: playing) {
+            guard let selected = playing else { return }
+            try? await Task.sleep(for: .seconds(selected.period))
+            if !Task.isCancelled { reasoning = selected }
         }
-        .padding(18).frame(width: 430)
-        .onChange(of: tool) { selectPhase(.tool) }
-        .onDisappear { handoff?.cancel() }
-    }
-
-    private func selectPhase(_ next: Phase) {
-        handoff?.cancel()
-        phase = next
+        .onChange(of: tool) { playing = nil; reasoning = nil }
     }
 }
 
@@ -81,9 +96,10 @@ private struct Demo: View {
         app.delegate = delegate
         app.setActivationPolicy(.regular)
         let host = NSHostingView(rootView: Demo())
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: host.fittingSize),
-                              styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
-        window.title = "Exec — Letter Wave"
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: NSSize(width: 640, height: 550)),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        window.title = "Exec — Tool Activity Studies"
+        window.contentMinSize = NSSize(width: 500, height: 340)
         window.isReleasedWhenClosed = false
         window.contentView = host
         window.center()

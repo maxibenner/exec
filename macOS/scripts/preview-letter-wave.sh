@@ -9,7 +9,7 @@ swiftc -O -swift-version 6 -parse-as-library \
     ../shared/ExecTranscript/Sources/ExecTranscript/NeuralPulse.swift \
     Sources/Exec/Features/Transcript/LetterWave.swift \
     Sources/Exec/Features/Transcript/WorkingIndicator{,Probe}.swift \
-    Tools/Benchmarks/LetterWavePreview.swift -o "$staging/LetterWavePreview"
+    Tools/Benchmarks/{ToolSignalStudies,LetterWavePreview}.swift -o "$staging/LetterWavePreview"
 mv "$staging/LetterWavePreview" "$app/Contents/MacOS/LetterWavePreview"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -22,4 +22,4 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
-open "$app"
+open -n "$app"

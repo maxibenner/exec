@@ -259,9 +259,10 @@ separate SwiftUI Canvas renderer for experimentation, not the production AppKit
 renderer; do not use this ten-animation window for performance comparisons.
 
 From `macOS/`, run `./scripts/preview-letter-wave.sh` for the standalone native
-tool-label study. Choose a sample tool, then **Play handoff** to switch from
-the stationary letter-color wave to the production reasoning dots. No tool
-calls are executed and the live transcript is unchanged.
+tool-label gallery. Compare ten animated styles with the current Letter Wave
+reference, using the same sample tool and 40-point footer. Click a style to
+show the production reasoning dots after one cycle; click again to return.
+No tool calls are executed and the live transcript is unchanged.
 
 ## Sidebar animation checks
 
