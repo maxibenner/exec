@@ -662,7 +662,7 @@ import ExecTranscript
             </script>
             """, imageNames: ["tile"], loadImage: { [pixel] _, cacheOnly in
                 reads.append(cacheOnly); return pixel
-            }, onOpenImage: { _, _ in opened.fulfill() }))
+            }, onOpenImage: { _, _, _, _ in opened.fulfill() }))
         defer { window.isHidden = true }
         _ = try await waitForText("Attempted tap", in: window)
         await fulfillment(of: [opened], timeout: 0.3)

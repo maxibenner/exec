@@ -1,6 +1,5 @@
 import SwiftUI
 import UIKit
-import QuickLook
 import ExecRemote
 import ExecTranscript
 
@@ -177,12 +176,17 @@ struct NativeTranscript: UIViewControllerRepresentable {
                         guard current() else { throw CancellationError() }
                         return url
                     }
-                    let openImage: @MainActor (Data, String) -> Void = { [weak self, weak cell] data, label in
+                    let openImage: IllustrationImageOpener = { [weak self, weak cell] data, label, web, rect in
                         guard let self, let scope, cell?.window != nil,
                               cell?.accessibilityIdentifier == "transcript-illustration-\(id)",
                               case let .illustration(_, current, _)? = self.items[id]?.content, current == revision else { return }
+                        let source: TranscriptImagePresenter.Source = { [weak web, weak cell, bounds = web.bounds] in
+                            guard let web, web.bounds == bounds, let cell, web.isDescendant(of: cell),
+                                  cell.accessibilityIdentifier == "transcript-illustration-\(id)" else { return nil }
+                            return (web, rect)
+                        }
                         self.imagePresenter.show(data, mime: data.first == 0x89 ? "image/png" : "image/jpeg",
-                                                 action: .preview(label), in: scope)
+                                                 action: .preview(label, source), in: scope)
                     }
                     cell.contentConfiguration = UIHostingConfiguration {
                         VStack(alignment: .leading, spacing: 8) {
@@ -249,8 +253,8 @@ struct NativeTranscript: UIViewControllerRepresentable {
                     }
                 }
             }, open: { [weak self, weak tile] data, mime in
-                guard let self, tile?.window != nil, self.items[messageID] != nil else { return }
-                self.imagePresenter.show(data, mime: mime, action: .preview(label), in: scope)
+                guard let self, let tile, tile.window != nil, self.items[messageID] != nil else { return }
+                self.imagePresenter.show(data, mime: mime, action: .preview(label, tile.transitionSource()), in: scope)
             }, metadata: { [weak self] in
                 guard current(), ratio == nil else { return nil }
                 let measured = await self?.imageRatio(cid, messageID, source)
@@ -460,15 +464,10 @@ struct NativeTranscript: UIViewControllerRepresentable {
     }
 }
 
-/// Files and Quick Look share a conversation-scoped, temporary copy of the validated original.
-@MainActor fileprivate final class TranscriptImagePresenter: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate, QLPreviewControllerDataSource, @MainActor QLPreviewControllerDelegate {
-    enum Action { case save, preview(String) }
-    private final class Item: NSObject, QLPreviewItem {
-        let previewItemURL: URL?
-        let previewItemTitle: String?
-        init(_ url: URL?, title: String) { previewItemURL = url; previewItemTitle = title }
-    }
-    private var item: Item?
+/// Files and the lightbox share a conversation-scoped, temporary copy of the validated original.
+@MainActor fileprivate final class TranscriptImagePresenter: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+    typealias Source = @MainActor () -> (UIView, CGRect)?
+    enum Action { case save, preview(String, Source) }
     weak var presenter: UIViewController?
     private(set) var conversationID: String?
     private var generation: Int?
@@ -506,12 +505,13 @@ struct NativeTranscript: UIViewControllerRepresentable {
                 let picker = UIDocumentPickerViewController(forExporting: [file], asCopy: true)
                 picker.delegate = self
                 controller = picker
-            case let .preview(label):
-                item = Item(file, title: label.isEmpty ? "Image" : label)
-                let preview = QLPreviewController()
-                preview.dataSource = self; preview.delegate = self
-                preview.modalPresentationStyle = .fullScreen
-                controller = preview
+            case let .preview(label, source):
+                guard let image = UIImage(data: data) else { throw RemoteFailure("The image could not be opened.") }
+                controller = TranscriptImageLightbox(image: image, title: label.isEmpty ? "Image" : label,
+                                                    shareURL: file, source: source) { [weak self] in
+                    guard let self, self.directory == directory else { return }
+                    self.discardCopy(); self.panel = nil
+                }
             }
             panel = controller
             presenter.present(controller, animated: true)
@@ -532,11 +532,6 @@ struct NativeTranscript: UIViewControllerRepresentable {
         presenter.present(alert, animated: true)
     }
 
-    func numberOfPreviewItems(in controller: QLPreviewController) -> Int { item == nil ? 0 : 1 }
-    func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> any QLPreviewItem {
-        item ?? Item(nil, title: "Image")
-    }
-    func previewControllerDidDismiss(_ controller: QLPreviewController) { finish(controller) }
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) { finish(controller) }
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { finish(controller) }
     func presentationControllerDidDismiss(_ presentationController: UIPresentationController) { finish(presentationController.presentedViewController) }
@@ -545,7 +540,6 @@ struct NativeTranscript: UIViewControllerRepresentable {
         discardCopy(); panel = nil
     }
     private func discardCopy() {
-        item = nil
         if let directory { try? FileManager.default.removeItem(at: directory) }
         directory = nil
     }

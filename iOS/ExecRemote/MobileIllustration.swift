@@ -4,14 +4,15 @@ import UniformTypeIdentifiers
 import WebKit
 
 typealias IllustrationImageLoader = @MainActor (_ name: String, _ cacheOnly: Bool) async throws -> String?
+/// Validated image bytes, display label, and the tapped image's visible bounds in the source view.
+typealias IllustrationImageOpener = @MainActor (Data, String, UIView, CGRect) -> Void
 
 /// The caller keys different publication revisions separately, even for identical HTML.
 struct MobileIllustration: View {
     let source: String
     var imageNames: [String] = []
     var loadImage: IllustrationImageLoader = { _, _ in nil }
-    /// Validated raster bytes and a short display label; never a URL to resolve.
-    var onOpenImage: (@MainActor (Data, String) -> Void)? = nil
+    var onOpenImage: IllustrationImageOpener? = nil
 
     var body: some View {
         IllustrationPreview(source: source, imageNames: imageNames, loadImage: loadImage, onOpenImage: onOpenImage)
@@ -139,7 +140,7 @@ private struct IllustrationPreview: View {
     let source: String
     let imageNames: [String]
     let loadImage: IllustrationImageLoader
-    let onOpenImage: (@MainActor (Data, String) -> Void)?
+    let onOpenImage: IllustrationImageOpener?
     @Environment(\.scenePhase) private var scenePhase
     @State private var receiver: ImageReceiver?
     @State private var rules: WKContentRuleList?
@@ -316,7 +317,7 @@ private struct IllustrationWebView: UIViewRepresentable {
     let rules: WKContentRuleList
     let mode: RenderMode
     @Binding var height: CGFloat
-    let onOpenImage: (@MainActor (Data, String) -> Void)?
+    let onOpenImage: IllustrationImageOpener?
     let onReady: ((ImageReceiver) -> Void)?
     let onFailure: () -> Void
 
@@ -409,17 +410,30 @@ private struct IllustrationWebView: UIViewRepresentable {
             case "height":
                 if let h = message.body as? Double { setHeight(h) }
             case "openImage":
-                guard !opening, canOpen(in: view), let body = message.body as? [String: String],
-                      let url = body["url"], let label = body["label"], label.utf16.count <= 128 else { return }
+                guard !opening, canOpen(in: view), let body = message.body as? [String: Any],
+                      let url = body["url"] as? String, let label = body["label"] as? String, label.utf16.count <= 128,
+                      let edges = body["edges"] as? [Double], let rect = imageRect(edges, in: view.bounds) else { return }
+                let tapBounds = view.bounds
                 opening = true
                 Task { @MainActor in
                     defer { opening = false }
                     guard let data = await IllustrationRaster.openData(url, source: owner.source, delivered: deliveredURLs),
-                          canOpen(in: view) else { return }
-                    owner.onOpenImage?(data, label.isEmpty ? "Illustration image" : label)
+                          canOpen(in: view), view.bounds == tapBounds else { return }
+                    owner.onOpenImage?(data, label.isEmpty ? "Illustration image" : label, view, rect)
                 }
             default: break
             }
+        }
+
+        // The shell's borderless iframe fills the web view. Its normalized viewport edges
+        // map directly to view-local points, regardless of CSS pixel density.
+        private func imageRect(_ edges: [Double], in bounds: CGRect) -> CGRect? {
+            guard edges.count == 4, edges.allSatisfy({ $0.isFinite && (0...1).contains($0) }),
+                  edges[0] < edges[2], edges[1] < edges[3], !bounds.isEmpty,
+                  bounds.minX.isFinite, bounds.maxX.isFinite, bounds.minY.isFinite, bounds.maxY.isFinite else { return nil }
+            let rect = CGRect(x: bounds.minX + edges[0] * bounds.width, y: bounds.minY + edges[1] * bounds.height,
+                              width: (edges[2] - edges[0]) * bounds.width, height: (edges[3] - edges[1]) * bounds.height)
+            return rect.isEmpty ? nil : rect
         }
 
         private func canOpen(in webView: WKWebView) -> Bool {
@@ -488,7 +502,13 @@ private struct IllustrationWebView: UIViewRepresentable {
               const url = img.currentSrc;
               if (url.length > \(IllustrationRaster.maxURLLength) ||
                   !(url.startsWith('data:image/png;base64,') || url.startsWith('data:image/jpeg;base64,'))) return;
-              webkit.messageHandlers.openImage.postMessage({url, label:img.alt.slice(0,128)});
+              const {left, top, right, bottom} = img.getBoundingClientRect();
+              const w = window.innerWidth, h = window.innerHeight;
+              if (![left, top, right, bottom, w, h].every(Number.isFinite) || w <= 0 || h <= 0) return;
+              const edges = [Math.max(0, left) / w, Math.max(0, top) / h,
+                             Math.min(w, right) / w, Math.min(h, bottom) / h];
+              if (edges[0] >= edges[2] || edges[1] >= edges[3]) return;
+              webkit.messageHandlers.openImage.postMessage({url, label:img.alt.slice(0,128), edges});
             }, {passive:true});
             """
 

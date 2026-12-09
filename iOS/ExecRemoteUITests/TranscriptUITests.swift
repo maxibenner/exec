@@ -23,36 +23,44 @@ import XCTest
         attachment.name = name; attachment.lifetime = .keepAlways
         add(attachment)
     }
-    func testTappingDisplayedImagesOpensFullScreenQuickLookAndReturnsToTranscript() {
+    func testImageLightboxZoomAndSwipeBackToThumbnail() {
         let app = launch(["--transcript-lightbox"], sessionID: "00000000-0000-4000-8000-000000000001")
         let table = app.tables["native-transcript"]
         let message = table.cells["transcript-message-photo"]
         let tile = message.descendants(matching: .any)["transcript-image-tile"]
         let center = CGVector(dx: 0.5, dy: 0.5)
 
-        func checkPreview(tapping image: XCUIElement) {
+        func checkPreview(tapping image: XCUIElement, zoomAndClose: Bool = false) {
             wait(NSPredicate(format: "exists == true AND hittable == true"), on: image)
             image.coordinate(withNormalizedOffset: center).tap()
-            let preview = app.otherElements["QLPreviewControllerView"]
-            XCTAssertTrue(preview.waitForExistence(timeout: 10), "Expected native Quick Look")
+            let preview = app.descendants(matching: .any)["transcript-lightbox"]
+            XCTAssertTrue(preview.waitForExistence(timeout: 10), "Expected image lightbox")
             XCTAssertEqual(preview.frame.height, app.frame.height, accuracy: 1)
-            XCTAssertFalse(tile.exists && tile.isHittable)
-            let canvas = preview.descendants(matching: .any).matching(NSPredicate(format: "label == 'Image canvas' OR identifier == 'QLImageItemViewControllerImageViewAccessibilityIdentifier'")).firstMatch
+            let canvas = preview.images["transcript-lightbox-image"]
             XCTAssertTrue(canvas.waitForExistence(timeout: 5))
-            preview.pinch(withScale: 2, velocity: 2)
-            let done = app.buttons.matching(NSPredicate(format: "label ==[c] 'done' OR label ==[c] 'close' OR identifier == 'QLOverlayDoneButtonAccessibilityIdentifier'")).firstMatch
-            if !done.waitForExistence(timeout: 2) { preview.coordinate(withNormalizedOffset: center).tap() }
-            XCTAssertTrue(done.waitForExistence(timeout: 5))
-            done.tap()
+            if zoomAndClose {
+                preview.pinch(withScale: 2, velocity: 2)
+                preview.swipeDown() // While zoomed, this should pan rather than dismiss.
+                let done = app.buttons["transcript-lightbox-close"]
+                XCTAssertTrue(done.waitForExistence(timeout: 5))
+                done.tap()
+            } else {
+                preview.swipeDown()
+            }
             wait(NSPredicate(format: "exists == false"), on: preview)
-            wait(NSPredicate(format: "exists == true AND hittable == true"), on: tile)
+            wait(NSPredicate(format: "exists == true AND hittable == true"), on: image)
             XCTAssertEqual(message.textViews.firstMatch.value as? String, "Lightbox fixture")
         }
 
         wait(NSPredicate(format: "value == %@", "Download image"), on: tile)
         tile.coordinate(withNormalizedOffset: center).tap() // Download first; only the second tap should open Quick Look.
         wait(NSPredicate(format: "exists == true AND (value == nil OR value == '')"), on: tile)
+        tile.press(forDuration: 0.8)
+        XCTAssertTrue(app.buttons["Save Image to Photos"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Save Image to Files"].exists)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.1)).tap() // Dismiss without writing to Photos.
         checkPreview(tapping: tile)
+        checkPreview(tapping: tile, zoomAndClose: true)
         if #available(iOS 18.4, *) { // Earlier renderers deliberately disable illustration interaction.
             checkPreview(tapping: table.cells["transcript-illustration-board"].webViews.images["Illustration tile"])
         }

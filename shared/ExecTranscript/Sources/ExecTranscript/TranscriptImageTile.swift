@@ -171,6 +171,18 @@ import UniformTypeIdentifiers
         open?(original.0, original.1)
     }
 
+    /// Re-evaluate the thumbnail on dismissal; this cell may have moved or been reused.
+    public func transitionSource() -> @MainActor () -> (UIView, CGRect)? {
+        { [weak self, generation] in
+            guard let self, self.generation == generation, state == .displayed, let image = preview.image,
+                  !preview.bounds.isEmpty else { return nil }
+            let scale = min(preview.bounds.width / image.size.width, preview.bounds.height / image.size.height)
+            let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+            return (preview, CGRect(x: preview.bounds.midX - size.width / 2, y: preview.bounds.midY - size.height / 2,
+                                    width: size.width, height: size.height))
+        }
+    }
+
     @discardableResult private func saveOriginal(to destination: SaveDestination, generation: UUID) -> Bool {
         guard self.generation == generation, let original, let save else { return false }
         save(destination, original.0, original.1); return true
