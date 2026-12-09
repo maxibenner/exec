@@ -5,6 +5,8 @@ import SwiftUI
 struct SelectionLoupeDemo: View {
     @State private var transcript = TranscriptState()
     @State private var sessionID = UUID()
+    @State private var loupe = SelectionLoupePresentation()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var messages = [
         Message(id: UUID(), role: .user, text: "I’m planning a quiet weekend in Kyoto. Can you suggest somewhere to start?"),
         Message(id: UUID(), role: .assistant, text: """
@@ -30,10 +32,42 @@ struct SelectionLoupeDemo: View {
             TranscriptView(messages: messages, state: transcript)
         }
         .frame(minWidth: 480, minHeight: 420)
+        .overlay(alignment: .topLeading) {
+            GeometryReader { _ in
+                if let selection = loupe.selection {
+                    SelectionLoupeButton {
+                        var transaction = Transaction(animation: nil)
+                        transaction.disablesAnimations = true
+                        withTransaction(transaction) { loupe.dismiss() }
+                        selection.investigate()
+                    }
+                    .frame(width: SelectionLoupe.side, height: SelectionLoupe.side)
+                    .background {
+                        TranscriptCursorOverlay(state: transcript, regions: [SelectionLoupe.buttonBounds], modalPane: nil)
+                    }
+                    .onHover { if $0 { NSCursor.arrow.set() } }
+                    .position(selection.center)
+                    .id(selection.id)
+                    .transition(.asymmetric(insertion: reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 5)),
+                                            removal: .identity))
+                }
+            }
+            // AppKit's release point is relative to the full window content,
+            // including the title bar on a full-size content window.
+            .ignoresSafeArea()
+        }
+        .animation(.easeOut(duration: 0.18), value: loupe.selection?.id)
+        .onReceive(NotificationCenter.default.publisher(for: SelectionLoupe.didSelect)) { notification in
+            guard let selection = notification.object as? SelectionLoupe,
+                  selection.controller === controller else { return }
+            loupe.present(selection)
+        }
+        .onDisappear(perform: loupe.dismiss)
         .mediaPopup(item: { controller.presentation }, dismiss: controller.dismiss) { item, size in
             InvestigationPopup(controller: controller, item: item, windowSize: size)
         }
         .onExitCommand(perform: controller.dismiss)
+        .task { await LoupeProbe.run(controller, transcript: transcript) }
         .onAppear {
             controller.bind(sessionID: sessionID) { quote, _ in
                 "This is a local demo response. The Investigate popup received the selected text: \(quote)"
@@ -59,27 +93,81 @@ final class SelectionLoupeTextView: LinkedText.TextView {
         }
         let release = content.convert(releaseInWindow, from: nil)
         guard content.bounds.contains(release) else { return }
-        let overlay = SelectionLoupeOverlay(investigate: { [weak self] in
+        guard let controller = investigationScope?.controller else { return }
+        let point = SelectionLoupe.pointInOverlay(release, content: content)
+        let highlights = selectionHighlightRects().map { local in
+            let rect = convert(local, to: content)
+            let top = content.isFlipped ? rect.minY : rect.maxY
+            let origin = SelectionLoupe.pointInOverlay(CGPoint(x: rect.minX, y: top), content: content)
+            return CGRect(origin: origin, size: rect.size)
+        }
+        let selection = SelectionLoupe(controller: controller, window: window, release: point,
+                                      highlights: highlights, size: content.bounds.size) { [weak self] in
             guard let self, self.selectedRange() == range else { return }
             _ = NSApp.sendAction(action, to: self, from: item)
-        })
-        let side: CGFloat = 38
-        let bounds = content.bounds.insetBy(dx: 4, dy: 4)
-        let x = release.x - side / 2
-        let y = content.isFlipped ? release.y - 7 - side : release.y + 7
-        overlay.sizingOptions = []
-        overlay.frame = NSRect(x: min(max(x, bounds.minX), bounds.maxX - side),
-                               y: min(max(y, bounds.minY), bounds.maxY - side),
-                               width: side, height: side)
-        content.addSubview(overlay, positioned: .above, relativeTo: nil)
-        overlay.watchEvents(in: window)
+        }
+        NotificationCenter.default.post(name: SelectionLoupe.didSelect, object: selection)
+    }
+
+    func selectionHighlightRects() -> [CGRect] {
+        guard let layout = layoutManager, let container = textContainer else { return [] }
+        let glyphs = layout.glyphRange(forCharacterRange: selectedRange(), actualCharacterRange: nil)
+        let origin = textContainerOrigin
+        var rects: [CGRect] = []
+        layout.enumerateEnclosingRects(forGlyphRange: glyphs, withinSelectedGlyphRange: glyphs, in: container) { rect, _ in
+            rects.append(rect.offsetBy(dx: origin.x, dy: origin.y))
+        }
+        return rects
+    }
+
+}
+
+@MainActor private struct SelectionLoupe: Identifiable {
+    static let didSelect = Notification.Name("SelectionLoupeTest.didSelect")
+    static let side: CGFloat = 38
+    static let buttonBounds = CGRect(x: 0, y: 0, width: side, height: side)
+    let id = UUID()
+    let controller: InvestigationController
+    weak var window: NSWindow?
+    let release: CGPoint
+    let highlights: [CGRect]
+    let size: CGSize
+    let investigate: () -> Void
+
+    var center: CGPoint {
+        let radius = Self.side / 2
+        let inset = radius + 4
+        let x = min(max(release.x, inset), size.width - inset)
+        let line = highlights.min { distanceToRelease($0) < distanceToRelease($1) }
+        // Clear the selected line, then step over any earlier highlighted line
+        // that is in the loupe’s path, including the 5 pt entrance motion.
+        var y = (line?.minY ?? release.y) - 7 - radius
+        for rect in highlights.sorted(by: { $0.minY > $1.minY }) {
+            let path = Self.buttonBounds.offsetBy(dx: x - radius, dy: y - radius)
+                .union(Self.buttonBounds.offsetBy(dx: x - radius, dy: y - radius + 5))
+            if rect.intersects(path) { y = rect.minY - 7 - radius }
+        }
+        return CGPoint(x: x, y: min(max(y, inset), size.height - inset))
+    }
+
+    private func distanceToRelease(_ rect: CGRect) -> CGFloat {
+        max(rect.minY - release.y, release.y - rect.maxY, 0)
+    }
+
+    static func pointInOverlay(_ point: CGPoint, content: NSView) -> CGPoint {
+        CGPoint(x: point.x - content.bounds.minX,
+                y: content.isFlipped ? point.y - content.bounds.minY : content.bounds.maxY - point.y)
+    }
+
+    func contains(_ locationInWindow: CGPoint) -> Bool {
+        guard let content = window?.contentView else { return false }
+        let point = Self.pointInOverlay(content.convert(locationInWindow, from: nil), content: content)
+        return Self.buttonBounds.offsetBy(dx: center.x - Self.side / 2, dy: center.y - Self.side / 2).contains(point)
     }
 }
 
 private struct SelectionLoupeButton: View {
     let investigate: () -> Void
-    @State private var appeared = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let button = Button {
@@ -98,51 +186,38 @@ private struct SelectionLoupeButton: View {
         }
         .buttonBorderShape(.circle)
         .accessibilityLabel("Investigate selected text")
-        .opacity(appeared ? 1 : 0)
-        .offset(y: appeared || reduceMotion ? 0 : 5)
-        .onAppear {
-            withAnimation(.easeOut(duration: 0.18)) { appeared = true }
-        }
     }
 }
 
-private final class SelectionLoupeOverlay: NSHostingView<SelectionLoupeButton> {
-    private var monitor: Any?
+@MainActor @Observable private final class SelectionLoupePresentation: NSObject {
+    private(set) var selection: SelectionLoupe?
+    @ObservationIgnored private var monitor: Any?
 
-    convenience init(investigate: @escaping () -> Void) {
-        self.init(rootView: SelectionLoupeButton(investigate: investigate))
-        rootView = SelectionLoupeButton { [weak self] in
-            self?.dismiss()
-            investigate()
-        }
-    }
-
-    func watchEvents(in window: NSWindow) {
-        NotificationCenter.default.addObserver(self, selector: #selector(dismiss),
-                                               name: NSWindow.didResignKeyNotification, object: window)
-        NotificationCenter.default.addObserver(self, selector: #selector(dismiss),
-                                               name: NSWindow.didResizeNotification, object: window)
+    func present(_ selection: SelectionLoupe) {
+        dismiss()
+        self.selection = selection
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown,
                                                              .otherMouseDown, .scrollWheel, .keyDown]) { [weak self] event in
-            guard let self, let window = self.window, event.window === window else { return event }
-            if event.type != .leftMouseDown || !self.bounds.contains(self.convert(event.locationInWindow, from: nil)) {
+            guard let self, let selection = self.selection, let window = selection.window,
+                  event.window === window else { return event }
+            if event.type != .leftMouseDown || !selection.contains(event.locationInWindow) {
                 self.dismiss()
             }
             return event
         }
-    }
-
-    @objc private func dismiss() {
-        removeFromSuperview()
-    }
-
-    override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if newWindow == nil {
-            NotificationCenter.default.removeObserver(self)
-            if let monitor { NSEvent.removeMonitor(monitor) }
-            monitor = nil
+        if let window = selection.window {
+            NotificationCenter.default.addObserver(self, selector: #selector(dismissOnResize(_:)),
+                                                   name: NSWindow.didResizeNotification, object: window)
         }
-        super.viewWillMove(toWindow: newWindow)
+    }
+
+    @objc private func dismissOnResize(_ notification: Notification) { dismiss() }
+
+    func dismiss() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+        NotificationCenter.default.removeObserver(self)
+        selection = nil
     }
 }
 #endif
