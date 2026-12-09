@@ -48,33 +48,6 @@ struct ModelsAndToolsSettingsView: View {
             } header: {
                 Text("New Chats")
             }
-            if !connected.isEmpty {
-                Section {
-                    ForEach(connected.filter { $0.webSearch != .model }) { connection in
-                        if case .service(let name) = connection.webSearch {
-                            LabeledContent(connection.name, value: name)
-                        } else {
-                            LabeledContent(connection.name, value: "Unavailable")
-                        }
-                    }
-                    if connected.contains(where: { $0.webSearch == .model }) {
-                        if store.searchModels.isEmpty {
-                            LabeledContent("Search model", value: "Unavailable")
-                        } else {
-                            Picker("Search model", selection: Binding(
-                                get: { store.effectiveSearchModel }, set: { store.searchModel = $0 }
-                            )) {
-                                Text("Automatic").tag("")
-                                ModelPickerOptions(groups: store.groupedModels(store.searchModels))
-                            }
-                        }
-                    }
-                } header: {
-                    Text("Web Search")
-                } footer: {
-                    Text("A search model override only applies to chats using the same account.")
-                }
-            }
         }
         .disabled(store.authenticating || connected.isEmpty)
     }

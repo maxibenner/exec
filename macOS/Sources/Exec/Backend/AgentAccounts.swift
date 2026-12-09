@@ -33,10 +33,8 @@ import Observation
                                                 manageable: manageable, needsReconnect: blocked && manageable)
             if connection.kind == .deepseek {
                 connection.authentication = .apiKey
-                connection.webSearch = .service("DeepSeek")
                 connection.balanceIdentity = connected ? id : nil
             } else if connection.kind == .openai {
-                connection.webSearch = .model
                 connection.supportsImageGeneration = true
             }
             return connection

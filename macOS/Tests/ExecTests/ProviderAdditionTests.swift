@@ -139,7 +139,7 @@ extension ProviderAdditionTests {
         try await transport.reply(state, .object(["id": .string(attempt), "state": .string("completed")]))
         try await connecting.value
         try expect(provider.connections.map(\.id) == ["openai", id])
-        try expect(provider.connections.last?.supportsImageGeneration == true && provider.connections.last?.webSearch == .model)
+        try expect(provider.connections.last?.supportsImageGeneration == true)
 
         try await transport.reply("/v1/providers/\(id)/connect", challenge)
         try await provider.connect(id: id, credential: nil, displayName: nil)

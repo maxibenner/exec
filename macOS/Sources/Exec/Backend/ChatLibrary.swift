@@ -74,19 +74,15 @@ import Observation
         if enabled { defaultDisabledTools.remove(name) }
         else { defaultDisabledTools.insert(name) }
     }
-    var searchModel = "" { didSet { guard !restoringDefaults else { return }; saveDefaults(); for item in openConversations { item.searchModel = searchModel; item.scheduleSave() } } }
     var defaultSessionModel: ChatModel? { models.first { $0.id == defaultModel } ?? models.first }
     private var newConversationModel: String { defaultSessionModel?.id ?? defaultModel }
     var toolAvailabilityAPI: AgentAPI { provider.api }
     var defaultToolAvailabilityQuery: ToolAvailabilityQuery {
-        // makeConversation uses the raw search selection, not the settings picker's fallback.
         ToolAvailabilityQuery(names: SessionTool.names, model: newConversationModel,
-                              searchModel: provider.effectiveSearchModel(searchModel, for: newConversationModel),
                               captureFrontendID: provider.api.desktop.frontendID)
     }
     var effectiveDefaultModel: String { defaultModel.isEmpty ? "" : defaultSessionModel?.id ?? "" }
     var effectiveDefaultEffort: String? { defaultSessionModel?.efforts.contains { $0.id == defaultEffort } == true ? defaultEffort : nil }
-    var effectiveSearchModel: String { searchModels.contains { $0.id == searchModel } ? searchModel : "" }
     func setDefaultEffort(_ effort: String?) { defaultEffort = effort }
 
     init(provider: any ChatProvider, preferences: UserDefaults = .standard, residentLimit: Int = 8,
@@ -125,7 +121,6 @@ import Observation
         defaultModel = config.defaultModel ?? ""
         defaultEffort = config.settings.effort
         systemPrompt = config.settings.systemPrompt
-        searchModel = config.settings.searchModel ?? ""
         defaultAutoApproveTools = config.settings.autoApprove
         defaultDisabledTools = Set(config.defaultDisabledTools)
         restoringDefaults = false
@@ -151,14 +146,19 @@ import Observation
             while true {
                 let revision = defaultsRevision
                 let model = defaultModel.isEmpty ? nil : defaultModel
-                let settings = AgentSettings(systemPrompt: systemPrompt, autoApprove: defaultAutoApproveTools,
-                    effort: defaultEffort, searchModel: searchModel.isEmpty ? nil : searchModel)
+                let prompt = systemPrompt
+                let effort = defaultEffort
+                let autoApprove = defaultAutoApproveTools
                 let titles = automaticTitles
                 let disabledTools = defaultDisabledTools.sorted()
                 do {
                     try await sessions.update {
-                        $0.defaultModel = model; $0.settings = settings; $0.automaticTitles = titles
+                        $0.defaultModel = model
+                        $0.automaticTitles = titles
                         $0.defaultDisabledTools = disabledTools
+                        $0.settings.systemPrompt = prompt
+                        $0.settings.effort = effort
+                        $0.settings.autoApprove = autoApprove
                     }
                 }
                 catch {
@@ -206,9 +206,8 @@ import Observation
     var connectedProviders: [ProviderConnection] { connections.filter { $0.account != nil } }
     var hasConnectedProvider: Bool { !connectedProviders.isEmpty }
     var account: String? { provider.account }
-    var modelGroups: [ProviderModelGroup] { groupedModels(models) }
-    func groupedModels(_ catalog: [ChatModel]) -> [ProviderModelGroup] {
-        let byProvider = Dictionary(grouping: catalog) { provider.providerID(for: $0.id) }
+    var modelGroups: [ProviderModelGroup] {
+        let byProvider = Dictionary(grouping: models) { provider.providerID(for: $0.id) }
         return connections.compactMap { connection in
             guard let available = byProvider[connection.id] else { return nil }
             return ProviderModelGroup(id: connection.id, name: providerPickerName(connection), models: available)
@@ -218,10 +217,6 @@ import Observation
         let matching = connectedProviders.filter { $0.name.caseInsensitiveCompare(connection.name) == .orderedSame }
         guard matching.count > 1, let index = matching.firstIndex(where: { $0.id == connection.id }) else { return connection.name }
         return "\(connection.name) (\(index + 1))"
-    }
-    var searchModels: [ChatModel] {
-        let searchProviders = Set(connections.filter { $0.webSearch == .model }.map(\.id))
-        return models.filter { provider.providerID(for: $0.id).map(searchProviders.contains) == true }
     }
     var currentSessionID: UUID? { current.currentSessionID }
     var sidebarSelectionID: UUID? { openingSessionID ?? currentSessionID }
@@ -364,7 +359,6 @@ import Observation
         defaultEffort = config.settings.effort
         automaticTitles = config.automaticTitles
         systemPrompt = config.settings.systemPrompt
-        searchModel = config.settings.searchModel ?? ""
         defaultAutoApproveTools = config.settings.autoApprove
         defaultDisabledTools = Set(config.defaultDisabledTools)
         restoringDefaults = false
@@ -470,10 +464,7 @@ import Observation
         guard !conversation.busy else { return }
         let needsDefault = conversation.selectedModel.isEmpty
         conversation.installModels(models)
-        if conversation.currentSessionID == nil {
-            conversation.systemPrompt = systemPrompt
-            conversation.searchModel = searchModel
-        }
+        if conversation.currentSessionID == nil { conversation.systemPrompt = systemPrompt }
         if needsDefault { conversation.selectedModel = newConversationModel; conversation.selectedEffort = effectiveDefaultEffort }
         if conversation.currentSessionID == nil, conversation.workspace != nil { conversation.scheduleSave() }
     }
@@ -860,7 +851,6 @@ import Observation
         conversation.selectedModel = newConversationModel
         conversation.selectedEffort = effectiveDefaultEffort
         conversation.systemPrompt = systemPrompt
-        conversation.searchModel = searchModel
         observe(conversation)
         return conversation
     }

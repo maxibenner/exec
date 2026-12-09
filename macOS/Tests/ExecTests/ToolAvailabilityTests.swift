@@ -90,8 +90,8 @@ import os
             try expect(fields["searchModel"] == nil)
         }
 
-        // An absent saved model falls back exactly as makeConversation does. The raw
-        // same-provider search choice survives even when absent from searchModels.
+        // A missing model still falls back to the catalog, but new chats use the
+        // provider's automatic search even with an old library override.
         let suite = "exec-availability-query-\(UUID())", preferences = UserDefaults(suiteName: suite)!
         defer { preferences.removePersistentDomain(forName: suite) }
         let models = [ChatModel(id: "openai/chat", name: "Chat")]
@@ -109,10 +109,10 @@ import os
         defer { library.closePresentations() }
         try await library.restore()
         let defaults = library.defaultToolAvailabilityQuery
-        try expect(defaults == preview && library.effectiveSearchModel.isEmpty)
+        try expect(defaults.model == preview.model && defaults.names == preview.names && defaults.searchModel == nil)
         library.newConversation()
         guard let next = library.pendingNewConversation else { throw CheckFailure(description: "Missing new conversation preview") }
-        try expect(next.toolAvailabilityQuery == defaults && next.searchModel == "openai/not-in-catalog")
+        try expect(next.toolAvailabilityQuery == defaults && next.searchModel.isEmpty)
         requests = await transport.requests
         try expect(requests.allSatisfy { $0.method == "GET" || ($0.method == "POST" && $0.path == path) })
     }

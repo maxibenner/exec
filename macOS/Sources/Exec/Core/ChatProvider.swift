@@ -106,7 +106,6 @@ struct ContextUsage: Codable, Equatable, Sendable {
 
 struct ProviderConnection: Identifiable, Equatable {
     enum Authentication { case browser, apiKey }
-    enum WebSearch: Equatable { case unavailable, model, service(String) }
     static func validDisplayName(_ name: String) -> String? {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.utf8.count <= 128,
@@ -126,7 +125,6 @@ struct ProviderConnection: Identifiable, Equatable {
         var name: String { self == .deepseek ? "DeepSeek" : "OpenAI" }
     }
     var authentication: Authentication = .browser
-    var webSearch: WebSearch = .unavailable
     var supportsImageGeneration = false
     var balanceIdentity: String? = nil
 }
