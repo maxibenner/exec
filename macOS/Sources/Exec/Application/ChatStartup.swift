@@ -17,7 +17,8 @@ import Observation
             defer { starting = false; task = nil }
             do {
                 let api = try await service.start()
-                let library = ChatLibrary(provider: AgentAccounts(api: api))
+                let profile = try AgentBundleConfiguration().profileName
+                let library = ChatLibrary(provider: AgentAccounts(api: api), remoteAccessProfileName: profile)
                 try await library.restore()
                 try Task.checkCancellation()
                 store = library

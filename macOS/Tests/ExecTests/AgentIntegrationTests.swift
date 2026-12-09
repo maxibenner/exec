@@ -67,7 +67,7 @@ actor FakeAgentTransport: AgentTransport {
                 messages.append(.object(["id": .string(resultID.uuidString), "role": .string("tool"),
                     "callID": .string(callID), "text": .string(""), "outcome": .string(outcome)]))
             }
-            guard case .object(var fixture) = try Self.fixture(state: "completed", result: true) else {
+            guard case .object(var fixture) = try Self.fixture(state: outcome == nil ? "running" : "completed", result: true) else {
                 throw CheckFailure(description: "Expected a snapshot fixture")
             }
             fixture["messages"] = .array(messages)
@@ -78,6 +78,18 @@ actor FakeAgentTransport: AgentTransport {
             try expect(rows[1].id == pendingIDs[callID])
             try expect((rows[1].pendingTool != nil) == (outcome == nil))
             try expect(rows[1].toolResult?.outcome == outcome)
+            let projection = TranscriptItem.project(rows, expandedRuns: [])
+            if let outcome {
+                try expect(!snapshot.showsThinkingIndicator && snapshot.toolActivityLabel == nil)
+                guard projection.count == 1, case .run(let id, 1, false) = projection[0],
+                      case .card(_, let call, let message, true, true)? = TranscriptItem.project(rows, expandedRuns: [id]).last else {
+                    throw CheckFailure(description: "Expected compaction in the finished tool run")
+                }
+                try expect(call.id == callID && message.toolResult?.outcome == outcome)
+            } else {
+                try expect(snapshot.showsThinkingIndicator && snapshot.toolActivityLabel == "Compacting history")
+                try expect(projection.isEmpty)
+            }
         }
     }
 

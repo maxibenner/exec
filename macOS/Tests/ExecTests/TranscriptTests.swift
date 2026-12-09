@@ -11,7 +11,7 @@ import SwiftUI
         }
     }
 
-    func compactionRowsRemainVisibleWithoutAssistantText() throws {
+    func legacyCompactionJoinsToolHistoryOnlyWhenFinished() throws {
         _ = NSApplication.shared
         let state = TranscriptState()
         let view = TranscriptScrollView(state: state)
@@ -19,36 +19,22 @@ import SwiftUI
         defer { view.detach() }
         var activity = Message(role: .assistant, text: "", status: .streaming, compaction: .automatic)
         let placeholder = Message(role: .assistant, text: "", status: .streaming)
-        for status in [Message.Status.streaming, .complete, .interrupted, .failed] {
-            activity.status = status
-            view.update(messages: [activity, placeholder], jumpRequest: 0)
-            view.layoutSubtreeIfNeeded()
-            view.refresh()
-            try expect(state.layout.ids == [activity.id])
-            try expect(view.mountedRowCount == 1 && state.layout.heights[0] >= 30)
-        }
-    }
+        view.update(messages: [activity, placeholder], jumpRequest: 0,
+                    showsThinkingIndicator: true, activityLabel: "Compacting history")
+        view.layoutSubtreeIfNeeded()
+        view.refresh()
+        try expect(state.layout.ids.isEmpty && view.mountedRowCount == 0)
+        try expect(view.thinkingIndicatorFrame != nil)
 
-    func activityIndicatorsKeepRowGeometry() throws {
-        _ = NSApplication.shared
-        func size<V: View>(_ view: V, width: CGFloat) -> NSSize {
-            let host = NSHostingView(rootView: view.frame(width: width).fixedSize(horizontal: false, vertical: true))
-            host.layoutSubtreeIfNeeded()
-            return host.fittingSize
-        }
-        for width: CGFloat in [320, 700] {
-            do {
-                let resting = size(CompactionMessageView(status: .complete), width: width)
-                for status in [Message.Status.streaming, .interrupted, .failed] {
-                    try expect(size(CompactionMessageView(status: status), width: width) == resting)
-                }
+        for (status, outcome) in [(Message.Status.complete, "completed"), (.interrupted, "interrupted"), (.failed, "failed")] {
+            activity.status = status
+            let messages = [activity, placeholder]
+            let collapsed = TranscriptItem.project(messages, expandedRuns: [])
+            guard collapsed.count == 1, case .run(let id, 1, false) = collapsed[0],
+                  case .card(_, let call, let message, true, true)? = TranscriptItem.project(messages, expandedRuns: [id]).last else {
+                throw CheckFailure(description: "Expected a historical tool card for the settled compaction marker")
             }
-        }
-        // Compaction retains its existing activity indicator and reserved space.
-        for running in [true, false] {
-            let host = NSHostingView(rootView: ToolActivityIndicator(isRunning: running,
-                label: "Compaction active"))
-            try expect(host.fittingSize == NSSize(width: 16, height: 16))
+            try expect(call.name == "compact" && message.id == activity.id && message.toolResult?.outcome == outcome)
         }
     }
 

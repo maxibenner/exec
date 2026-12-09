@@ -7,8 +7,6 @@ struct ToolMessageView: View {
 
     var body: some View {
         switch output {
-        case .compaction:
-            CompactionMessageView(status: message.status)
         case .visual(let widget):
             TranscriptVisualMount(visual: state.visual(for: message.id, widget: widget))
         case .shown(let shown):

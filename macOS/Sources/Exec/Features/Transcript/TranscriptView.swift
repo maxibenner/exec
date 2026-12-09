@@ -1157,9 +1157,7 @@ private struct MessageView: View, Equatable {
     }
 
     var body: some View {
-        if message.compaction != nil {
-            CompactionMessageView(status: message.status)
-        } else if let output = message.transcriptToolOutput {
+        if let output = message.transcriptToolOutput {
             ToolMessageView(output: output, state: state, message: message)
         } else if message.role == .user {
             UserMessageBubble(message: message)

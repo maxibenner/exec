@@ -28,6 +28,7 @@ public struct ToolDisplayMetadata: Equatable, Identifiable, Sendable {
 
     // Historical calls and private inspection have metadata, but no settings control.
     private static let nonselectable: [Self] = [
+        .init(name: "compact", label: "Compact history", icon: "arrow.down.right.and.arrow.up.left"),
         .init(name: "inspect_file", label: "Inspect File", icon: "magnifyingglass"),
         .init(name: "write_html", label: "Write HTML draft", icon: "square.and.pencil"),
         .init(name: "read_html", label: "Read HTML draft", icon: "doc.text"),

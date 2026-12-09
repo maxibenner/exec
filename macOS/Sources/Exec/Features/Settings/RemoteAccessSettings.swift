@@ -11,7 +11,30 @@ import SwiftUI
     var error: String?
     private var revision = 0
 
-    init(api: AgentAPI) { self.api = api }
+    // A cold launch can paint the last confirmed switch position immediately.
+    // Do not store live connection state, pairing data, or tentative changes.
+    struct ToggleCache {
+        let preferences: UserDefaults
+        let profileName: String
+        private var key: String { "remoteAccess.enabled.\(profileName)" }
+        var enabled: Bool? { preferences.object(forKey: key) as? Bool }
+
+        func store(_ value: Bool) {
+            if enabled != value { preferences.set(value, forKey: key) }
+        }
+    }
+
+    private let toggleCache: ToggleCache?
+    private let hasSavedToggle: Bool
+    var knowsTogglePosition: Bool { hasSavedToggle || loaded }
+
+    init(api: AgentAPI, toggleCache: ToggleCache? = nil) {
+        self.api = api
+        self.toggleCache = toggleCache
+        let saved = toggleCache?.enabled
+        hasSavedToggle = saved != nil
+        enabled = saved ?? false
+    }
 
     var connection: String {
         guard enabled else { return "Disconnected" }
@@ -43,6 +66,7 @@ import SwiftUI
         let updateRelay = !preservingRelayDraft || !loaded || relay == Self.address(status)
         if status != value { status = value }
         if enabled != value["enabled"].bool { enabled = value["enabled"].bool }
+        if case let .bool(confirmed) = value["enabled"] { toggleCache?.store(confirmed) }
         let address = Self.address(value)
         if updateRelay, relay != address { relay = address }
         if !loaded { loaded = true }

@@ -58,6 +58,8 @@ public struct ToolPresentation: Sendable {
         icon = metadata.icon
         var allowsRawArguments = true
         switch name {
+        case "compact":
+            allowsRawArguments = false
         case "delegate":
             summary = arguments?.title ?? arguments?.task ?? arguments?.tasks?.map { $0.title ?? $0.task }.joined(separator: " · ")
             if let tasks = arguments?.tasks {

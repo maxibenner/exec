@@ -211,7 +211,7 @@ struct TranscriptLayout {
 
 extension Message {
     enum ToolOutput {
-        case compaction, visual(VisualWidget), shown(ToolResult.ShownImage)
+        case visual(VisualWidget), shown(ToolResult.ShownImage)
         case generated(ImageAttachment)
     }
 
@@ -219,8 +219,6 @@ extension Message {
     // infer a publication from tool arguments, prose, or a filename.
     var transcriptToolOutput: ToolOutput? {
         guard role == .tool else { return nil }
-        if let call = pendingTool?.call ?? toolResult?.call,
-           call.name == "compact", call.id.hasPrefix("compaction:") { return .compaction }
         guard status == .complete, pendingTool == nil, let result = toolResult,
               result.outcome == "completed" else { return nil }
         switch result.call.name {
@@ -233,7 +231,7 @@ extension Message {
     }
 
     var isVisibleInTranscript: Bool {
-        if compaction != nil { return true }
+        guard compaction == nil else { return false }
         switch role {
         case .tool: return transcriptToolOutput != nil
         case .user: return true

@@ -81,7 +81,7 @@ struct TranscriptProjection: RandomAccessCollection {
         case .run(let id, let count, let expanded): return .run(id: id, count: count, expanded: expanded)
         case .card(let id, let i, let first, let last):
             // Only finalized tool results produce cards in this immutable snapshot.
-            let message = messages[i]
+            let message = messages[i].projectedToolMessage!
             return .card(id: id, call: message.toolResult!.call, message: message, first: first, last: last)
         }
     }
@@ -118,14 +118,13 @@ struct TranscriptProjection: RandomAccessCollection {
             }
         }
         for index in messages.indices {
-            let message = messages[index]
-            if message.role == .tool, message.compaction == nil,
-               let call = message.toolResult?.call ?? message.pendingTool?.call,
-               !(call.name == "compact" && call.id.hasPrefix("compaction:")) {
+            guard let message = messages[index].projectedToolMessage else { continue }
+            if message.role == .tool {
                 // A running call can already have a partial result (e.g. delegate).
                 // Until finalized it belongs to the activity/approval surface only.
                 guard let result = message.toolResult, message.pendingTool == nil,
                       message.status != .streaming, result.outcome != "running" else { continue }
+                let call = result.call
                 let entry: Entry = (owners[call.id] ?? message.id, call, index)
                 if ["failed", "denied", "interrupted", "not_executed"].contains(result.outcome) {
                     calls.append(entry)
@@ -173,5 +172,23 @@ struct TranscriptProjection: RandomAccessCollection {
     private static func traceID(_ kind: String, owner: UUID, call: String) -> UUID {
         let digest = SHA256.hash(data: Data("exec.tool-trace.\(kind):\(owner):\(call)".utf8))
         return digest.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
+    }
+}
+
+private extension Message {
+    /// Keep older transcript-only markers readable without changing stored history.
+    var projectedToolMessage: Self? {
+        guard compaction != nil else { return self }
+        let outcome: String, fallback: String
+        switch status {
+        case .streaming: return nil
+        case .complete: (outcome, fallback) = ("completed", "Conversation history compacted.")
+        case .interrupted: (outcome, fallback) = ("interrupted", "Compaction interrupted.")
+        case .failed: (outcome, fallback) = ("failed", "Compaction failed.")
+        }
+        let call = ToolCall(id: "compaction:\(id.uuidString.lowercased())", name: "compact", arguments: "{}")
+        let body = Self.hasNonWhitespaceText(text) ? text : fallback
+        return Message(id: id, role: .tool, text: body, status: status,
+                       toolResult: .init(call: call, text: body, outcome: outcome))
     }
 }

@@ -53,8 +53,14 @@ import SwiftUI
         var publication = ToolResult(call: show, text: "Published", outcome: "completed")
         publication.shownImage = .init(title: "Chart", summary: "Published", preferredHeight: 320, attachment: nil)
         let artifact = Message(role: .tool, text: "Published", toolResult: publication)
-        for boundary in [artifact, Message(role: .assistant, text: "Answer"), Message(role: .user, text: "Next"),
-                         Message(role: .assistant, text: "", compaction: .automatic)] {
+        let compact = call("compaction:summary", "compact")
+        history = [plan, readResult, Message(role: .assistant, text: "", toolCalls: [compact]),
+                   Message(role: .tool, text: "", status: .streaming, pendingTool: .init(call: compact))]
+        try expect(rows(open: [id]) == singleOpen)
+        history[history.count - 1] = result(compact)
+        try expect(rows() == [.run(id: id, count: 2, expanded: false)])
+
+        for boundary in [artifact, Message(role: .assistant, text: "Answer"), Message(role: .user, text: "Next")] {
             let nextPlan = Message(role: .assistant, text: "", toolCalls: [read])
             history = [plan, readResult, result(inspect), searchResult, boundary, nextPlan, result(read)]
             let split = rows(open: [id])

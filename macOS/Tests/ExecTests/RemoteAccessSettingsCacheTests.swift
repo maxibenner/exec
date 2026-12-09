@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import Foundation
 import Observation
 import os
@@ -62,6 +64,53 @@ private actor RemoteSettingsTransport: AgentTransport {
         defer { other.closePresentations() }
         try expect(!other.remoteAccessSettings.loaded && other.remoteAccessSettings.status == .null)
         try expect(other.remoteAccessSettings !== reopened.settings)
+    }
+
+    func firstFrameUsesConfirmedPositionAcrossLaunches() async throws {
+        _ = NSApplication.shared
+        let suite = "exec-remote-toggle-\(UUID())"
+        let preferences = UserDefaults(suiteName: suite)!
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let transport = FakeAgentTransport()
+        let provider = AgentAccounts(api: AgentAPI(transport: transport))
+        let first = ChatLibrary(provider: provider, preferences: preferences, remoteAccessProfileName: "Test")
+        defer { first.closePresentations() }
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 600, height: 420),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        defer { window.contentView = nil }
+        func open(_ library: ChatLibrary) -> NSSwitch? {
+            let host = NSHostingView(rootView: RemoteAccessSettingsView(settings: library.remoteAccessSettings))
+            window.contentView = host
+            host.layoutSubtreeIfNeeded()
+            func findSwitch(_ view: NSView) -> NSSwitch? {
+                (view as? NSSwitch) ?? view.subviews.lazy.compactMap(findSwitch).first
+            }
+            return findSwitch(host)
+        }
+
+        try expect(open(first) == nil) // No cached value: don't mount a switch in the wrong position.
+        try await transport.reply("/v1/remote", status(true, "connected"))
+        try await first.remoteAccessSettings.refresh()
+        try expect(open(first)?.state == .on)
+        try expect(open(first)?.state == .on) // Remount the settings row from the same model.
+
+        let relaunched = ChatLibrary(provider: provider, preferences: preferences, remoteAccessProfileName: "Test")
+        defer { relaunched.closePresentations() }
+        try expect(!relaunched.remoteAccessSettings.loaded && open(relaunched)?.state == .on)
+        try expect(relaunched.remoteAccessSettings.status == .null) // Live connection details aren't persisted.
+        await relaunched.remoteAccessSettings.save(enabled: false)
+        let beforeRefresh = await transport.requests
+        // Mounting the form can issue a read of its own; never write from a cached position.
+        try expect(beforeRefresh.allSatisfy { $0.method == "GET" })
+
+        let otherProfile = ChatLibrary(provider: provider, preferences: preferences, remoteAccessProfileName: "Other")
+        defer { otherProfile.closePresentations() }
+        try expect(open(otherProfile) == nil)
+        try await transport.reply("/v1/remote", status(false, "disconnected"))
+        try await relaunched.remoteAccessSettings.refresh()
+        try expect(open(relaunched)?.state == .off)
+        let cache = RemoteAccessSettings.ToggleCache(preferences: preferences, profileName: "Test")
+        try expect(cache.enabled == false)
     }
 
     func refreshPublishesOnlyChangesAndPreservesRelayDraft() async throws {

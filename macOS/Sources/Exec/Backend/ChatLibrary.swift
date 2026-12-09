@@ -90,13 +90,17 @@ import Observation
     func setDefaultEffort(_ effort: String?) { defaultEffort = effort }
 
     init(provider: any ChatProvider, preferences: UserDefaults = .standard, residentLimit: Int = 8,
+         remoteAccessProfileName: String? = nil,
          synchronizationSleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
         self.synchronizationSleep = synchronizationSleep
         self.provider = provider
         self.preferences = preferences
         self.residentLimit = max(1, residentLimit)
         sessions = SessionCatalog(api: provider.api, preferences: preferences)
-        remoteAccessSettings = RemoteAccessSettings(api: provider.api)
+        let remoteToggleCache = remoteAccessProfileName.map {
+            RemoteAccessSettings.ToggleCache(preferences: preferences, profileName: $0)
+        }
+        remoteAccessSettings = RemoteAccessSettings(api: provider.api, toggleCache: remoteToggleCache)
         current = ChatStore(provider: provider, disabledTools: ["shell"])
         if let data = preferences.data(forKey: Self.modelCacheKey),
            let cached = try? JSONDecoder().decode([ChatModel].self, from: data) {
