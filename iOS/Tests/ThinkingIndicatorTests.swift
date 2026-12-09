@@ -158,7 +158,17 @@ private actor ThinkingClock {
         await settle { store.thinking.visible == ["one"] }
         store.selected = "one"
         XCTAssertEqual(store.thinking.visible, ["one"])
+        store.selected = "three"; store.snapshot = snapshot("three")
+        await settle { await clock.delays.count == 2 }
         await store.suspend()
+        await clock.release() // Even a cancelled delay that returns must not become visible offline.
+        store.selected = "one"
+        XCTAssertEqual(store.thinking.visible, ["one"], "Reopening cached reasoning needs neither a reconnect nor a new delay")
+        store.selected = "three"
+        XCTAssertEqual(store.thinking.visible, ["one"], "Do not infer new activity from a cached running snapshot")
+        store.selected = "one"
+        store.connected = true
+        store.snapshot = snapshot("one", state: "completed")
         XCTAssertTrue(store.thinking.visible.isEmpty)
     }
 }

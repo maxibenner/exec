@@ -31,9 +31,15 @@ import ExecRemote
         return hasStreamingText ? nil : operationID
     }
 
-    func update(_ snapshot: RemoteJSON, suppressed: Bool = false) {
+    func update(_ snapshot: RemoteJSON, suppressed: Bool = false, connected: Bool = true) {
         guard let id = snapshot["id"].string else { return }
         let operation = suppressed ? nil : Self.operation(in: snapshot)
+        // Offline navigation can reapply a resident snapshot. Keep only activity that
+        // was actually displayed for this operation; never start a gap from stale data.
+        if !connected {
+            if !visible.contains(id) || gaps[id]?.operationID != operation { remove(id) }
+            return
+        }
         if let operation, snapshot["activeToolCallID"].string?.isEmpty == false {
             if gaps[id]?.operationID != operation || !visible.contains(id) {
                 remove(id)
@@ -61,6 +67,10 @@ import ExecRemote
 
     func retain(_ isResident: (String) -> Bool) {
         for id in Set(gaps.keys).union(visible) where !isResident(id) { remove(id) }
+    }
+
+    func cancelPendingDelays() {
+        for id in Set(gaps.keys).subtracting(visible) { remove(id) }
     }
 
     func reset() { retain { _ in false } }

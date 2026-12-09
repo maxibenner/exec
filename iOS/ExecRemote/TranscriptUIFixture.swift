@@ -33,7 +33,7 @@ import ExecRemote
     private static var turns: [String: Turn] = [:]
     private static var failedEarlierRequests: Set<String> = []
 
-    static func request(_ method: String, _ path: String, body: RemoteJSON?) async throws -> RemoteJSON? {
+    static func request(_ method: String, _ path: String, body: RemoteJSON?, resumedToolReply: Bool) async throws -> RemoteJSON? {
         guard enabled, path.hasPrefix("/v1/conversations/") else { return nil }
         let parts = path.split(separator: "/")
         guard parts.count >= 4 else { return nil }
@@ -52,7 +52,7 @@ import ExecRemote
         let tools = ProcessInfo.processInfo.arguments.contains("--transcript-tools")
         let markdown = ProcessInfo.processInfo.arguments.contains("--transcript-markdown")
         // Stable phases for accessibility checks, independent of poll timing.
-        let replying = tools && ProcessInfo.processInfo.arguments.contains("--transcript-tool-reply")
+        let replying = tools && (resumedToolReply || ProcessInfo.processInfo.arguments.contains("--transcript-tool-reply"))
         let generatingArguments = tools && id == "fixture-2" && !replying
         var messages = tools ? toolMessages(generatingArguments: generatingArguments) : markdown ? markdownMessages : scrollMessages(id)
         if id == lightboxSessionID { messages = lightboxMessages }

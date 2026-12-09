@@ -166,8 +166,8 @@ import ExecRemote
     ]
     private var created: [RemoteJSON] = []
     private var deleted: Set<String> = []
-    fileprivate func request(_ method: String, _ path: String, body: RemoteJSON?) async throws -> RemoteJSON {
-        if demo == nil, let response = try await TranscriptUIFixture.request(method, path, body: body) { return response }
+    fileprivate func request(_ method: String, _ path: String, body: RemoteJSON?, resumedToolReply: Bool) async throws -> RemoteJSON {
+        if demo == nil, let response = try await TranscriptUIFixture.request(method, path, body: body, resumedToolReply: resumedToolReply) { return response }
         if method == "DELETE" {
             try await Task.sleep(for: .seconds(3))
             if ProcessInfo.processInfo.arguments.contains("--delete-fails") { throw RemoteFailure("Fixture deletion failed.") }
@@ -374,6 +374,9 @@ private actor FixtureTransport: RemoteTransport {
     var isConnected = false
     private var connectionAttempts = 0
     private var folderConnectionLost = false
+    private var resumedToolReply: Bool {
+        connectionAttempts > 1 && ProcessInfo.processInfo.arguments.contains("--resume-tool-fixture")
+    }
 
     init(fixture: RemoteUIFixture) { self.fixture = fixture }
 
@@ -383,6 +386,10 @@ private actor FixtureTransport: RemoteTransport {
         if connectionAttempts == 1, arguments.contains("--delayed-startup-fixture")
             || arguments.contains("--delayed-host-failure-fixture") {
             try await Task.sleep(for: .seconds(10))
+        }
+        if resumedToolReply {
+            // Leave the foreground transcript observable before any fresh read can succeed.
+            try await Task.sleep(for: .seconds(12))
         }
         if folderConnectionLost || arguments.contains("--settings-offline") || arguments.contains("--offline-actions-fixture")
             || (arguments.contains("--recovering-host-fixture") && connectionAttempts == 1) {
@@ -409,7 +416,7 @@ private actor FixtureTransport: RemoteTransport {
             isConnected = false
             throw RemoteFailure("Fixture folder connection lost.")
         }
-        return try await fixture.request(method, path, body: body)
+        return try await fixture.request(method, path, body: body, resumedToolReply: resumedToolReply)
     }
 }
 #endif

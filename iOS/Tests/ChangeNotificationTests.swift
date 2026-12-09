@@ -139,7 +139,7 @@ private actor ObservationClock {
 
         await transport.disconnect()
         try await until { await clock.delays.count == 1 }
-        XCTAssertTrue(store.thinking.visible.isEmpty)
+        XCTAssertEqual(store.thinking.visible, ["session"], "Keep the last observed gap during reconnect")
         await transport.setConversation(streaming) // The reconnect snapshot omits the now-false flag.
         await transport.emit(notice("4")); await clock.advance()
         try await until { store.lastChangeNotification == self.notice("4") }

@@ -37,7 +37,7 @@ extension RelayClient: RemoteTransport {}
     var host: PairedHost?
     var connected = false {
         didSet {
-            if !connected { thinking.reset(); immediateSend = nil }
+            if !connected { thinking.cancelPendingDelays(); immediateSend = nil }
         }
     }
     private(set) var isConnecting = false
@@ -370,8 +370,8 @@ extension RelayClient: RemoteTransport {}
         let id = value["id"].string ?? ""
         let stopPending = pendingStops[id].map { $0 == value["operation"]["id"].string } ?? false
         let mutatingBeforeEntry = mutations.contains(.conversation(id)) && value["activeToolCallID"].string?.isEmpty != false
-        thinking.update(value, suppressed: !connected || stopPending || cancellingOperations[id] != nil ||
-                        deletions.pendingIDs.contains(id) || mutatingBeforeEntry)
+        thinking.update(value, suppressed: stopPending || cancellingOperations[id] != nil ||
+                        deletions.pendingIDs.contains(id) || mutatingBeforeEntry, connected: connected)
     }
     var active: Bool { RemoteMessageSubmission.isActive(snapshot) || currentOperationID != nil }
     private var currentOperationID: String? {
@@ -857,7 +857,6 @@ extension RelayClient: RemoteTransport {}
     }
     private func disconnectConnection() async {
         cancelConversationReads()
-        thinking.reset()
         lastChangeNotification = nil
         connectionGeneration += 1
         snapshotGeneration += 1

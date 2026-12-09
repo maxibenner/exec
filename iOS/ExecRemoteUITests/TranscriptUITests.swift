@@ -203,6 +203,25 @@ import XCTest
         XCTAssertTrue(reply.exists)
     }
 
+    func testResumeShowsCachedToolFooterUntilReplySnapshot() {
+        let app = launch(["--transcript-tools", "--resume-tool-fixture"])
+        let table = app.tables["native-transcript"]
+        let activity = table.staticTexts["Print active"]
+        let reply = table.cells["transcript-message-reply"]
+        XCTAssertTrue(activity.waitForExistence(timeout: 5))
+
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 3) || app.state == .runningBackgroundSuspended)
+        app.activate()
+
+        XCTAssertTrue(app.navigationBars["Session 1"].exists)
+        XCTAssertTrue(activity.waitForExistence(timeout: 3), "Show the cached tool name during reconnect.")
+        XCTAssertFalse(reply.exists)
+        XCTAssertTrue(reply.waitForExistence(timeout: 25), "The reconnected host must deliver the reply snapshot.")
+        XCTAssertFalse(activity.exists)
+        XCTAssertFalse(table.staticTexts["Reasoning"].exists)
+    }
+
     func testLiveBadgeShowsFinalizedToolsAboveCurrentActivity() {
         let app = launch(["--transcript-tools"])
         let table = app.tables["native-transcript"]
