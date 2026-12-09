@@ -28,7 +28,9 @@ import XCTest
         var saved: Payload?
         tile.configure(key: "first", label: "Sky", aspectRatio: nil, cached: { cacheReads += 1; return nil }, load: {
             attempts += 1; return attempts == 1 ? invalid : valid
-        }, save: { saved = ($0, $1) }, metadata: { 2 })
+        }, save: { destination, data, mime in
+            XCTAssertEqual(destination, .files); saved = (data, mime)
+        }, metadata: { 2 })
         try await waitUntil { tile.aspectRatio == 2 }
         XCTAssertEqual(cacheReads, 1); XCTAssertEqual(attempts, 0)
         XCTAssertEqual(tile.accessibilityLabel, "Sky")
@@ -65,12 +67,12 @@ import XCTest
             let payload = await withCheckedContinuation { delayed = $0 }
             returnedCancelled = Task.isCancelled
             return payload
-        }, save: { _, _ in XCTFail() }, metadata: { nil })
+        }, save: { _, _, _ in XCTFail() }, metadata: { nil })
         XCTAssertTrue(tile.accessibilityActivate())
         try await waitUntil { delayed != nil }
         let second = png(20, 40)
         tile.configure(key: "B", label: "B", aspectRatio: nil, cached: { second }, load: { XCTFail(); return second },
-                       save: { _, _ in }, metadata: { XCTFail("Cache hit already supplied dimensions"); return nil })
+                       save: { _, _, _ in }, metadata: { XCTFail("Cache hit already supplied dimensions"); return nil })
         try await waitUntil { tile.aspectRatio == 0.5 }
         delayed?.resume(returning: png(40, 20))
         try await waitUntil { returnedCancelled }
@@ -89,7 +91,7 @@ import XCTest
         view.configureImages { tile, ref in
             tile.configure(key: ref.alt, label: ref.alt, aspectRatio: nil, cached: {
                 reads += 1; return ref.alt == "Cached" ? portrait : nil
-            }, load: { XCTFail("Must not fetch image bytes on mount"); return portrait }, save: { _, _ in }, metadata: {
+            }, load: { XCTFail("Must not fetch image bytes on mount"); return portrait }, save: { _, _, _ in }, metadata: {
                 metadataReads += 1; return 0.5
             })
         }

@@ -80,6 +80,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
         var imageData: ImageData = { _, _, _, _ in nil }
         var imageRatio: ImageRatio = { _, _, _ in nil }
         var illustrationImage: IllustrationImage = { _, _, _, _ in nil }
+        var photoSaver = TranscriptPhotoSaver()
         fileprivate let imagePresenter = TranscriptImagePresenter()
         private var source: UITableViewDiffableDataSource<Int, String>?
         private var items: [String: RemoteTranscriptRow] = [:]
@@ -230,9 +231,23 @@ struct NativeTranscript: UIViewControllerRepresentable {
                 guard current() else { throw CancellationError() }
                 guard let bytes else { throw RemoteFailure("Image is unavailable.") }
                 return bytes
-            }, save: { [weak self, weak tile] data, mime in
-                guard let self, tile?.window != nil, self.items[messageID] != nil else { return }
-                self.imagePresenter.show(data, mime: mime, action: .save, in: scope)
+            }, save: { [weak self, weak tile] destination, data, mime in
+                guard let self, let tile, tile.window != nil, self.items[messageID] != nil, current() else { return }
+                switch destination {
+                case .files:
+                    self.imagePresenter.show(data, mime: mime, action: .save, in: scope)
+                case .photos:
+                    let isCurrent = { [weak self, weak tile, generation = tile.generation] in
+                        current() && tile?.generation == generation && tile?.window != nil && self?.items[messageID] != nil
+                    }
+                    Task { [photoSaver = self.photoSaver, weak self] in
+                        do { try await photoSaver.save(data, isCurrent: isCurrent) }
+                        catch {
+                            guard isCurrent() else { return }
+                            self?.imagePresenter.showError(title: "Couldn’t Save Image to Photos", error: error)
+                        }
+                    }
+                }
             }, open: { [weak self, weak tile] data, mime in
                 guard let self, tile?.window != nil, self.items[messageID] != nil else { return }
                 self.imagePresenter.show(data, mime: mime, action: .preview(label), in: scope)
@@ -504,11 +519,17 @@ struct NativeTranscript: UIViewControllerRepresentable {
         } catch {
             discardCopy()
             let title: String = switch action { case .save: "Couldn’t Save Image"; case .preview: "Couldn’t Open Image" }
-            let alert = UIAlertController(title: title, message: error.localizedDescription, preferredStyle: .alert)
-            alert.addAction(UIAlertAction(title: "OK", style: .default))
-            self.panel = alert
-            presenter.present(alert, animated: true)
+            showError(title: title, error: error)
         }
+    }
+
+    func showError(title: String, error: Error) {
+        guard panel == nil, let presenter, presenter.viewIfLoaded?.window != nil,
+              presenter.presentedViewController == nil else { return }
+        let alert = UIAlertController(title: title, message: error.localizedDescription, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        panel = alert
+        presenter.present(alert, animated: true)
     }
 
     func numberOfPreviewItems(in controller: QLPreviewController) -> Int { item == nil ? 0 : 1 }

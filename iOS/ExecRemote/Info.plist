@@ -10,6 +10,7 @@
 <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
 <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
 <key>LSRequiresIPhoneOS</key><true/>
+<key>NSPhotoLibraryAddUsageDescription</key><string>Save transcript images you choose to your photo library.</string>
 <key>NSCameraUsageDescription</key><string>Scan a pairing QR code displayed by your Exec agent.</string>
 <key>NSLocalNetworkUsageDescription</key><string>Connect directly to your Exec agent or development relay on the local network.</string>
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>

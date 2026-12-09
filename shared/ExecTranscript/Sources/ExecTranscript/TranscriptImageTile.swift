@@ -5,14 +5,20 @@ import UniformTypeIdentifiers
 
 /// Inline transcript preview. The key must identify immutable bytes within the host/session.
 @MainActor public final class TranscriptImageTile: UIView, UIContextMenuInteractionDelegate {
+    public enum SaveDestination: String, CaseIterable {
+        case files = "Save Image to Files"
+        case photos = "Save Image to Photos"
+
+        fileprivate var symbol: String { self == .files ? "square.and.arrow.down" : "photo" }
+    }
     private typealias Payload = (Data, String)
     private enum State { case unavailable, ready, loading, failed, displayed }
     private var state = State.unavailable { didSet { render() } }
     private var key: String?
-    private var generation = UUID()
+    public private(set) var generation = UUID()
     private var task: Task<Void, Never>?
     private var load: (@MainActor () async throws -> Payload)?
-    private var save: (@MainActor (Data, String) -> Void)?
+    private var save: (@MainActor (SaveDestination, Data, String) -> Void)?
     private var open: (@MainActor (Data, String) -> Void)?
     private var original: Payload?
     private var providedRatio: CGFloat?
@@ -28,7 +34,6 @@ import UniformTypeIdentifiers
     private let preview = UIImageView()
     private let download = UIButton(type: .system)
     private let spinner = UIActivityIndicatorView(style: .medium)
-    private static let saveTitle = "Save Image to Files"
 
     public override init(frame: CGRect) {
         super.init(frame: frame)
@@ -54,7 +59,7 @@ import UniformTypeIdentifiers
     public func configure(key: String, label: String, aspectRatio: CGFloat?,
                           cached: @escaping @MainActor () async -> (Data, String)?,
                           load: @escaping @MainActor () async throws -> (Data, String),
-                          save: @escaping @MainActor (Data, String) -> Void,
+                          save: @escaping @MainActor (SaveDestination, Data, String) -> Void,
                           open: (@MainActor (Data, String) -> Void)? = nil,
                           metadata: @escaping @MainActor () async -> CGFloat?) {
         let oldRatio = self.aspectRatio
@@ -141,9 +146,11 @@ import UniformTypeIdentifiers
                 accessibilityTraits.insert(.button)
                 accessibilityHint = "Opens the full-size image"
             }
-            accessibilityCustomActions = [UIAccessibilityCustomAction(name: Self.saveTitle) { [weak self, generation] _ in
-                self?.saveOriginal(generation) ?? false
-            }]
+            accessibilityCustomActions = SaveDestination.allCases.map { destination in
+                UIAccessibilityCustomAction(name: destination.rawValue) { [weak self, generation] _ in
+                    self?.saveOriginal(to: destination, generation: generation) ?? false
+                }
+            }
         }
     }
     public override func accessibilityActivate() -> Bool {
@@ -164,16 +171,18 @@ import UniformTypeIdentifiers
         open?(original.0, original.1)
     }
 
-    @discardableResult private func saveOriginal(_ generation: UUID) -> Bool {
+    @discardableResult private func saveOriginal(to destination: SaveDestination, generation: UUID) -> Bool {
         guard self.generation == generation, let original, let save else { return false }
-        save(original.0, original.1); return true
+        save(destination, original.0, original.1); return true
     }
     public func contextMenuInteraction(_ interaction: UIContextMenuInteraction, configurationForMenuAtLocation location: CGPoint) -> UIContextMenuConfiguration? {
         guard state == .displayed else { return nil }
         return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self, generation] _ in
-            UIMenu(children: [UIAction(title: Self.saveTitle, image: UIImage(systemName: "square.and.arrow.down")) { _ in
-                self?.saveOriginal(generation)
-            }])
+            UIMenu(children: SaveDestination.allCases.map { destination in
+                UIAction(title: destination.rawValue, image: UIImage(systemName: destination.symbol)) { _ in
+                    self?.saveOriginal(to: destination, generation: generation)
+                }
+            })
         }
     }
 }

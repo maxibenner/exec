@@ -1,4 +1,5 @@
 import CryptoKit
+import Photos
 import XCTest
 import UIKit
 import SwiftUI
@@ -264,8 +265,71 @@ import ExecTranscript
         XCTAssertEqual(downloads, [.asset(portrait)])
         let menu = try XCTUnwrap(first.interactions.compactMap { $0 as? UIContextMenuInteraction }.first)
         XCTAssertNotNil(first.contextMenuInteraction(menu, configurationForMenuAtLocation: .zero))
-        XCTAssertEqual(first.accessibilityCustomActions?.first?.name, "Save Image to Files")
+        XCTAssertEqual(first.accessibilityCustomActions?.map(\.name), ["Save Image to Files", "Save Image to Photos"])
         XCTAssertTrue(try outgoingBubble(containing: first) === bubble)
+    }
+
+    func testPhotosActionUsesDisplayedOriginalAndRechecksGenerationAfterAuthorization() async throws {
+        let (window, table, coordinator) = mount()
+        defer { coordinator.detach(table); window.isHidden = true }
+        let id = UUID(), size = CGSize(width: 1400, height: 100)
+        let png = UIGraphicsImageRenderer(size: size).pngData { $0.fill(CGRect(origin: .zero, size: size)) }
+        let message: RemoteJSON = .object(["id": .string("input"), "role": .string("user"),
+            "images": .array([.object(["id": .string(id.uuidString)])])])
+        let snapshot: RemoteJSON = .object(["id": .string("fixture"), "messages": .array([message])])
+        var reads = 0, writes: [Data] = []
+        var permission: CheckedContinuation<PHAuthorizationStatus, Never>?
+        coordinator.imageData = { _, _, _, cacheOnly in
+            XCTAssertTrue(cacheOnly); reads += 1; return (png, "image/png")
+        }
+        coordinator.photoSaver = TranscriptPhotoSaver(authorization: {
+            await withCheckedContinuation { permission = $0 }
+        }, addPhoto: { writes.append($0) })
+        func publish(generation: Int) {
+            coordinator.update(conversationID: "fixture", snapshot: snapshot, showsThinkingIndicator: false,
+                               viewState: TranscriptViewState(generation: generation), table: table)
+        }
+        publish(generation: 0)
+        try await settle(table)
+        func findTile(_ view: UIView) -> TranscriptImageTile? {
+            if let tile = view as? TranscriptImageTile { return tile }
+            return view.subviews.compactMap(findTile).first
+        }
+        let tile = try XCTUnwrap(findTile(table))
+        let action = try XCTUnwrap(tile.accessibilityCustomActions?.first { $0.name == "Save Image to Photos" })
+        XCTAssertNil(permission, "Displaying a cached image must not prompt")
+        func startSave() async throws -> CheckedContinuation<PHAuthorizationStatus, Never> {
+            XCTAssertEqual(action.actionHandler?(action), true)
+            try await settle(table)
+            defer { permission = nil }
+            return try XCTUnwrap(permission)
+        }
+        try await startSave().resume(returning: .authorized)
+        try await settle(table)
+        XCTAssertEqual(writes, [png]); XCTAssertEqual(reads, 1)
+
+        let delayed = try await startSave()
+        publish(generation: 1) // Same row and source, but no longer the same owner.
+        delayed.resume(returning: .authorized)
+        try await settle(table)
+        XCTAssertEqual(writes, [png]); XCTAssertEqual(action.actionHandler?(action), false)
+    }
+
+    func testPhotoSaveErrorsOfferFilesWithoutRequiringLibraryReadAccess() async {
+        for status in [PHAuthorizationStatus.denied, .restricted, .authorized] {
+            let saver = TranscriptPhotoSaver(authorization: { status }, addPhoto: { _ in
+                XCTAssertEqual(status, .authorized, "Do not attempt a write without permission")
+                throw RemoteFailure("Library unavailable.")
+            })
+            do {
+                try await saver.save(Data([1]), isCurrent: { true })
+                XCTFail("Expected an actionable failure")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("Save Image to Files"))
+                if status == .denied { XCTAssertTrue(error.localizedDescription.contains("Settings")) }
+                if status == .authorized { XCTAssertTrue(error.localizedDescription.contains("Library unavailable")) }
+            }
+        }
     }
 
     func testImageRowsUseLocalCacheAndScopedMetadataUntilActivated() async throws {
