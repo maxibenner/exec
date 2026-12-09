@@ -3,14 +3,22 @@ import SwiftUI
 
 @main struct TranscriptLibraryApp: App {
     var body: some Scene {
+        #if SELECTION_LOUPE
+        Window("Selection Loupe Test", id: "selection-loupe") {
+            SelectionLoupeDemo()
+        }
+        .defaultSize(width: 720, height: 560)
+        #else
         Window("Transcript Component Library", id: "transcript-library") {
             TranscriptGallery()
                 .frame(minWidth: 480, minHeight: 400)
         }
         .defaultSize(width: 860, height: 760)
+        #endif
     }
 }
 
+#if !SELECTION_LOUPE
 private struct TranscriptGallery: View {
     private enum Appearance: String, CaseIterable {
         case light = "Light", dark = "Dark"
@@ -101,3 +109,4 @@ private struct TranscriptGallery: View {
         }
     }
 }
+#endif
