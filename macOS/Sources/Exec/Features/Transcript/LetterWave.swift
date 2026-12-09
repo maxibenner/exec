@@ -53,6 +53,12 @@ struct LetterWave: View {
         return letters
     }
 
+    struct RestingInk: ShapeStyle {
+        func resolve(in environment: EnvironmentValues) -> Color {
+            Palette(environment).restingColor
+        }
+    }
+
     private struct Palette {
         let rest: (Double, Double, Double)
         let blue: (Double, Double, Double)

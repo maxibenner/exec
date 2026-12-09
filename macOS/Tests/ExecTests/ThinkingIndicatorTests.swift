@@ -242,12 +242,12 @@ import AppKit
         try expect(footer.minY == state.layout.totalHeight - 8 + view.topInset)
         try expect(footer.maxY < view.documentView!.frame.height - 140)
         try expect(view.documentView!.frame.height == originalHeight + 40)
-        try expect(footer.height == 40 && footer.minX == (view.contentSize.width - state.layout.width) / 2)
+        try expect(footer.height == 16 && footer.minX == (view.contentSize.width - state.layout.width) / 2)
         let origin = view.contentView.bounds.origin
         for label in ["Reading file", String(repeating: "A long tool description ", count: 40), nil] {
             update(true, label: label, symbol: label == nil ? nil : "doc.text")
             try expect(view.thinkingIndicatorFrame == footer)
-            try expect(view.documentView!.frame.height == originalHeight + footer.height)
+            try expect(view.documentView!.frame.height == originalHeight + 40)
             try expect(view.contentView.bounds.origin == origin)
         }
         let oldY = footer.minY

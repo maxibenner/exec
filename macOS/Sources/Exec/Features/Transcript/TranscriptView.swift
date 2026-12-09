@@ -353,7 +353,6 @@ private struct VirtualTranscript: NSViewRepresentable {
         if self.activityLabel != activityLabel || self.activitySymbol != activitySymbol {
             self.activitySymbol = activitySymbol
             self.activityLabel = activityLabel
-            thinkingFooter?.layer?.removeAnimation(forKey: "thinkingEntrance")
             thinkingFooter?.rootView = ThinkingFooter(label: activityLabel, symbol: activitySymbol)
         }
         self.bottomInset = max(0, bottomInset)
@@ -429,14 +428,6 @@ private struct VirtualTranscript: NSViewRepresentable {
             let footer = NSHostingView(rootView: ThinkingFooter(label: activityLabel, symbol: activitySymbol))
             thinkingFooter = footer
             content.addSubview(footer)
-            if activityLabel == nil, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                footer.wantsLayer = true
-                let fade = CABasicAnimation(keyPath: "opacity")
-                fade.fromValue = 0
-                fade.toValue = 1
-                fade.duration = 0.4
-                footer.layer?.add(fade, forKey: "thinkingEntrance")
-            }
         }
         // Use the same committed geometry as the message rows.
         if let footer = thinkingFooter {
@@ -532,7 +523,7 @@ private struct VirtualTranscript: NSViewRepresentable {
         guard let top = layout.readOffset(for: id), let height = layout.readHeights[id] else { return nil }
         let origin: CGFloat
         if state.followsLatest {
-            let footer: CGFloat = showsThinkingIndicator ? ThinkingFooter.height : 0
+            let footer: CGFloat = showsThinkingIndicator ? ThinkingFooter.reservedHeight : 0
             origin = max(0, layout.readTotalHeight + footer + bottomInset + topInset - contentSize.height)
         } else if let anchor = state.sourceReadAnchor {
             guard let start = layout.readOffset(for: anchor.id) else { return nil }
@@ -973,7 +964,7 @@ private struct VirtualTranscript: NSViewRepresentable {
         } ?? 0
         // This is a minimum height, not a fixed footer: answers consume the blank
         // space, then extend naturally below the fold without moving the reader.
-        let footerHeight: CGFloat = showsThinkingIndicator ? ThinkingFooter.height : 0
+        let footerHeight: CGFloat = showsThinkingIndicator ? ThinkingFooter.reservedHeight : 0
         let size = CGSize(width: contentSize.width,
                           height: max(contentSize.height + turnTop,
                                       state.layout.totalHeight + footerHeight + bottomInset + topInset))
@@ -1006,7 +997,9 @@ private struct VirtualTranscript: NSViewRepresentable {
 }
 
 private struct ThinkingFooter: View {
-    static let height: CGFloat = 40
+    // Keep the original text-row center. The extra scroll space belongs below it.
+    static let height: CGFloat = 16
+    static let reservedHeight: CGFloat = 40
     let label: String?
     let symbol: String?
 
@@ -1014,15 +1007,14 @@ private struct ThinkingFooter: View {
         HStack(alignment: .center, spacing: 7) {
             if let label {
                 Image(systemName: symbol ?? "wrench.and.screwdriver")
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(LetterWave.RestingInk())
                     .fixedSize()
                 LetterWave(label: label)
             } else {
                 WorkingIndicator().frame(width: 28, height: 16)
             }
         }
-        // Both children use the same leading edge and vertical center. The
-        // scroll document reserves this exact height regardless of phase.
+        // Both states share the same leading edge and vertical center.
         .frame(maxWidth: .infinity, minHeight: Self.height, maxHeight: Self.height, alignment: .leading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(verbatim: label ?? "Reasoning"))

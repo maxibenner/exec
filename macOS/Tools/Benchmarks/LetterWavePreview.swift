@@ -35,7 +35,7 @@ private struct Demo: View {
             VStack(alignment: .leading, spacing: 0) {
                 Text("CURRENT   /   LETTER WAVE").font(.caption.bold()).foregroundStyle(.secondary)
                 HStack(spacing: 7) {
-                    Image(systemName: tool.symbol).foregroundStyle(Color.accentColor)
+                    Image(systemName: tool.symbol).foregroundStyle(LetterWave.RestingInk())
                     LetterWave(label: tool.rawValue)
                 }.frame(maxWidth: .infinity, minHeight: 40, maxHeight: 40, alignment: .leading)
             }.padding(.horizontal, 12).padding(.top, 8).background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
