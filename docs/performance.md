@@ -258,6 +258,11 @@ It has no account access and does not modify the app's selected design. It uses 
 separate SwiftUI Canvas renderer for experimentation, not the production AppKit
 renderer; do not use this ten-animation window for performance comparisons.
 
+From `macOS/`, run `./scripts/preview-letter-wave.sh` for the standalone native
+tool-label study. Choose a sample tool, then **Play handoff** to switch from
+the stationary letter-color wave to the production reasoning dots. No tool
+calls are executed and the live transcript is unchanged.
+
 ## Sidebar animation checks
 
 ```sh
