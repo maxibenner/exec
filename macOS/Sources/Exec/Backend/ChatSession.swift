@@ -1,7 +1,6 @@
 import Foundation
 import Observation
 import CryptoKit
-import ExecTranscript
 
 /// Window-local presentation of a Rust conversation. No inference loop, tool executor,
 /// provider context, checkpoint writer or recovery logic lives in the frontend.
@@ -137,8 +136,7 @@ import ExecTranscript
     }
     var isWorking: Bool { busy }
     private(set) var showsThinkingIndicator = false
-    var toolActivity: ToolActivity? { showsThinkingIndicator ? snapshot?.toolActivity : nil }
-    var toolActivityLabel: String? { toolActivity?.label }
+    var toolActivityLabel: String? { showsThinkingIndicator ? snapshot?.toolActivityLabel : nil }
     private var thinkingOperationID: UUID?
     private var thinkingDelayTask: Task<Void, Never>?
 

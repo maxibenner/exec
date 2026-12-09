@@ -133,12 +133,11 @@ struct TranscriptView: View {
     var bottomInset: CGFloat = 0
     var showsThinkingIndicator = false
     var activityLabel: String?
-    var activitySymbol: String?
     var immediateSendID: UUID?
     var body: some View {
         VirtualTranscript(messages: messages, state: state, images: images, jumpRequest: state.jumpRequest,
                           bottomInset: bottomInset, showsThinkingIndicator: showsThinkingIndicator,
-                          activityLabel: activityLabel, activitySymbol: activitySymbol, immediateSendID: immediateSendID)
+                          activityLabel: activityLabel, immediateSendID: immediateSendID)
             .ignoresSafeArea(.container, edges: .top)
             .focusedSceneValue(\.transcriptNavigation, messages.contains { $0.role == .user } ? state : nil)
     }
@@ -174,12 +173,11 @@ private struct VirtualTranscript: NSViewRepresentable {
     let bottomInset: CGFloat
     let showsThinkingIndicator: Bool
     let activityLabel: String?
-    let activitySymbol: String?
     let immediateSendID: UUID?
     func makeNSView(context: Context) -> TranscriptScrollView { TranscriptScrollView(state: state, images: images) }
     func updateNSView(_ view: TranscriptScrollView, context: Context) {
         view.update(messages: messages, jumpRequest: jumpRequest, bottomInset: bottomInset,
-                    showsThinkingIndicator: showsThinkingIndicator, activityLabel: activityLabel, activitySymbol: activitySymbol, immediateSendID: immediateSendID)
+                    showsThinkingIndicator: showsThinkingIndicator, activityLabel: activityLabel, immediateSendID: immediateSendID)
     }
     static func dismantleNSView(_ view: TranscriptScrollView, coordinator: ()) { view.detach() }
 }
@@ -224,7 +222,6 @@ private struct VirtualTranscript: NSViewRepresentable {
     private var cursorExclusionRefreshScheduled = false
     private var showsThinkingIndicator = false
     private var activityLabel: String?
-    private var activitySymbol: String?
     private var thinkingFooter: NSHostingView<ThinkingFooter>?
     var thinkingIndicatorFrame: CGRect? { thinkingFooter?.frame }
 
@@ -346,14 +343,13 @@ private struct VirtualTranscript: NSViewRepresentable {
     }
 
     func update(messages: [Message], jumpRequest: Int, bottomInset: CGFloat = 0,
-                showsThinkingIndicator: Bool = false, activityLabel: String? = nil, activitySymbol: String? = nil,
-                immediateSendID: UUID? = nil) {
+                showsThinkingIndicator: Bool = false, activityLabel: String? = nil, immediateSendID: UUID? = nil) {
         guard !detached else { return }
         self.showsThinkingIndicator = showsThinkingIndicator
-        if self.activityLabel != activityLabel || self.activitySymbol != activitySymbol {
-            self.activitySymbol = activitySymbol
+        if self.activityLabel != activityLabel {
             self.activityLabel = activityLabel
-            thinkingFooter?.rootView = ThinkingFooter(label: activityLabel, symbol: activitySymbol)
+            thinkingFooter?.layer?.removeAnimation(forKey: "thinkingEntrance")
+            thinkingFooter?.rootView = ThinkingFooter(label: activityLabel)
         }
         self.bottomInset = max(0, bottomInset)
         updateProjection(messages)
@@ -425,15 +421,23 @@ private struct VirtualTranscript: NSViewRepresentable {
             return
         }
         if thinkingFooter == nil {
-            let footer = NSHostingView(rootView: ThinkingFooter(label: activityLabel, symbol: activitySymbol))
+            let footer = NSHostingView(rootView: ThinkingFooter(label: activityLabel))
             thinkingFooter = footer
             content.addSubview(footer)
+            if activityLabel == nil, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                footer.wantsLayer = true
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = 0
+                fade.toValue = 1
+                fade.duration = 0.4
+                footer.layer?.add(fade, forKey: "thinkingEntrance")
+            }
         }
         // Use the same committed geometry as the message rows.
         if let footer = thinkingFooter {
             footer.frame = CGRect(x: (contentSize.width - state.layout.width) / 2,
                                   y: state.layout.totalHeight - 8 + topInset,
-                                  width: max(28, state.layout.width), height: ThinkingFooter.height)
+                                  width: max(28, state.layout.width), height: max(16, ceil(footer.intrinsicContentSize.height)))
         }
     }
 
@@ -523,7 +527,7 @@ private struct VirtualTranscript: NSViewRepresentable {
         guard let top = layout.readOffset(for: id), let height = layout.readHeights[id] else { return nil }
         let origin: CGFloat
         if state.followsLatest {
-            let footer: CGFloat = showsThinkingIndicator ? ThinkingFooter.reservedHeight : 0
+            let footer: CGFloat = showsThinkingIndicator ? 40 : 0
             origin = max(0, layout.readTotalHeight + footer + bottomInset + topInset - contentSize.height)
         } else if let anchor = state.sourceReadAnchor {
             guard let start = layout.readOffset(for: anchor.id) else { return nil }
@@ -964,7 +968,7 @@ private struct VirtualTranscript: NSViewRepresentable {
         } ?? 0
         // This is a minimum height, not a fixed footer: answers consume the blank
         // space, then extend naturally below the fold without moving the reader.
-        let footerHeight: CGFloat = showsThinkingIndicator ? ThinkingFooter.reservedHeight : 0
+        let footerHeight: CGFloat = showsThinkingIndicator ? 40 : 0
         let size = CGSize(width: contentSize.width,
                           height: max(contentSize.height + turnTop,
                                       state.layout.totalHeight + footerHeight + bottomInset + topInset))
@@ -997,27 +1001,16 @@ private struct VirtualTranscript: NSViewRepresentable {
 }
 
 private struct ThinkingFooter: View {
-    // Keep the original text-row center. The extra scroll space belongs below it.
-    static let height: CGFloat = 16
-    static let reservedHeight: CGFloat = 40
     let label: String?
-    let symbol: String?
-
     var body: some View {
-        HStack(alignment: .center, spacing: 7) {
-            if let label {
-                Image(systemName: symbol ?? "wrench.and.screwdriver")
-                    .foregroundStyle(LetterWave.RestingInk())
-                    .fixedSize()
-                LetterWave(label: label)
-            } else {
-                WorkingIndicator().frame(width: 28, height: 16)
-            }
+        let title = label ?? "Reasoning"
+        HStack(spacing: 7) {
+            WorkingIndicator().frame(width: 28, height: 16)
+            Text(verbatim: title).font(.body).foregroundStyle(.secondary).lineLimit(1)
         }
-        // Both states share the same leading edge and vertical center.
-        .frame(maxWidth: .infinity, minHeight: Self.height, maxHeight: Self.height, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(verbatim: label ?? "Reasoning"))
+        .accessibilityLabel(Text(verbatim: title))
     }
 }
 

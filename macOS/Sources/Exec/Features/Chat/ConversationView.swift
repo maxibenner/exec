@@ -121,12 +121,10 @@ struct ConversationView: View {
     private var conversation: some View {
         // The transcript determines the viewport. A tall queue grows above the
         // composer without making the viewport bigger than the window.
-        let activity = panel.current.toolActivity
-        return TranscriptView(messages: panel.current.messages, state: presentation, images: panel.current.conversationImages,
-                              bottomInset: composerHeight + composerAccessoryHeight,
-                              showsThinkingIndicator: panel.current.showsThinkingIndicator,
-                              activityLabel: activity?.label, activitySymbol: activity?.symbol,
-                              immediateSendID: panel.current.latestImmediateSendID)
+        TranscriptView(messages: panel.current.messages, state: presentation, images: panel.current.conversationImages,
+                       bottomInset: composerHeight + composerAccessoryHeight,
+                       showsThinkingIndicator: panel.current.showsThinkingIndicator, activityLabel: panel.current.toolActivityLabel,
+                       immediateSendID: panel.current.latestImmediateSendID)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onChange(of: panel.workspace?.root, initial: true) { _, root in
                 presentation.workspaceRoot = root

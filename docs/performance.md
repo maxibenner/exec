@@ -258,12 +258,6 @@ It has no account access and does not modify the app's selected design. It uses 
 separate SwiftUI Canvas renderer for experimentation, not the production AppKit
 renderer; do not use this ten-animation window for performance comparisons.
 
-From `macOS/`, run `./scripts/preview-letter-wave.sh` for the standalone native
-tool-label gallery. Compare ten animated styles with the current Letter Wave
-reference, using the same sample tool and 40-point footer. Click a style to
-show the production reasoning dots after one cycle; click again to return.
-No tool calls are executed and the live transcript is unchanged.
-
 ## Sidebar animation checks
 
 ```sh
