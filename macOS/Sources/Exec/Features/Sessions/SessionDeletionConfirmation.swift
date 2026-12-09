@@ -24,19 +24,8 @@ import AppKit
     }
 
     func makeAlert() -> NSAlert {
-        let alert = NSAlert()
-        alert.messageText = stopsRunningWork ? "Delete running session?" : "Delete session?"
-        var reasons: [String] = []
-        if stopsRunningWork { reasons.append("This will stop its work.") }
-        if discardsUnsentDraft { reasons.append("Its unsent message will be discarded.") }
-        alert.informativeText = reasons.joined(separator: "\n\n")
-        alert.alertStyle = .warning
-        let delete = alert.addButton(withTitle: "Delete")
-        delete.hasDestructiveAction = true
-        delete.keyEquivalent = ""
-        let cancel = alert.addButton(withTitle: "Cancel")
-        cancel.keyEquivalent = "\r"
-        return alert
+        DestructiveConfirmationAlert.deleteSession(stopsRunningWork: stopsRunningWork,
+                                                 discardsUnsentDraft: discardsUnsentDraft)
     }
 
     static func present(_ alert: NSAlert, in window: NSWindow?) async -> NSApplication.ModalResponse {

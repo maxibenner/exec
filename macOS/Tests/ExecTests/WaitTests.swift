@@ -102,7 +102,7 @@ import AppKit
         let windows = SessionWindows(library: library)
         var prompts: [String] = []
         windows.confirmSessionDeletion = { alert, _ in
-            prompts.append(alert.messageText)
+            prompts.append(alert.window.title)
             return .alertSecondButtonReturn
         }
         windows.requestSessionDeletion(fixture.childID)

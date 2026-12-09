@@ -25,6 +25,11 @@ import AppKit
 }
 
 @MainActor struct SessionDeletionTests {
+    private func expectCopy(_ alert: NSAlert, title: String, body: String) throws {
+        let labels = (alert.accessoryView as? NSStackView)?.arrangedSubviews.compactMap { $0 as? NSTextField }
+        try expect(alert.window.accessibilityTitle() == title && labels?.map(\.stringValue) == [title, body])
+    }
+
     func draftWarningUsesCharacterCountAboveFifteen() async throws {
         for character in ["a", "👩🏽‍💻"] {
             for count in [15, 16] {
@@ -43,8 +48,7 @@ import AppKit
                 if count > 15 {
                     try expect(windows.isConfirmingDeletion && !library.navigating)
                     try await prompt.waitUntilPresented()
-                    try expect(prompt.alerts[0].messageText == "Delete session?")
-                    try expect(prompt.alerts[0].informativeText == "Its unsent message will be discarded.")
+                    try expectCopy(prompt.alerts[0], title: "Delete session?", body: "Its unsent message will be discarded.")
                     let requests = await fixture.transport.responses.requests
                     try expect(!requests.contains { $0.method == "DELETE" })
                     try await prompt.finish(.alertFirstButtonReturn, in: windows)
@@ -85,7 +89,7 @@ import AppKit
                 windows.requestSessionDeletion(fixture.otherID)
                 try await prompt.waitUntilPresented()
                 try expect(prompt.alerts.count == 1 && !library.navigating)
-                try expect(prompt.alerts[0].informativeText == "Its unsent message will be discarded.")
+                try expectCopy(prompt.alerts[0], title: "Delete session?", body: "Its unsent message will be discarded.")
                 try await prompt.finish(.alertFirstButtonReturn, in: windows)
             } else {
                 try expect(!windows.isConfirmingDeletion && library.navigating)
@@ -151,8 +155,8 @@ import AppKit
         windows.requestSessionDeletion(fixture.parentID)
         try await prompt.waitUntilPresented()
         try expect(prompt.alerts.count == 1 && !library.navigating && child.busy)
-        try expect(prompt.alerts[0].messageText == "Delete running session?")
-        try expect(prompt.alerts[0].informativeText == "This will stop its work.\n\nIts unsent message will be discarded.")
+        try expectCopy(prompt.alerts[0], title: "Delete running session?",
+                       body: "This will stop its work.\n\nIts unsent message will be discarded.")
         try await prompt.finish(.alertSecondButtonReturn, in: windows)
         try expect(library.current === child && child.busy && library.sessionList == sessions)
         try expect(library.openConversations.map(ObjectIdentifier.init) == residents)
@@ -206,7 +210,7 @@ import AppKit
         try expect(windows.isConfirmingDeletion && !library.navigating && child.busy)
         try await prompt.waitUntilPresented()
         let alert = prompt.alerts[0]
-        try expect(alert.messageText == "Delete running session?" && alert.informativeText == "This will stop its work.")
+        try expectCopy(alert, title: "Delete running session?", body: "This will stop its work.")
         try expect(alert.buttons.map(\.title) == ["Delete", "Cancel"])
         try expect(alert.buttons[0].hasDestructiveAction && alert.buttons[0].keyEquivalent.isEmpty)
         try expect(!alert.buttons[1].hasDestructiveAction && alert.buttons[1].keyEquivalent == "\r")
