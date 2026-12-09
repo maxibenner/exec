@@ -1,12 +1,12 @@
 import AppKit
 
-/// Captures confirmation requests without presenting windows or touching live stores.
+/// Captures the real native alert without presenting windows or touching live stores.
 @MainActor private final class DeletionPrompt {
-    private(set) var confirmations: [SessionDeletionConfirmation] = []
+    private(set) var alerts: [NSAlert] = []
     private var decisions: [CheckedContinuation<NSApplication.ModalResponse, Never>] = []
 
-    func present(_ confirmation: SessionDeletionConfirmation, _ window: NSWindow?) async -> NSApplication.ModalResponse {
-        confirmations.append(confirmation)
+    func present(_ alert: NSAlert, _ window: NSWindow?) async -> NSApplication.ModalResponse {
+        alerts.append(alert)
         return await withCheckedContinuation { decisions.append($0) }
     }
     func waitUntilPresented() async throws {
@@ -19,7 +19,7 @@ import AppKit
         await windows.library.waitForNavigation()
     }
     func cancelAll() {
-        for decision in decisions { decision.resume(returning: .cancel) }
+        for decision in decisions { decision.resume(returning: .alertSecondButtonReturn) }
         decisions = []
     }
 }
@@ -43,15 +43,15 @@ import AppKit
                 if count > 15 {
                     try expect(windows.isConfirmingDeletion && !library.navigating)
                     try await prompt.waitUntilPresented()
-                    try expect(prompt.confirmations[0].title == "Delete session?")
-                    try expect(prompt.confirmations[0].message == "Its unsent message will be discarded.")
+                    try expect(prompt.alerts[0].messageText == "Delete session?")
+                    try expect(prompt.alerts[0].informativeText == "Its unsent message will be discarded.")
                     let requests = await fixture.transport.responses.requests
                     try expect(!requests.contains { $0.method == "DELETE" })
-                    try await prompt.finish(.OK, in: windows)
+                    try await prompt.finish(.alertFirstButtonReturn, in: windows)
                 } else {
                     try expect(library.navigating && !windows.isConfirmingDeletion)
                     await library.waitForNavigation()
-                    try expect(prompt.confirmations.isEmpty)
+                    try expect(prompt.alerts.isEmpty)
                 }
                 let deleted = await fixture.transport.responses.requests.filter { $0.method == "DELETE" }.map(\.path)
                 try expect(deleted == [AgentAPI.path(fixture.parentID)])
@@ -84,13 +84,13 @@ import AppKit
                 windows.requestSessionDeletion(fixture.parentID)
                 windows.requestSessionDeletion(fixture.otherID)
                 try await prompt.waitUntilPresented()
-                try expect(prompt.confirmations.count == 1 && !library.navigating)
-                try expect(prompt.confirmations[0].message == "Its unsent message will be discarded.")
-                try await prompt.finish(.OK, in: windows)
+                try expect(prompt.alerts.count == 1 && !library.navigating)
+                try expect(prompt.alerts[0].informativeText == "Its unsent message will be discarded.")
+                try await prompt.finish(.alertFirstButtonReturn, in: windows)
             } else {
                 try expect(!windows.isConfirmingDeletion && library.navigating)
                 await library.waitForNavigation()
-                try expect(prompt.confirmations.isEmpty)
+                try expect(prompt.alerts.isEmpty)
             }
             let deleted = await fixture.transport.responses.requests.filter { $0.method == "DELETE" }.map(\.path)
             try expect(deleted == [AgentAPI.path(fixture.parentID)])
@@ -114,7 +114,7 @@ import AppKit
             await library.waitForNavigation()
             let windows = SessionWindows(library: library)
             var prompts = 0
-            windows.confirmSessionDeletion = { _, _ in prompts += 1; return .cancel }
+            windows.confirmSessionDeletion = { _, _ in prompts += 1; return .alertSecondButtonReturn }
             let remaining = deleteParent ? [fixture.other] : [fixture.root, fixture.other]
             try await fixture.transport.responses.reply("/v1/conversations", .array(remaining))
 
@@ -150,10 +150,10 @@ import AppKit
 
         windows.requestSessionDeletion(fixture.parentID)
         try await prompt.waitUntilPresented()
-        try expect(prompt.confirmations.count == 1 && !library.navigating && child.busy)
-        try expect(prompt.confirmations[0].title == "Delete running session?")
-        try expect(prompt.confirmations[0].message == "This will stop its work. Its unsent message will be discarded.")
-        try await prompt.finish(.cancel, in: windows)
+        try expect(prompt.alerts.count == 1 && !library.navigating && child.busy)
+        try expect(prompt.alerts[0].messageText == "Delete running session?")
+        try expect(prompt.alerts[0].informativeText == "This will stop its work.\n\nIts unsent message will be discarded.")
+        try await prompt.finish(.alertSecondButtonReturn, in: windows)
         try expect(library.current === child && child.busy && library.sessionList == sessions)
         try expect(library.openConversations.map(ObjectIdentifier.init) == residents)
         try expect([parent.messages.map(\.id), child.messages.map(\.id)] == messages)
@@ -175,7 +175,7 @@ import AppKit
         child.draft = "Keep this unsent child input"
         let windows = SessionWindows(library: library)
         var prompts = 0
-        windows.confirmSessionDeletion = { _, _ in prompts += 1; return .cancel }
+        windows.confirmSessionDeletion = { _, _ in prompts += 1; return .alertSecondButtonReturn }
 
         try await fixture.transport.responses.reply("/v1/conversations", .array([fixture.other]))
         try await library.refreshSharedState()
@@ -205,17 +205,12 @@ import AppKit
         windows.requestSessionDeletion(fixture.childID)
         try expect(windows.isConfirmingDeletion && !library.navigating && child.busy)
         try await prompt.waitUntilPresented()
-        let confirmation = prompt.confirmations[0]
-        try expect(confirmation.title == "Delete running session?" && confirmation.message == "This will stop its work.")
-        let panel = confirmation.makePanel()
-        try expect(panel.confirmButton.title == "Delete" && panel.confirmButton.hasDestructiveAction)
-        try expect(panel.confirmButton.keyEquivalent.isEmpty)
-        guard let cancel = panel.initialFirstResponder as? NSButton else {
-            throw CheckFailure(description: "Deletion dialog must initially focus Cancel")
-        }
-        try expect(cancel.title == "Cancel" && !cancel.hasDestructiveAction && cancel.keyEquivalent == "\r")
-        try expect(panel.defaultButtonCell === cancel.cell)
-        try await prompt.finish(.cancel, in: windows)
+        let alert = prompt.alerts[0]
+        try expect(alert.messageText == "Delete running session?" && alert.informativeText == "This will stop its work.")
+        try expect(alert.buttons.map(\.title) == ["Delete", "Cancel"])
+        try expect(alert.buttons[0].hasDestructiveAction && alert.buttons[0].keyEquivalent.isEmpty)
+        try expect(!alert.buttons[1].hasDestructiveAction && alert.buttons[1].keyEquivalent == "\r")
+        try await prompt.finish(.alertSecondButtonReturn, in: windows)
         try expect(library.current === child && child.busy && child.summary == summary)
         try expect(child.draft == "Keep this pending input" && child.messages.map(\.id) == messages)
         let requests = await fixture.transport.responses.requests
@@ -240,15 +235,15 @@ import AppKit
         await library.waitForNavigation()
         try expect(library.currentSessionID == fixture.otherID)
         windows.requestSessionDeletion(fixture.parentID)
-        try expect(prompt.confirmations.count == 1 && !library.navigating)
+        try expect(prompt.alerts.count == 1 && !library.navigating)
         try await fixture.transport.responses.reply("/v1/conversations", .array([fixture.root, fixture.other]))
-        try await prompt.finish(.OK, in: windows)
+        try await prompt.finish(.alertFirstButtonReturn, in: windows)
         windows.requestSessionDeletion(fixture.childID)
         let deleted = await fixture.transport.responses.requests.filter { $0.method == "DELETE" }.map(\.path)
         try expect(deleted == [AgentAPI.path(fixture.childID)])
         try expect(library.sessionList.contains { $0.id == fixture.otherID })
         try expect(!library.sessionList.contains { $0.id == fixture.childID })
-        try expect(prompt.confirmations.count == 1)
+        try expect(prompt.alerts.count == 1)
     }
 
     func runningFamilyIncludesNestedAndNonresidentWork() async throws {
@@ -285,7 +280,7 @@ import AppKit
         try expect(!SessionDeletionConfirmation(for: fixture.otherID, in: library).isRequired)
         let windows = SessionWindows(library: library)
         var prompts = 0
-        windows.confirmSessionDeletion = { _, _ in prompts += 1; return .cancel }
+        windows.confirmSessionDeletion = { _, _ in prompts += 1; return .alertSecondButtonReturn }
         for id in [fixture.parentID, fixture.childID, descendantID] {
             windows.requestSessionDeletion(id)
             try expect(windows.isConfirmingDeletion)
@@ -303,7 +298,7 @@ import AppKit
         let library = fixture.library
         let windows = SessionWindows(library: library)
         var prompts = 0
-        windows.confirmSessionDeletion = { _, _ in prompts += 1; return .cancel }
+        windows.confirmSessionDeletion = { _, _ in prompts += 1; return .alertSecondButtonReturn }
         try await fixture.transport.responses.reply("/v1/conversations", .array([fixture.root, fixture.other]))
         windows.requestSessionDeletion(fixture.childID)
         try expect(library.navigating && !windows.isConfirmingDeletion)
@@ -328,10 +323,10 @@ import AppKit
         try await fixture.transport.responses.reply("/v1/conversations", .array([fixture.root, fixture.other]))
         try await library.refreshSharedState()
         try expect(!library.sessionList.contains { $0.id == fixture.childID })
-        try await prompt.finish(.OK, in: windows)
+        try await prompt.finish(.alertFirstButtonReturn, in: windows)
         let deleted = await fixture.transport.responses.requests.filter { $0.method == "DELETE" }
         try expect(deleted.isEmpty && library.currentSessionID == fixture.parentID)
-        try expect(prompt.confirmations.count == 1)
+        try expect(prompt.alerts.count == 1)
     }
 
     func detachedWindowCommandUsesTheSameConfirmation() async throws {
@@ -354,15 +349,15 @@ import AppKit
         try await prompt.waitUntilPresented()
         library.openSession(fixture.otherID)
         await library.waitForNavigation()
-        try await prompt.finish(.cancel, in: windows)
+        try await prompt.finish(.alertSecondButtonReturn, in: windows)
         try expect(library.detachedSessionIDs.contains(fixture.childID) && detached.busy)
         try expect(library.currentSessionID == fixture.otherID)
         actions.delete?()
         try await prompt.waitUntilPresented()
         try await fixture.transport.responses.reply("/v1/conversations", .array([fixture.root, fixture.other]))
-        try await prompt.finish(.OK, in: windows)
+        try await prompt.finish(.alertFirstButtonReturn, in: windows)
         let deleted = await fixture.transport.responses.requests.filter { $0.method == "DELETE" }.map(\.path)
         try expect(deleted == [AgentAPI.path(fixture.childID)] && !library.detachedSessionIDs.contains(fixture.childID))
-        try expect(prompt.confirmations.count == 2)
+        try expect(prompt.alerts.count == 2)
     }
 }

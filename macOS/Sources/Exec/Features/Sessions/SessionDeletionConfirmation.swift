@@ -23,17 +23,28 @@ import AppKit
         return false
     }
 
-    var title: String { stopsRunningWork ? "Delete running session?" : "Delete session?" }
-
-    var message: String {
+    func makeAlert() -> NSAlert {
+        let alert = NSAlert()
+        alert.messageText = stopsRunningWork ? "Delete running session?" : "Delete session?"
         var reasons: [String] = []
         if stopsRunningWork { reasons.append("This will stop its work.") }
         if discardsUnsentDraft { reasons.append("Its unsent message will be discarded.") }
-        return reasons.joined(separator: " ")
+        alert.informativeText = reasons.joined(separator: "\n\n")
+        alert.alertStyle = .warning
+        let delete = alert.addButton(withTitle: "Delete")
+        delete.hasDestructiveAction = true
+        delete.keyEquivalent = ""
+        let cancel = alert.addButton(withTitle: "Cancel")
+        cancel.keyEquivalent = "\r"
+        return alert
     }
 
-    func makePanel() -> DialogPanel {
-        DialogPanel(title: title, content: NSTextField(wrappingLabelWithString: message),
-                    confirmTitle: "Delete", icon: NSApplication.shared.applicationIconImage, destructive: true)
+    static func present(_ alert: NSAlert, in window: NSWindow?) async -> NSApplication.ModalResponse {
+        if let window, window.isVisible, window.attachedSheet == nil {
+            return await withCheckedContinuation { continuation in
+                alert.beginSheetModal(for: window) { continuation.resume(returning: $0) }
+            }
+        }
+        return alert.runModal()
     }
 }

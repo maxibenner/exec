@@ -101,9 +101,9 @@ import AppKit
         try expect(SessionDeletionConfirmation(for: fixture.parentID, in: library).isRequired)
         let windows = SessionWindows(library: library)
         var prompts: [String] = []
-        windows.confirmSessionDeletion = { confirmation, _ in
-            prompts.append(confirmation.title)
-            return .cancel
+        windows.confirmSessionDeletion = { alert, _ in
+            prompts.append(alert.messageText)
+            return .alertSecondButtonReturn
         }
         windows.requestSessionDeletion(fixture.childID)
         try await SessionLifecycleTests.wait("wait deletion confirmation") { !windows.isConfirmingDeletion }
