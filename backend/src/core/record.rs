@@ -105,6 +105,31 @@ impl ConversationRecord {
         (messages, ids)
     }
 
+    /// Count each managed image referenced by the transcript or pending input once.
+    pub(crate) fn transcript_image_bytes(&self) -> u64 {
+        let mut seen = HashSet::new();
+        let mut bytes = 0u64;
+        for message in self.messages.iter().chain(&self.pending_input) {
+            let refs = match message {
+                Message::Tool {
+                    details:
+                        Some(
+                            ToolDetails::ShownImage { image }
+                            | ToolDetails::FileInspection { image },
+                        ),
+                    ..
+                } => std::slice::from_ref(image),
+                _ => message.images(),
+            };
+            for image in refs {
+                if seen.insert(&image.id) {
+                    bytes = bytes.saturating_add(image.byte_count as u64);
+                }
+            }
+        }
+        bytes
+    }
+
     /// Snapshot eligible image references, not another copy of the transcript.
     /// Adapters select the effective indices after projecting compacted context.
     pub(super) fn provider_images(&self) -> HashMap<String, Vec<ImageRef>> {

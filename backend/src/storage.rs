@@ -14,7 +14,8 @@ use std::{
     sync::Arc,
 };
 use tokio::sync::Mutex;
-const LIMIT: u64 = 16 * 1024 * 1024;
+const SESSION_LIMIT: u64 = 500_000_000;
+const DELETION_LIMIT: u64 = 16 * 1024 * 1024;
 const DIAGNOSTIC_LIMIT: u64 = 1024 * 1024;
 const DIAGNOSTIC_LOG: &CStr = c"diagnostics.jsonl";
 const DIAGNOSTIC_PREVIOUS: &CStr = c"diagnostics.previous.jsonl";
@@ -125,7 +126,7 @@ impl StoreState {
             || info.uid() != unsafe { libc::getuid() }
             || info.mode() & 0o077 != 0
             || info.nlink() != 1
-            || info.len() > LIMIT
+            || info.len() > DELETION_LIMIT
         {
             return Err(Error::Storage);
         }
@@ -137,7 +138,7 @@ impl StoreState {
             return Err(Error::Storage);
         }
         let mut data = Vec::new();
-        (&file).take(LIMIT + 1).read_to_end(&mut data)?;
+        (&file).take(DELETION_LIMIT + 1).read_to_end(&mut data)?;
         if !unchanged(&info, &file.metadata()?) || data.len() as u64 != info.len() {
             return Err(Error::Storage);
         }
@@ -428,7 +429,7 @@ impl Checkpoint for JsonConversationStore {
     async fn save(&self, record: ConversationRecord) -> Result<()> {
         record.validate()?;
         let data = serde_json::to_vec(&record)?;
-        if data.len() as u64 > LIMIT {
+        if (data.len() as u64).saturating_add(record.transcript_image_bytes()) > SESSION_LIMIT {
             return Err(Error::Storage);
         }
         self.queued(move |s| {
@@ -502,7 +503,7 @@ impl ConversationStore for JsonConversationStore {
                 if !info.is_file() || info.uid() != unsafe { libc::getuid() } {
                     return Err(Error::Storage);
                 }
-                if info.len() > LIMIT {
+                if info.len() > SESSION_LIMIT {
                     catalog.unreadable.push(id.to_owned());
                     continue;
                 }
@@ -514,7 +515,7 @@ impl ConversationStore for JsonConversationStore {
                     return Err(Error::Storage);
                 }
                 let mut data = Vec::new();
-                (&file).take(LIMIT + 1).read_to_end(&mut data)?;
+                (&file).take(SESSION_LIMIT + 1).read_to_end(&mut data)?;
                 if !unchanged(&info, &file.metadata()?) || data.len() as u64 != info.len() {
                     return Err(Error::Storage);
                 }
@@ -596,7 +597,7 @@ impl ConversationStore for JsonConversationStore {
     async fn prepare_delete(&self, manifest: DeletionManifest) -> Result<()> {
         manifest.validate()?;
         let data = serde_json::to_vec(&manifest)?;
-        if data.len() as u64 > LIMIT {
+        if data.len() as u64 > DELETION_LIMIT {
             return Err(Error::Storage);
         }
         self.queued(move |s| {

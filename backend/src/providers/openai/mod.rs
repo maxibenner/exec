@@ -105,7 +105,7 @@ fn restore(state: Option<Value>, session: &auth::Session) -> Result<Context> {
 /// Local structural validation; account ownership is checked before provider work.
 fn decode_context(value: Value) -> Result<Context> {
     let state: Context = serde_json::from_value(value).map_err(|_| invalid())?;
-    if state.version != 1 || state.outputs.len() > 4096 {
+    if state.version != 1 {
         return Err(Error::Invalid(
             "Saved OpenAI context belongs to a different account or is invalid. Start a new conversation.",
         ));
@@ -1130,6 +1130,17 @@ impl ChatProvider for OpenAIProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_accepts_more_than_4096_saved_response_boundaries() {
+        let state = Context {
+            version: 1,
+            outputs: (0..4097).map(|_| (new_id(), vec![])).collect(),
+            ..Context::default()
+        };
+        let decoded = decode_context(serde_json::to_value(state).unwrap()).unwrap();
+        assert_eq!(decoded.outputs.len(), 4097);
+    }
 
     #[test]
     fn argument_deltas_only_label_a_matching_illustration_item() {

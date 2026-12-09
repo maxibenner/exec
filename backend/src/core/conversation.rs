@@ -2223,7 +2223,9 @@ impl Conversation {
         } else {
             self.provider.image_context_indices(request)?
         };
-        for &index in &indices {
+        let mut selected = Vec::new();
+        // Fit recent images into each provider request without limiting stored history.
+        for &index in indices.iter().rev() {
             let id = request.message_ids.get(index).ok_or(Error::Internal)?;
             let Some(refs) = history.get(id) else {
                 continue;
@@ -2241,18 +2243,25 @@ impl Conversation {
                     "The selected model does not accept image input.",
                 ));
             }
+            let bytes = refs.iter().map(|image| image.byte_count).sum::<usize>();
+            if total_bytes.saturating_add(bytes) > 16 * 1024 * 1024 {
+                if let Some(ContextMessage::User { text } | ContextMessage::Tool { text, .. }) =
+                    request.messages.get_mut(index)
+                {
+                    text.push_str("\n[Older image contents omitted from this request. Do not claim to have inspected them.]");
+                }
+                continue;
+            }
+            total_bytes += bytes;
+            selected.push((index, refs));
+        }
+        for (index, refs) in selected.into_iter().rev() {
             let reader = reader
                 .as_ref()
                 .ok_or(Error::Invalid("Image storage is unavailable."))?;
             let mut inputs = Vec::new();
             for image in refs {
                 check_cancel(&request.cancel)?;
-                total_bytes = total_bytes.saturating_add(image.byte_count);
-                if total_bytes > 16 * 1024 * 1024 {
-                    return Err(Error::Invalid(
-                        "Active image context exceeds 16 MiB. Compact or start a new conversation.",
-                    ));
-                }
                 inputs.push(reader.load(image).await?);
             }
             request.images.insert(index, inputs);

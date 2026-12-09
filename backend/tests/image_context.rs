@@ -322,38 +322,39 @@ async fn opaque_compaction_excludes_covered_uploads_and_tool_images_from_turns_a
 }
 
 #[tokio::test]
-async fn uncompacted_images_still_enforce_the_active_context_limit_without_sending_requests() {
+async fn uncompacted_history_keeps_recent_images_without_blocking_requests() {
     let root = directory();
     let transport = Arc::new(ImageTransport::default());
     let provider = provider(root.path(), transport.clone()).await;
     let reader = Arc::new(Reader::default());
     let images = images();
-    let mut initial = history(&images);
-    initial.messages.push(Message::User {
-        paste_ranges: vec![],
-        id: new_id(),
-        text: "another upload".into(),
-        images: vec![images[2].clone()],
-        files: vec![],
-    });
-    let c = Conversation::new(config(provider, reader.clone()), Some(initial)).unwrap();
+    let initial = history(&images);
+    let c = Conversation::new(config(provider, reader.clone()), Some(initial.clone())).unwrap();
     assert_eq!(
-        complete(c.submit("continue".into()).unwrap()).await.state,
-        OperationState::Failed
+        complete(
+            c.submit_images("another upload".into(), vec![images[2].clone()], None)
+                .unwrap()
+        )
+        .await
+        .state,
+        OperationState::Completed
     );
     assert_eq!(
         complete(c.compact().unwrap()).await.state,
-        OperationState::Failed
+        OperationState::Completed
     );
-    assert!(transport.responses.lock().unwrap().is_empty());
+    let responses = transport.responses.lock().unwrap();
+    assert_eq!(responses.len(), 2);
+    for body in responses.iter() {
+        assert_eq!(
+            sent_images(body),
+            vec![image_url(&images[1]), image_url(&images[2])]
+        );
+        assert!(body.to_string().contains("Older image contents omitted"));
+    }
     assert_eq!(
-        *reader.loaded.lock().unwrap(),
-        vec![
-            images[0].id.clone(),
-            images[1].id.clone(),
-            images[0].id.clone(),
-            images[1].id.clone()
-        ]
+        c.snapshot().messages[..initial.messages.len()],
+        initial.messages
     );
     assert!(c.snapshot().storage_error.is_none());
 }

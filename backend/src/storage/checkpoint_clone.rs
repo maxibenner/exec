@@ -1,7 +1,7 @@
 //! Optional preparation of a canonical JSON stage. Never write the source fd.
 #[cfg(test)]
 mod tests;
-use super::{LIMIT, discard_checkpoint, new_checkpoint_file, same_file, unchanged};
+use super::{SESSION_LIMIT, discard_checkpoint, new_checkpoint_file, same_file, unchanged};
 use crate::{Error, Result};
 use std::{
     ffi::{CStr, CString},
@@ -89,7 +89,7 @@ pub(super) fn try_stage(
     data: &[u8],
 ) -> Result<Option<File>> {
     if data.len() < MIN_SIZE
-        || !(MIN_SIZE as u64..=LIMIT).contains(&info.len())
+        || !(MIN_SIZE as u64..=SESSION_LIMIT).contains(&info.len())
         || !private_snapshot(info)
     {
         return Ok(None);
@@ -211,7 +211,7 @@ fn open_clone(source: &File, dir: &File, name: &CStr) -> io::Result<Option<File>
 
 fn patch(stage: &File, before: &Metadata, data: &[u8]) -> Result<()> {
     // Compare the private snapshot, NOT the live path or cached previous JSON.
-    // The dirty list is bounded by LIMIT / BLOCK. Finish the stable read
+    // The dirty list is bounded by SESSION_LIMIT / BLOCK. Finish the stable read
     // before our own writes can change the stage's ctime/mtime.
     let mut old = [0; BLOCK];
     let mut dirty = Vec::new();

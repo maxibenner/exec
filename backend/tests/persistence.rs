@@ -19,6 +19,95 @@ fn empty_record() -> ConversationRecord {
     conversation(FakeProvider::new(vec![]), vec![]).record()
 }
 #[tokio::test]
+async fn sessions_larger_than_the_old_limit_reopen_but_oversized_files_are_skipped() {
+    let root = directory();
+    let store = JsonConversationStore::open(root.path()).await.unwrap();
+    let mut record = empty_record();
+    record.configuration.as_mut().unwrap().instructions_frozen = true;
+    record.operation = Some(Operation {
+        id: new_id(),
+        state: OperationState::Completed,
+        kind: None,
+        error: None,
+    });
+    for _ in 0..144 {
+        record.messages.push(Message::User {
+            id: new_id(),
+            text: "a".repeat(120 * 1024),
+            images: vec![],
+            files: vec![],
+            paste_ranges: vec![],
+        });
+    }
+    let path = root.path().join(format!("{}.json", record.id));
+    store.save(record.clone()).await.unwrap();
+    assert!(fs::metadata(path).unwrap().len() > 16 * 1024 * 1024);
+    let oversized = new_id();
+    fs::File::create(root.path().join(format!("{oversized}.json")))
+        .unwrap()
+        .set_len(500_000_001)
+        .unwrap();
+    store.close().await.unwrap();
+    let store = JsonConversationStore::open(root.path()).await.unwrap();
+    let catalog = store.load_catalog().await.unwrap();
+    assert!(catalog.records == vec![record]);
+    assert_eq!(catalog.unreadable, vec![oversized]);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn session_budget_combines_record_and_unique_image_bytes() {
+    let root = directory();
+    let store = JsonConversationStore::open(root.path()).await.unwrap();
+    let mut record = empty_record();
+    record.configuration.as_mut().unwrap().instructions_frozen = true;
+    record.operation = Some(Operation {
+        id: new_id(),
+        state: OperationState::Completed,
+        kind: None,
+        error: None,
+    });
+    for i in 0..60 {
+        let image = ImageRef {
+            id: new_id(),
+            name: "test.png".into(),
+            media_type: "image/png".into(),
+            width: 1,
+            height: 1,
+            byte_count: 8 * 1024 * 1024,
+            sha256: "a".repeat(64),
+        };
+        record.resources.push(ResourceRef {
+            id: image.id.clone(),
+            call_id: String::new(),
+            kind: ResourceKind::Image,
+        });
+        record.messages.push(Message::User {
+            id: new_id(),
+            text: "image".into(),
+            images: vec![image.clone()],
+            files: vec![],
+            paste_ranges: vec![],
+        });
+        if i == 0 {
+            record.messages.push(Message::User {
+                id: new_id(),
+                text: "same asset".into(),
+                images: vec![image],
+                files: vec![],
+                paste_ranges: vec![],
+            });
+        }
+        if i == 58 {
+            store.save(record.clone()).await.unwrap();
+        }
+    }
+    assert!(matches!(store.save(record).await, Err(Error::Storage)));
+    assert_eq!(store.load().await.unwrap()[0].messages.len(), 60);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn large_replacements_are_canonical_atomic_snapshots_across_restart() {
     use std::io::Read;
     // Honor TMPDIR so the same test can exercise a non-cloning volume.

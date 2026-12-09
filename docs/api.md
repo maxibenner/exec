@@ -1409,8 +1409,7 @@ versions 1–7 remain readable.
 `ImageRef` is `{id,name,mediaType,width,height,byteCount,sha256}`. Snapshots/checkpoints carry
 references, never encoded image bodies. PNG/JPEG data is fully decoded with allocation and
 dimension bounds: 8 MiB per image, dimensions 1–8192, at most 32 million pixels, no APNG,
-and eight images / 16 MiB per input. At most two asset validations run concurrently. Active provider image context is also capped at 16 MiB;
-provider encoded-request bounds can be stricter. References are validated against immutable
+and eight images / 16 MiB per input. At most two asset validations run concurrently. Each provider request budgets up to 16 MiB of image bytes, preferring newer message images and marking omitted images without deleting them from the transcript. Provider encoded-request bounds can be stricter. The persistent session budget is 500 MB (500,000,000 bytes), combining the JSON record with unique managed image bytes referenced by the transcript or pending inputs. References are validated against immutable
 asset bytes before delivery. Unsupported user image input fails without sending inference.
 Generated images and screenshots are delivered only to image-capable chat models; other
 models receive metadata, not a claim of visual inspection. Importing an asset for display
