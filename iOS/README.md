@@ -60,7 +60,7 @@ Store tests additionally use a manually released thinking-delay clock and fake c
 
 ## Transcript artifacts
 
-Tap the center download button on an attachment, generated image, or supported Markdown image to display it. These previews reuse cached bytes and do not download on scroll. If dimensions are unknown for a public HTTPS image, a placeholder uses a fallback ratio until download. Long-press a displayed image and choose **Save Image to Files** to export the original without downloading again. The device cache (64 MiB total) is cleared for a deleted conversation or forgotten host; exported files are independent.
+Tap the center download button on an attachment, generated image, or supported Markdown image to display it. These previews reuse cached bytes and do not download on scroll. If dimensions are unknown for a public HTTPS image, a placeholder uses a fallback ratio until download. Tap a displayed image to open its original in full-screen Quick Look, where you can pinch to zoom and pan. This also works for standalone PNG and JPEG images embedded in interactive HTML illustrations; images used as links or buttons keep their authored actions. Opening a preview does not download the image again. Long-press a displayed transcript image tile and choose **Save Image to Files** to export the original without downloading again. The device cache (64 MiB total) is cleared for a deleted conversation or forgotten host; exported files are independent.
 
 HTML illustrations expand to their full content height, so vertical swipes scroll the transcript rather than a separate preview.
 

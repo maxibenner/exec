@@ -129,7 +129,8 @@ import ExecRemote
             if ProcessInfo.processInfo.arguments.contains("--subagent-fixture"), [2, 3].contains(index) {
                 metadata["parent"] = .object(["sessionId": .string("fixture-1")])
             }
-            return .object(["id": .string("fixture-\(index)"), "workspace": .string(demo?.workspace ?? "/Fixture/Workspace"),
+            let id = (index == 1 ? TranscriptUIFixture.lightboxSessionID : nil) ?? "fixture-\(index)"
+            return .object(["id": .string(id), "workspace": .string(demo?.workspace ?? "/Fixture/Workspace"),
                             "operation": .object(["state": .string(ProcessInfo.processInfo.arguments.contains("--activity-fixture")
                                 ? ["running", "awaiting_approval", "cancelling", "completed", "failed", "completed"][index - 1] : "completed")]),
                             "metadata": .object(metadata)])

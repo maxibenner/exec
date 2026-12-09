@@ -540,9 +540,12 @@ import ExecTranscript
 
     private func mount(_ source: String, names: [String] = [], phase: ScenePhase = .active,
                        load: @escaping IllustrationImageLoader = { _, _ in nil }) throws -> UIWindow {
+        try mount(MobileIllustration(source: source, imageNames: names, loadImage: load), phase: phase)
+    }
+
+    private func mount(_ board: MobileIllustration, phase: ScenePhase = .active) throws -> UIWindow {
         guard #available(iOS 18.4, *) else { throw XCTSkip("Earlier iOS versions use the read-only preview") }
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
-        let board = MobileIllustration(source: source, imageNames: names, loadImage: load)
         window.rootViewController = UIHostingController(rootView: TestScene(board: board, phase: phase))
         window.makeKeyAndVisible()
         return window
@@ -565,6 +568,41 @@ import ExecTranscript
             try await Task.sleep(for: .milliseconds(50))
         } while ContinuousClock.now < deadline
         return try XCTUnwrap(nil as WKWebView?, "Expected '\(text)'; \(observed)")
+    }
+
+    func testOpenDataAcceptsOnlyPublishedOrDeliveredValidatedRasterBytes() async throws {
+        let expected = try XCTUnwrap(Data(base64Encoded: String(pixel.dropFirst("data:image/png;base64,".count))))
+        let embedded = await IllustrationRaster.openData(pixel, source: "<img src='\(pixel)'>", delivered: [:])
+        let delivered = await IllustrationRaster.openData(pixel, source: "<img>", delivered: ["tile": pixel])
+        let unknown = await IllustrationRaster.openData(pixel, source: "<img>", delivered: [:])
+        let spoof = pixel.replacingOccurrences(of: "image/png", with: "image/jpeg")
+        let invalid = await IllustrationRaster.openData(spoof, source: spoof, delivered: [:])
+        XCTAssertEqual(embedded, expected)
+        XCTAssertEqual(delivered, expected)
+        XCTAssertNil(unknown)
+        XCTAssertNil(invalid)
+    }
+
+    func testSyntheticImageTapCannotOpenOrCauseAnotherRead() async throws {
+        let opened = expectation(description: "Guest cannot open the native viewer")
+        opened.isInverted = true
+        var reads: [Bool] = []
+        let window = try mount(MobileIllustration(source: """
+            <!doctype html><img data-exec-source="tile" width="40" height="40"><output></output><script>
+              const img = document.querySelector('img');
+              img.onload = () => {
+                const rect = img.getBoundingClientRect();
+                img.dispatchEvent(new MouseEvent('click', {bubbles:true, detail:1, button:0, clientX:rect.x+1, clientY:rect.y+1}));
+                if (!window.webkit?.messageHandlers?.openImage) document.querySelector('output').textContent = 'Attempted tap';
+              };
+            </script>
+            """, imageNames: ["tile"], loadImage: { [pixel] _, cacheOnly in
+                reads.append(cacheOnly); return pixel
+            }, onOpenImage: { _, _ in opened.fulfill() }))
+        defer { window.isHidden = true }
+        _ = try await waitForText("Attempted tap", in: window)
+        await fulfillment(of: [opened], timeout: 0.3)
+        XCTAssertEqual(reads, [true])
     }
 
     func testAuditBoardDeliversCacheHitsAndAutomaticallyFetchesOnlyTheMissOnce() async throws {

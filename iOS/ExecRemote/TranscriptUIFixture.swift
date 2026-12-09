@@ -1,4 +1,5 @@
 #if DEBUG && targetEnvironment(simulator)
+import CryptoKit
 import Foundation
 import ExecRemote
 
@@ -6,6 +7,25 @@ import ExecRemote
 /// ordinary store reads; no model, network, Keychain, or background producer.
 @MainActor enum TranscriptUIFixture {
     static var enabled: Bool { ProcessInfo.processInfo.arguments.contains("--transcript-fixture") }
+    // The real store scopes managed-image reads to a UUID conversation.
+    static var lightboxSessionID: String? {
+        enabled && ProcessInfo.processInfo.arguments.contains("--transcript-lightbox") ? "00000000-0000-4000-8000-000000000001" : nil
+    }
+    private static let imageID = "00000000-0000-4000-8000-000000000002"
+    private static let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPgEpEDAABoAD1UCKP3AAAAAElFTkSuQmCC"
+    private static let lightboxMessages: [RemoteJSON] = {
+        let html = "<!doctype html><img alt='Illustration tile' width='96' height='64' src='data:image/png;base64,\(png)'>"
+        let revision = SHA256.hash(data: Data(html.utf8)).map { String(format: "%02x", $0) }.joined()
+        let args: RemoteJSON = .object(["path": .string("tile.html"), "revision": .string(revision), "summary": .string("Illustration fixture")])
+        return [.object(["id": .string("photo"), "role": .string("user"), "text": .string("Lightbox fixture"),
+                         "images": .array([.object(["id": .string(imageID), "name": .string("Transcript tile"), "width": .number(1), "height": .number(1)])])]),
+                .object(["id": .string("plan"), "role": .string("assistant"), "status": .string("completed"),
+                         "calls": .array([.object(["id": .string("show"), "name": .string("show_file"), "arguments": args])])]),
+                .object(["id": .string("board"), "role": .string("tool"), "callID": .string("show"), "outcome": .string("completed"),
+                         "text": args["summary"], "details": .object(["type": .string("html"), "version": .number(1), "name": args["path"],
+                                                                  "revision": args["revision"], "source": .string(html)])])]
+    }()
+
     private struct Turn {
         let text: String
         let started: Date
@@ -18,6 +38,9 @@ import ExecRemote
         let parts = path.split(separator: "/")
         guard parts.count >= 4 else { return nil }
         let id = String(parts[2])
+        if id == lightboxSessionID, method == "GET", path == "/v1/conversations/\(id)/images/\(imageID)" {
+            return .object(["mediaType": .string("image/png"), "data": .string(png)])
+        }
         if method == "POST", parts[3] == "turns" || parts[3] == "steer" {
             turns[id] = Turn(text: body?["text"].string ?? "Fixture question", started: Date())
             return .object(["operationID": .string("transcript-operation-\(id)")])
@@ -32,6 +55,7 @@ import ExecRemote
         let replying = tools && ProcessInfo.processInfo.arguments.contains("--transcript-tool-reply")
         let generatingArguments = tools && id == "fixture-2" && !replying
         var messages = tools ? toolMessages(generatingArguments: generatingArguments) : markdown ? markdownMessages : scrollMessages(id)
+        if id == lightboxSessionID { messages = lightboxMessages }
         let pasteBadges = ProcessInfo.processInfo.arguments.contains("--transcript-paste-badges")
         if pasteBadges { messages = [pasteMessage(id: "sent-paste", text: "Original sent paste\nSecond sent line")] }
         if replying {

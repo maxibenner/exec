@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import QuickLook
 import ExecRemote
 import ExecTranscript
 
@@ -50,7 +51,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
     }
     func updateUIViewController(_ controller: UITableViewController, context: Context) {
         guard let table = controller.tableView as? TranscriptTableView else { return }
-        context.coordinator.imageExporter.presenter = controller
+        context.coordinator.imagePresenter.presenter = controller
         context.coordinator.imageData = imageData
         context.coordinator.imageRatio = imageRatio
         context.coordinator.illustrationImage = illustrationImage
@@ -67,7 +68,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
     @MainActor final class Coordinator: NSObject, UITableViewDelegate {
         private struct Update {
             let conversationID: String?
-            let exportScope: UUID
+            let imageScope: UUID
             let snapshot: RemoteJSON
             let sendPin: TranscriptSendPin?
             let showsThinkingIndicator: Bool
@@ -79,7 +80,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
         var imageData: ImageData = { _, _, _, _ in nil }
         var imageRatio: ImageRatio = { _, _, _ in nil }
         var illustrationImage: IllustrationImage = { _, _, _, _ in nil }
-        fileprivate let imageExporter = TranscriptImageExporter()
+        fileprivate let imagePresenter = TranscriptImagePresenter()
         private var source: UITableViewDiffableDataSource<Int, String>?
         private var items: [String: RemoteTranscriptRow] = [:]
         private var expanded: Set<String> = []
@@ -152,7 +153,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
                 case .message(let message):
                     guard let cell = table.dequeueReusableCell(withIdentifier: "message", for: path) as? MessageCell else { return UITableViewCell() }
                     cell.accessibilityIdentifier = "transcript-message-\(id)"
-                    let scope = self.currentUpdate?.exportScope
+                    let scope = self.currentUpdate?.imageScope
                     cell.configure(message, images: item.images, width: TranscriptMessageStyle.contentWidth(in: table.bounds.width),
                                    imageAspectRatios: self.imageAspectRatios) { [weak self] tile, source, label, ratio in
                         guard let self, let scope else { return }
@@ -161,13 +162,13 @@ struct NativeTranscript: UIViewControllerRepresentable {
                     return cell
                 case let .illustration(html, revision, caption):
                     let cell = table.dequeueReusableCell(withIdentifier: "tool", for: path)
-                    let scope = self.currentUpdate?.exportScope, publication = item.illustrationImages
-                    let cid = self.imageExporter.conversationID
+                    let scope = self.currentUpdate?.imageScope, publication = item.illustrationImages
+                    let cid = self.imagePresenter.conversationID
                     cell.accessibilityIdentifier = "transcript-illustration-\(id)"
                     let load: IllustrationImageLoader = { [weak self, weak cell] name, cacheOnly in
                         guard let self, let cid, let scope, let publication, publication.names.contains(name) else { return nil }
                         @MainActor func current() -> Bool {
-                            !Task.isCancelled && self.imageExporter.scope == scope && self.items[id]?.illustrationImages == publication
+                            !Task.isCancelled && self.imagePresenter.scope == scope && self.items[id]?.illustrationImages == publication
                                 && cell?.accessibilityIdentifier == "transcript-illustration-\(id)"
                         }
                         guard current() else { throw CancellationError() }
@@ -175,9 +176,16 @@ struct NativeTranscript: UIViewControllerRepresentable {
                         guard current() else { throw CancellationError() }
                         return url
                     }
+                    let openImage: @MainActor (Data, String) -> Void = { [weak self, weak cell] data, label in
+                        guard let self, let scope, cell?.window != nil,
+                              cell?.accessibilityIdentifier == "transcript-illustration-\(id)",
+                              case let .illustration(_, current, _)? = self.items[id]?.content, current == revision else { return }
+                        self.imagePresenter.show(data, mime: data.first == 0x89 ? "image/png" : "image/jpeg",
+                                                 action: .preview(label), in: scope)
+                    }
                     cell.contentConfiguration = UIHostingConfiguration {
                         VStack(alignment: .leading, spacing: 8) {
-                            MobileIllustration(source: html, imageNames: publication?.names ?? [], loadImage: load)
+                            MobileIllustration(source: html, imageNames: publication?.names ?? [], loadImage: load, onOpenImage: openImage)
                                 .id(revision).id(id).id(scope)
                             Text(verbatim: caption).font(.footnote).foregroundStyle(.secondary).textSelection(.enabled)
                         }
@@ -207,11 +215,11 @@ struct NativeTranscript: UIViewControllerRepresentable {
         }
         private func configure(_ tile: TranscriptImageTile, source: MarkdownImageSource, label: String, ratio: CGFloat?,
                                messageID: String, scope: UUID) {
-            guard imageExporter.scope == scope, let cid = imageExporter.conversationID else { tile.reset(); return }
+            guard imagePresenter.scope == scope, let cid = imagePresenter.conversationID else { tile.reset(); return }
             // A message may be reconfigured without being dequeued. Include the owner generation,
             // message and typed source so a reused tile never keeps another reference's bytes.
             let key = "\(scope):\(messageID.utf8.count):\(messageID):\(source)"
-            let current = { [weak self] in !Task.isCancelled && self?.imageExporter.scope == scope }
+            let current = { [weak self] in !Task.isCancelled && self?.imagePresenter.scope == scope }
             tile.configure(key: key, label: label, aspectRatio: ratio, cached: { [weak self] in
                 guard current() else { return nil }
                 let bytes = try? await self?.imageData(cid, messageID, source, true)
@@ -224,7 +232,10 @@ struct NativeTranscript: UIViewControllerRepresentable {
                 return bytes
             }, save: { [weak self, weak tile] data, mime in
                 guard let self, tile?.window != nil, self.items[messageID] != nil else { return }
-                self.imageExporter.save(data, mime: mime, in: scope)
+                self.imagePresenter.show(data, mime: mime, action: .save, in: scope)
+            }, open: { [weak self, weak tile] data, mime in
+                guard let self, tile?.window != nil, self.items[messageID] != nil else { return }
+                self.imagePresenter.show(data, mime: mime, action: .preview(label), in: scope)
             }, metadata: { [weak self] in
                 guard current(), ratio == nil else { return nil }
                 let measured = await self?.imageRatio(cid, messageID, source)
@@ -243,12 +254,12 @@ struct NativeTranscript: UIViewControllerRepresentable {
                     viewState: TranscriptViewState?, table: TranscriptTableView) {
             // Revoke old buttons and in-flight work immediately, even when a diff is deferred.
             let owner = snapshot["id"].string == conversationID ? conversationID : nil
-            let previousScope = imageExporter.scope
-            imageExporter.setOwner(owner, generation: viewState?.generation)
-            if previousScope != imageExporter.scope {
+            let previousScope = imagePresenter.scope
+            imagePresenter.setOwner(owner, generation: viewState?.generation)
+            if previousScope != imagePresenter.scope {
                 resetVisibleImages(table)
             }
-            let update = Update(conversationID: conversationID, exportScope: imageExporter.scope, snapshot: snapshot, sendPin: sendPin,
+            let update = Update(conversationID: conversationID, imageScope: imagePresenter.scope, snapshot: snapshot, sendPin: sendPin,
                                 showsThinkingIndicator: showsThinkingIndicator, viewState: viewState)
             pendingUpdate = update
             // Rows may wait for a diff or a follow animation. Live activity on an
@@ -282,7 +293,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
             let previousRatios = initial ? (update.viewState?.imageAspectRatios ?? [:]) : imageAspectRatios
             let changedImages = Set(previousRatios.keys).union(nextRatios.keys).filter { previousRatios[$0] != nextRatios[$0] }
             let validSnapshot = update.snapshot["id"].string == update.conversationID && update.conversationID != nil
-            let scopeChanged = update.exportScope != currentUpdate?.exportScope
+            let scopeChanged = update.imageScope != currentUpdate?.imageScope
             guard initial || scopeChanged || next != items || !changedImages.isEmpty
                     || (validSnapshot && (!hasSnapshot || update.sendPin != nil)) else {
                 // A quiet result can update history without changing any visible rows.
@@ -385,7 +396,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
         }
         func detach(_ table: TranscriptTableView) {
             savePresentation(table)
-            imageExporter.setOwner(nil, generation: nil)
+            imagePresenter.setOwner(nil, generation: nil)
             resetVisibleImages(table)
             attached = false
             pendingUpdate = nil; currentUpdate = nil; source = nil; saveViewState = nil
@@ -434,9 +445,15 @@ struct NativeTranscript: UIViewControllerRepresentable {
     }
 }
 
-/// Own the temporary copy only while Files is exporting it. Neither transcript
-/// projection nor the picker initiates an image download.
-@MainActor fileprivate final class TranscriptImageExporter: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+/// Files and Quick Look share a conversation-scoped, temporary copy of the validated original.
+@MainActor fileprivate final class TranscriptImagePresenter: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate, QLPreviewControllerDataSource, @MainActor QLPreviewControllerDelegate {
+    enum Action { case save, preview(String) }
+    private final class Item: NSObject, QLPreviewItem {
+        let previewItemURL: URL?
+        let previewItemTitle: String?
+        init(_ url: URL?, title: String) { previewItemURL = url; previewItemTitle = title }
+    }
+    private var item: Item?
     weak var presenter: UIViewController?
     private(set) var conversationID: String?
     private var generation: Int?
@@ -451,9 +468,9 @@ struct NativeTranscript: UIViewControllerRepresentable {
         discardCopy()
     }
 
-    func save(_ data: Data, mime: String, in scope: UUID) {
+    func show(_ data: Data, mime: String, action: Action, in scope: UUID) {
         guard self.scope == scope, conversationID != nil,
-              let presenter, presenter.viewIfLoaded?.window != nil, presenter.presentedViewController == nil else { return }
+              panel == nil, let presenter, presenter.viewIfLoaded?.window != nil, presenter.presentedViewController == nil else { return }
         do {
             let suffix: String
             switch mime {
@@ -468,20 +485,37 @@ struct NativeTranscript: UIViewControllerRepresentable {
             self.directory = directory
             let file = directory.appendingPathComponent("Image-\(UUID().uuidString).\(suffix)")
             try data.write(to: file, options: .atomic)
-            let picker = UIDocumentPickerViewController(forExporting: [file], asCopy: true)
-            picker.delegate = self
-            self.panel = picker
-            presenter.present(picker, animated: true)
-            picker.presentationController?.delegate = self
+            let controller: UIViewController
+            switch action {
+            case .save:
+                let picker = UIDocumentPickerViewController(forExporting: [file], asCopy: true)
+                picker.delegate = self
+                controller = picker
+            case let .preview(label):
+                item = Item(file, title: label.isEmpty ? "Image" : label)
+                let preview = QLPreviewController()
+                preview.dataSource = self; preview.delegate = self
+                preview.modalPresentationStyle = .fullScreen
+                controller = preview
+            }
+            panel = controller
+            presenter.present(controller, animated: true)
+            controller.presentationController?.delegate = self
         } catch {
             discardCopy()
-            let alert = UIAlertController(title: "Couldn’t Save Image", message: error.localizedDescription, preferredStyle: .alert)
+            let title: String = switch action { case .save: "Couldn’t Save Image"; case .preview: "Couldn’t Open Image" }
+            let alert = UIAlertController(title: title, message: error.localizedDescription, preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: "OK", style: .default))
             self.panel = alert
             presenter.present(alert, animated: true)
         }
     }
 
+    func numberOfPreviewItems(in controller: QLPreviewController) -> Int { item == nil ? 0 : 1 }
+    func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> any QLPreviewItem {
+        item ?? Item(nil, title: "Image")
+    }
+    func previewControllerDidDismiss(_ controller: QLPreviewController) { finish(controller) }
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) { finish(controller) }
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { finish(controller) }
     func presentationControllerDidDismiss(_ presentationController: UIPresentationController) { finish(presentationController.presentedViewController) }
@@ -490,6 +524,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
         discardCopy(); panel = nil
     }
     private func discardCopy() {
+        item = nil
         if let directory { try? FileManager.default.removeItem(at: directory) }
         directory = nil
     }

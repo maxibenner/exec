@@ -10,18 +10,22 @@ struct MobileIllustration: View {
     let source: String
     var imageNames: [String] = []
     var loadImage: IllustrationImageLoader = { _, _ in nil }
+    /// Validated raster bytes and a short display label; never a URL to resolve.
+    var onOpenImage: (@MainActor (Data, String) -> Void)? = nil
 
     var body: some View {
-        IllustrationPreview(source: source, imageNames: imageNames, loadImage: loadImage)
+        IllustrationPreview(source: source, imageNames: imageNames, loadImage: loadImage, onOpenImage: onOpenImage)
             .id(imageNames).id(source)
     }
 }
 
 /// A source value is data, never a URL to resolve. Bound both encoded and raster sizes
 /// and verify the actual container independently of the caller's MIME declaration.
-private enum IllustrationRaster {
-    static func validate(_ url: String) async -> String? {
-        let limit = 2 * 1024 * 1024
+enum IllustrationRaster {
+    private static let limit = 2 * 1024 * 1024
+    static let maxURLLength = "data:image/jpeg;base64,".utf8.count + 4 * ((limit + 2) / 3)
+
+    static func validatedData(_ url: String) async -> Data? {
         let type: UTType, prefix: String
         if url.hasPrefix("data:image/png;base64,") { type = .png; prefix = "data:image/png;base64," }
         else if url.hasPrefix("data:image/jpeg;base64,") { type = .jpeg; prefix = "data:image/jpeg;base64," }
@@ -34,7 +38,15 @@ private enum IllustrationRaster {
               let props = CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [CFString: Any],
               let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int,
               (1...8192).contains(w), (1...8192).contains(h), w * h <= 32_000_000 else { return nil }
-        return url
+        return data
+    }
+
+    /// Only literal publication data or an already-delivered value, never a guest-generated raster.
+    static func openData(_ url: String, source: String, delivered: [String: String]) async -> Data? {
+        guard !url.isEmpty, url.utf8.count <= maxURLLength,
+              delivered.values.contains(url) || (url.utf8.count <= source.utf8.count && source.contains(url))
+        else { return nil }
+        return await validatedData(url)
     }
 }
 
@@ -97,7 +109,7 @@ private struct IllustrationImages: View {
                 let raw = try await load(name, cacheOnly)
                 try checkCurrent()
                 if cacheOnly && raw == nil { continue } // Only a cache miss authorizes a download.
-                if let raw { value = await IllustrationRaster.validate(raw) } else { value = nil }
+                if let raw, await IllustrationRaster.validatedData(raw) != nil { value = raw } else { value = nil }
             } catch is CancellationError { throw CancellationError() }
             catch { value = nil }
             try checkCurrent()
@@ -127,6 +139,8 @@ private struct IllustrationPreview: View {
     let source: String
     let imageNames: [String]
     let loadImage: IllustrationImageLoader
+    let onOpenImage: (@MainActor (Data, String) -> Void)?
+    @Environment(\.scenePhase) private var scenePhase
     @State private var receiver: ImageReceiver?
     @State private var rules: WKContentRuleList?
     @State private var mode = RenderMode.initial
@@ -146,6 +160,7 @@ private struct IllustrationPreview: View {
                     .font(.callout).foregroundStyle(.secondary)
             } else if let rules {
                 IllustrationWebView(source: source, rules: rules, mode: mode, height: $height,
+                                    onOpenImage: scenePhase == .active ? onOpenImage : nil,
                                     onReady: imageNames.isEmpty ? nil : { receiver = $0 }) {
                     if mode == .interactive { mode = .readOnly } else { failed = true }
                 }
@@ -301,6 +316,7 @@ private struct IllustrationWebView: UIViewRepresentable {
     let rules: WKContentRuleList
     let mode: RenderMode
     @Binding var height: CGFloat
+    let onOpenImage: (@MainActor (Data, String) -> Void)?
     let onReady: ((ImageReceiver) -> Void)?
     let onFailure: () -> Void
 
@@ -325,7 +341,10 @@ private struct IllustrationWebView: UIViewRepresentable {
         config.allowsPictureInPictureMediaPlayback = false
         if #available(iOS 18.0, *) { config.writingToolsBehavior = .none }
         config.userContentController.add(rules)
-        if interactive { config.userContentController.add(context.coordinator, contentWorld: Self.layout, name: "height") }
+        if interactive {
+            config.userContentController.add(context.coordinator, contentWorld: Self.layout, name: "height")
+            config.userContentController.add(context.coordinator, contentWorld: Self.layout, name: "openImage")
+        }
         config.setURLSchemeHandler(IllustrationDocument(staticSource: interactive ? nil : source), forURLScheme: "exec-illustration")
 
         let view = IllustrationSurface(frame: .zero, configuration: config)
@@ -344,12 +363,15 @@ private struct IllustrationWebView: UIViewRepresentable {
         return view
     }
 
-    func updateUIView(_ view: WKWebView, context: Context) {} // Immutable for this source and mode.
+    func updateUIView(_ view: WKWebView, context: Context) {
+        context.coordinator.owner = self // Refresh callback/scene state without reloading the document.
+    }
 
     static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
         coordinator.view = nil
         coordinator.sizeObservation = nil
         view.configuration.userContentController.removeScriptMessageHandler(forName: "height", contentWorld: layout)
+        view.configuration.userContentController.removeScriptMessageHandler(forName: "openImage", contentWorld: layout)
         view.navigationDelegate = nil
         view.uiDelegate = nil
         view.stopLoading()
@@ -358,7 +380,9 @@ private struct IllustrationWebView: UIViewRepresentable {
     @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
         private enum Phase { case initial, mainResponse, frameAction, frameResponse, sealed, running, failed }
         private var phase = Phase.initial
-        private let owner: IllustrationWebView
+        fileprivate var owner: IllustrationWebView
+        private var deliveredURLs: [String: String] = [:] // At most four validated source values per publication.
+        private var opening = false
         private var guest: WKFrameInfo?
         weak var view: WKWebView?
         var sizeObservation: NSKeyValueObservation?
@@ -379,9 +403,30 @@ private struct IllustrationWebView: UIViewRepresentable {
         }
 
         func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard phase == .running, message.webView === view, !message.frameInfo.isMainFrame,
-                  message.frameInfo.request.url == IllustrationDocument.frame, let h = message.body as? Double else { return }
-            setHeight(h)
+            guard owner.mode == .interactive, phase == .running, let view, message.webView === view,
+                  !message.frameInfo.isMainFrame, message.frameInfo.request.url == IllustrationDocument.frame else { return }
+            switch message.name {
+            case "height":
+                if let h = message.body as? Double { setHeight(h) }
+            case "openImage":
+                guard !opening, canOpen(in: view), let body = message.body as? [String: String],
+                      let url = body["url"], let label = body["label"], label.utf16.count <= 128 else { return }
+                opening = true
+                Task { @MainActor in
+                    defer { opening = false }
+                    guard let data = await IllustrationRaster.openData(url, source: owner.source, delivered: deliveredURLs),
+                          canOpen(in: view) else { return }
+                    owner.onOpenImage?(data, label.isEmpty ? "Illustration image" : label)
+                }
+            default: break
+            }
+        }
+
+        private func canOpen(in webView: WKWebView) -> Bool {
+            guard owner.onOpenImage != nil, phase == .running, view === webView, webView.isUserInteractionEnabled,
+                  webView.url == IllustrationDocument.shell, let window = webView.window, !window.isHidden,
+                  window.windowScene.map({ $0.activationState == .foregroundActive }) != false else { return false }
+            return true
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
@@ -426,6 +471,25 @@ private struct IllustrationWebView: UIViewRepresentable {
             }
             window.dispatchEvent(new CustomEvent('exec-source', {detail}));
             return true;
+            """
+
+        // Bubble, never cancel or intercept. The page world cannot call this handler or mint a trusted click.
+        private static let observeImageTaps = """
+            addEventListener('click', event => {
+              if (!event.isTrusted || event.defaultPrevented || event.button !== 0 || event.detail !== 1 ||
+                  event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+              const img = event.target;
+              if (!(img instanceof HTMLImageElement) || !img.complete || !img.naturalWidth || img.isContentEditable ||
+                  document.elementFromPoint(event.clientX, event.clientY) !== img ||
+                  !img.checkVisibility({checkOpacity:true, checkVisibilityCSS:true})) return;
+              const control = 'a,button,input,select,textarea,label,summary,[tabindex],[onclick],[aria-haspopup],' +
+                '[role]:not([role="img"]),[usemap],[draggable="true"]';
+              if (event.composedPath().some(el => el instanceof Element && (el.onclick || el.matches(control)))) return;
+              const url = img.currentSrc;
+              if (url.length > \(IllustrationRaster.maxURLLength) ||
+                  !(url.startsWith('data:image/png;base64,') || url.startsWith('data:image/jpeg;base64,'))) return;
+              webkit.messageHandlers.openImage.postMessage({url, label:img.alt.slice(0,128)});
+            }, {passive:true});
             """
 
         // Measure the actual guest at the proposed row width, not the shell (whose
@@ -476,6 +540,7 @@ private struct IllustrationWebView: UIViewRepresentable {
                     guard try await webView.callAsyncJavaScript(Self.render, arguments: ["source": owner.source, "theme": IllustrationDocument.theme],
                                                                 in: guest, contentWorld: .page) as? Bool == true else { fail(); return }
                     guard view === webView, phase == .running else { return }
+                    _ = try await webView.evaluateJavaScript(Self.observeImageTaps, in: guest, contentWorld: IllustrationWebView.layout)
                     _ = try await webView.evaluateJavaScript(Self.measure, in: guest, contentWorld: IllustrationWebView.layout)
                     guard let onReady = owner.onReady, view === webView, phase == .running else { return }
                     // document.close() need not have fired load yet. Let even listeners
@@ -503,6 +568,7 @@ private struct IllustrationWebView: UIViewRepresentable {
             guard try await view.callAsyncJavaScript(Self.deliver, arguments: ["detail": detail],
                                                      in: guest, contentWorld: .page) as? Bool == true
             else { throw URLError(.resourceUnavailable) }
+            deliveredURLs[name] = value
         }
 
         private func fail() {
