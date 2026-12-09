@@ -6,6 +6,18 @@
         <description>Stable updates for Exec on macOS.</description>
         <language>en</language>
         <item>
+            <title>0.1.30</title>
+            <pubDate>Wed, 09 Dec 2026 18:06:19 +0100</pubDate>
+            <link>https://github.com/maxibenner/exec</link>
+            <sparkle:version>33</sparkle:version>
+            <sparkle:shortVersionString>0.1.30</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[Updated saving mechanism of system prompt setting.
+]]></description>
+            <enclosure url="https://github.com/maxibenner/exec/releases/download/v0.1.30/Exec-0.1.30-macOS-arm64.zip" length="32337678" type="application/octet-stream" sparkle:edSignature="tpWlV25f+fvALNr4QnArQ+Z+nnCSlIX0VZ8e8XhQOCp/u4vcf6c1j8ccezglOJv8VW+1MGNvDci0pAkJLXZEDg=="/>
+        </item>
+        <item>
             <title>0.1.29</title>
             <pubDate>Wed, 09 Dec 2026 13:34:45 +0100</pubDate>
             <link>https://github.com/maxibenner/exec</link>
