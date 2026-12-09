@@ -14,17 +14,15 @@ struct RemoteAccessSettingsView: View {
     var body: some View {
         Form {
             Section {
-                LabeledContent("Remote access") {
-                    if settings.knowsTogglePosition {
-                        RemoteAccessSwitch(enabled: settings.enabled) { value in
-                            relayFocused = false
-                            Task { await settings.save(enabled: value); invitation = nil }
-                        }
-                        .fixedSize()
-                    } else {
-                        // No guessed off position while the first read is pending.
-                        Color.clear.frame(width: 38, height: 22).accessibilityHidden(true)
-                    }
+                if settings.knowsTogglePosition {
+                    Toggle("Remote access", isOn: Binding(get: { settings.enabled }, set: { value in
+                        relayFocused = false
+                        Task { await settings.save(enabled: value); invitation = nil }
+                    }))
+                    .tint(AppColors.systemAccent).accentColor(AppColors.systemAccent)
+                } else {
+                    // No guessed off position while the first read is pending.
+                    Text("Remote access")
                 }
                 TextField("Relay address", text: $settings.relay, prompt: Text(RemoteAccessSettings.defaultRelay))
                     .focused($relayFocused)
@@ -110,37 +108,6 @@ struct RemoteAccessSettingsView: View {
     private func perform(_ action: @escaping @MainActor () async throws -> Void) {
         busy = true; error = nil
         Task { defer { busy = false }; do { try await action() } catch { self.error = error.localizedDescription } }
-    }
-}
-
-/// Initialize the native control before mounting it. SwiftUI's switch can
-/// otherwise animate from its default off position when the form row remounts.
-private struct RemoteAccessSwitch: NSViewRepresentable {
-    let enabled: Bool
-    let onChange: (Bool) -> Void
-    @Environment(\.isEnabled) private var isInteractive
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    func makeNSView(context: Context) -> NSSwitch {
-        let control = NSSwitch()
-        control.state = enabled ? .on : .off
-        control.setAccessibilityLabel("Remote access")
-        control.target = context.coordinator
-        control.action = #selector(Coordinator.changed(_:))
-        return control
-    }
-
-    func updateNSView(_ control: NSSwitch, context: Context) {
-        context.coordinator.onChange = onChange
-        control.isEnabled = isInteractive
-        let state: NSControl.StateValue = enabled ? .on : .off
-        if control.state != state { control.state = state }
-    }
-
-    final class Coordinator: NSObject {
-        var onChange: ((Bool) -> Void)?
-        @objc func changed(_ control: NSSwitch) { onChange?(control.state == .on) }
     }
 }
 
