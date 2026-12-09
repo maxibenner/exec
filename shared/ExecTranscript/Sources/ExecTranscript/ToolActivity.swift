@@ -1,10 +1,23 @@
 import Foundation
 
 /// Display-only status for the thinking indicator. Never use a command, prompt, or other payload as a fallback.
-public enum ToolActivity {
+public struct ToolActivity: Equatable, Sendable {
+    public let label: String
+    public let symbol: String
+
+    public init(name: String, description: String? = nil, target: String? = nil) {
+        label = Self.label(name: name, description: description, target: target)
+        symbol = ToolDisplayMetadata(name: name).icon
+    }
+
     /// Before execution, only an explicitly identified illustration draft replaces generic reasoning.
+    public init?(generatingToolArguments: Bool, generatingIllustration: Bool) {
+        guard generatingToolArguments && generatingIllustration else { return nil }
+        self.init(name: "create_illustration")
+    }
+
     public static func argumentGenerationLabel(generatingToolArguments: Bool, generatingIllustration: Bool) -> String? {
-        generatingToolArguments && generatingIllustration ? label(name: "create_illustration", description: nil) : nil
+        Self(generatingToolArguments: generatingToolArguments, generatingIllustration: generatingIllustration)?.label
     }
 
     public static func label(name: String, description: String?, target: String? = nil) -> String {

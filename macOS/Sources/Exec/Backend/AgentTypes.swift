@@ -465,19 +465,21 @@ extension AgentSnapshot {
         return !messages.reversed().contains { $0.role == "assistant" && $0.status == "streaming" && Message.hasNonWhitespaceText($0.text) }
     }
 
-    var toolActivityLabel: String? {
+    var toolActivityLabel: String? { toolActivity?.label }
+
+    var toolActivity: ToolActivity? {
         guard operation?.state == "running", approval == nil else { return nil }
         guard let id = activeToolCallID, !id.isEmpty else {
-            return ToolActivity.argumentGenerationLabel(generatingToolArguments: generatingToolArguments == true,
-                                                        generatingIllustration: generatingIllustration == true)
+            return ToolActivity(generatingToolArguments: generatingToolArguments == true,
+                                generatingIllustration: generatingIllustration == true)
         }
         for message in messages.reversed() where message.role == "assistant" {
             if let call = message.calls?.first(where: { $0.matchesID(id) }) {
-                return ToolActivity.label(name: call.name, description: call.arguments["description"].string,
-                                          target: call.arguments["target"].string)
+                return ToolActivity(name: call.name, description: call.arguments["description"].string,
+                                    target: call.arguments["target"].string)
             }
         }
-        return ToolActivity.label(name: activeToolName ?? "", description: nil)
+        return ToolActivity(name: activeToolName ?? "")
     }
 
     func queuedMessages(images: [UUID: ImageAttachment]) -> [Message] {

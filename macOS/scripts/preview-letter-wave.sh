@@ -7,6 +7,7 @@ staging="$(mktemp -d "$PWD/.build/.letter-wave.XXXXXX")"
 trap 'rm -rf "$staging"' EXIT
 swiftc -O -swift-version 6 -parse-as-library \
     ../shared/ExecTranscript/Sources/ExecTranscript/NeuralPulse.swift \
+    Sources/Exec/Features/Transcript/LetterWave.swift \
     Sources/Exec/Features/Transcript/WorkingIndicator{,Probe}.swift \
     Tools/Benchmarks/LetterWavePreview.swift -o "$staging/LetterWavePreview"
 mv "$staging/LetterWavePreview" "$app/Contents/MacOS/LetterWavePreview"

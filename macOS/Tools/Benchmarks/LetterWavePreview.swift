@@ -14,48 +14,6 @@ private enum SampleTool: String, CaseIterable {
     }
 }
 
-private struct LetterWave: View {
-    let label: String
-    @Environment(\.self) private var environment
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var start = Date()
-
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion)) { tick in
-            Text(coloredLabel(at: reduceMotion ? 0.1 : tick.date.timeIntervalSince(start)))
-                .font(.body.weight(.regular))
-        }
-    }
-
-    private func coloredLabel(at time: Double) -> AttributedString {
-        let gray = Color(nsColor: .secondaryLabelColor).resolve(in: environment)
-        let blue = environment.colorScheme == .dark ? (0.408, 0.678, 1.0) : (0.129, 0.447, 0.824)
-        // Composite a little white into the resting secondary label, as in the study.
-        let alpha = Double(gray.opacity) * 0.9 + 0.1
-        func resting(_ channel: Float) -> Double {
-            (Double(channel) * Double(gray.opacity) * 0.9 + 0.1) / alpha
-        }
-        let rest = (resting(gray.red), resting(gray.green), resting(gray.blue))
-        var result = AttributedString()
-        var index = 0
-        for character in label {
-            var letter = AttributedString(String(character))
-            // Same 2.4 s color cycle and 55 ms stagger as the stationary prototype.
-            let cycle = (time + 1 - Double(index) * 0.055) / 2.4
-            let phase = cycle - floor(cycle)
-            let ramp = phase < 0.2 ? phase / 0.2 : max(0, (0.45 - phase) / 0.25)
-            let t = ramp * ramp * (3 - 2 * ramp)
-            letter.foregroundColor = Color(red: rest.0 + (blue.0 - rest.0) * t,
-                                           green: rest.1 + (blue.1 - rest.1) * t,
-                                           blue: rest.2 + (blue.2 - rest.2) * t,
-                                           opacity: alpha + (1 - alpha) * t)
-            result.append(letter)
-            if !character.isWhitespace { index += 1 }
-        }
-        return result
-    }
-}
-
 private enum Phase: String, CaseIterable { case tool = "Tool active", reasoning = "Reasoning" }
 
 private struct Demo: View {

@@ -158,10 +158,11 @@ import AppKit
         fields["generatingIllustration"] = .bool(true)
         try apply()
         try expect(store.showsThinkingIndicator && store.toolActivityLabel == "Creating illustration" && store.messages == prose)
+        try expect(store.toolActivity?.symbol == "chart.xyaxis.line")
         fields["activeToolCallID"] = .string("show")
         fields["activeToolName"] = .string("show_file") // Entered call outside the loaded page wins.
         try apply()
-        try expect(store.toolActivityLabel == "Showing file")
+        try expect(store.toolActivityLabel == "Showing file" && store.toolActivity?.symbol == "rectangle.on.rectangle")
 
         fields["generatingToolArguments"] = nil
         fields["generatingIllustration"] = nil
@@ -211,8 +212,9 @@ import AppKit
         try expect(store.showsThinkingIndicator && store.toolActivityLabel == "Inspecting file")
         try apply(.string("active"))
         try expect(store.showsThinkingIndicator && store.toolActivityLabel == "Check active")
+        try expect(store.toolActivity?.symbol == "terminal") // Matched shell call, not the stale inspect_file header.
         try apply(.null)
-        try expect(store.showsThinkingIndicator && store.toolActivityLabel == nil)
+        try expect(store.showsThinkingIndicator && store.toolActivity == nil)
         try store.apply(snapshot(text: "Answer"))
         try expect(!store.showsThinkingIndicator)
     }
@@ -226,8 +228,9 @@ import AppKit
         window.contentView = view
         defer { view.detach(); window.contentView = nil }
         let messages = [Message(role: .assistant, text: String(repeating: "Answer paragraph.\n\n", count: 80))]
-        func update(_ visible: Bool) {
-            view.update(messages: messages, jumpRequest: 0, bottomInset: 140, showsThinkingIndicator: visible)
+        func update(_ visible: Bool, label: String? = nil, symbol: String? = nil) {
+            view.update(messages: messages, jumpRequest: 0, bottomInset: 140, showsThinkingIndicator: visible,
+                        activityLabel: label, activitySymbol: symbol)
             view.layoutSubtreeIfNeeded()
         }
         update(false)
@@ -239,6 +242,14 @@ import AppKit
         try expect(footer.minY == state.layout.totalHeight - 8 + view.topInset)
         try expect(footer.maxY < view.documentView!.frame.height - 140)
         try expect(view.documentView!.frame.height == originalHeight + 40)
+        try expect(footer.height == 40 && footer.minX == (view.contentSize.width - state.layout.width) / 2)
+        let origin = view.contentView.bounds.origin
+        for label in ["Reading file", String(repeating: "A long tool description ", count: 40), nil] {
+            update(true, label: label, symbol: label == nil ? nil : "doc.text")
+            try expect(view.thinkingIndicatorFrame == footer)
+            try expect(view.documentView!.frame.height == originalHeight + footer.height)
+            try expect(view.contentView.bounds.origin == origin)
+        }
         let oldY = footer.minY
         view.contentView.scroll(to: NSPoint(x: 0, y: 0))
         try expect(view.thinkingIndicatorFrame?.minY == oldY) // Document, not viewport coordinates.
