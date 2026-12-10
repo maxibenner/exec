@@ -72,6 +72,7 @@ struct TranscriptProjection: RandomAccessCollection {
     }
 
     let messages: [Message]
+    let editCardDefaults: [UUID: Bool]
     private let rows: [Row]
     var startIndex: Int { rows.startIndex }
     var endIndex: Int { rows.endIndex }
@@ -101,6 +102,7 @@ struct TranscriptProjection: RandomAccessCollection {
     init(_ messages: [Message] = [], expandedRuns: Set<UUID> = [], earlierToolCalls: Bool = false) {
         self.messages = messages
         var rows: [Row] = []
+        var editCardDefaults: [UUID: Bool] = [:]
         var owners: [String: UUID] = [:]
         typealias Entry = (owner: UUID, call: ToolCall, index: Int)
         var calls: [Entry] = []
@@ -111,10 +113,14 @@ struct TranscriptProjection: RandomAccessCollection {
             let id = Self.traceID("run", owner: anchor.owner, call: anchor.call.id)
             let expanded = expandedRuns.contains(id)
             rows.append(.run(id: id, count: calls.count, expanded: expanded))
-            guard expanded else { return }
             for (i, entry) in calls.enumerated() {
-                rows.append(.card(id: Self.traceID("card", owner: entry.owner, call: entry.call.id),
-                                  index: entry.index, first: i == 0, last: i == calls.count - 1))
+                let hasDiff = messages[entry.index].toolResult?.edit != nil
+                guard expanded || hasDiff else { continue }
+                let cardID = Self.traceID("card", owner: entry.owner, call: entry.call.id)
+                if hasDiff { editCardDefaults[cardID] = expanded }
+                if expanded {
+                    rows.append(.card(id: cardID, index: entry.index, first: i == 0, last: i == calls.count - 1))
+                }
             }
         }
         for index in messages.indices {
@@ -165,6 +171,7 @@ struct TranscriptProjection: RandomAccessCollection {
         }
         flush()
         self.rows = rows
+        self.editCardDefaults = editCardDefaults
     }
 
     /// Separate layout identities for the pill, detail and original artifact. Key

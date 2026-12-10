@@ -92,6 +92,39 @@ import SwiftUI
         try expect(previous.commonPrefixLength(with: closed) == 1)
     }
 
+    func editCardExpansionOnArrival() throws {
+        _ = NSApplication.shared
+        let state = TranscriptState(), view = TranscriptScrollView(state: state)
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 720, height: 480),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = view
+        defer { view.detach(); window.contentView = nil }
+        func edit(_ id: String) -> Message {
+            let call = ToolCall(id: id, name: "edit_file", arguments: "{}")
+            return Message(role: .tool, text: "", toolResult: .init(call: call, text: "Edited file",
+                edit: .init(path: "file", diff: "@@ -1 +1 @@\n-old\n+new")))
+        }
+        let first = edit("first"), second = edit("second"), third = edit("third")
+        view.update(messages: [first], jumpRequest: 0)
+        guard let run = state.layout.ids.first else { throw CheckFailure(description: "Missing tool run") }
+        func cardExpansion() -> [Bool] { state.layout.ids.dropFirst().map { state.expanded[$0] == true } }
+        view.toggleToolRun(run)
+        view.update(messages: [first, second], jumpRequest: 0)
+        try expect(cardExpansion() == [false, true])
+
+        view.toggleToolRun(run)
+        view.update(messages: [first, second, third], jumpRequest: 0)
+        view.toggleToolRun(run)
+        try expect(cardExpansion() == [false, true, false])
+
+        // Manual choices win over both arrival defaults on the next projection.
+        state.expanded[state.layout.ids[1]] = true
+        state.expanded[state.layout.ids[2]] = false
+        view.toggleToolRun(run)
+        view.toggleToolRun(run)
+        try expect(cardExpansion() == [true, false, false])
+    }
+
     func recycledBadgeDrawsOnFirstDisplay() async throws {
         _ = NSApplication.shared
         let state = TranscriptState()

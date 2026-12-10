@@ -382,6 +382,8 @@ private struct VirtualTranscript: NSViewRepresentable {
 
     private func updateProjection(_ messages: [Message]) {
         let next = TranscriptProjection(messages, expandedRuns: state.expandedRuns, earlierToolCalls: state.surface == .investigation)
+        // Seed edit cards even when hidden. Later list toggles and row remounts keep the reader's state.
+        state.expanded.merge(next.editCardDefaults) { existing, _ in existing }
         let common = items.commonPrefixLength(with: next)
         let oldSuffix = items[common...], newSuffix = next[common...]
         streamingGrowthPending = initialized && Self.isStreamingGrowth(from: oldSuffix, to: newSuffix)
