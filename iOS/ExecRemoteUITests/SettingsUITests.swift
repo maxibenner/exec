@@ -154,11 +154,9 @@ import XCTest
         let notice = notices.firstMatch
         XCTAssertEqual(notices.count, 1, "The reopened sheet must own one action notice.")
         XCTAssertTrue(notice.isHittable)
-        XCTAssertFalse(notice.buttons.firstMatch.exists)
-        // This multiline notice has empty space below its short warning icon.
-        // Swiping that padding must hit the notice, not the form or sheet pan.
-        let start = notice.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.6))
-        start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: 80)))
+        let close = notice.buttons["dismiss-session-notice"]
+        XCTAssertEqual(close.label, "Dismiss error")
+        close.tap()
         wait(NSPredicate(format: "exists == false"), on: notice)
         XCTAssertFalse(error.exists, "Dismissing must clear the visible save error, not reveal a fallback notice.")
         XCTAssertTrue(app.navigationBars["System Prompt"].exists, "Dismissing the error must not dismiss its sheet.")

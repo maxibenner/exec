@@ -1194,13 +1194,12 @@ import UIKit
         XCTAssertTrue(app.buttons["session-fixture-4"].exists)
         capture("deletion-accepted-refresh-failed", app: app)
         let notice = element("session-notice", in: app)
-        XCTAssertFalse(notice.buttons.firstMatch.exists)
-        dragNotice(notice, by: CGVector(dx: 0, dy: 80))
+        notice.buttons["dismiss-session-notice"].tap()
         // The fixture keeps rejecting catalog reads, so another failure can
         // legitimately report a new notice. Dismissing must never move rows.
         XCTAssertEqual(app.buttons["session-fixture-1"].frame.minY, firstRowY, accuracy: 1)
     }
-    func testDeletionFailureRestoresSessionAndNoticeDismissesOnlyDownward() {
+    func testDeletionFailureRestoresSessionAndNoticeSupportsSwipeDismissal() {
         let app = launch(["--delete-fails"])
         deleteMiddleSession(app)
         let failure = app.staticTexts["Fixture deletion failed."]
@@ -1208,8 +1207,7 @@ import UIKit
         XCTAssertTrue(app.buttons["session-fixture-3"].exists)
         let notice = element("session-notice", in: app)
         XCTAssertTrue(notice.exists)
-        XCTAssertFalse(notice.buttons.firstMatch.exists, "Errors must not show an x or dismiss button.")
-        XCTAssertFalse(app.buttons["Dismiss"].exists)
+        XCTAssertTrue(notice.buttons["dismiss-session-notice"].isHittable)
         notice.tap()
         XCTAssertTrue(failure.exists, "Normal taps must not dismiss an error.")
         for offset in [CGVector(dx: 120, dy: 0), CGVector(dx: 0, dy: -80), CGVector(dx: 0, dy: 20)] {

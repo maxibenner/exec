@@ -349,7 +349,8 @@ struct SessionNotice: View {
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(16)
+                .padding([.vertical, .leading], 16)
+                .padding(.trailing, ComposerRemoveLabel.hitSize)
                 .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 16))
                 .background(Color(uiColor: .systemBackground), in: RoundedRectangle(cornerRadius: 16))
                 .foregroundStyle(.red)
@@ -363,6 +364,12 @@ struct SessionNotice: View {
                         self.message = nil
                     }
                 })
+                .overlay(alignment: .topTrailing) {
+                    Button { self.message = nil } label: { ComposerRemoveLabel() }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Dismiss error")
+                        .accessibilityIdentifier("dismiss-session-notice")
+                }
                 .accessibilityElement(children: .contain)
                 .accessibilityAction(.escape) { self.message = nil }
                 .accessibilityIdentifier("session-notice")
