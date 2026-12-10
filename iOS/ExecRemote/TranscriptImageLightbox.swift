@@ -49,7 +49,7 @@ final class TranscriptImageLightbox: UIViewController, UIScrollViewDelegate, UIG
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .black
+        view.backgroundColor = .secondarySystemBackground
         view.accessibilityIdentifier = "transcript-lightbox"
         view.accessibilityViewIsModal = true
 
