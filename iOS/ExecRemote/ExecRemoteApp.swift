@@ -282,7 +282,8 @@ struct RootView: View {
             .disabled(conversation["unreadable"].bool)
         }
         .accessibilityElement(children: .contain)
-        .listRowSeparator(.hidden)
+        .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
+        .alignmentGuide(.listRowSeparatorTrailing) { $0[.trailing] }
         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
             if !row.isSubagent {
                 // A destructive swipe role would animate the row away before confirmation.
