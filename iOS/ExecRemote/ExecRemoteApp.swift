@@ -851,8 +851,10 @@ private struct HostFolderPicker: View {
 
     // Choose always refers to a validated path, even before a child resolves.
     private var selectedPath: String? { resolved?.path ?? enclosingPath }
+    // A child route comes from a row in the host’s listing; its header need not wait for another read.
+    private var pagePath: String? { resolved?.path ?? (enclosingPath == nil ? nil : requestedPath) }
     private var locationPath: String? {
-        resolved?.path ?? (!store.connected || failure != nil ? enclosingPath : nil)
+        !store.connected || failure != nil ? selectedPath : pagePath
     }
     private var parentPath: String? {
         guard let resolved else { return enclosingPath }
@@ -879,7 +881,6 @@ private struct HostFolderPicker: View {
                     .contextMenu {
                         Button("Copy Path", systemImage: "doc.on.doc") { UIPasteboard.general.string = locationPath }
                     }
-                    .transition(.opacity)
                 }
             }
             if store.connected, selectedPath != nil {
@@ -929,7 +930,7 @@ private struct HostFolderPicker: View {
             }
         }
         .background(Color(uiColor: .systemGroupedBackground))
-        .navigationTitle(resolved.map { enclosingPath == nil ? "Choose Folder" : folderName($0.path) } ?? "Choose Folder")
+        .navigationTitle(enclosingPath == nil ? "Choose Folder" : pagePath.map(folderName) ?? "Choose Folder")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(id: "host-folder-choose", placement: .confirmationAction) {

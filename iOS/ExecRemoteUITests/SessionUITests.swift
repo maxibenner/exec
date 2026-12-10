@@ -533,11 +533,12 @@ import UIKit
         let child = app.buttons["host-folder-/Fixture/Workspace/Sources"]
         XCTAssertTrue(child.waitForExistence(timeout: 5))
         child.tap()
+        let childBar = app.navigationBars["Sources"]
         let message = element("host-folder-offline", in: app)
         XCTAssertTrue(message.waitForExistence(timeout: 5))
         XCTAssertEqual(message.label, "Connect to the host first.")
         XCTAssertEqual(message.frame.midX, app.frame.midX, accuracy: 3)
-        XCTAssertGreaterThan(message.frame.midY, folderBar.frame.maxY + 80)
+        XCTAssertGreaterThan(message.frame.midY, childBar.frame.maxY + 80)
         XCTAssertLessThan(message.frame.midY, app.frame.maxY - 80)
         XCTAssertFalse(app.buttons["up one level"].exists)
         XCTAssertEqual(element("host-folder-path", in: app).value as? String, "/Fixture/Workspace")
@@ -545,10 +546,10 @@ import UIKit
                        "Offline guidance must not appear in a white error row.")
         XCTAssertFalse(app.staticTexts["Fixture folder connection lost."].exists)
         XCTAssertFalse(app.buttons["Cancel"].exists)
-        XCTAssertEqual(folderBar.buttons["Choose"].value as? String, "/Fixture/Workspace")
-        XCTAssertTrue(folderBar.buttons["Choose"].isEnabled, "Keep the last valid folder choice available after a failed read.")
+        XCTAssertEqual(childBar.buttons["Choose"].value as? String, "/Fixture/Workspace")
+        XCTAssertTrue(childBar.buttons["Choose"].isEnabled, "Keep the last valid folder choice available after a failed read.")
         capture("folder-picker-centered-offline-message", app: app)
-        folderBar.buttons["Choose"].tap()
+        childBar.buttons["Choose"].tap()
         XCTAssertTrue(app.navigationBars["New Session"].waitForExistence(timeout: 5))
         XCTAssertTrue(workspace.label.contains("/Fixture/Workspace"))
         XCTAssertFalse(workspace.isEnabled)
@@ -1028,7 +1029,7 @@ import UIKit
         XCTAssertTrue(workspace.label.contains("/Fixture/Projects/Example"))
     }
 
-    func testNestedFolderShowsOnlyUpUntilItsListingLoads() throws {
+    func testNestedFolderShowsTitleAndLocationBeforeItsRowsLoad() throws {
         let app = launch(["--slow-folders"])
         app.buttons["New Session"].tap()
         app.buttons["new-session-workspace"].tap()
@@ -1040,7 +1041,8 @@ import UIKit
         let pending = descendants(try app.snapshot())
         XCTAssertTrue(pending.contains { $0.elementType == .button && $0.label == "up one level" })
         XCTAssertFalse(pending.contains { $0.identifier.hasPrefix("host-folder-/") }, "No parent or child rows while loading.")
-        XCTAssertFalse(pending.contains { $0.identifier == "host-folder-path" })
+        XCTAssertEqual(pending.first { $0.identifier == "host-folder-path" }?.value as? String, "/Fixture/Workspace/Sources")
+        XCTAssertTrue(pending.contains { $0.elementType == .navigationBar && $0.identifier == "Sources" })
         XCTAssertFalse(pending.contains { $0.label == "Loading folders" || $0.label == "No subfolders" })
 
         let child = app.buttons["host-folder-/Fixture/Workspace/Sources/App"]
@@ -1069,7 +1071,7 @@ import UIKit
         let sources = app.buttons["host-folder-/Fixture/Workspace/Sources"]
         XCTAssertTrue(sources.waitForExistence(timeout: 5))
         sources.tap()
-        XCTAssertFalse(location.exists, "Leave Sources before its listing resolves.")
+        XCTAssertFalse(app.buttons["host-folder-/Fixture/Workspace/Sources/App"].exists, "Leave Sources before its listing resolves.")
         up.tap()
         let tests = app.buttons["host-folder-/Fixture/Workspace/Tests"]
         XCTAssertTrue(tests.waitForExistence(timeout: 5))
@@ -1193,8 +1195,8 @@ import UIKit
         let sources = app.buttons["host-folder-/Fixture/Workspace/Sources"]
         XCTAssertTrue(sources.waitForExistence(timeout: 5))
         sources.tap()
-        XCTAssertFalse(element("host-folder-path", in: app).exists, "The child listing must still be pending.")
-        let choose = app.navigationBars["Choose Folder"].buttons["Choose"]
+        XCTAssertFalse(app.buttons["host-folder-/Fixture/Workspace/Sources/App"].exists, "The child listing must still be pending.")
+        let choose = app.navigationBars["Sources"].buttons["Choose"]
         XCTAssertTrue(choose.isEnabled, "The last valid folder remains selectable while loading.")
         XCTAssertEqual(choose.value as? String, "/Fixture/Workspace")
         choose.tap()
