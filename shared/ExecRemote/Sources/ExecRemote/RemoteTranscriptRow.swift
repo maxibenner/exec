@@ -156,7 +156,8 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
                         rows.append(row)
                     } else {
                         let image = bound ? managedImage(name: name, call: call, result: message) : nil
-                        let metadata: RemoteJSON = .object(["id": .string(id), "role": .string("tool"), "text": .string(text)])
+                        let caption = name == "generate_image" && image != nil ? "" : text
+                        let metadata: RemoteJSON = .object(["id": .string(id), "role": .string("tool"), "text": .string(caption)])
                         rows.append(Self(id: id, content: .message(metadata), images: image.map { [$0] } ?? []))
                     }
                 }
