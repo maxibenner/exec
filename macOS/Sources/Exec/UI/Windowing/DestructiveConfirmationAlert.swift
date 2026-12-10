@@ -11,11 +11,12 @@ import AppKit
     }
 
     static func revokeDevice() -> NSAlert {
+        // Use a standard response button so AppKit doesn't phase in its destructive styling.
         make(title: "Revoke this device?", body: "This device will no longer be able to connect to the host.",
-             action: "Revoke")
+             action: "Revoke", usesDestructiveStyle: false)
     }
 
-    private static func make(title: String, body: String, action: String) -> NSAlert {
+    private static func make(title: String, body: String, action: String, usesDestructiveStyle: Bool = true) -> NSAlert {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = ""
@@ -39,9 +40,9 @@ import AppKit
         text.setFrameSize(text.fittingSize)
         alert.accessoryView = text
 
-        let destructive = alert.addButton(withTitle: action)
-        destructive.hasDestructiveAction = true
-        destructive.keyEquivalent = ""
+        let confirm = alert.addButton(withTitle: action)
+        confirm.hasDestructiveAction = usesDestructiveStyle
+        confirm.keyEquivalent = ""
         alert.addButton(withTitle: "Cancel").keyEquivalent = "\r"
         alert.window.title = title
         alert.window.setAccessibilityTitle(title)
