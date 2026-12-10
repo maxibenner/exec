@@ -454,7 +454,7 @@ import UIKit
         XCTAssertFalse(element("manual-pairing-code", in: app).exists)
         XCTAssertGreaterThan(scanner.frame.minY, app.frame.height * 0.35)
         XCTAssertLessThan(scanner.frame.minY, app.frame.height * 0.65)
-        scanner.buttons["Cancel"].tap()
+        scanner.buttons["Back"].tap()
         XCTAssertTrue(connect.isHittable)
         XCTAssertTrue(app.buttons["Travel Mac"].isSelected)
 

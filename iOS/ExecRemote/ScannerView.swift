@@ -67,13 +67,19 @@ private struct ScannerView: View {
                     ContentUnavailableView {
                         Label("Camera Unavailable", systemImage: "qrcode.viewfinder")
                     } description: {
-                        Text(failure ?? "Cancel and choose Set Up Manually to paste your invitation instead.")
+                        Text(failure ?? "Go back and choose Set Up Manually to paste your invitation instead.")
                     }
                 }
             }
             .navigationTitle("Pair via QR Code")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel", action: cancel) } }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Back", systemImage: "chevron.backward", action: cancel)
+                        .labelStyle(.iconOnly)
+                        .buttonBorderShape(.circle)
+                }
+            }
             .task {
                 guard DataScannerViewController.isSupported, authorization == .notDetermined else { return }
                 _ = await AVCaptureDevice.requestAccess(for: .video)
