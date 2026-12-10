@@ -137,7 +137,6 @@ struct SharedSettingsScreen: View {
                     }
                 }
             }
-            .frame(minHeight: 34)
         }
         .accessibilityIdentifier("settings-link-\(page.rawValue)")
     }
@@ -246,18 +245,17 @@ private struct SettingsTile: View {
     @ScaledMetric(relativeTo: .body) private var size = 27.0
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: size * 0.30, style: .continuous)
         shape
             .fill(LinearGradient(colors: enamel, startPoint: .topLeading, endPoint: .bottomTrailing))
             .overlay {
-                shape.inset(by: 0.6).strokeBorder(LinearGradient(colors: [.white.opacity(0.52), .clear, .black.opacity(0.12)],
-                                                                 startPoint: .top, endPoint: .bottom), lineWidth: 0.8)
+                shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.55), .white.opacity(0.18), .black.opacity(0.12)],
+                                                 startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.65)
             }
             .overlay {
                 SettingsGlyph(symbol: symbol)
                     .foregroundStyle(LinearGradient(colors: [.white, .white.opacity(0.90)], startPoint: .top, endPoint: .bottom))
             }
-            .overlay { shape.strokeBorder(.black.opacity(0.14), lineWidth: 0.5) }
             .frame(width: size, height: size)
             .accessibilityHidden(true)
     }
