@@ -133,19 +133,12 @@ struct RootView: View {
                         hostPicker(for: selectedHost)
                     }
                     HostConnectionTitleSpace()
-                } else {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("Settings", systemImage: "gearshape", action: store.showSettings)
-                            .accessibilityIdentifier("home-settings")
-                    }
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                if store.host != nil {
-                    SessionControls(settings: store.showSettings, create: { creating = true })
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 8)
-                }
+                SessionControls(settings: store.showSettings, create: store.host == nil ? nil : { creating = true })
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 8)
             }
             .background(Color(uiColor: store.host == nil ? .systemBackground : .systemGroupedBackground))
             .overlay(alignment: .bottom) {
@@ -305,6 +298,17 @@ struct RootView: View {
     }
 
     private var pairing: some View {
+        ViewThatFits(in: .vertical) {
+            pairingContent
+            ScrollView { pairingContent }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .modifier(PairingPresentation(method: $pairingMethod, canPair: canChangeHost) { invitation in
+            Task { if canChangeHost { await workspace.pair(invitation) } }
+        })
+    }
+
+    private var pairingContent: some View {
         VStack(spacing: 16) {
             Image(systemName: "qrcode.viewfinder")
                 .font(.system(size: 48, weight: .light))
@@ -315,25 +319,17 @@ struct RootView: View {
             Text("Create a pairing invitation on your host in Exec → Settings → Remote Access.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-        }
-        .padding(.horizontal, 32)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .safeAreaInset(edge: .bottom) {
-            VStack(spacing: 12) {
-                Button { pairingMethod = .qr } label: {
-                    Text("Scan Pairing QR Code").frame(maxWidth: .infinity)
-                }
-                .modifier(PrimaryActionButtonStyle())
-                .controlSize(.large)
+            VStack(spacing: 8) {
+                Button("Scan Pairing QR Code") { pairingMethod = .qr }
+                    .modifier(PrimaryActionButtonStyle())
+                    .controlSize(.large)
                 Button("Set Up Manually") { pairingMethod = .manual }
             }
             .disabled(store.isConnecting || !canChangeHost)
-            .padding()
         }
-        .modifier(PairingPresentation(method: $pairingMethod, canPair: canChangeHost) { invitation in
-            Task { if canChangeHost { await workspace.pair(invitation) } }
-        })
+        .multilineTextAlignment(.center)
+        .padding(.horizontal, 32)
+        .padding(.vertical, 16)
     }
 }
 
@@ -402,7 +398,7 @@ private let sessionButtonSize: CGFloat = 48
 
 private struct SessionControls: View {
     let settings: () -> Void
-    let create: () -> Void
+    let create: (() -> Void)?
 
     var body: some View {
         HStack {
@@ -426,12 +422,14 @@ private struct SessionControls: View {
         .frame(width: sessionButtonSize, height: sessionButtonSize)
         .accessibilityIdentifier("home-settings")
         Spacer()
-        Button(action: create) {
-            Label("New Session", systemImage: "plus")
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        if let create {
+            Button(action: create) {
+                Label("New Session", systemImage: "plus")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .modifier(PrimaryActionButtonStyle())
+            .frame(width: sessionButtonSize, height: sessionButtonSize)
         }
-        .modifier(PrimaryActionButtonStyle())
-        .frame(width: sessionButtonSize, height: sessionButtonSize)
     }
 }
 
