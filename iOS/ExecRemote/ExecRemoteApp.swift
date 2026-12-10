@@ -730,7 +730,10 @@ struct NewChatScreen: View {
                     NavigationLink(value: SessionSetupPage.tools) {
                         LabeledContent("Tools") {
                             if initialized {
-                                Text("\(RemoteSessionCreation.tools.count - tools.disabledTools.count) selected")
+                                let total = RemoteSessionCreation.tools.count
+                                let selected = total - tools.disabledTools.count
+                                Text("\(selected)/\(total) selected")
+                                    .accessibilityLabel("\(selected) of \(total) selected")
                             }
                         }
                     }
