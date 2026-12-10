@@ -191,7 +191,7 @@ private struct SettingsTile: View {
             }
             .overlay {
                 Image(systemName: symbol)
-                    .font(.system(size: size * 0.68, weight: .semibold))
+                    .font(.system(size: size * 0.55, weight: .semibold))
                     .foregroundStyle(LinearGradient(colors: [.white, .white.opacity(0.90)], startPoint: .top, endPoint: .bottom))
                     .shadow(color: .black.opacity(0.32), radius: 0.6, y: 0.8)
             }
