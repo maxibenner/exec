@@ -840,6 +840,7 @@ private struct HostFolderPicker: View {
     @State private var resolved: HostFolderListing?
     @State private var attempt = 0
     @State private var failure: String?
+    @State private var showingPath = false
 
     init(store: RemoteStore, initialPath: String?, previous: HostFolderListing?, choose: @escaping (String) -> Void) {
         self.store = store; self.previous = previous; self.choose = choose
@@ -896,10 +897,20 @@ private struct HostFolderPicker: View {
             }
         }
         .background(Color(uiColor: .systemGroupedBackground))
-        .navigationTitle(resolved.map { previous == nil ? "Choose Folder" : folderName($0.path) } ?? "Choose Folder")
+        .navigationTitle(displayed.map { folderName($0.path) } ?? "Choose Folder")
         .navigationBarTitleDisplayMode(.inline)
+        .modifier(FolderSubtitle(path: displayed?.path))
+        .toolbarTitleMenu {
+            if let path = displayed?.path {
+                Button("Show Full Path", systemImage: "folder") { showingPath = true }
+                Button("Copy Path", systemImage: "doc.on.doc") { UIPasteboard.general.string = path }
+            }
+        }
+        .alert("Folder Path", isPresented: $showingPath) {
+            Button("Done", role: .cancel) {}
+        } message: { Text(verbatim: displayed?.path ?? "") }
         .toolbar {
-            ToolbarItem(placement: .confirmationAction) {
+            ToolbarItem(id: "host-folder-choose", placement: .confirmationAction) {
                 Button("Choose") { if let displayed { choose(displayed.path) } }
                     .accessibilityValue(displayed?.path ?? "")
                     .disabled(displayed == nil)
@@ -934,6 +945,18 @@ private struct HostFolderPicker: View {
         } catch {
             guard !Task.isCancelled, key == request else { return }
             failure = error.localizedDescription
+        }
+    }
+}
+
+private struct FolderSubtitle: ViewModifier {
+    let path: String?
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.navigationSubtitle(path ?? "")
+        } else {
+            content
         }
     }
 }
