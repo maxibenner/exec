@@ -12,15 +12,16 @@ struct SharedSettingsScreen: View {
             case .general: "gearshape.fill"
             case .hosts: "globe"
             case .model: "cpu"
-            case .prompt: "text.alignleft"
+            case .prompt: "doc.text.fill"
             }
         }
-        var tint: Color {
+        // A light top plane and a deeper lower edge give each tile its own material.
+        var enamel: [Color] {
             switch self {
-            case .general: .gray
-            case .hosts: .purple
-            case .model: .indigo
-            case .prompt: .teal
+            case .general: [Color(red: 0.79, green: 0.81, blue: 0.83), Color(red: 0.49, green: 0.52, blue: 0.56)]
+            case .hosts: [Color(red: 0.88, green: 0.40, blue: 1), Color(red: 0.58, green: 0.05, blue: 0.94)]
+            case .model: [Color(red: 0.47, green: 0.62, blue: 0.98), Color(red: 0.25, green: 0.23, blue: 0.63)]
+            case .prompt: [Color(red: 0.36, green: 0.82, blue: 0.80), Color(red: 0.06, green: 0.43, blue: 0.48)]
             }
         }
         func matches(_ search: String) -> Bool {
@@ -123,12 +124,7 @@ struct SharedSettingsScreen: View {
                 Label {
                     Text(page.rawValue)
                 } icon: {
-                    Image(systemName: page.icon)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 28, height: 28)
-                        .background(page.tint.gradient, in: RoundedRectangle(cornerRadius: 7))
-                        .accessibilityHidden(true)
+                    SettingsTile(symbol: page.icon, enamel: page.enamel)
                 }
             }
             .frame(minHeight: 34)
@@ -176,6 +172,33 @@ struct SharedSettingsScreen: View {
 
     private func patch(_ value: [String: RemoteJSON]) {
         Task { await store.mutate("PATCH", "/v1/library", .object(value)) }
+    }
+}
+
+/// Original in-app artwork: a raised enamel face, a fine rim, and a lit SF Symbol.
+private struct SettingsTile: View {
+    let symbol: String
+    let enamel: [Color]
+    @ScaledMetric(relativeTo: .body) private var size = 27.0
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+        shape
+            .fill(LinearGradient(colors: enamel, startPoint: .topLeading, endPoint: .bottomTrailing))
+            .overlay {
+                shape.inset(by: 0.6).strokeBorder(LinearGradient(colors: [.white.opacity(0.52), .clear, .black.opacity(0.12)],
+                                                                 startPoint: .top, endPoint: .bottom), lineWidth: 0.8)
+            }
+            .overlay {
+                Image(systemName: symbol)
+                    .font(.system(size: size * 0.68, weight: .semibold))
+                    .foregroundStyle(LinearGradient(colors: [.white, .white.opacity(0.90)], startPoint: .top, endPoint: .bottom))
+                    .shadow(color: .black.opacity(0.32), radius: 0.6, y: 0.8)
+            }
+            .overlay { shape.strokeBorder(.black.opacity(0.14), lineWidth: 0.5) }
+            .frame(width: size, height: size)
+            .shadow(color: .black.opacity(0.16), radius: 0.7, y: 0.8)
+            .accessibilityHidden(true)
     }
 }
 
