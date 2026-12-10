@@ -87,6 +87,12 @@ fn random() -> String {
 fn route(token: &str) -> String {
     format!("{:x}", Sha256::digest(token.as_bytes()))
 }
+fn validate_device_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 80 || name.chars().any(char::is_control) {
+        return Err(Error::Invalid("Invalid device name."));
+    }
+    Ok(())
+}
 pub(crate) fn validate_relay(value: &str, local: bool) -> Result<()> {
     let url =
         reqwest::Url::parse(value).map_err(|_| Error::Invalid("Enter a relay WebSocket URL."))?;
@@ -301,8 +307,22 @@ impl RemoteAccess {
         if !state.config.enabled {
             return Err(Error::Invalid("Remote access is disabled."));
         }
-        if let Some(device) = state.config.devices.iter().find(|d| d.public_key == public) {
-            return Ok(device.id.clone());
+        if let Some(index) = state
+            .config
+            .devices
+            .iter()
+            .position(|d| d.public_key == public)
+        {
+            let device = &state.config.devices[index];
+            let id = device.id.clone();
+            if device.name != name {
+                validate_device_name(name)?;
+                let mut config = state.config.clone();
+                config.devices[index].name = name.into();
+                self.persist(&config).await?;
+                state.config = config;
+            }
+            return Ok(id);
         }
         let invitation = invitation.ok_or(Error::Invalid("Pair this device again."))?;
         let valid = state.invitation.as_ref().is_some_and(|i| {
@@ -320,9 +340,7 @@ impl RemoteAccess {
         if !valid || state.config.devices.len() >= 8 {
             return Err(Error::Invalid("Pairing invitation expired or unavailable."));
         }
-        if name.is_empty() || name.len() > 80 || name.chars().any(char::is_control) {
-            return Err(Error::Invalid("Invalid device name."));
-        }
+        validate_device_name(name)?;
         let id = uuid::Uuid::new_v4().to_string();
         let mut config = state.config.clone();
         config.devices.push(Device {
@@ -545,12 +563,16 @@ mod tests {
         assert_eq!(remote.status().await["invitationActive"], true);
         let (_, public) = crypto::keypair();
         let (_, other) = crypto::keypair();
-        assert!(
+        assert!(matches!(
+            remote.authorize_device(&public, Some("wrong"), "").await,
+            Err(Error::Invalid("Pairing invitation expired or unavailable."))
+        ));
+        assert!(matches!(
             remote
-                .authorize_device(&public, Some("wrong"), "Phone")
-                .await
-                .is_err()
-        );
+                .authorize_device(&public, invitation["secret"].as_str(), "")
+                .await,
+            Err(Error::Invalid("Invalid device name."))
+        ));
         assert_eq!(remote.status().await["invitationActive"], true);
         let id = remote
             .authorize_device(&public, invitation["secret"].as_str(), "Phone")
@@ -579,6 +601,50 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+    #[tokio::test]
+    async fn reconnect_rejects_invalid_or_unpersisted_changes_but_needs_no_write_for_same_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = RemoteAccess::load(dir.path()).await.unwrap();
+        remote
+            .configure(Configure {
+                relay: "ws://127.0.0.1:8787".into(),
+                enabled: true,
+                local_development: true,
+            })
+            .await
+            .unwrap();
+        let invitation = remote.invite().await.unwrap();
+        let (_, public) = crypto::keypair();
+        let id = remote
+            .authorize_device(&public, invitation["secret"].as_str(), "Phone")
+            .await
+            .unwrap();
+        let before = remote.status().await;
+        // Make atomic replacement fail. Only a valid, changed name should need it.
+        std::fs::remove_file(&remote.path).unwrap();
+        std::fs::create_dir(&remote.path).unwrap();
+        for invalid in ["", "Phone\n", &"é".repeat(41)] {
+            assert!(matches!(
+                remote.authorize_device(&public, None, invalid).await,
+                Err(Error::Invalid("Invalid device name."))
+            ));
+        }
+        assert!(
+            remote
+                .authorize_device(&public, None, "New phone")
+                .await
+                .is_err()
+        );
+        assert_eq!(remote.status().await, before);
+        assert_eq!(
+            remote
+                .authorize_device(&public, None, "Phone")
+                .await
+                .unwrap(),
+            id
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
     #[tokio::test]
     async fn failed_pairing_write_consumes_invitation_without_authorizing_device() {

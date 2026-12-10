@@ -27,8 +27,9 @@ import ExecTranscript
         if RemoteUIFixture.enabled { return RemoteUIFixture.makeWorkspace() }
         #endif
         return HostWorkspace(makeStore: { record, saveHost in
-            RemoteStore(backgroundTime: ApplicationSendBackgroundTime(), loadHost: { record.credential },
-                        saveHost: saveHost, hostIsActive: false)
+            RemoteStore(backgroundTime: ApplicationSendBackgroundTime(),
+                        clientLabel: { UserDefaults.standard.string(forKey: ClientLabel.key) },
+                        loadHost: { record.credential }, saveHost: saveHost, hostIsActive: false)
         })
     }()
     @Environment(\.scenePhase) private var phase
@@ -126,13 +127,17 @@ struct RootView: View {
             }
             .navigationTitle(selectedHost?.name ?? "")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar(store.host == nil ? .hidden : .visible, for: .navigationBar)
             .toolbar {
                 if let selectedHost {
                     ToolbarItem(placement: .principal) {
                         hostPicker(for: selectedHost)
                     }
                     HostConnectionTitleSpace()
+                } else {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Settings", systemImage: "gearshape", action: store.showSettings)
+                            .accessibilityIdentifier("home-settings")
+                    }
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {

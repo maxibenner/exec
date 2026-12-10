@@ -2,6 +2,25 @@ import SwiftUI
 import ExecRemote
 import ExecTranscript
 
+/// This preference names the client, not the saved Mac or its pairing identity.
+@MainActor enum ClientLabel {
+    static let key = "clientLabel"
+    static let fallback = "iPhone"
+
+    static func normalized(_ text: String) -> String {
+        // Match the host's Unicode control check without removing emoji joiners.
+        let cleaned = String(text.unicodeScalars.filter { $0.properties.generalCategory != .control })
+        var label = ""
+        for character in cleaned.drop(while: \.isWhitespace) {
+            guard label.utf8.count + character.utf8.count <= 80 else { break }
+            label.append(character)
+        }
+        // Truncation can leave a space at the end even if the input was trimmed.
+        while label.last?.isWhitespace == true { label.removeLast() }
+        return label.isEmpty ? fallback : label
+    }
+}
+
 /// A short OS assertion, not a background socket/service. Nil means no time granted.
 @MainActor protocol SendBackgroundTime {
     func begin(expiration: @escaping @MainActor @Sendable () -> Void) -> (() -> Void)?
@@ -401,11 +420,13 @@ extension RelayClient: RemoteTransport {}
     @ObservationIgnored private var connectionWork: Task<Void, Never>?
     // Only the switcher retains a fully applied notice across disconnects.
     @ObservationIgnored private var cachedHostNotice: RemoteChangeNotification?
+    private let clientLabel: () -> String?
     private let saveHost: (PairedHost) throws -> Void
     private let forgetHost: () throws -> Void
     init(client: any RemoteTransport = RelayClient(),
          imageCache: RemoteImageCache? = nil,
          backgroundTime: any SendBackgroundTime = NoSendBackgroundTime(),
+         clientLabel: @escaping () -> String? = { nil },
          loadHost: () throws -> PairedHost? = { nil },
          saveHost: @escaping (PairedHost) throws -> Void = { _ in },
          forgetHost: @escaping () throws -> Void = {},
@@ -419,6 +440,7 @@ extension RelayClient: RemoteTransport {}
             RemoteImageCache(root: URL.temporaryDirectory.appending(path: UUID().uuidString)))
         self.thinking = ThinkingIndicatorLifecycle(sleep: thinkingSleep)
         self.client = client; self.backgroundTime = backgroundTime
+        self.clientLabel = clientLabel
         self.saveHost = saveHost; self.forgetHost = forgetHost
         self.hostIsActive = hostIsActive
         self.sleep = sleep; self.bufferNow = bufferNow; self.bufferSleep = bufferSleep
@@ -709,7 +731,7 @@ extension RelayClient: RemoteTransport {}
         guard !isConnecting, !hasPendingCommands else { return }
         do {
             let invitation = try PairingInvitation.parse(text)
-            let host = PairedHost(invitation: invitation, deviceName: "iPhone")
+            let host = PairedHost(invitation: invitation, deviceName: ClientLabel.fallback)
             // Preserve the identity even when pairing acknowledgement is lost.
             try saveHost(host)
             clearConversationState()
@@ -744,7 +766,10 @@ extension RelayClient: RemoteTransport {}
             guard generation == connectionGeneration, !Task.isCancelled else { return }
             if wasConnected { await client.disconnect() }
             guard generation == connectionGeneration, !Task.isCancelled else { return }
-            try await client.connect(host)
+            // Label only the encrypted hello; keep the saved pairing identity untouched.
+            var handshake = credential
+            handshake.deviceName = ClientLabel.normalized(clientLabel() ?? ClientLabel.fallback)
+            try await client.connect(handshake)
             guard generation == connectionGeneration, !Task.isCancelled else { return }
             hasConnectionFailure = false
             host.invitation.secret = nil

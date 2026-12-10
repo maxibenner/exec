@@ -32,7 +32,7 @@ public struct PairingInvitation: Codable, Sendable {
 public struct PairedHost: Codable, Sendable {
     public var invitation: PairingInvitation
     public let devicePrivateKey: Data
-    public let deviceName: String
+    public var deviceName: String
     public init(invitation: PairingInvitation, deviceName: String) {
         self.invitation = invitation
         self.devicePrivateKey = Curve25519.KeyAgreement.PrivateKey().rawRepresentation

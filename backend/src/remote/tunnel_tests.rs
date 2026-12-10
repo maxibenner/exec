@@ -216,6 +216,44 @@ fn data(sender: &mut Sender, value: Value) -> String {
 }
 
 #[tokio::test]
+async fn authenticated_reconnect_persists_only_its_device_name() {
+    let mut fixture = Fixture::new().await;
+    let remote = fixture.remote.clone();
+    let mut devices = Vec::new();
+    let (private, public) = crypto::keypair();
+    let (_, other) = crypto::keypair();
+    for key in [&other, &public] {
+        let invitation = remote.invite().await.unwrap();
+        let id = remote
+            .authorize_device(key, invitation["secret"].as_str(), "Phone")
+            .await
+            .unwrap();
+        devices.push(json!({"id": id, "name": "Phone"}));
+    }
+    let invitation = remote.invite().await.unwrap();
+    let transport = remote.revision.subscribe();
+    let authorization = remote.authorization_revision.subscribe();
+
+    // The encrypted fixture hello carries the new name, without an invitation.
+    let id = fixture.authenticate("reconnect", &private, None).await;
+    assert_eq!(devices[1]["id"], id);
+    devices[1]["name"] = json!("fixture");
+    let expected = Value::Array(devices);
+    assert_eq!(remote.status().await["devices"], expected);
+    let restored = RemoteAccess::load(fixture.directory.path()).await.unwrap();
+    assert_eq!(restored.status().await["devices"], expected);
+    assert!(!transport.has_changed().unwrap());
+    assert!(!authorization.has_changed().unwrap());
+    // The outstanding invitation is still usable by a new key.
+    let (_, new_key) = crypto::keypair();
+    remote
+        .authorize_device(&new_key, invitation["secret"].as_str(), "Tablet")
+        .await
+        .unwrap();
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn failed_offer_requires_selection_and_cannot_be_replayed() {
     let mut fixture = Fixture::new().await;
     let (private, _) = crypto::keypair();

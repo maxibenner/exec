@@ -124,6 +124,25 @@ import XCTest
         XCTAssertTrue(app.buttons["Travel Mac"].isSelected)
     }
 
+    func testClientLabelCanBeSetBeforePairingAndSurvivesNavigation() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-fixture", "--unpaired-fixture"]
+        app.launch()
+        openSettings(app)
+        let general = app.buttons["settings-link-General"]
+        general.tap()
+        let label = app.textFields["client-label"]
+        XCTAssertEqual(label.placeholderValue, "iPhone")
+        XCTAssertTrue(label.isEnabled)
+        label.tap()
+        label.typeText("Travel Phone")
+        app.navigationBars["General"].buttons.firstMatch.tap()
+        closeSettings(app)
+        openSettings(app)
+        general.tap()
+        XCTAssertEqual(label.value as? String, "Travel Phone")
+    }
+
     func testOfflineSettingsKeepUnchangedDoneAvailable() {
         let app = launch(["--settings-offline"])
         openSettings(app)

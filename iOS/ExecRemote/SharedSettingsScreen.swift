@@ -152,6 +152,7 @@ struct SharedSettingsScreen: View {
                     }
                 }
             case .general:
+                ClientInfoSection()
                 Section(header: Text("Sessions").foregroundStyle(Color(uiColor: .label))) {
                     Toggle("Automatic session titles", isOn: Binding(get: { store.library["automaticTitles"].bool }, set: {
                         patch(["automaticTitles": .bool($0)])
@@ -160,6 +161,7 @@ struct SharedSettingsScreen: View {
                         patch(["settings": .object(["autoApprove": .bool($0)])])
                     }))
                 }
+                .disabled(!store.canEditSharedSettings)
             case .model:
                 Section {
                     Picker("Default model", selection: Binding(get: { modelID }, set: {
@@ -188,14 +190,48 @@ struct SharedSettingsScreen: View {
 
     private func detailIsDisabled(_ page: Page) -> Bool {
         switch page {
-        case .about: false
+        case .about, .general: false
         case .hosts: !workspace.canChangeHost || store.settings.hasUnsavedChanges
-        case .general, .model, .prompt: !store.canEditSharedSettings
+        case .model, .prompt: !store.canEditSharedSettings
         }
     }
 
     private func patch(_ value: [String: RemoteJSON]) {
         Task { await store.mutate("PATCH", "/v1/library", .object(value)) }
+    }
+}
+
+private struct ClientInfoSection: View {
+    @AppStorage(ClientLabel.key) private var savedLabel = ""
+    @State private var draft = ""
+    @FocusState private var editing: Bool
+
+    var body: some View {
+        Section {
+            LabeledContent("Label") {
+                TextField(ClientLabel.fallback, text: $draft)
+                    .multilineTextAlignment(.trailing)
+                    .autocorrectionDisabled()
+                    .submitLabel(.done)
+                    .focused($editing)
+                    .onSubmit { editing = false }
+                    .accessibilityLabel("Client label")
+                    .accessibilityIdentifier("client-label")
+            }
+        } header: {
+            Text("Client Info").foregroundStyle(Color(uiColor: .label))
+        } footer: {
+            Text("The name this device shares with each host when it connects.")
+        }
+        .onAppear { draft = savedLabel }
+        .onChange(of: editing) { _, focused in if !focused { save() } }
+        .onDisappear { save() }
+    }
+
+    private func save() {
+        let label = ClientLabel.normalized(draft)
+        draft = label == ClientLabel.fallback ? "" : label
+        if savedLabel != draft { savedLabel = draft }
     }
 }
 

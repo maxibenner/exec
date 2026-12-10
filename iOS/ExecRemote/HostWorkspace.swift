@@ -79,7 +79,7 @@ import ExecRemote
                 await applyHostChange(to: next, replacingCredential: true)
             } else {
                 let record = SavedHost(name: nextHostName(),
-                                       credential: PairedHost(invitation: invitation, deviceName: "iPhone"))
+                                       credential: PairedHost(invitation: invitation, deviceName: ClientLabel.fallback))
                 next.hosts.append(record)
                 next.selectedID = record.id
                 await applyHostChange(to: next)

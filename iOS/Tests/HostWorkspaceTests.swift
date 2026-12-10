@@ -140,6 +140,40 @@ private func checkpoint(catalog: String = "1", session: String = "1", epoch: Str
         XCTAssertEqual(storeB.drafts["session"], "Draft B")
     }
 
+    func testClientLabelFollowsNextConnectionIncludingWarmHostSwitch() async throws {
+        var preference: String?
+        let fixture = try await makeFixture(clientLabel: { preference })
+        let (workspace, a, b) = (fixture.workspace, fixture.a, fixture.b)
+        let storeA = try await start(fixture)
+        XCTAssertEqual(a.handshake?.credential.deviceName, ClientLabel.fallback)
+
+        preference = "  Travel 📱  "
+        workspace.sceneChanged(.background)
+        try await until { !a.isSubscribed && !storeA.connected }
+        workspace.sceneChanged(.active)
+        try await until { storeA.lastChangeNotification == a.notice }
+        XCTAssertEqual(a.handshake?.credential.deviceName, "Travel 📱")
+        XCTAssertEqual(a.handshake?.credential.devicePrivateKey, a.record.credential.devicePrivateKey)
+
+        preference = "Office"
+        XCTAssertTrue(storeA.connected)
+        XCTAssertEqual(a.handshake?.credential.deviceName, "Travel 📱")
+        await workspace.selectHost(b.record.id)
+        try await until { b.isSubscribed }
+        XCTAssertEqual(b.handshake?.credential.deviceName, "Office")
+        XCTAssertEqual(b.handshake?.credential.devicePrivateKey, b.record.credential.devicePrivateKey)
+
+        preference = "Return"
+        await workspace.selectHost(a.record.id)
+        try await until { a.isSubscribed }
+        XCTAssertTrue(workspace.activeStore === storeA)
+        XCTAssertEqual(a.handshake?.credential.deviceName, "Return")
+        XCTAssertEqual(a.handshake?.credential.devicePrivateKey, a.record.credential.devicePrivateKey)
+        XCTAssertEqual(storeA.host?.deviceName, a.record.credential.deviceName)
+        XCTAssertEqual(fixture.persistence.saved.hosts.map(\.credential.deviceName),
+                       [a.record.credential.deviceName, b.record.credential.deviceName])
+    }
+
     func testReturningHostRefreshesChangedRevisionsAndCatchesUpAfterEpochChange() async throws {
         let fixture = try await makeFixture()
         let (workspace, a, b) = (fixture.workspace, fixture.a, fixture.b)
@@ -275,7 +309,7 @@ private func checkpoint(catalog: String = "1", session: String = "1", epoch: Str
     }
 
     func testPairAndRescanSavePendingCredentialBeforeHandshakeAndReuseExactKey() async throws {
-        let fixture = try await makeFixture(savedHosts: false)
+        let fixture = try await makeFixture(savedHosts: false, clientLabel: { "  Pairing phone  " })
         let (workspace, a) = (fixture.workspace, fixture.a)
         workspace.sceneChanged(.active)
         var invitation = a.record.credential.invitation
@@ -287,6 +321,9 @@ private func checkpoint(catalog: String = "1", session: String = "1", epoch: Str
         let initial = try XCTUnwrap(a.handshake)
         let host = try XCTUnwrap(initial.saved.hosts.first)
         XCTAssertEqual(initial.saved.selectedID, host.id)
+        XCTAssertEqual(initial.credential.deviceName, "Pairing phone")
+        XCTAssertEqual(host.credential.deviceName, ClientLabel.fallback)
+        XCTAssertEqual(fixture.persistence.saved.hosts.first?.credential.deviceName, ClientLabel.fallback)
         XCTAssertEqual(host.credential.devicePrivateKey, initial.credential.devicePrivateKey)
         XCTAssertEqual(host.credential.invitation.secret, invitation.secret)
         XCTAssertNil(fixture.persistence.saved.hosts.first?.credential.invitation.secret)
@@ -399,7 +436,7 @@ private func checkpoint(catalog: String = "1", session: String = "1", epoch: Str
     }
 
     private func makeFixture(savedHosts: Bool = true, otherHosts: [SavedHost] = [],
-                             imageCache: RemoteImageCache? = nil) async throws -> Fixture {
+                             imageCache: RemoteImageCache? = nil, clientLabel: @escaping () -> String? = { nil }) async throws -> Fixture {
         let left = try record("A", route: "a", keyByte: 1), right = try record("B", route: "b", keyByte: 2)
         let persistence = WorkspacePersistence(savedHosts ? SavedHosts(hosts: otherHosts + [left, right], selectedID: left.id) : SavedHosts())
         let a = WorkspacePeer(left, persistence: persistence), b = WorkspacePeer(right, persistence: persistence)
@@ -408,7 +445,8 @@ private func checkpoint(catalog: String = "1", session: String = "1", epoch: Str
         b.emit(checkpoint(epoch: "other-host"))
         let workspace = HostWorkspace(load: { persistence.saved }, save: persistence.save) { record, saveHost in
             let peer = record.credential.invitation.route == left.credential.invitation.route ? a : b
-            return RemoteStore(client: peer, imageCache: imageCache, loadHost: { record.credential }, saveHost: saveHost, hostIsActive: false)
+            return RemoteStore(client: peer, imageCache: imageCache, clientLabel: clientLabel,
+                               loadHost: { record.credential }, saveHost: saveHost, hostIsActive: false)
         }
         addTeardownBlock {
             await a.base.releaseConnection()

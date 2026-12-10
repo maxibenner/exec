@@ -87,7 +87,8 @@ import ExecRemote
         let coldOffline = arguments.contains("--cold-offline-fixture")
         let delayedStartup = arguments.contains("--delayed-startup-fixture")
         let transport = FixtureTransport(fixture: self)
-        let store = RemoteStore(client: transport, loadHost: { record.credential }, saveHost: saveCredential, forgetHost: {}, sleep: { delay in
+        let store = RemoteStore(client: transport, clientLabel: { Self.preferences.string(forKey: ClientLabel.key) },
+                                loadHost: { record.credential }, saveHost: saveCredential, sleep: { delay in
             // Allow one batched offline layout sample (including a sheet
             // presentation), then exercise the real observer's automatic retry.
             // Tests must still verify the banner survived their offline sample.
