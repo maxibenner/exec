@@ -670,7 +670,7 @@ private struct ComposerFieldHeightKey: PreferenceKey {
 
 private enum SessionSetupPage: Hashable {
     case tools
-    case folder(path: String?, enclosingPath: String?)
+    case folder(title: String, path: String?, enclosingPath: String?)
 }
 
 // Keep the committing action visible when a compact toolbar overflows.
@@ -701,7 +701,7 @@ struct NewChatScreen: View {
         NavigationStack(path: $path) {
             Form {
                 Section("Workspace") {
-                    NavigationLink(value: SessionSetupPage.folder(path: workspace.isEmpty ? nil : workspace, enclosingPath: nil)) {
+                    NavigationLink(value: SessionSetupPage.folder(title: "Choose Folder", path: workspace.isEmpty ? nil : workspace, enclosingPath: nil)) {
                         Label {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(workspace.isEmpty ? "Choose Folder" : folderName(workspace)).font(.headline)
@@ -763,8 +763,8 @@ struct NewChatScreen: View {
                 switch page {
                 case .tools:
                     toolList(availability: store.toolAvailability(for: availabilityRequest))
-                case .folder(let initial, let enclosingPath):
-                    HostFolderPicker(store: store, initialPath: initial, enclosingPath: enclosingPath) { selection in
+                case .folder(let title, let initial, let enclosingPath):
+                    HostFolderPicker(store: store, title: title, initialPath: initial, enclosingPath: enclosingPath) { selection in
                         workspace = selection
                         path.removeAll()
                     }
@@ -835,18 +835,21 @@ private struct HostFolderPicker: View {
     }
 
     let store: RemoteStore
+    let title: String
+    let initialPath: String?
     let enclosingPath: String?
     let choose: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var requestedPath: String?
+    @State private var browsedParentPath: String?
     @State private var resolved: HostFolderListing?
     @State private var attempt = 0
     @State private var failure: String?
 
-    init(store: RemoteStore, initialPath: String?, enclosingPath: String?, choose: @escaping (String) -> Void) {
-        self.store = store; self.enclosingPath = enclosingPath; self.choose = choose
-        _requestedPath = State(initialValue: initialPath)
+    private var requestedPath: String? { browsedParentPath ?? initialPath }
+    private var navigationTitle: String {
+        if enclosingPath != nil, let browsedParentPath { return folderName(browsedParentPath) }
+        return title
     }
 
     // Choose always refers to a validated path, even before a child resolves.
@@ -890,14 +893,14 @@ private struct HostFolderPicker: View {
                             if parentPath == enclosingPath {
                                 dismiss() // Reuse the enclosing page already in the Back stack.
                             } else {
-                                requestedPath = parentPath
+                                browsedParentPath = parentPath
                                 attempt += 1
                             }
                         }
                     }
                     if let resolved {
                         ForEach(resolved.directories, id: \.path) { directory in
-                            NavigationLink(value: SessionSetupPage.folder(path: directory.path, enclosingPath: resolved.path)) {
+                            NavigationLink(value: SessionSetupPage.folder(title: directory.name, path: directory.path, enclosingPath: resolved.path)) {
                                 Label(directory.name, systemImage: "folder")
                             }
                             .accessibilityIdentifier("host-folder-\(directory.path)")
@@ -919,6 +922,7 @@ private struct HostFolderPicker: View {
                 }
             }
         }
+        .animation(reduceMotion ? nil : .easeIn(duration: 0.2), value: enclosingPath != nil && resolved != nil)
         .accessibilityIdentifier("host-folder-list")
         .overlay {
             if !store.connected {
@@ -930,7 +934,7 @@ private struct HostFolderPicker: View {
             }
         }
         .background(Color(uiColor: .systemGroupedBackground))
-        .navigationTitle(enclosingPath == nil ? "Choose Folder" : pagePath.map(folderName) ?? "Choose Folder")
+        .navigationTitle(Text(verbatim: navigationTitle))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(id: "host-folder-choose", placement: .confirmationAction) {
@@ -953,11 +957,7 @@ private struct HostFolderPicker: View {
             let listing = try await read.value.decoded(HostFolderListing.self)
             guard !Task.isCancelled, key == request else { return }
             guard listing.path.hasPrefix("/") else { throw RemoteFailure("Invalid host folder path.") }
-            if enclosingPath != nil, resolved == nil, !reduceMotion {
-                withAnimation(.easeIn(duration: 0.2)) { resolved = listing }
-            } else {
-                resolved = listing
-            }
+            resolved = listing
         } catch {
             guard !Task.isCancelled, key == request else { return }
             failure = error.localizedDescription

@@ -271,7 +271,8 @@ import ExecRemote
         }
         guard let children = folders[path] else { throw RemoteFailure("Fixture folder is unavailable.") }
         let directories: [RemoteJSON] = children.map { name in
-            .object(["name": .string(name), "path": .string(path == "/" ? "/\(name)" : "\(path)/\(name)")])
+            let label = path == "/Fixture/Workspace" && name == "Sources" && ProcessInfo.processInfo.arguments.contains("--folder-label-fixture") ? "Source Files" : name
+            return .object(["name": .string(label), "path": .string(path == "/" ? "/\(name)" : "\(path)/\(name)")])
         }
         return .object(["path": .string(path), "parent": path == "/" ? .null : .string((path as NSString).deletingLastPathComponent),
                         "directories": .array(directories), "truncated": .bool(false)])

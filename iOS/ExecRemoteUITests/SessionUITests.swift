@@ -1030,11 +1030,12 @@ import UIKit
     }
 
     func testNestedFolderShowsTitleAndLocationBeforeItsRowsLoad() throws {
-        let app = launch(["--slow-folders"])
+        let app = launch(["--slow-folders", "--folder-label-fixture"])
         app.buttons["New Session"].tap()
         app.buttons["new-session-workspace"].tap()
         let sources = app.buttons["host-folder-/Fixture/Workspace/Sources"]
         XCTAssertTrue(sources.waitForExistence(timeout: 5))
+        XCTAssertEqual(sources.label, "Source Files")
         sources.tap()
 
         // Sample the pending page once so these assertions all refer to the same state.
@@ -1042,13 +1043,13 @@ import UIKit
         XCTAssertTrue(pending.contains { $0.elementType == .button && $0.label == "up one level" })
         XCTAssertFalse(pending.contains { $0.identifier.hasPrefix("host-folder-/") }, "No parent or child rows while loading.")
         XCTAssertEqual(pending.first { $0.identifier == "host-folder-path" }?.value as? String, "/Fixture/Workspace/Sources")
-        XCTAssertTrue(pending.contains { $0.elementType == .navigationBar && $0.identifier == "Sources" })
+        XCTAssertTrue(pending.contains { $0.elementType == .navigationBar && $0.identifier == "Source Files" })
         XCTAssertFalse(pending.contains { $0.label == "Loading folders" || $0.label == "No subfolders" })
 
         let child = app.buttons["host-folder-/Fixture/Workspace/Sources/App"]
         XCTAssertTrue(child.waitForExistence(timeout: 10))
         XCTAssertEqual(element("host-folder-path", in: app).value as? String, "/Fixture/Workspace/Sources")
-        XCTAssertTrue(app.navigationBars["Sources"].exists)
+        XCTAssertTrue(app.navigationBars["Source Files"].exists)
         XCTAssertTrue(app.buttons["up one level"].exists)
         XCTAssertFalse(sources.exists)
         XCTAssertFalse(app.buttons["host-folder-/Fixture/Workspace/Tests"].exists)
