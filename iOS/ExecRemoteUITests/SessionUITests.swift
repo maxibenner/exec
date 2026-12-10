@@ -352,16 +352,14 @@ import UIKit
         let app = launch()
         _ = hostPicker(app, showing: "UI Fixture")
         XCTAssertFalse(app.toolbars["session-toolbar"].exists)
-        let options = app.buttons["Session Options"]
+        let options = app.buttons["home-settings"]
         let newSession = app.buttons["New Session"]
         XCTAssertTrue(options.waitForExistence(timeout: 5))
         XCTAssertLessThan(options.frame.maxX, newSession.frame.minX)
         options.tap()
         XCTAssertFalse(app.buttons["Reconnect"].exists, "Normal connection recovery is automatic.")
-        XCTAssertTrue(app.buttons["Forget Host"].isEnabled)
-        app.buttons["Settings"].tap()
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
-        app.buttons["Done"].tap()
+        app.buttons["settings-done"].tap()
         newSession.tap()
         XCTAssertTrue(app.navigationBars["New Session"].waitForExistence(timeout: 5))
         app.buttons["Cancel"].tap()
@@ -423,14 +421,15 @@ import UIKit
         XCTAssertTrue(options["Travel Mac"].firstMatch.exists)
     }
 
-    func testConnectHostFromSessionOptionsOpensManualPairing() {
+    func testConnectHostFromSettingsOpensManualPairing() {
         let app = launch(["--multi-host-fixture", "--travel-mac-fixture"])
         _ = hostPicker(app, showing: "Travel Mac")
-        let options = app.buttons["Session Options"]
+        let options = app.buttons["home-settings"]
         XCTAssertTrue(options.waitForExistence(timeout: 5))
         XCTAssertLessThan(options.frame.maxX, app.buttons["New Session"].frame.minX)
         XCTAssertGreaterThan(options.frame.minY, app.frame.midY)
         options.tap()
+        app.buttons["settings-link-Remote Hosts"].tap()
         let connect = app.buttons["Connect Host"]
         XCTAssertTrue(connect.waitForExistence(timeout: 5))
         connect.tap()
@@ -450,10 +449,10 @@ import UIKit
 
     func testOneTopConnectionPillPersistsAcrossNavigationAndOfflineSheets() throws {
         let app = launch(["--offline-actions-fixture"])
-        let options = app.buttons["Session Options"]
+        let options = app.buttons["home-settings"]
         let newSession = app.buttons["New Session"]
         let targets: [String: XCUIElement.ElementType] = [
-            "host-picker": .any, "session-list": .any, "Session Options": .button, "New Session": .button
+            "host-picker": .any, "session-list": .any, "home-settings": .button, "New Session": .button
         ]
         let root = try assertOfflineBanner(app, over: targets)
         let pill = try frame("host-connection-banner", in: root)
@@ -475,14 +474,11 @@ import UIKit
 
         options.tap()
         XCTAssertFalse(app.buttons["Reconnect"].exists, "Recovery must not depend on a menu action, even offline.")
-        XCTAssertTrue(app.buttons["Forget Host"].isEnabled)
-        app.buttons["Settings"].tap()
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
         try assertOfflineBanner(app, over: ["settings-form": .any, "settings-done": .button], fixedFrame: pill)
-        XCTAssertFalse(app.switches["Automatic session titles"].isEnabled)
-        XCTAssertFalse(app.textViews["settings-system-prompt"].isEnabled)
+        XCTAssertTrue(app.buttons["settings-link-Remote Hosts"].isEnabled)
         let done = app.buttons["settings-done"]
-        XCTAssertEqual(done.label, "Done", "A local preference must not dirty the shared prompt.")
+        XCTAssertEqual(done.label, "Close Settings", "A local preference must not dirty the shared prompt.")
         XCTAssertTrue(done.isEnabled)
         done.tap()
         wait(NSPredicate(format: "exists == false"), on: app.navigationBars["Settings"])
@@ -804,7 +800,7 @@ import UIKit
         app.launch()
         XCTAssertTrue(app.buttons["New Session"].waitForExistence(timeout: 5))
         let rootTargets: [String: XCUIElement.ElementType] = [
-            "host-picker": .any, "session-list": .any, "New Session": .button, "Session Options": .button
+            "host-picker": .any, "session-list": .any, "New Session": .button, "home-settings": .button
         ]
         let pendingRoot = try stableLayout(app, matching: rootTargets)
         let pendingUntil = Date().addingTimeInterval(1.5)
@@ -838,7 +834,7 @@ import UIKit
         let app = launch(["--recovering-host-fixture"])
         let targets: [String: XCUIElement.ElementType] = [
             "host-picker": .any, "session-list": .any, "New Session": .button,
-            "Session Options": .button, "session-fixture-1": .button
+            "home-settings": .button, "session-fixture-1": .button
         ]
         let offline = try assertOfflineBanner(app, over: targets)
         let list = element("session-list", in: app)

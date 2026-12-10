@@ -58,8 +58,7 @@ struct RootView: View {
     @State private var scanning = false
     @State private var creating = false
     @State private var createdSession: String?
-    @State private var renaming = false
-    @State private var hostNameDraft = ""
+    @State private var pendingHostAction: SettingsHostAction?
     @State private var sessionToDelete: String?
 
     private var isConfirmingDeletion: Binding<Bool> {
@@ -71,7 +70,6 @@ struct RootView: View {
         guard let id = workspace.selectedHostID else { return nil }
         return workspace.savedHosts.first { $0.id == id }
     }
-    private var trimmedHostName: String { hostNameDraft.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
         NavigationStack {
@@ -139,19 +137,14 @@ struct RootView: View {
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if store.host != nil {
-                    SessionControls(canChangeHost: canChangeHost,
-                                    settings: store.showSettings,
-                                    connect: { if canChangeHost { scanning = true } },
-                                    rename: beginRenamingHost,
-                                    forget: { Task { if canChangeHost { await workspace.forgetHost() } } },
-                                    create: { creating = true })
+                    SessionControls(settings: store.showSettings, create: { creating = true })
                         .padding(.horizontal, 20)
                         .padding(.vertical, 8)
                 }
             }
             .background(Color(uiColor: store.host == nil ? .systemBackground : .systemGroupedBackground))
             .overlay(alignment: .bottom) {
-                if !store.settings.isPresented && !creating && !scanning && !renaming {
+                if !store.settings.isPresented && !creating && !scanning {
                     SessionNotice(message: Binding(get: { store.visibleError }, set: { store.error = $0 })).padding(.bottom, 72)
                 }
             }
@@ -166,8 +159,12 @@ struct RootView: View {
                     Task { if canChangeHost { await workspace.pair(text) } }
                 }
             }
-            .sheet(isPresented: $store.settings.isPresented, onDismiss: { store.settings.didDismiss() }) {
-                SharedSettingsScreen(store: store)
+            .sheet(isPresented: $store.settings.isPresented, onDismiss: settingsDidDismiss) {
+                SharedSettingsScreen(store: store, workspace: workspace) { action in
+                    guard canChangeHost, !store.settings.hasUnsavedChanges else { return }
+                    pendingHostAction = action
+                    store.settings.dismiss()
+                }
             }
             .sheet(isPresented: $creating, onDismiss: {
                 guard let id = createdSession else { return }
@@ -175,15 +172,6 @@ struct RootView: View {
                 if workspace.activeStore === store { store.selected = id }
             }) {
                 NewChatScreen(store: store) { createdSession = $0 }
-            }
-            .alert("Rename Host", isPresented: $renaming) {
-                TextField("Host Name", text: $hostNameDraft)
-                Button("Cancel", role: .cancel) {}
-                Button("Save") {
-                    guard canChangeHost, !trimmedHostName.isEmpty else { return }
-                    workspace.renameHost(to: trimmedHostName)
-                }
-                .disabled(!canChangeHost || trimmedHostName.isEmpty)
             }
         }
     }
@@ -225,10 +213,18 @@ struct RootView: View {
         .accessibilityIdentifier("host-picker")
     }
 
-    private func beginRenamingHost() {
-        guard canChangeHost, let selectedHost else { return }
-        hostNameDraft = selectedHost.name
-        renaming = true
+    private func settingsDidDismiss() {
+        store.settings.didDismiss()
+        guard let action = pendingHostAction else { return }
+        pendingHostAction = nil
+        guard canChangeHost else { return }
+        switch action {
+        case .connect: scanning = true
+        case .select(let id): Task { if canChangeHost { await workspace.selectHost(id) } }
+        case .forget(let id): Task {
+            if canChangeHost, workspace.selectedHostID == id { await workspace.forgetHost() }
+        }
+        }
     }
 
     private func sessionRow(_ family: RemoteSessionListDay.Family) -> some View {
@@ -337,7 +333,7 @@ struct RootView: View {
 }
 
 /// Action errors remain separate from persistent connection state.
-private struct SessionNotice: View {
+struct SessionNotice: View {
     @Binding var message: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -393,11 +389,7 @@ struct PrimaryActionButtonStyle: ViewModifier {
 private let sessionButtonSize: CGFloat = 48
 
 private struct SessionControls: View {
-    let canChangeHost: Bool
     let settings: () -> Void
-    let connect: () -> Void
-    let rename: () -> Void
-    let forget: () -> Void
     let create: () -> Void
 
     var body: some View {
@@ -415,21 +407,12 @@ private struct SessionControls: View {
     }
 
     @ViewBuilder private var controls: some View {
-        Menu {
-            Button("Settings", systemImage: "gearshape", action: settings)
-            Divider()
-            Button("Connect Host", systemImage: "qrcode.viewfinder", action: connect)
-                .disabled(!canChangeHost)
-            Button("Rename Host", systemImage: "pencil", action: rename)
-                .disabled(!canChangeHost)
-            Button("Forget Host", systemImage: "trash", role: .destructive, action: forget)
-                .disabled(!canChangeHost)
-        } label: {
-            Label("Session Options", systemImage: "gearshape")
+        Button(action: settings) {
+            Label("Settings", systemImage: "gearshape")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(width: sessionButtonSize, height: sessionButtonSize)
-        .accessibilityLabel("Session Options")
+        .accessibilityIdentifier("home-settings")
         Spacer()
         Button(action: create) {
             Label("New Session", systemImage: "plus")
@@ -774,59 +757,6 @@ struct NewChatScreen: View {
     private func resetEffort() {
         effort = RemoteSessionCreation.initialEffort(model: selectedModel, settings: store.library["settings"])
     }
-}
-
-struct SharedSettingsScreen: View {
-    @Bindable var store: RemoteStore
-    @FocusState private var editingPrompt: Bool
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("General") {
-                    Group {
-                        Toggle("Automatic session titles", isOn: Binding(get: { store.library["automaticTitles"].bool }, set: { value in patch(["automaticTitles":.bool(value)]) }))
-                        Toggle("Auto mode for new chats", isOn: Binding(get: { store.library["settings"]["autoApprove"].bool }, set: { value in patch(["settings":.object(["autoApprove":.bool(value)])]) }))
-                        Picker("Default model", selection: Binding(get: { store.library["defaultModel"].string ?? "" }, set: { value in patch(["defaultModel": value.isEmpty ? .null : .string(value)]) })) {
-                            Text("Automatic").tag("")
-                            ForEach(store.models, id: \.id) { model in Text(model["name"].string ?? model.id).tag(model.id) }
-                        }
-                    }
-                    .disabled(!store.canEditSharedSettings)
-                }
-                Section("System Prompt") {
-                    TextEditor(text: $store.settings.prompt).frame(minHeight: 120).focused($editingPrompt)
-                        .accessibilityIdentifier("settings-system-prompt")
-                }
-                .disabled(!store.canEditSharedSettings)
-            }
-            .accessibilityIdentifier("settings-form")
-            .navigationTitle("Settings")
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(store.settings.actionTitle) {
-                        editingPrompt = false
-                        store.finishSettings()
-                    }
-                    .accessibilityIdentifier("settings-done")
-                    .modifier(PrimaryActionButtonStyle())
-                    .disabled(store.settings.hasUnsavedChanges && store.hasLoadedLibrary && !store.canEditSharedSettings)
-                }
-            }
-            .onAppear { store.refreshSettings() }
-            .onChange(of: store.hasLoadedLibrary) { _, _ in store.refreshSettings(editing: editingPrompt) }
-            .onChange(of: store.library["settings"]["systemPrompt"]) { _, _ in
-                store.refreshSettings(editing: editingPrompt)
-            }
-            .overlay(alignment: .bottom) {
-                SessionNotice(message: Binding(get: { store.settings.error ?? store.visibleError }, set: {
-                    if store.settings.error != nil { store.settings.error = $0 }
-                    else { store.error = $0 }
-                }))
-            }
-        }
-        .interactiveDismissDisabled(store.settings.hasUnsavedChanges)
-    }
-    private func patch(_ value: [String:RemoteJSON]) { Task { await store.mutate("PATCH", "/v1/library", .object(value)) } }
 }
 
 /// Native navigation/list controls over the agent's read-only directory endpoint.
