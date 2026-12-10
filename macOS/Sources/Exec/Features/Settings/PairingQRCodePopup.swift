@@ -36,6 +36,8 @@ struct PairingQRCodePopup: View {
 
     func copyToClipboard() {
         pasteboard.clearContents()
-        pasteboard.setString(code.text, forType: .string)
+        if pasteboard.setString(code.text, forType: .string) {
+            dismiss()
+        }
     }
 }

@@ -10,7 +10,10 @@ import SwiftUI
         ]))
         let pasteboard = NSPasteboard(name: .init("exec-pairing-test-\(UUID())"))
         defer { pasteboard.releaseGlobally() }
-        let popup = PairingQRCodePopup(code: code, pasteboard: pasteboard, dismiss: {})
+        var copiesAtDismissal: [String?] = []
+        let popup = PairingQRCodePopup(code: code, pasteboard: pasteboard) {
+            copiesAtDismissal.append(pasteboard.string(forType: .string))
+        }
         for scheme in [ColorScheme.light, .dark] {
             let host = NSHostingView(rootView: popup.environment(\.colorScheme, scheme))
             host.frame.size = host.fittingSize
@@ -37,8 +40,10 @@ import SwiftUI
                 try expect(color.redComponent > 0.98 && color.greenComponent > 0.98 && color.blueComponent > 0.98)
             }
             for _ in 0..<2 {
+                copiesAtDismissal.removeAll()
                 pasteboard.clearContents()
                 popup.copyToClipboard()
+                try expect(copiesAtDismissal == [code.text])
                 try expect(pasteboard.string(forType: .string) == code.text)
             }
         }
