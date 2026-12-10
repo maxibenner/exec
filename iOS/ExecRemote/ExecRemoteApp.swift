@@ -409,6 +409,7 @@ private struct SessionControls: View {
     @ViewBuilder private var controls: some View {
         Button(action: settings) {
             Label("Settings", systemImage: "gearshape")
+                .font(.body.weight(.light))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(width: sessionButtonSize, height: sessionButtonSize)
@@ -667,7 +668,7 @@ struct NewChatScreen: View {
         let availability = store.toolAvailability(for: availabilityRequest)
         NavigationStack {
             Form {
-                Section("Workspace") {
+                Section(header: Text("Workspace").foregroundStyle(Color(uiColor: .label))) {
                     Button {
                         guard store.connected else { return }
                         choosingFolder = true
@@ -684,7 +685,7 @@ struct NewChatScreen: View {
                     .disabled(!store.connected)
                     .accessibilityIdentifier("new-session-workspace")
                 }
-                Section("Model selection") {
+                Section(header: Text("Model selection").foregroundStyle(Color(uiColor: .label))) {
                     Picker("Model", selection: $model) {
                         ForEach(store.models, id: \.id) { model in Text(model["name"].string ?? model.id).tag(model.id) }
                     }
@@ -698,7 +699,7 @@ struct NewChatScreen: View {
                     .disabled(selectedModel["efforts"].array.isEmpty)
                 }
                 .disabled(!initialized)
-                Section("Tools") {
+                Section(header: Text("Tools").foregroundStyle(Color(uiColor: .label))) {
                     ForEach(RemoteSessionCreation.tools) { tool in
                         Toggle(isOn: Binding(get: { tools.isEnabled(tool.id) },
                                              set: { tools.setEnabled(tool.id, $0) })) {

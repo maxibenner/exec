@@ -9,10 +9,10 @@ struct SharedSettingsScreen: View {
 
         var symbol: String? {
             switch self {
-            case .general: "gearshape.fill"
+            case .general: "gearshape"
             case .hosts: "globe"
             case .model: "cpu"
-            case .prompt: "doc.text.fill"
+            case .prompt: "text.bubble"
             case .about: nil
             }
         }
@@ -21,8 +21,8 @@ struct SharedSettingsScreen: View {
             switch self {
             case .general: [Color(red: 0.79, green: 0.81, blue: 0.83), Color(red: 0.49, green: 0.52, blue: 0.56)]
             case .hosts: [Color(red: 0.88, green: 0.40, blue: 1), Color(red: 0.58, green: 0.05, blue: 0.94)]
-            case .model: [Color(red: 0.47, green: 0.62, blue: 0.98), Color(red: 0.25, green: 0.23, blue: 0.63)]
-            case .prompt: [Color(red: 0.36, green: 0.82, blue: 0.80), Color(red: 0.06, green: 0.43, blue: 0.48)]
+            case .model: [.cyan, .blue]
+            case .prompt: [.orange, .pink]
             case .about: []
             }
         }
@@ -131,7 +131,7 @@ struct SharedSettingsScreen: View {
                     Text(page.rawValue)
                 } icon: {
                     if let symbol = page.symbol {
-                        SettingsTile(symbol: symbol, enamel: page.enamel)
+                        SettingsTile(symbol: symbol, enamel: page.enamel, weight: page == .general ? .light : .semibold)
                     } else {
                         AboutAppIcon(size: 27)
                     }
@@ -162,7 +162,7 @@ struct SharedSettingsScreen: View {
             case .hosts:
                 RemoteHostSettings(workspace: workspace, hostAction: hostAction)
             case .general:
-                Section("Sessions") {
+                Section(header: Text("Sessions").foregroundStyle(Color(uiColor: .label))) {
                     Toggle("Automatic session titles", isOn: Binding(get: { store.library["automaticTitles"].bool }, set: {
                         patch(["automaticTitles": .bool($0)])
                     }))
@@ -182,7 +182,7 @@ struct SharedSettingsScreen: View {
                     .labelsHidden()
                 }
             case .prompt:
-                Section("Instructions") {
+                Section(header: Text("Instructions").foregroundStyle(Color(uiColor: .label))) {
                     TextEditor(text: $store.settings.prompt)
                         .frame(minHeight: 180)
                         .focused($editingPrompt)
@@ -227,10 +227,11 @@ private struct AboutAppIcon: View {
     }
 }
 
-/// Original in-app artwork: a raised enamel face, a fine rim, and a lit SF Symbol.
+/// In-app artwork with an enamel face and a fine rim.
 private struct SettingsTile: View {
     let symbol: String
     let enamel: [Color]
+    let weight: Font.Weight
     @ScaledMetric(relativeTo: .body) private var size = 27.0
 
     var body: some View {
@@ -243,13 +244,11 @@ private struct SettingsTile: View {
             }
             .overlay {
                 Image(systemName: symbol)
-                    .font(.system(size: size * 0.55, weight: .semibold))
+                    .font(.system(size: size * 0.55, weight: weight))
                     .foregroundStyle(LinearGradient(colors: [.white, .white.opacity(0.90)], startPoint: .top, endPoint: .bottom))
-                    .shadow(color: .black.opacity(0.32), radius: 0.6, y: 0.8)
             }
             .overlay { shape.strokeBorder(.black.opacity(0.14), lineWidth: 0.5) }
             .frame(width: size, height: size)
-            .shadow(color: .black.opacity(0.16), radius: 0.7, y: 0.8)
             .accessibilityHidden(true)
     }
 }
@@ -263,7 +262,7 @@ private struct RemoteHostSettings: View {
     private var current: SavedHost? { workspace.savedHosts.first { $0.id == workspace.selectedHostID } }
 
     var body: some View {
-        Section("Saved Hosts") {
+        Section(header: Text("Saved Hosts").foregroundStyle(Color(uiColor: .label))) {
             ForEach(workspace.savedHosts) { host in
                 Button {
                     if host.id != workspace.selectedHostID { hostAction(.select(host.id)) }
@@ -282,7 +281,7 @@ private struct RemoteHostSettings: View {
             Section {
                 Button("Rename Host") { name = current.name; renaming = true }
                 Button("Forget Host", role: .destructive) { forgetting = true }
-            } header: { Text(current.name).textCase(nil) }
+            } header: { Text(current.name).textCase(nil).foregroundStyle(Color(uiColor: .label)) }
             .alert("Rename Host", isPresented: $renaming) {
                 TextField("Host Name", text: $name)
                 Button("Cancel", role: .cancel) {}
