@@ -1,6 +1,17 @@
 use super::*;
 
 #[test]
+fn standalone_screenshots_after_emphasized_captions_authorize_reads() {
+    let reply = "Here are the screenshots.\n\n\
+        **Screenshot 1:** Overview\n\n![Overview](shots/one.png)\n\n\
+        *Screenshot 2:* Details\n\n![Details](shots/two.png)\n\n\
+        __Screenshot 3:__ Result\n\n![Result](shots/three.png)";
+    for path in ["shots/one.png", "shots/two.png", "shots/three.png"] {
+        assert!(references(reply, path), "{path}");
+    }
+}
+
+#[test]
 fn only_plain_image_paragraphs_authorize_reads() {
     let source = "plot 1.png";
     let image = "![Plot](./plot%201.png)";
@@ -17,6 +28,10 @@ fn only_plain_image_paragraphs_authorize_reads() {
         format!("<!--\n\n{image}\n\n-->"),
         format!("<pre>\n\n{image}\n\n</pre>"),
         format!("See {image}"),
+        format!("**Screenshots**\n{image}"),
+        format!("_See {image}_"),
+        format!("* List item\n\n{image}"),
+        format!("**Caption** <!--\n\n{image}\n\n-->"),
         format!("{image}\ncaption"),
         format!("[link]({source})"),
         format!("[![]({source})](link)"),
@@ -89,7 +104,7 @@ impl Fixture {
         let message = new_id();
         let user = new_id();
         let markdown = format!(
-            "Here are the images.\n\n![Plot](./plot%201.png) ![Remote]({URL})\n![Link](link.png) ![](asset:{asset}) ![](asset:{unpublished})\n\n```markdown\n\n![Example]({CODE_URL})\n\n```"
+            "_Image previews:_\n\n![Plot](./plot%201.png) ![Remote]({URL})\n![Link](link.png) ![](asset:{asset}) ![](asset:{unpublished})\n\n```markdown\n\n![Example]({CODE_URL})\n\n```"
         );
         conversation.mutate_record(|record| {
             record.configuration = Some(ConversationConfiguration::legacy());

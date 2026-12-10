@@ -120,13 +120,23 @@ fn references(markdown: &str, source: &str) -> bool {
                 Some(found) => matched |= found,
                 None => image_only = false,
             }
-        } else if line.starts_with(char::is_alphanumeric) || line.starts_with('#') {
+        } else if line.starts_with('#') || starts_with_prose(line) {
             image_only = false;
         } else {
             return false;
         }
     }
     false
+}
+
+// Recognize prose after a leading emphasis marker, not block markers like `* `.
+fn starts_with_prose(line: &str) -> bool {
+    line.starts_with(char::is_alphanumeric)
+        || ["**", "__", "*", "_"].into_iter().any(|marker| {
+            line.strip_prefix(marker).is_some_and(|text| {
+                text.starts_with(char::is_alphanumeric) && text.contains(marker)
+            })
+        })
 }
 
 fn image_line(mut line: &str, source: &str) -> Option<bool> {
