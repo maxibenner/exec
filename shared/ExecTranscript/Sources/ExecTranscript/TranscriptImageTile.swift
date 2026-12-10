@@ -42,7 +42,14 @@ import UniformTypeIdentifiers
         preview.contentMode = .scaleAspectFit
         preview.isAccessibilityElement = false
         preview.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(openOriginal)))
-        download.backgroundColor = .tertiarySystemFill
+        var configuration: UIButton.Configuration
+        if #available(iOS 26.0, *) { configuration = .glass() }
+        else { configuration = .gray() }
+        configuration.cornerStyle = .capsule
+        configuration.contentInsets = .zero
+        configuration.baseForegroundColor = .label
+        configuration.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold)
+        download.configuration = configuration
         download.isAccessibilityElement = false // The entire tile is one VoiceOver target.
         download.addTarget(self, action: #selector(startLoading), for: .primaryActionTriggered)
         addSubview(preview); addSubview(download); addSubview(spinner)
@@ -134,10 +141,10 @@ import UniformTypeIdentifiers
         switch state {
         case .unavailable: accessibilityValue = "Preview unavailable"
         case .ready:
-            download.setImage(UIImage(systemName: "arrow.down.to.line"), for: .normal)
+            download.configuration?.image = UIImage(systemName: "arrow.down.to.line")
             accessibilityValue = "Download image"
         case .failed:
-            download.setImage(UIImage(systemName: "arrow.clockwise"), for: .normal)
+            download.configuration?.image = UIImage(systemName: "arrow.clockwise")
             accessibilityValue = "Download failed. Retry download"
         case .loading: accessibilityValue = "Loading image"
         case .displayed:
@@ -162,7 +169,7 @@ import UniformTypeIdentifiers
         super.layoutSubviews()
         preview.frame = bounds
         let side = min(44, bounds.width, bounds.height)
-        download.bounds.size = CGSize(width: side, height: side); download.layer.cornerRadius = side / 2
+        download.bounds.size = CGSize(width: side, height: side)
         download.center = CGPoint(x: bounds.midX, y: bounds.midY); spinner.center = download.center
     }
 
