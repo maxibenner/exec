@@ -49,23 +49,50 @@ struct RemoteImageCache: Sendable {
         return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func mediaType(_ data: Data, for key: Key) -> String? {
-        let type: UTType
-        if data.starts(with: [0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10]) { type = .png }
-        else if data.starts(with: [0xff, 0xd8, 0xff]) { type = .jpeg }
-        else { return nil }
-        // Do not persist a bad response that the renderer could never display,
-        // or keep returning corrupt disk bytes instead of allowing a fresh tap.
-        if key.illustration {
-            guard let image = CGImageSourceCreateWithData(data as CFData, nil),
-                  CGImageSourceGetType(image) as String? == type.identifier,
-                  CGImageSourceGetStatus(image) == .statusComplete, CGImageSourceGetCount(image) == 1,
-                  let properties = CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [CFString: Any],
-                  let w = properties[kCGImagePropertyPixelWidth] as? Int, (1...8192).contains(w),
-                  let h = properties[kCGImagePropertyPixelHeight] as? Int, (1...8192).contains(h), w * h <= 32_000_000
-            else { return nil }
+    // The composer already normalized these bytes. Carry just their description
+    // in the optimistic row and verify an upload receipt before indexing the bytes.
+    struct PhotoMetadata: Sendable {
+        let width: Int
+        let height: Int
+        let mediaType: String
+        private let sha256: String
+
+        init?(_ data: Data) {
+            guard data.count <= imageLimit, let type = imageType(data),
+                  let (width, height) = dimensions(data, type: type) else { return nil }
+            self.width = width; self.height = height
+            mediaType = mime(type)
+            sha256 = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         }
-        return type == .png ? "image/png" : "image/jpeg"
+
+        func matches(_ reference: RemoteJSON, byteCount: Int) -> Bool {
+            reference["mediaType"].string == mediaType && reference["byteCount"].number == Double(byteCount)
+                && reference["sha256"].string?.lowercased() == sha256
+        }
+    }
+
+    private static func imageType(_ data: Data) -> UTType? {
+        if data.starts(with: [0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10]) { return .png }
+        if data.starts(with: [0xff, 0xd8, 0xff]) { return .jpeg }
+        return nil
+    }
+
+    private static func mime(_ type: UTType) -> String { type == .png ? "image/png" : "image/jpeg" }
+
+    private static func dimensions(_ data: Data, type: UTType) -> (Int, Int)? {
+        guard let image = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              CGImageSourceGetType(image) as String? == type.identifier,
+              CGImageSourceGetStatus(image) == .statusComplete, CGImageSourceGetCount(image) == 1,
+              let properties = CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [CFString: Any],
+              let w = properties[kCGImagePropertyPixelWidth] as? Int, (1...8192).contains(w),
+              let h = properties[kCGImagePropertyPixelHeight] as? Int, (1...8192).contains(h), w * h <= 32_000_000
+        else { return nil }
+        return (w, h)
+    }
+
+    private static func mediaType(_ data: Data, for key: Key) -> String? {
+        guard let type = imageType(data), !key.illustration || dimensions(data, type: type) != nil else { return nil }
+        return mime(type)
     }
 
     private static func payload(_ response: RemoteJSON, for key: Key) -> (String, Substring)? {
@@ -121,6 +148,12 @@ struct RemoteImageCache: Sendable {
                 continuation.resume(returning: (data, type))
             }
         }
+    }
+
+    /// Queue already-verified upload bytes before a history read can expose the asset.
+    @MainActor func seedUpload(_ data: Data, _ host: Namespace, _ conversation: UUID, asset: UUID) {
+        let url = file(host, conversation, Key(messageID: "", source: .asset(asset)))
+        Self.io.async { try? write(data, to: url) }
     }
 
     private func write(_ data: Data, to url: URL) throws {

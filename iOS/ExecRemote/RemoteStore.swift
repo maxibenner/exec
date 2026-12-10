@@ -115,18 +115,25 @@ struct PairingUpdate {
     struct DraftAttachment: Identifiable, Sendable {
         enum Kind: Sendable { case file, photo }
         static let maxBytes = 8 * 1024 * 1024
+        fileprivate static let maxPhotoBytes = 16 * 1024 * 1024
         let id = UUID()
         let kind: Kind
         let name: String
         let data: Data
         let preview: Data?
+        fileprivate let photo: RemoteImageCache.PhotoMetadata?
         fileprivate var uploaded: RemoteJSON?
 
         init(kind: Kind, name: String, data: Data, preview: Data? = nil) {
             self.kind = kind; self.name = name; self.data = data; self.preview = preview
+            photo = kind == .photo ? RemoteImageCache.PhotoMetadata(data) : nil
         }
 
-        var label: String { name }
+        fileprivate var provisionalImage: RemoteJSON? {
+            guard let photo else { return nil }
+            return .object(["id": .string(id.uuidString), "name": .string(name),
+                            "width": .number(Double(photo.width)), "height": .number(Double(photo.height))])
+        }
     }
 
     struct AttachmentTarget: Equatable {
@@ -158,7 +165,7 @@ struct PairingUpdate {
             if item.kind == .file, sameKind.count >= 4 {
                 problem = "You can attach up to four files per message."; continue
             }
-            if item.kind == .photo, sameKind.count >= 8 || sameKind.reduce(item.data.count, { $0 + $1.data.count }) > 16 * 1024 * 1024 {
+            if item.kind == .photo, sameKind.count >= 8 || sameKind.reduce(item.data.count, { $0 + $1.data.count }) > DraftAttachment.maxPhotoBytes {
                 problem = "You can attach up to eight photos totaling 16 MiB per message."; continue
             }
             attachments.append(item)
@@ -184,7 +191,8 @@ struct PairingUpdate {
         // Transient transcript input only; never an authoritative snapshot.
         var transcriptMessage: RemoteJSON {
             .object(["id": .string(rowID), "role": .string("user"), "text": .string(text),
-                     "attachmentLabels": .array(attachments.map { .string($0.label) })])
+                     "attachmentLabels": .array(attachments.filter { $0.photo == nil }.map { .string($0.name) }),
+                     "images": .array(attachments.compactMap(\.provisionalImage)), "provisionalImages": .bool(true)])
         }
     }
     fileprivate enum MessageTarget: Equatable {
@@ -407,6 +415,14 @@ struct PairingUpdate {
     // Presence with a nil value records a checked but unavailable ratio.
     @ObservationIgnored private var imageRatios: [ImageID: CGFloat?] = [:]
     private let imageCache: RemoteImageCache
+    private struct UploadedPhoto {
+        let conversation: UUID
+        let asset: UUID
+        let attachment: DraftAttachment
+    }
+    // Keep a small hot set for the immediate handoff and when protected disk
+    // storage is unavailable. Older assets still use the ordinary disk cache.
+    @ObservationIgnored private var recentUploadedPhotos: [UploadedPhoto] = []
     @ObservationIgnored private var imageReads: [UUID: UUID] = [:]
     @ObservationIgnored private var imageCatalog: Set<UUID>?
     private let client: any RemoteTransport
@@ -579,6 +595,43 @@ struct PairingUpdate {
             if !state.snapshot["messages"].array.contains(where: { $0.id == messageID }) { immediateSend = nil }
         }
     }
+    // A provisional UUID is valid only on its own still-local row. After upload
+    // match by the host's immutable asset UUID, not a row ID or filename.
+    private func localAttachment(_ conversationID: String, _ rowID: String, _ asset: UUID, in cid: UUID) -> DraftAttachment? {
+        if selected == conversationID,
+           let message = predispatchMessages(for: conversationID).first(where: { $0.rowID == rowID }),
+           let item = message.attachments.first(where: { $0.id == asset && $0.photo != nil }) { return item }
+        return recentUploadedPhotos.last { $0.conversation == cid && $0.asset == asset }?.attachment
+    }
+
+    func localImage(_ conversationID: String, _ rowID: String, _ asset: UUID) -> (id: UUID, data: Data, mime: String, preview: Data?)? {
+        guard hostIsActive, let host, host.invitation.secret == nil,
+              let cid = UUID(uuidString: conversationID), canReadImages(in: cid),
+              let item = localAttachment(conversationID, rowID, asset, in: cid), let photo = item.photo else { return nil }
+        return (item.id, item.data, photo.mediaType, item.preview)
+    }
+
+    private func canReadImages(in cid: UUID) -> Bool {
+        imageCatalog?.contains(cid) != false && !deletions.pendingIDs.contains { UUID(uuidString: $0) == cid }
+    }
+
+    private func seedUploadedPhotos(_ attachments: [DraftAttachment], in conversationID: String) {
+        guard !attachments.isEmpty, hostIsActive, let host, host.invitation.secret == nil,
+              let cid = UUID(uuidString: conversationID), canReadImages(in: cid) else { return }
+        let namespace = RemoteImageCache.Namespace(host)
+        for item in attachments {
+            guard let photo = item.photo, let reference = item.uploaded, let asset = UUID(uuidString: reference.id),
+                  photo.matches(reference, byteCount: item.data.count) else { continue }
+            recentUploadedPhotos.removeAll { $0.conversation == cid && $0.asset == asset }
+            recentUploadedPhotos.append(.init(conversation: cid, asset: asset, attachment: item))
+            imageCache.seedUpload(item.data, namespace, cid, asset: asset)
+        }
+        while recentUploadedPhotos.count > 32
+            || recentUploadedPhotos.reduce(0, { $0 + $1.attachment.data.count }) > DraftAttachment.maxPhotoBytes {
+            recentUploadedPhotos.removeFirst()
+        }
+    }
+
     func imageData(_ conversationID: String, _ messageID: String, _ source: MarkdownImageSource,
                    _ cacheOnly: Bool) async throws -> (Data, String)? {
         try await resolveImage(conversationID, messageID, .message(source), cacheOnly ? .cacheOnly : .download).bytes
@@ -613,8 +666,7 @@ struct PairingUpdate {
         guard hostIsActive, let host, host.invitation.secret == nil else {
             throw RemoteFailure(Self.hostConnectionRequiredMessage)
         }
-        guard imageCatalog?.contains(cid) != false,
-              !deletions.pendingIDs.contains(where: { UUID(uuidString: $0) == cid }) else {
+        guard canReadImages(in: cid) else {
             throw RemoteFailure("Conversation is no longer available.")
         }
         let namespace = RemoteImageCache.Namespace(host), connection = connectionGeneration, token = UUID()
@@ -637,6 +689,12 @@ struct PairingUpdate {
             }
         }
         try checkCurrent()
+        if case let .message(.asset(asset)) = source,
+           let item = localAttachment(conversationID, messageID, asset, in: cid), let photo = item.photo {
+            let ratio = CGFloat(photo.width) / CGFloat(photo.height)
+            if mode == .metadata { return ImageResult(ratio: ratio) }
+            return ImageResult(bytes: (item.data, photo.mediaType), ratio: ratio)
+        }
         let id = ImageID(conversation: cid, messageID: messageID, key: source.key(messageID: messageID))
         if mode == .metadata {
             if let memo = imageRatios[id] { return ImageResult(ratio: memo) }
@@ -731,6 +789,7 @@ struct PairingUpdate {
     func purgeCachedImages() {
         illustrationGeneration = UUID()
         imageReads.removeAll(); imageRatios.removeAll(); imageCatalog = nil
+        recentUploadedPhotos.removeAll()
         if let host { imageCache.purge(.init(host)) }
     }
 
@@ -843,6 +902,7 @@ struct PairingUpdate {
     /// host is selected. Drain all socket owners before releasing the old host.
     func deactivateHost() async {
         hostIsActive = false
+        recentUploadedPhotos.removeAll()
         sceneGeneration += 1
         observationGeneration += 1
         let observation = observationTask, scene = sceneObserver
@@ -1135,6 +1195,7 @@ struct PairingUpdate {
                 imageCatalog = retained
                 imageReads = imageReads.filter { retained.contains($0.value) }
                 imageRatios = imageRatios.filter { retained.contains($0.key.conversation) }
+                recentUploadedPhotos.removeAll { !retained.contains($0.conversation) }
                 imageCache.retain(retained, on: .init(host))
             }
         }
@@ -1520,6 +1581,7 @@ struct PairingUpdate {
             if let host, let cid = UUID(uuidString: id) {
                 imageReads = imageReads.filter { $0.value != cid }
                 imageRatios = imageRatios.filter { $0.key.conversation != cid }
+                recentUploadedPhotos.removeAll { $0.conversation == cid }
                 imageCatalog?.remove(cid)
                 imageCache.purge(.init(host), conversation: cid)
             }
@@ -1665,10 +1727,14 @@ struct PairingUpdate {
                 return
             }
         }
+        // A change notice can expose the canonical row before the send ACK.
+        // Publish the scoped bytes first, without waiting on disk in the send path.
+        seedUploadedPhotos(attachments, in: id)
         let flight = intent
         sending[id] = .dispatched(flight); error = nil; snapshotGeneration += 1
         let localID = optimisticMessages[id, default: RemoteOptimisticMessages()].begin(
-            text: text, snapshot: syncStates[id]?.snapshot ?? snapshot, placement: message.placement, id: message.rowID, attachmentLabels: attachments.map(\.label))
+            text: text, snapshot: syncStates[id]?.snapshot ?? snapshot, placement: message.placement, id: message.rowID,
+            attachmentLabels: attachments.filter { $0.kind == .file }.map(\.name), images: body["images"]?.array ?? [])
         do {
             let response = try await client.request("POST", path, body: .object(body))
             guard generation == hostGeneration else { return }

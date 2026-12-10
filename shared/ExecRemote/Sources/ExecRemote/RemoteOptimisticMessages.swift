@@ -16,6 +16,7 @@ public struct RemoteOptimisticMessages {
         let id: String
         let text: String
         let attachmentLabels: [String]
+        let images: [RemoteJSON]
         let placement: Placement
         let previousMessageIDs: Set<String>
         let previousLastMessageID: String?
@@ -28,13 +29,19 @@ public struct RemoteOptimisticMessages {
         // accepting a late reply cannot resurrect input already cleared by the host.
         var latestRead: Read?
 
+        func matchesContent(_ row: RemoteJSON) -> Bool {
+            guard row["text"].string == text else { return false }
+            // Attachment-only sends can have identical empty captions.
+            return images.isEmpty || row["images"].array.map { $0["id"] } == images.map { $0["id"] }
+        }
+
         // A read can expose the submitted row before its receipt. Prefer the
         // host's placement, but don't assign its identity on text alone. Rows
         // prepended before our original transcript tail aren't possible echoes.
         func hasPossibleEcho(in snapshot: RemoteJSON) -> Bool {
             func matches(_ row: RemoteJSON) -> Bool {
                 guard let id = row["id"].string, !previousMessageIDs.contains(id) else { return false }
-                return row["role"].string == "user" && row["text"].string == text
+                return row["role"].string == "user" && matchesContent(row)
             }
             let history = snapshot["messages"].array
             let tail = previousTranscriptTail.flatMap { id in history.firstIndex { $0["id"].string == id } }
@@ -48,9 +55,10 @@ public struct RemoteOptimisticMessages {
     public init() {}
 
     @discardableResult
-    public mutating func begin(text: String, snapshot: RemoteJSON, placement: Placement, id: String = "local-\(UUID().uuidString)", attachmentLabels: [String] = []) -> String {
+    public mutating func begin(text: String, snapshot: RemoteJSON, placement: Placement, id: String = "local-\(UUID().uuidString)",
+                               attachmentLabels: [String] = [], images: [RemoteJSON] = []) -> String {
         let messages = Self.messages(snapshot)
-        pending.append(Pending(id: id, text: text, attachmentLabels: attachmentLabels, placement: placement,
+        pending.append(Pending(id: id, text: text, attachmentLabels: attachmentLabels, images: images, placement: placement,
                                previousMessageIDs: Set(messages.compactMap { $0["id"].string }),
                                previousLastMessageID: messages.last?["id"].string,
                                previousTranscriptTail: snapshot["messages"].array.last?["id"].string,
@@ -110,7 +118,7 @@ public struct RemoteOptimisticMessages {
             guard message["role"].string == "user", let id = message["id"].string else { return false }
             if let messageID = input.messageID { return id == messageID }
             return canMatchTurn && firstNewIndex.map { index >= $0 } == true && !input.previousMessageIDs.contains(id)
-                && rowIDs[id] == nil && message["text"].string == input.text
+                && rowIDs[id] == nil && input.matchesContent(message)
         }?.element
         if let message = match?["id"].string {
             rowIDs[message] = input.id
@@ -148,7 +156,7 @@ public struct RemoteOptimisticMessages {
             let key = input.placement.rawValue
             value[key] = .array((value[key]?.array ?? []) + [
                 .object(["id": .string(input.id), "role": .string("user"), "text": .string(input.text),
-                         "attachmentLabels": .array(input.attachmentLabels.map(RemoteJSON.string))])
+                         "attachmentLabels": .array(input.attachmentLabels.map(RemoteJSON.string)), "images": .array(input.images)])
             ])
         }
         // A spinner is only a bridge over the unchanged pre-send snapshot.

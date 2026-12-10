@@ -7,14 +7,27 @@ private struct AttachmentTransport: RemoteTransport {
     let base = ActionReadinessTransport()
     let fileID = "cb29cd8e-85ae-4d0d-af25-fae5765ba142"
     let photoID = "67ba4998-3126-4680-9674-d07796bab472"
+    let sessions: [String]
+    let returnMatchingDigest: Bool
+    init(sessions: [String] = ["session", "other"], returnMatchingDigest: Bool = true) {
+        self.sessions = sessions
+        self.returnMatchingDigest = returnMatchingDigest
+    }
     var isConnected: Bool { get async { await base.isConnected } }
     func connect(_ host: PairedHost) async throws -> RemoteHostType? { try await base.connect(host) }
     func disconnect() async { await base.disconnect() }
     func request(_ method: String, _ path: String, body: RemoteJSON?) async throws -> RemoteJSON {
         let value = try await base.request(method, path, body: body)
+        if method == "GET", path == "/v1/conversations" {
+            return .array(sessions.map { .object(["id": .string($0)]) })
+        }
         if method == "POST", path.hasSuffix("/files") { return .object(["id": .string(fileID)]) }
         if method == "POST", path.hasSuffix("/images") {
-            return .object(["id": .string(photoID), "name": body?["name"] ?? .null])
+            let data = Data(base64Encoded: body?["base64"].string ?? "") ?? Data()
+            let digest = SHA256.hash(data: returnMatchingDigest ? data : Data()).map { String(format: "%02x", $0) }.joined()
+            return .object(["id": .string(photoID), "name": body?["name"] ?? .null, "mediaType": .string("image/png"),
+                            "width": .number(1), "height": .number(1), "byteCount": .number(Double(data.count)),
+                            "sha256": .string(digest)])
         }
         return value
     }
@@ -23,10 +36,13 @@ private struct AttachmentTransport: RemoteTransport {
 @MainActor final class ComposerAttachmentTests: XCTestCase {
     private let route = "/v1/conversations/session"
     private let file = RemoteStore.DraftAttachment(kind: .file, name: "Notes.txt", data: Data("Notes".utf8))
-    private let photo = RemoteStore.DraftAttachment(kind: .photo, name: "Photo.jpg", data: Data([1, 2, 3]))
+    private let photo: RemoteStore.DraftAttachment = {
+        let pixel = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPgEpEDAABoAD1UCKP3AAAAAElFTkSuQmCC")!
+        return .init(kind: .photo, name: "Photo.png", data: pixel, preview: pixel)
+    }()
     private let operation = "bf16ad33-7c27-4b2a-aa3d-20cb44e79de8"
 
-    private func makeStore(_ transport: AttachmentTransport) async throws -> RemoteStore {
+    private func makeStore(_ transport: AttachmentTransport, cache: RemoteImageCache? = nil) async throws -> RemoteStore {
         let key = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation.base64EncodedString()
         let invitation = try RemoteJSON.object([
             "version": .number(1), "relay": .string("wss://example.invalid"),
@@ -34,10 +50,10 @@ private struct AttachmentTransport: RemoteTransport {
             "expires": .number(0), "localDevelopment": .bool(false)
         ]).decoded(PairingInvitation.self)
         let host = PairedHost(invitation: invitation, deviceName: "Attachment fixture")
-        let store = RemoteStore(client: transport, loadHost: { host }, saveHost: { _ in }, forgetHost: {})
+        let store = RemoteStore(client: transport, imageCache: cache, loadHost: { host })
         addTeardownBlock { await transport.base.releaseAll(); await store.suspend() }
         await store.connect()
-        await store.open("session").value
+        await store.open(try XCTUnwrap(transport.sessions.first)).value
         return store
     }
 
@@ -96,7 +112,8 @@ private struct AttachmentTransport: RemoteTransport {
         store.connected = false
         XCTAssertNil(store.beginSend())
         let pending = try XCTUnwrap(store.pendingMessage)
-        XCTAssertEqual(pending.transcriptMessage["attachmentLabels"].array, [.string("Photo.jpg")])
+        XCTAssertTrue(pending.transcriptMessage["attachmentLabels"].array.isEmpty)
+        XCTAssertEqual(pending.transcriptMessage["images"].array.map(\.id), [photo.id.uuidString])
         store.cancelPendingMessage(rowID: pending.rowID)
         XCTAssertEqual(store.draftAttachments.map(\.id), [photo.id])
         await store.open("other").value
@@ -104,8 +121,158 @@ private struct AttachmentTransport: RemoteTransport {
         XCTAssertTrue(store.draftAttachments.isEmpty, "A late picker callback cannot target a different conversation")
     }
 
-    private func snapshot(state: String) -> RemoteJSON {
-        .object(["id": .string("session"), "messages": .array([]),
+    func testSentPhotoIsLocalBeforeUploadAndThroughReadBeforeAcknowledgement() async throws {
+        let cid = UUID().uuidString.lowercased(), other = UUID().uuidString.lowercased()
+        let transport = AttachmentTransport(sessions: [cid, other]), cache = temporaryImageCache()
+        let store = try await makeStore(transport, cache: cache), path = "/v1/conversations/\(cid)"
+        await transport.base.setTurnMessageID("sent-photo")
+        await transport.base.hold("POST", path + "/images")
+        await transport.base.hold("POST", path + "/turns")
+        store.addAttachments([file, photo], to: try XCTUnwrap(store.attachmentTarget))
+        let send = try XCTUnwrap(store.beginSend()); defer { send.cancel() }
+
+        let provisional = try XCTUnwrap(store.displaySnapshot["messages"].array.last)
+        XCTAssertEqual(provisional["attachmentLabels"].array, [.string(file.name)])
+        try await assertLocalPhoto(provisional, in: cid, asset: photo.id, store: store)
+        XCTAssertNil(store.localImage(cid, "not-our-row", photo.id))
+        try await until { await transport.base.waiting("POST", path + "/images") }
+        await transport.base.release("POST", path + "/images")
+        try await until { await transport.base.waiting("POST", path + "/turns") }
+
+        let commands = await transport.base.commands
+        let reference = try XCTUnwrap(commands.last?.body?["images"].array.first)
+        let asset = try XCTUnwrap(UUID(uuidString: reference.id))
+        let optimistic = try XCTUnwrap(store.displaySnapshot["messages"].array.last)
+        XCTAssertEqual(optimistic.id, provisional.id)
+        try await assertLocalPhoto(optimistic, in: cid, asset: asset, store: store)
+        XCTAssertNil(store.localImage(other, optimistic.id, asset))
+
+        // Another device can send an attachment-only row with the same filename.
+        // It must neither hide our optimistic photo nor receive its bytes.
+        let remoteAsset = UUID()
+        let remote = photoMessage("someone-else", .object(["id": .string(remoteAsset.uuidString), "name": .string(photo.name)]))
+        await transport.base.setSnapshot(snapshot(id: cid, state: "running", messages: [remote]))
+        try await store.refresh()
+        XCTAssertEqual(store.displaySnapshot["messages"].array.map(\.id), [remote.id, optimistic.id])
+        let absent = try await store.imageData(cid, remote.id, .asset(remoteAsset), true)
+        XCTAssertNil(absent)
+
+        let canonical = photoMessage("sent-photo", reference)
+        await transport.base.setSnapshot(snapshot(id: cid, state: "running", messages: [remote, canonical]))
+        try await store.refresh()
+        XCTAssertEqual(store.displaySnapshot["messages"].array.map(\.id), [remote.id, canonical.id])
+        try await assertLocalPhoto(canonical, in: cid, asset: asset, store: store)
+        await transport.base.release("POST", path + "/turns")
+        await send.value
+        let reconciled = try XCTUnwrap(store.displaySnapshot["messages"].array.last)
+        XCTAssertEqual(store.snapshot["messages"].array.last, canonical)
+        XCTAssertEqual(reconciled.id, provisional.id)
+        try await assertLocalPhoto(reconciled, in: cid, asset: asset, store: store)
+
+        let host = try XCTUnwrap(store.host)
+        let offline = RemoteStore(client: transport, imageCache: cache, loadHost: { host })
+        let cached = try await offline.imageData(cid, canonical.id, .asset(asset), false)
+        XCTAssertEqual(cached?.0, photo.data, "A new store uses the disk cache without a download")
+        let otherSession = try await offline.imageData(other, canonical.id, .asset(asset), true)
+        XCTAssertNil(otherSession)
+        store.purgeCachedImages()
+        XCTAssertNil(store.localImage(cid, canonical.id, asset))
+        let purged = try await offline.imageData(cid, canonical.id, .asset(asset), true)
+        XCTAssertNil(purged)
+        await assertNoImageRequests(transport)
+    }
+
+    func testOfflinePhotoSteerKeepsPreviewThroughHostQueueAndDelivery() async throws {
+        let cid = UUID().uuidString.lowercased(), transport = AttachmentTransport(sessions: [cid])
+        await transport.base.setSnapshot(snapshot(id: cid, state: "running"))
+        let store = try await makeStore(transport, cache: temporaryImageCache())
+        let steer = "/v1/conversations/\(cid)/steer"
+        await transport.base.hold("POST", steer)
+        store.connected = false
+        store.addAttachments([photo], to: try XCTUnwrap(store.attachmentTarget))
+        XCTAssertNil(store.beginSend())
+        let pending = try XCTUnwrap(store.queuedMessages(for: cid).first)
+        try await assertLocalPhoto(pending, in: cid, asset: photo.id, store: store)
+
+        await store.connect()
+        try await until { await transport.base.waiting("POST", steer) }
+        let commands = await transport.base.commands
+        let reference = try XCTUnwrap(commands.last?.body?["images"].array.first)
+        let asset = try XCTUnwrap(UUID(uuidString: reference.id))
+        try await assertLocalPhoto(try XCTUnwrap(store.queuedMessages(for: cid).first), in: cid, asset: asset, store: store)
+        let canonical = photoMessage("sent-message", reference)
+        await transport.base.setSnapshot(snapshot(id: cid, state: "running", pending: [canonical]))
+        await transport.base.release("POST", steer)
+        try await until { store.snapshot["pendingInput"].array.first == canonical }
+        let queued = try XCTUnwrap(store.queuedMessages(for: cid).first)
+        XCTAssertEqual(queued.id, pending.id)
+        try await assertLocalPhoto(queued, in: cid, asset: asset, store: store)
+
+        await transport.base.setSnapshot(snapshot(id: cid, state: "running", messages: [canonical]))
+        try await store.refresh()
+        XCTAssertTrue(store.queuedMessages(for: cid).isEmpty)
+        let delivered = try XCTUnwrap(store.displaySnapshot["messages"].array.last)
+        XCTAssertEqual(delivered.id, pending.id)
+        try await assertLocalPhoto(delivered, in: cid, asset: asset, store: store)
+        await assertNoImageRequests(transport)
+    }
+
+    func testUploadDigestMismatchDoesNotSeedAndRejectedSendRestoresPhoto() async throws {
+        let cid = UUID().uuidString.lowercased()
+        let transport = AttachmentTransport(sessions: [cid], returnMatchingDigest: false)
+        let store = try await makeStore(transport, cache: temporaryImageCache())
+        let path = "/v1/conversations/\(cid)", asset = try XCTUnwrap(UUID(uuidString: transport.photoID))
+        store.addAttachments([photo], to: try XCTUnwrap(store.attachmentTarget))
+        await transport.base.hold("POST", path + "/turns")
+        let send = try XCTUnwrap(store.beginSend()); defer { send.cancel() }
+        try await until { await transport.base.waiting("POST", path + "/turns") }
+        let row = try XCTUnwrap(store.displaySnapshot["messages"].array.last)
+        XCTAssertNil(store.localImage(cid, row.id, asset))
+        let unseeded = try await store.imageData(cid, row.id, .asset(asset), true)
+        XCTAssertNil(unseeded)
+        await transport.base.failNext("POST", path + "/turns", disconnect: false, kind: .rejected)
+        await transport.base.release("POST", path + "/turns")
+        await send.value
+        XCTAssertTrue(store.displaySnapshot["messages"].array.isEmpty)
+        XCTAssertEqual(store.draftAttachments.map(\.id), [photo.id])
+        XCTAssertNotNil(store.visibleError)
+    }
+
+    private func snapshot(id: String = "session", state: String, messages: [RemoteJSON] = [], pending: [RemoteJSON] = []) -> RemoteJSON {
+        .object(["id": .string(id), "messages": .array(messages), "pendingInput": .array(pending),
                  "operation": .object(["id": .string(operation), "state": .string(state)])])
+    }
+
+    private func photoMessage(_ id: String, _ reference: RemoteJSON) -> RemoteJSON {
+        .object(["id": .string(id), "role": .string("user"), "text": .string(""), "images": .array([reference])])
+    }
+
+    private func temporaryImageCache() -> RemoteImageCache {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        return RemoteImageCache(root: root)
+    }
+
+    private func assertLocalPhoto(_ message: RemoteJSON, in cid: String, asset: UUID, store: RemoteStore,
+                                  file: StaticString = #filePath, line: UInt = #line) async throws {
+        let images = message["images"].array.compactMap(RemoteTranscriptRow.ManagedImage.init)
+        XCTAssertEqual(images.map(\.id), [asset], file: file, line: line)
+        XCTAssertEqual(store.localImage(cid, message.id, asset)?.preview, photo.preview, file: file, line: line)
+        let bytes = try await store.imageData(cid, message.id, .asset(asset), true)
+        XCTAssertEqual(bytes?.0, photo.data, file: file, line: line)
+        XCTAssertEqual(bytes?.1, "image/png", file: file, line: line)
+    }
+
+    private func assertNoImageRequests(_ transport: AttachmentTransport, file: StaticString = #filePath, line: UInt = #line) async {
+        let requests = await transport.base.requests
+        XCTAssertFalse(requests.contains { $0.path.contains("/images/") || $0.path.hasSuffix("/message-image") }, file: file, line: line)
+    }
+
+    private func until(_ condition: () async -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !(await condition()) {
+            guard ContinuousClock.now < deadline else { throw RemoteFailure("Fixture did not reach expected send state.") }
+            try await Task.sleep(for: .milliseconds(5))
+        }
     }
 }
