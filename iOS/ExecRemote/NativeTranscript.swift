@@ -180,8 +180,10 @@ struct NativeTranscript: UIViewControllerRepresentable {
                         guard let self, let scope, cell?.window != nil,
                               cell?.accessibilityIdentifier == "transcript-illustration-\(id)",
                               case let .illustration(_, current, _)? = self.items[id]?.content, current == revision else { return }
-                        let source: TranscriptImagePresenter.Source = { [weak web, weak cell, bounds = web.bounds] in
-                            guard let web, web.bounds == bounds, let cell, web.isDescendant(of: cell),
+                        let source: TranscriptImagePresenter.Source = { [weak self, weak web, weak cell, bounds = web.bounds] in
+                            guard let self, self.imagePresenter.scope == scope,
+                                  case let .illustration(_, current, _)? = self.items[id]?.content, current == revision,
+                                  let web, web.bounds == bounds, let cell, web.isDescendant(of: cell),
                                   cell.accessibilityIdentifier == "transcript-illustration-\(id)" else { return nil }
                             return (web, rect)
                         }
@@ -478,7 +480,8 @@ struct NativeTranscript: UIViewControllerRepresentable {
     func setOwner(_ id: String?, generation: Int?) {
         guard conversationID != id || self.generation != generation else { return }
         conversationID = id; self.generation = generation; scope = UUID()
-        panel?.dismiss(animated: false); panel = nil
+        // Dismiss the entire owned stack, even if the lightbox is sharing its file.
+        panel?.presentingViewController?.dismiss(animated: false); panel = nil
         discardCopy()
     }
 
