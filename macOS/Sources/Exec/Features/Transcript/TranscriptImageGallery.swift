@@ -57,8 +57,7 @@ import ExecTranscript
                     appendMarkdown(message.text, row: row.id, isStreaming: message.status == .streaming)
                 }
             case .card(let id, let call, let message, _, _):
-                guard let result = message.toolResult,
-                      ToolHistoryCard.isExpanded(cardID: id, result: result, state: state) else { continue }
+                guard state.expanded[id] == true, let result = message.toolResult else { continue }
                 if call.name == "delegate" {
                     appendMarkdown(result.text, row: id)
                 } else if call.name == "web_search", let search = result.webSearch {

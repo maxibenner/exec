@@ -306,6 +306,7 @@ import Foundation
             ("Virtual transcript geometry and scroll anchors", { try TranscriptTests().geometryPreservesAnchors() }),
             ("Fitted illustrations preserve native read geometry", { try TranscriptTests().fittedIllustrationsPreserveNativeReadGeometry() }),
             ("Tool run history pairs results and preserves publication rows", { try ToolRunHistoryTests().projectsHistory() }),
+            ("Tool run history seeds edit card expansion on arrival", { try ToolRunHistoryTests().editCardExpansionOnArrival() }),
             ("Tool run history paints the recycled badge on first display", { try await ToolRunHistoryTests().recycledBadgeDrawsOnFirstDisplay() }),
             ("Tool run history disclosure survives recycling without scrolling", { try await ToolRunHistoryTests().expandsInPlace() }),
             ("Virtual transcript mounts only viewport rows", { try await TranscriptTests().mountsBoundedRowsAndRestoresPosition() }),
