@@ -303,6 +303,7 @@ private struct RemoteHostRow: View {
     let isCurrent: Bool
     let setType: (RemoteHostType?) -> Void
     private var name: String { host.name }
+    private var iconTint: Color { isCurrent ? .accentColor : Color(uiColor: .secondaryLabel) }
     private var appearance: (symbol: String, label: String) {
         switch host.effectiveHostType {
         case .mac: ("desktopcomputer", "Mac")
@@ -331,7 +332,7 @@ private struct RemoteHostRow: View {
                     }
                 } icon: {
                     Image(systemName: appearance.symbol)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(iconTint)
                 }
                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 .contentShape(Rectangle())
@@ -352,7 +353,7 @@ private struct RemoteHostRow: View {
                 Button("Forget Host", systemImage: "trash", role: .destructive) { forgetting = true }
             } label: {
                 Image(systemName: "ellipsis.circle")
-                    .foregroundStyle(Color(uiColor: .secondaryLabel))
+                    .foregroundStyle(iconTint)
                     .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
             }
