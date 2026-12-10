@@ -14,7 +14,7 @@ public struct PairingInvitation: Codable, Sendable {
         guard text.utf8.count < 4096, let data = text.data(using: .utf8) else { throw RemoteFailure("Invalid pairing invitation.") }
         let invitation = try JSONDecoder().decode(Self.self, from: data)
         try invitation.validate()
-        guard invitation.expires > Date().timeIntervalSince1970, invitation.secret?.count == 64 else { throw RemoteFailure("This invitation has expired. Create a new QR code on the Mac.") }
+        guard invitation.expires > Date().timeIntervalSince1970, invitation.secret?.count == 64 else { throw RemoteFailure("This invitation has expired. Create a new pairing invitation on the host.") }
         return invitation
     }
     public func validate() throws {
@@ -443,7 +443,7 @@ public actor RelayClient {
         let upload: Upload?
         if Self.isUpload(method, path) {
             guard supportsUploads else {
-                throw RemoteFailure("Update the agent on the Mac to upload attachments.", kind: .notDispatched)
+                throw RemoteFailure("Update the agent on the host to upload attachments.", kind: .notDispatched)
             }
             // Never retain an arbitrary queue of multi-megabyte attachments.
             guard active?.upload == nil, !queue.contains(where: { $0.upload != nil }) else {

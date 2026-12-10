@@ -421,30 +421,49 @@ import UIKit
         XCTAssertTrue(options["Travel Mac"].firstMatch.exists)
     }
 
-    func testConnectHostFromSettingsOpensManualPairing() {
+    func testRemoteHostsOffersManualEntryAndCompactCameraWithoutLeavingSettings() throws {
         let app = launch(["--multi-host-fixture", "--travel-mac-fixture"])
         _ = hostPicker(app, showing: "Travel Mac")
-        let options = app.buttons["home-settings"]
-        XCTAssertTrue(options.waitForExistence(timeout: 5))
-        XCTAssertLessThan(options.frame.maxX, app.buttons["New Session"].frame.minX)
-        XCTAssertGreaterThan(options.frame.minY, app.frame.midY)
-        options.tap()
+        let settings = app.buttons["home-settings"]
+        XCTAssertLessThan(settings.frame.maxX, app.buttons["New Session"].frame.minX)
+        XCTAssertGreaterThan(settings.frame.minY, app.frame.midY)
+        settings.tap()
         app.buttons["settings-link-Remote Hosts"].tap()
         let connect = app.buttons["Connect Host"]
-        XCTAssertTrue(connect.waitForExistence(timeout: 5))
         connect.tap()
-
-        XCTAssertTrue(app.staticTexts["Camera Unavailable"].waitForExistence(timeout: 5))
-        let input = element("manual-pairing-code", in: app)
+        let manual = app.buttons["Set Up Manually"], qr = app.buttons["Pair via QR Code"]
+        XCTAssertTrue(qr.exists)
+        manual.tap()
+        let alert = app.alerts["Set Up Manually"]
+        let input = alert.textFields.firstMatch
         XCTAssertTrue(input.waitForExistence(timeout: 5))
-        let pair = app.buttons["Pair Device"]
-        XCTAssertTrue(pair.exists)
-        XCTAssertFalse(pair.isEnabled, "Manual pairing requires a code.")
+        XCTAssertFalse(alert.buttons["Pair Device"].isEnabled)
+        XCTAssertFalse(app.navigationBars["Pair via QR Code"].exists)
+        // Type directly, without tapping the field: the native alert should already focus it.
+        input.typeText("discard this draft")
+        XCTAssertTrue(alert.buttons["Pair Device"].isEnabled)
+        alert.buttons["Cancel"].tap()
+        XCTAssertTrue(connect.isHittable)
+        XCTAssertTrue(app.buttons["Travel Mac"].isSelected)
 
-        app.buttons["Cancel"].tap()
-        wait(NSPredicate(format: "exists == false"), on: input)
-        _ = hostPicker(app, showing: "Travel Mac")
-        XCTAssertEqual(app.buttons["session-fixture-1"].label, "Add offline reading mode")
+        connect.tap()
+        qr.tap()
+        let scanner = app.navigationBars["Pair via QR Code"]
+        XCTAssertTrue(scanner.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Camera Unavailable"].exists)
+        XCTAssertFalse(element("manual-pairing-code", in: app).exists)
+        XCTAssertGreaterThan(scanner.frame.minY, app.frame.height * 0.35)
+        XCTAssertLessThan(scanner.frame.minY, app.frame.height * 0.65)
+        scanner.buttons["Cancel"].tap()
+        XCTAssertTrue(connect.isHittable)
+        XCTAssertTrue(app.buttons["Travel Mac"].isSelected)
+
+        connect.tap()
+        manual.tap()
+        XCTAssertFalse(alert.buttons["Pair Device"].isEnabled, "Cancel must discard the invitation.")
+        input.typeText(try pairingInvitation(expires: Date().timeIntervalSince1970 + 600))
+        alert.buttons["Pair Device"].tap()
+        _ = hostPicker(app, showing: "Host 3")
     }
 
     func testOneTopConnectionPillPersistsAcrossNavigationAndOfflineSheets() throws {
@@ -1089,18 +1108,10 @@ import UIKit
     }
 
     private func openManualPairing(_ app: XCUIApplication) -> XCUIElement {
-        let scan = app.buttons["Scan Pairing QR Code"]
-        XCTAssertTrue(scan.waitForExistence(timeout: 5))
-        scan.tap()
-        XCTAssertTrue(app.staticTexts["Camera Unavailable"].waitForExistence(timeout: 5))
-        let input = app.descendants(matching: .any).matching(identifier: "manual-pairing-code").firstMatch
+        XCTAssertTrue(app.buttons["Scan Pairing QR Code"].waitForExistence(timeout: 5))
+        app.buttons["Set Up Manually"].tap()
+        let input = app.alerts["Set Up Manually"].textFields.firstMatch
         XCTAssertTrue(input.waitForExistence(timeout: 5))
-        XCTAssertGreaterThan(input.frame.width, app.frame.width * 0.75,
-                             "Manual pairing input should use the native form's available width.")
-        XCTAssertTrue(app.staticTexts["Enable camera access or enter the pairing code manually below."].exists)
-        XCTAssertGreaterThan(app.buttons["Pair Device"].frame.maxY, app.frame.maxY - 100,
-                             "Pair Device should stay at the bottom like Scan Pairing QR Code.")
-        capture("manual-pairing-form", app: app)
         return input
     }
 
@@ -1121,11 +1132,10 @@ import UIKit
         let pair = app.buttons["Pair Device"]
         XCTAssertFalse(pair.isEnabled)
         input.tap()
-        input.typeText("  \n")
+        input.typeText("  ")
         XCTAssertFalse(pair.isEnabled)
-        input.typeText(try pairingInvitation(expires: Date().timeIntervalSince1970 + 600) + "\n ")
+        input.typeText(try pairingInvitation(expires: Date().timeIntervalSince1970 + 600) + "  ")
         XCTAssertTrue(pair.isEnabled)
-        capture("manual-pairing-input", app: app)
         pair.tap()
         XCTAssertTrue(app.buttons["session-fixture-1"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["New Session"].isEnabled)
@@ -1137,7 +1147,7 @@ import UIKit
         input.tap()
         input.typeText(try pairingInvitation(expires: 1))
         app.buttons["Pair Device"].tap()
-        XCTAssertTrue(app.staticTexts["This invitation has expired. Create a new QR code on the Mac."].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["This invitation has expired. Create a new pairing invitation on the host."].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["Scan Pairing QR Code"].exists)
         XCTAssertFalse(app.buttons["session-fixture-1"].exists)
     }

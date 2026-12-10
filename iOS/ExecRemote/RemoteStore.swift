@@ -715,7 +715,7 @@ extension RelayClient: RemoteTransport {}
             ]))
         } catch let failure as RemoteFailure where failure.statusCode == 403
                   && failure.message == "This operation is unavailable to remote devices." {
-            throw RemoteFailure("Update and relaunch Exec on your Mac to preview this image.",
+            throw RemoteFailure("Update and relaunch Exec on the host to preview this image.",
                                 kind: failure.kind, statusCode: failure.statusCode)
         }
     }

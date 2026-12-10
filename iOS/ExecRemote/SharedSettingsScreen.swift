@@ -1,7 +1,7 @@
 import ExecRemote
 import SwiftUI
 
-enum SettingsHostAction { case connect, select(UUID), forget(UUID) }
+enum SettingsHostAction { case pair(String), select(UUID), forget(UUID) }
 
 struct SharedSettingsScreen: View {
     private enum Page: String, Hashable {
@@ -31,6 +31,7 @@ struct SharedSettingsScreen: View {
     @Bindable var store: RemoteStore
     let workspace: HostWorkspace
     let hostAction: (SettingsHostAction) -> Void
+    @State private var pairingMethod: PairingMethod?
     @State private var path: [Page]
     @FocusState private var editingPrompt: Bool
 
@@ -67,13 +68,19 @@ struct SharedSettingsScreen: View {
             .toolbar { ToolbarItem(placement: .topBarTrailing) { finishButton } }
             .navigationDestination(for: Page.self) { page in
                 detail(page)
+                    .modifier(PairingPresentation(method: $pairingMethod, canPair: !detailIsDisabled(.hosts)) {
+                        hostAction(.pair($0))
+                    })
                     .navigationTitle(page.rawValue)
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         if page == .hosts {
                             ToolbarItem(placement: .primaryAction) {
-                                Button("Connect Host", systemImage: "plus") { hostAction(.connect) }
-                                    .disabled(detailIsDisabled(.hosts))
+                                Menu {
+                                    Button("Pair via QR Code", systemImage: "qrcode.viewfinder") { pairingMethod = .qr }
+                                    Button("Set Up Manually", systemImage: "clipboard") { pairingMethod = .manual }
+                                } label: { Label("Connect Host", systemImage: "plus") }
+                                .disabled(detailIsDisabled(.hosts))
                             }
                         }
                         if store.settings.hasUnsavedChanges {
@@ -143,7 +150,7 @@ struct SharedSettingsScreen: View {
                     LabeledContent("Build", value: AboutAppInfo.current.build)
                 }
             case .hosts:
-                Section(header: Text("Paired Macs").foregroundStyle(Color(uiColor: .label))) {
+                Section(header: Text("Paired Hosts").foregroundStyle(Color(uiColor: .label))) {
                     ForEach(workspace.savedHosts) { host in
                         RemoteHostRow(name: host.name, isCurrent: host.id == workspace.selectedHostID,
                                       select: { hostAction(.select(host.id)) },
@@ -191,7 +198,7 @@ struct SharedSettingsScreen: View {
     private func detailIsDisabled(_ page: Page) -> Bool {
         switch page {
         case .about, .general: false
-        case .hosts: !workspace.canChangeHost || store.settings.hasUnsavedChanges
+        case .hosts: !workspace.canChangeHost
         case .model, .prompt: !store.canEditSharedSettings
         }
     }
@@ -343,6 +350,6 @@ private struct RemoteHostRow: View {
         .alert("Forget \(name)?", isPresented: $forgetting) {
             Button("Forget Host", role: .destructive, action: forget)
             Button("Cancel", role: .cancel) {}
-        } message: { Text("You’ll need to pair this Mac again to access its sessions from this device.") }
+        } message: { Text("You’ll need to pair this host again to access its sessions from this device.") }
     }
 }

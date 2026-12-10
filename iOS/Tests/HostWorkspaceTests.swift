@@ -275,6 +275,8 @@ private func checkpoint(catalog: String = "1", session: String = "1", epoch: Str
         try await until { await a.base.waitingForRequest }
 
         XCTAssertFalse(workspace.canChangeHost)
+        await workspace.pair("not an invitation")
+        XCTAssertNil(store.error, "Do not even parse invitations during a pending command.")
         workspace.renameHost(b.record.id, to: "Not yet")
         await workspace.forgetHost(b.record.id)
         await workspace.selectHost(b.record.id)
@@ -289,6 +291,18 @@ private func checkpoint(catalog: String = "1", session: String = "1", epoch: Str
         await workspace.selectHost(b.record.id)
         try await until { b.isSubscribed }
         XCTAssertEqual(workspace.selectedHostID, b.record.id)
+    }
+
+    func testDirtySharedSettingsBlockPairing() async throws {
+        let fixture = try await makeFixture()
+        let store = try await start(fixture)
+        store.showSettings()
+        store.settings.prompt += " (edited)"
+        XCTAssertFalse(fixture.workspace.canChangeHost)
+        await fixture.workspace.pair("not an invitation")
+        XCTAssertNil(store.error)
+        XCTAssertTrue(store.settings.hasUnsavedChanges)
+        XCTAssertTrue(store.settings.isPresented)
     }
 
     func testFailedSelectionWriteLeavesCurrentHostConnected() async throws {
@@ -320,6 +334,7 @@ private func checkpoint(catalog: String = "1", session: String = "1", epoch: Str
 
         let initial = try XCTUnwrap(a.handshake)
         let host = try XCTUnwrap(initial.saved.hosts.first)
+        XCTAssertEqual(host.name, "Host")
         XCTAssertEqual(initial.saved.selectedID, host.id)
         XCTAssertEqual(initial.credential.deviceName, "Pairing phone")
         XCTAssertEqual(host.credential.deviceName, ClientLabel.fallback)
@@ -327,6 +342,7 @@ private func checkpoint(catalog: String = "1", session: String = "1", epoch: Str
         XCTAssertEqual(host.credential.devicePrivateKey, initial.credential.devicePrivateKey)
         XCTAssertEqual(host.credential.invitation.secret, invitation.secret)
         XCTAssertNil(fixture.persistence.saved.hosts.first?.credential.invitation.secret)
+        workspace.renameHost(host.id, to: "Office Mac")
         store.drafts["session"] = "Keep this draft"
 
         invitation.secret = String(repeating: "2", count: 64)
@@ -336,6 +352,7 @@ private func checkpoint(catalog: String = "1", session: String = "1", epoch: Str
 
         let retry = try XCTUnwrap(a.handshake)
         XCTAssertEqual(retry.saved.hosts.map(\.id), [host.id])
+        XCTAssertEqual(retry.saved.hosts.first?.name, "Office Mac")
         XCTAssertEqual(retry.saved.selectedID, host.id)
         XCTAssertEqual(retry.saved.hosts.first?.credential.devicePrivateKey, host.credential.devicePrivateKey)
         XCTAssertEqual(retry.credential.devicePrivateKey, host.credential.devicePrivateKey)
@@ -353,7 +370,7 @@ private func checkpoint(catalog: String = "1", session: String = "1", epoch: Str
 
         workspace.renameHost(b.record.id, to: "  Office Mac\n")
         workspace.renameHost(b.record.id, to: "a")
-        XCTAssertEqual(store.error, "Another Mac already uses that name.")
+        XCTAssertEqual(store.error, "Another host already uses that name.")
         workspace.renameHost(b.record.id, to: " \n")
         workspace.renameHost(UUID(), to: "Unknown")
         fixture.persistence.failsWrites = true

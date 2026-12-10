@@ -31,7 +31,7 @@ final class SavedHostsTests: XCTestCase {
 
         XCTAssertEqual(first.hosts.count, 1)
         let host = try XCTUnwrap(first.hosts.first)
-        XCTAssertEqual(host.name, "Paired Mac")
+        XCTAssertEqual(host.name, "Paired Host")
         XCTAssertEqual(first.selectedID, host.id)
         XCTAssertEqual(second.hosts.first?.id, host.id)
         assertCredential(host.credential, matches: expected)
