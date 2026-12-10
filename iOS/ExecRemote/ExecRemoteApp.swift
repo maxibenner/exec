@@ -744,6 +744,8 @@ struct NewChatScreen: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Create", action: createSession)
+                        .modifier(PrimaryActionButtonStyle())
+                        .tint(AppColors.blue)
                         .disabled(!workspace.hasPrefix("/") || !initialized || selectedModel.id.isEmpty
                                   || store.isCreatingSession || !store.canModifyHost)
                 }.prioritizeConfirmation
@@ -755,7 +757,7 @@ struct NewChatScreen: View {
                     toolList(availability: store.toolAvailability(for: availabilityRequest))
                 case .folder(let initial, let previous):
                     HostFolderPicker(store: store, initialPath: initial, previous: previous) { selection in
-                        if let selection { workspace = selection }
+                        workspace = selection
                         path.removeAll()
                     }
                 }
@@ -826,14 +828,15 @@ private struct HostFolderPicker: View {
 
     let store: RemoteStore
     let previous: HostFolderListing?
-    let finish: (String?) -> Void
+    let choose: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
     @State private var requestedPath: String?
     @State private var resolved: HostFolderListing?
     @State private var attempt = 0
     @State private var failure: String?
 
-    init(store: RemoteStore, initialPath: String?, previous: HostFolderListing?, finish: @escaping (String?) -> Void) {
-        self.store = store; self.previous = previous; self.finish = finish
+    init(store: RemoteStore, initialPath: String?, previous: HostFolderListing?, choose: @escaping (String) -> Void) {
+        self.store = store; self.previous = previous; self.choose = choose
         _requestedPath = State(initialValue: initialPath)
     }
 
@@ -854,6 +857,16 @@ private struct HostFolderPicker: View {
                 List {
                     if let displayed {
                         Section {
+                            if let parent = displayed.parent, parent.hasPrefix("/"), parent != displayed.path {
+                                Button("Up One Level", systemImage: "arrow.turn.up.left") {
+                                    if parent == previous?.path {
+                                        dismiss() // Reuse the enclosing page already in the Back stack.
+                                    } else {
+                                        requestedPath = parent
+                                        attempt += 1
+                                    }
+                                }
+                            }
                             ForEach(displayed.directories, id: \.path) { directory in
                                 folderRow(directory, in: displayed)
                                     .accessibilityIdentifier("host-folder-\(directory.path)")
@@ -861,15 +874,6 @@ private struct HostFolderPicker: View {
                             if displayed.directories.isEmpty {
                                 Text("No subfolders").foregroundStyle(.secondary)
                             }
-                        } header: {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(folderName(displayed.path)).font(.title2.bold()).foregroundStyle(.primary)
-                                if displayed.path != "/" {
-                                    Text(displayed.path).font(.subheadline).foregroundStyle(.secondary)
-                                }
-                            }
-                            .textCase(nil).accessibilityElement(children: .combine)
-                            .accessibilityIdentifier("host-folder-location")
                         } footer: {
                             if displayed.truncated { Text("This folder is too large to list completely. Some folders are not shown.") }
                         }
@@ -890,22 +894,10 @@ private struct HostFolderPicker: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
-                Button("Choose") { if let displayed { finish(displayed.path) } }
+                Button("Choose") { if let displayed { choose(displayed.path) } }
                     .accessibilityValue(displayed?.path ?? "")
                     .disabled(displayed == nil)
             }.prioritizeConfirmation
-            if previous == nil, let parent = displayed?.parent {
-                // Back exits this first page. Only the server knows whether
-                // there is an enclosing folder above the initial workspace.
-                ToolbarItem(placement: .bottomBar) {
-                    Button("Enclosing Folder") { requestedPath = parent; attempt += 1 }
-                        .disabled(!store.connected)
-                }
-            } else if previous != nil {
-                ToolbarItem(placement: .bottomBar) {
-                    Button("Cancel", role: .cancel) { finish(nil) }
-                }
-            }
         }
         .task(id: key) { await load(key) }
     }
