@@ -6,6 +6,20 @@
         <description>Stable updates for Exec on macOS.</description>
         <language>en</language>
         <item>
+            <title>0.1.32</title>
+            <pubDate>Thu, 10 Dec 2026 20:05:48 +0100</pubDate>
+            <link>https://github.com/maxibenner/exec</link>
+            <sparkle:version>35</sparkle:version>
+            <sparkle:shortVersionString>0.1.32</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[Features
+- Added functionality for paired clients to upload images.
+- Hosts now identify themselves as Mac app or standalone server.
+]]></description>
+            <enclosure url="https://github.com/maxibenner/exec/releases/download/v0.1.32/Exec-0.1.32-macOS-arm64.zip" length="32425958" type="application/octet-stream" sparkle:edSignature="ZhW7IL6g8cFTr5pQ8vc9lbCHb2Np7L6zmx3eJ3Ciqycw6R4dNhAk+QXR1Ly8g3n4I3yXV4IktjSLCrNwTueeCA=="/>
+        </item>
+        <item>
             <title>0.1.31</title>
             <pubDate>Wed, 09 Dec 2026 18:56:07 +0100</pubDate>
             <link>https://github.com/maxibenner/exec</link>
