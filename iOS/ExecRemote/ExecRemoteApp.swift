@@ -669,7 +669,7 @@ private struct ComposerFieldHeightKey: PreferenceKey {
 
 private enum SessionSetupPage: Hashable {
     case tools
-    case folder(path: String?, previous: HostFolderListing?)
+    case folder(path: String?, enclosingPath: String?)
 }
 
 // Keep the committing action visible when a compact toolbar overflows.
@@ -700,7 +700,7 @@ struct NewChatScreen: View {
         NavigationStack(path: $path) {
             Form {
                 Section("Workspace") {
-                    NavigationLink(value: SessionSetupPage.folder(path: workspace.isEmpty ? nil : workspace, previous: nil)) {
+                    NavigationLink(value: SessionSetupPage.folder(path: workspace.isEmpty ? nil : workspace, enclosingPath: nil)) {
                         Label {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(workspace.isEmpty ? "Choose Folder" : folderName(workspace)).font(.headline)
@@ -762,8 +762,8 @@ struct NewChatScreen: View {
                 switch page {
                 case .tools:
                     toolList(availability: store.toolAvailability(for: availabilityRequest))
-                case .folder(let initial, let previous):
-                    HostFolderPicker(store: store, initialPath: initial, previous: previous) { selection in
+                case .folder(let initial, let enclosingPath):
+                    HostFolderPicker(store: store, initialPath: initial, enclosingPath: enclosingPath) { selection in
                         workspace = selection
                         path.removeAll()
                     }
@@ -818,8 +818,8 @@ struct NewChatScreen: View {
 }
 
 /// Paths come from the host, never from a phone URL or an inferred ancestor.
-private struct HostFolderListing: Decodable, Hashable {
-    struct Directory: Decodable, Hashable { let name: String; let path: String }
+private struct HostFolderListing: Decodable {
+    struct Directory: Decodable { let name: String; let path: String }
     let path: String
     let parent: String?
     let directories: [Directory]
@@ -834,65 +834,80 @@ private struct HostFolderPicker: View {
     }
 
     let store: RemoteStore
-    let previous: HostFolderListing?
+    let enclosingPath: String?
     let choose: (String) -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var requestedPath: String?
     @State private var resolved: HostFolderListing?
     @State private var attempt = 0
     @State private var failure: String?
 
-    init(store: RemoteStore, initialPath: String?, previous: HostFolderListing?, choose: @escaping (String) -> Void) {
-        self.store = store; self.previous = previous; self.choose = choose
+    init(store: RemoteStore, initialPath: String?, enclosingPath: String?, choose: @escaping (String) -> Void) {
+        self.store = store; self.enclosingPath = enclosingPath; self.choose = choose
         _requestedPath = State(initialValue: initialPath)
     }
 
-    // Until the target is read successfully, both the rows and Choose refer
-    // to the last displayed listing, not the speculative request path.
-    private var displayed: HostFolderListing? { resolved ?? previous }
+    // Choose always refers to a validated path, even before a child resolves.
+    private var selectedPath: String? { resolved?.path ?? enclosingPath }
+    private var locationPath: String? {
+        resolved?.path ?? (!store.connected || failure != nil ? enclosingPath : nil)
+    }
+    private var parentPath: String? {
+        guard let resolved else { return enclosingPath }
+        guard let parent = resolved.parent, parent.hasPrefix("/"), parent != resolved.path else { return nil }
+        return parent
+    }
     private var request: LoadRequest { LoadRequest(path: requestedPath, attempt: attempt, connected: store.connected) }
 
     var body: some View {
         let key = request
         List {
-            if let displayed {
+            if let locationPath {
                 Section {
                     LabeledContent("Location") {
-                        Text(verbatim: displayed.path)
+                        Text(verbatim: locationPath)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.leading)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .accessibilityElement(children: .combine)
                     .accessibilityLabel("Location")
-                    .accessibilityValue(Text(verbatim: displayed.path))
+                    .accessibilityValue(Text(verbatim: locationPath))
                     .accessibilityIdentifier("host-folder-path")
                     .contextMenu {
-                        Button("Copy Path", systemImage: "doc.on.doc") { UIPasteboard.general.string = displayed.path }
+                        Button("Copy Path", systemImage: "doc.on.doc") { UIPasteboard.general.string = locationPath }
                     }
+                    .transition(.opacity)
                 }
-                if store.connected {
-                    Section {
-                        if let parent = displayed.parent, parent.hasPrefix("/"), parent != displayed.path {
-                            Button("up one level", systemImage: "arrow.turn.left.up") {
-                                if parent == previous?.path {
-                                    dismiss() // Reuse the enclosing page already in the Back stack.
-                                } else {
-                                    requestedPath = parent
-                                    attempt += 1
-                                }
+            }
+            if store.connected, selectedPath != nil {
+                Section {
+                    if let parentPath {
+                        Button("up one level", systemImage: "arrow.turn.left.up") {
+                            if parentPath == enclosingPath {
+                                dismiss() // Reuse the enclosing page already in the Back stack.
+                            } else {
+                                requestedPath = parentPath
+                                attempt += 1
                             }
                         }
-                        ForEach(displayed.directories, id: \.path) { directory in
-                            folderRow(directory, in: displayed)
-                                .accessibilityIdentifier("host-folder-\(directory.path)")
-                        }
-                        if displayed.directories.isEmpty {
-                            Text("No subfolders").foregroundStyle(.secondary)
-                        }
-                    } footer: {
-                        if displayed.truncated { Text("This folder is too large to list completely. Some folders are not shown.") }
                     }
+                    if let resolved {
+                        ForEach(resolved.directories, id: \.path) { directory in
+                            NavigationLink(value: SessionSetupPage.folder(path: directory.path, enclosingPath: resolved.path)) {
+                                Label(directory.name, systemImage: "folder")
+                            }
+                            .accessibilityIdentifier("host-folder-\(directory.path)")
+                            .transition(.opacity)
+                        }
+                        if resolved.directories.isEmpty {
+                            Text("No subfolders").foregroundStyle(.secondary)
+                                .transition(.opacity)
+                        }
+                    }
+                } footer: {
+                    if resolved?.truncated == true { Text("This folder is too large to list completely. Some folders are not shown.") }
                 }
             }
             if store.connected, let failure {
@@ -908,32 +923,21 @@ private struct HostFolderPicker: View {
                 Text(RemoteStore.hostConnectionRequiredMessage)
                     .font(.footnote).foregroundStyle(.secondary)
                     .accessibilityIdentifier("host-folder-offline")
-            } else if displayed == nil && failure == nil {
+            } else if selectedPath == nil && failure == nil {
                 ProgressView().accessibilityLabel("Loading folders")
             }
         }
         .background(Color(uiColor: .systemGroupedBackground))
-        .navigationTitle(resolved.map { previous == nil ? "Choose Folder" : folderName($0.path) } ?? "Choose Folder")
+        .navigationTitle(resolved.map { enclosingPath == nil ? "Choose Folder" : folderName($0.path) } ?? "Choose Folder")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(id: "host-folder-choose", placement: .confirmationAction) {
-                Button("Choose") { if let displayed { choose(displayed.path) } }
-                    .accessibilityValue(displayed?.path ?? "")
-                    .disabled(displayed == nil)
+                Button("Choose") { if let selectedPath { choose(selectedPath) } }
+                    .accessibilityValue(selectedPath ?? "")
+                    .disabled(selectedPath == nil)
             }.prioritizeConfirmation
         }
         .task(id: key) { await load(key) }
-    }
-
-    @ViewBuilder private func folderRow(_ directory: HostFolderListing.Directory, in listing: HostFolderListing) -> some View {
-        let label = Label(directory.name, systemImage: "folder")
-        if resolved == nil {
-            // Selecting a sibling during a read replaces the pending target;
-            // it must not add another copy of the same parent to Back history.
-            Button { requestedPath = directory.path; attempt += 1 } label: { label }
-        } else {
-            NavigationLink(value: SessionSetupPage.folder(path: directory.path, previous: listing)) { label }
-        }
     }
 
     private func load(_ key: LoadRequest) async {
@@ -947,7 +951,11 @@ private struct HostFolderPicker: View {
             let listing = try await read.value.decoded(HostFolderListing.self)
             guard !Task.isCancelled, key == request else { return }
             guard listing.path.hasPrefix("/") else { throw RemoteFailure("Invalid host folder path.") }
-            resolved = listing
+            if enclosingPath != nil, resolved == nil, !reduceMotion {
+                withAnimation(.easeIn(duration: 0.2)) { resolved = listing }
+            } else {
+                resolved = listing
+            }
         } catch {
             guard !Task.isCancelled, key == request else { return }
             failure = error.localizedDescription

@@ -264,10 +264,10 @@ import ExecRemote
         return library
     }
     private func browse(_ path: String) async throws -> RemoteJSON {
-        // Delay just Sources so UI checks can choose the displayed parent, or
-        // navigate to Tests and verify that the older reply cannot replace it.
+        // Leave time to inspect the pending page, choose the enclosing folder,
+        // or go up and open Tests before the delayed Sources reply arrives.
         if path == "/Fixture/Workspace/Sources", ProcessInfo.processInfo.arguments.contains("--slow-folders") {
-            try await Task.sleep(for: .seconds(3))
+            try await Task.sleep(for: .seconds(5))
         }
         guard let children = folders[path] else { throw RemoteFailure("Fixture folder is unavailable.") }
         let directories: [RemoteJSON] = children.map { name in
