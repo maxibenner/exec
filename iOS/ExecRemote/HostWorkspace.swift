@@ -61,7 +61,7 @@ import ExecRemote
         guard canChangeHost, selectedHostID != id, savedHosts.contains(where: { $0.id == id }) else { return }
         var next = directory
         next.selectedID = id
-        await changeSelection(to: next)
+        await applyHostChange(to: next)
     }
 
     func pair(_ text: String) async {
@@ -76,21 +76,21 @@ import ExecRemote
                 // but should not register a second device or discard this Mac's cache.
                 next.hosts[index].credential.invitation = invitation
                 next.selectedID = next.hosts[index].id
-                await changeSelection(to: next, replacingCredential: true)
+                await applyHostChange(to: next, replacingCredential: true)
             } else {
                 let record = SavedHost(name: nextHostName(),
                                        credential: PairedHost(invitation: invitation, deviceName: "iPhone"))
                 next.hosts.append(record)
                 next.selectedID = record.id
-                await changeSelection(to: next)
+                await applyHostChange(to: next)
             }
         } catch { activeStore.error = error.localizedDescription }
     }
 
-    func renameHost(to name: String) {
+    func renameHost(_ id: UUID, to name: String) {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard canChangeHost, !name.isEmpty, let index = savedHosts.firstIndex(where: { $0.id == selectedHostID }) else { return }
-        guard !savedHosts.contains(where: { $0.id != selectedHostID && $0.name.caseInsensitiveCompare(name) == .orderedSame }) else {
+        guard canChangeHost, !name.isEmpty, let index = savedHosts.firstIndex(where: { $0.id == id }) else { return }
+        guard !savedHosts.contains(where: { $0.id != id && $0.name.caseInsensitiveCompare(name) == .orderedSame }) else {
             activeStore.error = "Another Mac already uses that name."
             return
         }
@@ -102,12 +102,12 @@ import ExecRemote
         } catch { activeStore.error = error.localizedDescription }
     }
 
-    func forgetHost() async {
-        guard canChangeHost, let id = selectedHostID else { return }
+    func forgetHost(_ id: UUID) async {
+        guard canChangeHost, let index = savedHosts.firstIndex(where: { $0.id == id }) else { return }
         var next = directory
-        next.hosts.removeAll { $0.id == id }
-        next.selectedID = next.hosts.first?.id
-        await changeSelection(to: next, discarding: id)
+        let forgotten = next.hosts.remove(at: index)
+        if id == selectedHostID { next.selectedID = next.hosts.first?.id }
+        await applyHostChange(to: next, forgetting: forgotten)
     }
 
     private func nextHostName() -> String {
@@ -118,7 +118,7 @@ import ExecRemote
         return "Mac \(number)"
     }
 
-    private func changeSelection(to next: SavedHosts, discarding id: UUID? = nil,
+    private func applyHostChange(to next: SavedHosts, forgetting forgotten: SavedHost? = nil,
                                  replacingCredential: Bool = false) async {
         do {
             // Commit the selected ID and, when pairing, the device private key
@@ -130,9 +130,16 @@ import ExecRemote
         }
         isChangingHost = true
         defer { isChangingHost = false }
-        if selectedHostID != nil { await activeStore.deactivateHost() }
-        if let id { stores.removeValue(forKey: id)?.purgeCachedImages() }
+        let changesActiveStore = selectedHostID != next.selectedID || replacingCredential
+        if changesActiveStore, selectedHostID != nil { await activeStore.deactivateHost() }
+        if let forgotten {
+            // Even a Mac not opened this launch can have images on disk. Use its
+            // store's cache without activating it or starting a connection.
+            store(for: forgotten).purgeCachedImages()
+            stores.removeValue(forKey: forgotten.id)
+        }
         directory = next
+        guard changesActiveStore else { return }
         if let record = next.hosts.first(where: { $0.id == next.selectedID }) {
             let store = store(for: record)
             if replacingCredential { store.replaceCredential(record.credential) }

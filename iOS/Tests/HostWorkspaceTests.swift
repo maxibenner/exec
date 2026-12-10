@@ -241,7 +241,10 @@ private func checkpoint(catalog: String = "1", session: String = "1", epoch: Str
         try await until { await a.base.waitingForRequest }
 
         XCTAssertFalse(workspace.canChangeHost)
+        workspace.renameHost(b.record.id, to: "Not yet")
+        await workspace.forgetHost(b.record.id)
         await workspace.selectHost(b.record.id)
+        XCTAssertEqual(fixture.persistence.saved.hosts.map(\.name), ["A", "B"])
         XCTAssertTrue(workspace.activeStore === store)
         XCTAssertEqual(fixture.persistence.saved.selectedID, a.record.id)
         XCTAssertEqual(fixture.persistence.connections, ["connect A"])
@@ -306,6 +309,65 @@ private func checkpoint(catalog: String = "1", session: String = "1", epoch: Str
         XCTAssertEqual(store.drafts["session"], "Keep this draft")
     }
 
+    func testRenameTargetsInactiveHostAndPersistsOnlyValidNames() async throws {
+        let fixture = try await makeFixture()
+        let (workspace, a, b) = (fixture.workspace, fixture.a, fixture.b)
+        let store = try await start(fixture)
+
+        workspace.renameHost(b.record.id, to: "  Office Mac\n")
+        workspace.renameHost(b.record.id, to: "a")
+        XCTAssertEqual(store.error, "Another Mac already uses that name.")
+        workspace.renameHost(b.record.id, to: " \n")
+        workspace.renameHost(UUID(), to: "Unknown")
+        fixture.persistence.failsWrites = true
+        workspace.renameHost(b.record.id, to: "Not saved")
+
+        XCTAssertEqual(store.error, "Directory write failed.")
+        XCTAssertEqual(workspace.savedHosts.map(\.name), ["A", "Office Mac"])
+        XCTAssertEqual(fixture.persistence.saved.hosts.map(\.name), ["A", "Office Mac"])
+        XCTAssertEqual(workspace.selectedHostID, a.record.id)
+        XCTAssertEqual(fixture.persistence.saved.selectedID, a.record.id)
+        XCTAssertTrue(workspace.activeStore === store)
+        XCTAssertEqual(fixture.persistence.connections, ["connect A"])
+    }
+
+    func testForgettingUnopenedHostPurgesOnlyItsCacheAfterSuccessfulWrite() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = RemoteImageCache(root: root)
+        // The selected Mac must remain selected even if it's not the first remaining entry.
+        let first = try record("First", route: "c", keyByte: 3)
+        let fixture = try await makeFixture(otherHosts: [first], imageCache: cache)
+        let (workspace, a, b) = (fixture.workspace, fixture.a, fixture.b)
+        let store = try await start(fixture)
+        let cid = UUID(), key = RemoteImageCache.Key(messageID: "", source: .asset(UUID()))
+        let png = Data([137, 80, 78, 71, 13, 10, 26, 10])
+        let image = RemoteJSON.object(["data": .string(png.base64EncodedString()), "mediaType": .string("image/png")])
+        let active = RemoteImageCache.Namespace(a.record.credential), forgotten = RemoteImageCache.Namespace(b.record.credential)
+        for host in [active, forgotten] { _ = try await cache.store(image, host, cid, key) }
+
+        fixture.persistence.failsWrites = true
+        await workspace.forgetHost(b.record.id)
+        XCTAssertEqual(store.error, "Directory write failed.")
+        XCTAssertEqual(workspace.savedHosts.map(\.id), [first.id, a.record.id, b.record.id])
+        let before = await cache.read(forgotten, cid, key)
+        XCTAssertEqual(before?.0, png)
+
+        fixture.persistence.failsWrites = false
+        await workspace.forgetHost(b.record.id)
+        await workspace.forgetHost(b.record.id) // A stale dismissal cannot forget the selected host.
+        let removed = await cache.read(forgotten, cid, key), retained = await cache.read(active, cid, key)
+        XCTAssertNil(removed)
+        XCTAssertEqual(retained?.0, png)
+        XCTAssertEqual(workspace.savedHosts.map(\.id), [first.id, a.record.id])
+        XCTAssertEqual(fixture.persistence.saved.hosts.map(\.id), [first.id, a.record.id])
+        XCTAssertEqual(workspace.selectedHostID, a.record.id)
+        XCTAssertEqual(fixture.persistence.saved.selectedID, a.record.id)
+        XCTAssertTrue(workspace.activeStore === store)
+        XCTAssertTrue(store.connected && a.isSubscribed)
+        XCTAssertEqual(fixture.persistence.connections, ["connect A"])
+    }
+
     func testForgettingSelectedHostKeepsOtherHostThenForgettingLastEmptiesWorkspace() async throws {
         let fixture = try await makeFixture()
         let (workspace, a, b) = (fixture.workspace, fixture.a, fixture.b)
@@ -314,7 +376,7 @@ private func checkpoint(catalog: String = "1", session: String = "1", epoch: Str
         await workspace.selectHost(b.record.id)
         try await until { b.isSubscribed }
 
-        await workspace.forgetHost()
+        await workspace.forgetHost(b.record.id)
         try await until { a.isSubscribed }
         XCTAssertEqual(workspace.savedHosts.map(\.id), [a.record.id])
         XCTAssertEqual(workspace.selectedHostID, a.record.id)
@@ -325,7 +387,7 @@ private func checkpoint(catalog: String = "1", session: String = "1", epoch: Str
         let forgottenConnected = await b.isConnected
         XCTAssertFalse(forgottenConnected)
 
-        await workspace.forgetHost()
+        await workspace.forgetHost(a.record.id)
         XCTAssertTrue(workspace.savedHosts.isEmpty)
         XCTAssertNil(workspace.selectedHostID)
         XCTAssertTrue(fixture.persistence.saved.hosts.isEmpty)
@@ -336,16 +398,17 @@ private func checkpoint(catalog: String = "1", session: String = "1", epoch: Str
         XCTAssertFalse(lastConnected)
     }
 
-    private func makeFixture(savedHosts: Bool = true) async throws -> Fixture {
+    private func makeFixture(savedHosts: Bool = true, otherHosts: [SavedHost] = [],
+                             imageCache: RemoteImageCache? = nil) async throws -> Fixture {
         let left = try record("A", route: "a", keyByte: 1), right = try record("B", route: "b", keyByte: 2)
-        let persistence = WorkspacePersistence(savedHosts ? SavedHosts(hosts: [left, right], selectedID: left.id) : SavedHosts())
+        let persistence = WorkspacePersistence(savedHosts ? SavedHosts(hosts: otherHosts + [left, right], selectedID: left.id) : SavedHosts())
         let a = WorkspacePeer(left, persistence: persistence), b = WorkspacePeer(right, persistence: persistence)
         await a.setCatalog("A"); await a.setTranscript("Transcript A")
         await b.setCatalog("B"); await b.setTranscript("Transcript B")
         b.emit(checkpoint(epoch: "other-host"))
         let workspace = HostWorkspace(load: { persistence.saved }, save: persistence.save) { record, saveHost in
             let peer = record.credential.invitation.route == left.credential.invitation.route ? a : b
-            return RemoteStore(client: peer, loadHost: { record.credential }, saveHost: saveHost, hostIsActive: false)
+            return RemoteStore(client: peer, imageCache: imageCache, loadHost: { record.credential }, saveHost: saveHost, hostIsActive: false)
         }
         addTeardownBlock {
             await a.base.releaseConnection()

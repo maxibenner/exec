@@ -70,6 +70,12 @@ struct SharedSettingsScreen: View {
                     .navigationTitle(page.rawValue)
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
+                        if page == .hosts {
+                            ToolbarItem(placement: .primaryAction) {
+                                Button("Connect Host", systemImage: "plus") { hostAction(.connect) }
+                                    .disabled(detailIsDisabled(.hosts))
+                            }
+                        }
                         if store.settings.hasUnsavedChanges {
                             ToolbarItem(placement: .confirmationAction) { finishButton }
                         }
@@ -137,7 +143,14 @@ struct SharedSettingsScreen: View {
                     LabeledContent("Build", value: AboutAppInfo.current.build)
                 }
             case .hosts:
-                RemoteHostSettings(workspace: workspace, hostAction: hostAction)
+                Section(header: Text("Paired Macs").foregroundStyle(Color(uiColor: .label))) {
+                    ForEach(workspace.savedHosts) { host in
+                        RemoteHostRow(name: host.name, isCurrent: host.id == workspace.selectedHostID,
+                                      select: { hostAction(.select(host.id)) },
+                                      rename: { workspace.renameHost(host.id, to: $0) },
+                                      forget: { hostAction(.forget(host.id)) })
+                    }
+                }
             case .general:
                 Section(header: Text("Sessions").foregroundStyle(Color(uiColor: .label))) {
                     Toggle("Automatic session titles", isOn: Binding(get: { store.library["automaticTitles"].bool }, set: {
@@ -241,45 +254,59 @@ private struct SettingsTile: View {
     }
 }
 
-private struct RemoteHostSettings: View {
-    let workspace: HostWorkspace
-    let hostAction: (SettingsHostAction) -> Void
-    @State private var name = ""
+private struct RemoteHostRow: View {
+    let name: String
+    let isCurrent: Bool
+    let select: () -> Void
+    let rename: (String) -> Void
+    let forget: () -> Void
+    @State private var draftName = ""
     @State private var renaming = false
     @State private var forgetting = false
-    private var current: SavedHost? { workspace.savedHosts.first { $0.id == workspace.selectedHostID } }
 
     var body: some View {
-        Section(header: Text("Saved Hosts").foregroundStyle(Color(uiColor: .label))) {
-            ForEach(workspace.savedHosts) { host in
-                Button {
-                    if host.id != workspace.selectedHostID { hostAction(.select(host.id)) }
-                } label: {
-                    HStack {
-                        Text(host.name).foregroundStyle(.primary)
-                        Spacer()
-                        if host.id == workspace.selectedHostID { Image(systemName: "checkmark") }
+        HStack(spacing: 0) {
+            Button {
+                if !isCurrent { select() }
+            } label: {
+                Label {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: name)
+                        if isCurrent {
+                            Text("Current Host").font(.subheadline).foregroundStyle(.secondary)
+                        }
                     }
+                } icon: {
+                    Image(systemName: "desktopcomputer")
+                        .foregroundStyle(isCurrent ? Color.accentColor : .secondary)
                 }
-                .accessibilityAddTraits(host.id == workspace.selectedHostID ? .isSelected : [])
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            Button("Connect Host", systemImage: "qrcode.viewfinder") { hostAction(.connect) }
-        }
-        if let current {
-            Section {
-                Button("Rename Host") { name = current.name; renaming = true }
-                Button("Forget Host", role: .destructive) { forgetting = true }
-            } header: { Text(current.name).textCase(nil).foregroundStyle(Color(uiColor: .label)) }
-            .alert("Rename Host", isPresented: $renaming) {
-                TextField("Host Name", text: $name)
-                Button("Cancel", role: .cancel) {}
-                Button("Save") { workspace.renameHost(to: name) }
-                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(verbatim: name))
+            .accessibilityAddTraits(isCurrent ? .isSelected : [])
+
+            Menu {
+                Button("Rename", systemImage: "pencil") { draftName = name; renaming = true }
+                Button("Forget Host", systemImage: "trash", role: .destructive) { forgetting = true }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
-            .alert("Forget \(current.name)?", isPresented: $forgetting) {
-                Button("Forget Host", role: .destructive) { hostAction(.forget(current.id)) }
-                Button("Cancel", role: .cancel) {}
-            } message: { Text("You’ll need to pair this Mac again to access its sessions from this device.") }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Actions for \(name)")
         }
+        .alert("Rename Host", isPresented: $renaming) {
+            TextField("Host Name", text: $draftName)
+            Button("Cancel", role: .cancel) {}
+            Button("Save") { rename(draftName) }
+                .disabled(draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .alert("Forget \(name)?", isPresented: $forgetting) {
+            Button("Forget Host", role: .destructive, action: forget)
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("You’ll need to pair this Mac again to access its sessions from this device.") }
     }
 }

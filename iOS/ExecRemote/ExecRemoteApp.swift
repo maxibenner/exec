@@ -162,8 +162,12 @@ struct RootView: View {
             .sheet(isPresented: $store.settings.isPresented, onDismiss: settingsDidDismiss) {
                 SharedSettingsScreen(store: store, workspace: workspace) { action in
                     guard canChangeHost, !store.settings.hasUnsavedChanges else { return }
-                    pendingHostAction = action
-                    store.settings.dismiss()
+                    if case .forget(let id) = action, id != workspace.selectedHostID {
+                        Task { await workspace.forgetHost(id) }
+                    } else {
+                        pendingHostAction = action
+                        store.settings.dismiss()
+                    }
                 }
             }
             .sheet(isPresented: $creating, onDismiss: {
@@ -221,9 +225,7 @@ struct RootView: View {
         switch action {
         case .connect: scanning = true
         case .select(let id): Task { if canChangeHost { await workspace.selectHost(id) } }
-        case .forget(let id): Task {
-            if canChangeHost, workspace.selectedHostID == id { await workspace.forgetHost() }
-        }
+        case .forget(let id): Task { if canChangeHost { await workspace.forgetHost(id) } }
         }
     }
 
