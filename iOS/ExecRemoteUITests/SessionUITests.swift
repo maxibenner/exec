@@ -1209,11 +1209,52 @@ import UIKit
         capture("consistent-blue-user-bubbles", app: app)
     }
 
-    private func launchUnpaired() -> XCUIApplication {
+    private func launchUnpaired(_ arguments: [String] = []) -> XCUIApplication {
         let app = XCUIApplication()
-        app.launchArguments = ["--ui-fixture", "--unpaired-fixture"]
+        app.launchArguments = ["--ui-fixture", "--unpaired-fixture"] + arguments
         app.launch()
         return app
+    }
+
+    func testUnpairedStartLayoutAndNavigation() {
+        let app = launchUnpaired()
+        let title = app.staticTexts["Pair Device"]
+        let description = app.staticTexts["Create a pairing invitation on your host in Exec → Settings → Remote Access."]
+        let scan = app.buttons["Scan Pairing QR Code"], manual = app.buttons["Set Up Manually"]
+        let settings = app.buttons["home-settings"]
+        XCTAssertTrue(scan.waitForExistence(timeout: 5))
+        let screen = app.frame
+        for item in [title, description, scan, manual] {
+            XCTAssertEqual(item.frame.midX, screen.midX, accuracy: 2)
+        }
+        XCTAssertLessThan(title.frame.maxY, description.frame.minY)
+        XCTAssertLessThan(description.frame.maxY, scan.frame.minY)
+        XCTAssertLessThan(scan.frame.minY - description.frame.maxY, scan.frame.height)
+        XCTAssertLessThan(scan.frame.width, screen.width * 0.8)
+        XCTAssertLessThan(scan.frame.maxY, manual.frame.minY)
+        XCTAssertLessThan(manual.frame.minY - scan.frame.maxY, manual.frame.height)
+        XCTAssertLessThan(settings.frame.maxX, screen.minX + screen.width / 4)
+        XCTAssertGreaterThan(settings.frame.minY, screen.maxY - screen.height / 5)
+        XCTAssertFalse(app.buttons["New Session"].exists)
+        capture("pair-device", app: app)
+
+        settings.tap()
+        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
+        app.buttons["settings-done"].tap()
+        scan.tap()
+        let scanner = app.navigationBars["Pair via QR Code"]
+        XCTAssertTrue(scanner.waitForExistence(timeout: 5))
+        scanner.buttons["Back"].tap()
+        XCTAssertTrue(manual.isHittable)
+    }
+
+    func testUnpairedActionsRemainReachableAtAccessibilitySize() {
+        let app = launchUnpaired(["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"])
+        let manual = app.buttons["Set Up Manually"]
+        XCTAssertTrue(app.buttons["home-settings"].isHittable)
+        if !manual.isHittable { app.scrollViews.firstMatch.swipeUp() }
+        manual.tap()
+        XCTAssertTrue(app.alerts["Set Up Manually"].waitForExistence(timeout: 5))
     }
 
     private func openManualPairing(_ app: XCUIApplication) -> XCUIElement {
