@@ -7,7 +7,7 @@ struct AboutAppInfo {
     let name: String
     let version: String
     let build: String
-    let iconNames: [String]
+    let iconURL: URL?
 
     init(bundle: Bundle) {
         func string(_ key: String) -> String? { bundle.object(forInfoDictionaryKey: key) as? String }
@@ -17,10 +17,16 @@ struct AboutAppInfo {
 
         let icons = bundle.object(forInfoDictionaryKey: "CFBundleIcons") as? [String: Any]
         let primary = icons?["CFBundlePrimaryIcon"] as? [String: Any]
-        // Try the compiled catalog first, then actool’s device-sized PNGs.
-        let catalog = primary?["CFBundleIconName"] as? String
+        // CFBundleIconName identifies layered app artwork, not a UIImage asset.
+        // Use only the flat PNGs that actool exports alongside the catalog.
         let files = primary?["CFBundleIconFiles"] as? [String] ?? []
-        iconNames = [catalog].compactMap { $0 } + files.reversed()
+        iconURL = files.reversed().lazy.compactMap { file -> URL? in
+            let stem = (file as NSString).deletingPathExtension
+            for suffix in ["@3x", "@2x", ""] {
+                if let url = bundle.url(forResource: stem + suffix, withExtension: "png") { return url }
+            }
+            return nil
+        }.first
     }
 
     var searchTerms: String { "About \(name) Version \(version) Build \(build)" }

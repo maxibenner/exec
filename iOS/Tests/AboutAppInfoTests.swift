@@ -16,11 +16,15 @@ final class AboutAppInfoTests: XCTestCase {
         try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
             .write(to: contents.appendingPathComponent("Info.plist"))
 
+        let resources = contents.appendingPathComponent("Resources")
+        try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
+        let flatIcon = resources.appendingPathComponent("Fixture60x60@2x.png")
+        try Data().write(to: flatIcon)
         let info = AboutAppInfo(bundle: try XCTUnwrap(Bundle(url: url)))
         XCTAssertEqual(info.name, "Fixture Remote")
         XCTAssertEqual(info.version, "3.7")
         XCTAssertEqual(info.build, "421")
-        XCTAssertEqual(info.iconNames, ["FixtureIcon", "Fixture60x60"])
+        XCTAssertEqual(info.iconURL?.lastPathComponent, flatIcon.lastPathComponent)
         for query in ["about", "version 3.7", "build 421"] {
             XCTAssertTrue(info.searchTerms.localizedCaseInsensitiveContains(query), query)
         }

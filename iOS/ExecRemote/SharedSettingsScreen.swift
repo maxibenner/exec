@@ -210,9 +210,7 @@ struct SharedSettingsScreen: View {
 private struct AboutAppIcon: View {
     @ScaledMetric var size: CGFloat
 
-    private static let image = AboutAppInfo.current.iconNames.lazy.compactMap {
-        UIImage(named: $0, in: .main, compatibleWith: nil)
-    }.first
+    private static let image = AboutAppInfo.current.iconURL.flatMap { UIImage(contentsOfFile: $0.path) }
 
     var body: some View {
         if let image = Self.image {

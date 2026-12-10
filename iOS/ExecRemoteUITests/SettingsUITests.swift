@@ -47,6 +47,18 @@ import XCTest
         return editor.value as? String ?? ""
     }
 
+    func testOpeningSettingsAndAboutWithPackagedIcon() {
+        let app = launch()
+        openSettings(app)
+        app.buttons["settings-link-About"].tap()
+        let about = app.navigationBars["About"]
+        XCTAssertTrue(about.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Build"].exists)
+        about.buttons.firstMatch.tap()
+        closeSettings(app)
+        openSettings(app)
+    }
+
     func testRemoteHostsShowsSavedMacsAndGuardsRemoval() {
         let app = launch(["--multi-host-fixture"])
         func capture(_ name: String) {
