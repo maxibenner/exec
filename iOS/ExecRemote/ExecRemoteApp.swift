@@ -390,6 +390,8 @@ struct PrimaryActionButtonStyle: ViewModifier {
     }
 }
 
+private let sessionButtonSize: CGFloat = 48
+
 private struct SessionControls: View {
     let canChangeHost: Bool
     let settings: () -> Void
@@ -410,7 +412,6 @@ private struct SessionControls: View {
         .foregroundStyle(.primary)
         .font(.body.weight(.semibold))
         .buttonBorderShape(.circle)
-        .controlSize(.large)
     }
 
     @ViewBuilder private var controls: some View {
@@ -424,16 +425,18 @@ private struct SessionControls: View {
             Button("Forget Host", systemImage: "trash", role: .destructive, action: forget)
                 .disabled(!canChangeHost)
         } label: {
-            Label("Session Options", systemImage: "ellipsis")
-                .frame(width: 24, height: 24)
+            Label("Session Options", systemImage: "gearshape")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .frame(width: sessionButtonSize, height: sessionButtonSize)
         .accessibilityLabel("Session Options")
         Spacer()
         Button(action: create) {
             Label("New Session", systemImage: "plus")
-                .frame(width: 24, height: 24)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .modifier(PrimaryActionButtonStyle())
+        .frame(width: sessionButtonSize, height: sessionButtonSize)
     }
 }
 
@@ -569,11 +572,10 @@ struct ConversationScreen: View {
 }
 
 private struct RemoteChatComposer: View {
-    private let buttonWidth: CGFloat = 48
     let store: RemoteStore
     let horizontalInset: CGFloat
     @FocusState private var focused: Bool
-    @State private var fieldHeight: CGFloat = 48
+    @State private var fieldHeight: CGFloat = sessionButtonSize
     @State private var importingAttachments = false
     private var draft: Binding<String> {
         Binding(get: { store.selected.flatMap { store.drafts[$0] } ?? "" },
@@ -592,7 +594,7 @@ private struct RemoteChatComposer: View {
             .textFieldStyle(.plain)
             .padding(.horizontal, 18)
             .padding(.vertical, 13)
-            .frame(minHeight: 48)
+            .frame(minHeight: sessionButtonSize)
             .background {
                 GeometryReader { geometry in
                     Color.clear.preference(key: ComposerFieldHeightKey.self, value: geometry.size.height)
@@ -629,19 +631,19 @@ private struct RemoteChatComposer: View {
             GlassEffectContainer(spacing: 8) {
                 HStack(alignment: .bottom, spacing: 8) {
                     addAttachments.buttonStyle(.glass).buttonBorderShape(.capsule)
-                        .frame(width: buttonWidth, height: fieldHeight)
+                        .frame(width: sessionButtonSize, height: fieldHeight)
                     field.glassEffect(.regular, in: RoundedRectangle(cornerRadius: 26)).overlay { outline }
-                    action.buttonStyle(.glassProminent).frame(width: buttonWidth, height: fieldHeight)
+                    action.buttonStyle(.glassProminent).frame(width: sessionButtonSize, height: fieldHeight)
                 }
             }
         } else {
             HStack(alignment: .bottom, spacing: 8) {
                 addAttachments.buttonStyle(.plain)
-                    .frame(width: buttonWidth, height: fieldHeight)
+                    .frame(width: sessionButtonSize, height: fieldHeight)
                     .background(.regularMaterial, in: Capsule())
                 field.background(.regularMaterial, in: RoundedRectangle(cornerRadius: 26)).overlay { outline }
                 action.buttonStyle(.plain).foregroundStyle(.white)
-                    .frame(width: buttonWidth, height: fieldHeight)
+                    .frame(width: sessionButtonSize, height: fieldHeight)
                     .background(.tint, in: Capsule())
             }
         }
@@ -662,7 +664,7 @@ private struct RemoteChatComposer: View {
 }
 
 private struct ComposerFieldHeightKey: PreferenceKey {
-    static let defaultValue: CGFloat = 48
+    static let defaultValue: CGFloat = sessionButtonSize
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
