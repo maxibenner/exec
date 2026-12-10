@@ -159,9 +159,11 @@ struct SharedSettingsScreen: View {
                     .labelsHidden()
                 }
             case .prompt:
-                Section(header: Text("Instructions").foregroundStyle(Color(uiColor: .label))) {
-                    TextEditor(text: $store.settings.prompt)
-                        .frame(minHeight: 180)
+                Section {
+                    TextField("", text: $store.settings.prompt, axis: .vertical)
+                        .textFieldStyle(.plain)
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
                         .focused($editingPrompt)
                         .accessibilityLabel("System prompt")
                         .accessibilityIdentifier("settings-system-prompt")

@@ -38,9 +38,30 @@ import XCTest
         element.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.5)).tap()
         wait(NSPredicate(format: "value == %@", expected), on: element)
     }
+    private func promptField(_ app: XCUIApplication) -> XCUIElement {
+        app.descendants(matching: .any).matching(identifier: "settings-system-prompt").firstMatch
+    }
+
+    func testPromptRowFitsItsTextAsLinesAreAddedAndRemoved() {
+        let app = launch()
+        openSettings(app)
+        app.buttons["settings-link-System Prompt"].tap()
+        let editor = promptField(app)
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        let cell = app.cells.containing(.any, identifier: "settings-system-prompt").firstMatch
+        let compactHeight = cell.frame.height
+        XCTAssertLessThan(compactHeight, 100, "A short prompt should not reserve an empty editor area.")
+        editor.tap()
+        let extra = String(repeating: "\nx", count: 10)
+        editor.typeText(extra)
+        XCTAssertGreaterThan(cell.frame.height, compactHeight + 160, "The row must grow instead of scrolling the text inside the row.")
+        editor.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: extra.count))
+        XCTAssertEqual(cell.frame.height, compactHeight, accuracy: 2)
+    }
+
     private func editPrompt(_ app: XCUIApplication) -> String {
         app.buttons["settings-link-System Prompt"].tap()
-        let editor = app.textViews["settings-system-prompt"]
+        let editor = promptField(app)
         XCTAssertTrue(editor.waitForExistence(timeout: 5))
         editor.tap()
         editor.typeText("\nLocally edited fixture instructions")
@@ -91,7 +112,7 @@ import XCTest
         XCTAssertFalse(app.switches["Automatic session titles"].isEnabled)
         app.navigationBars["General"].buttons.firstMatch.tap()
         app.buttons["settings-link-System Prompt"].tap()
-        XCTAssertFalse(app.textViews["settings-system-prompt"].isEnabled)
+        XCTAssertFalse(promptField(app).isEnabled)
         app.navigationBars["System Prompt"].buttons.firstMatch.tap()
         XCTAssertTrue(app.buttons["settings-done"].isEnabled)
         closeSettings(app)
@@ -115,9 +136,9 @@ import XCTest
         XCTAssertTrue(app.buttons["home-settings"].isEnabled, "A shared save must not lock navigation.")
         XCTAssertTrue(app.buttons["New Session"].isEnabled)
         app.buttons["home-settings"].tap()
-        if !app.textViews["settings-system-prompt"].exists { app.buttons["settings-link-System Prompt"].tap() }
-        wait(NSPredicate(format: "enabled == true"), on: app.textViews["settings-system-prompt"])
-        XCTAssertEqual(app.textViews["settings-system-prompt"].value as? String, draft)
+        if !promptField(app).exists { app.buttons["settings-link-System Prompt"].tap() }
+        wait(NSPredicate(format: "enabled == true"), on: promptField(app))
+        XCTAssertEqual(promptField(app).value as? String, draft)
         app.navigationBars["System Prompt"].buttons.firstMatch.tap()
         closeSettings(app)
     }
@@ -145,11 +166,11 @@ import XCTest
         XCTAssertTrue(app.navigationBars["System Prompt"].exists, "A failed background save must reopen Settings.")
         wait(NSPredicate(format: "label == 'Apply' AND enabled == true"), on: done)
         XCTAssertTrue(error.exists, "A background refresh must not clear the save error.")
-        XCTAssertEqual(app.textViews["settings-system-prompt"].value as? String, draft,
+        XCTAssertEqual(promptField(app).value as? String, draft,
                        "A refreshed library must not overwrite the unfocused, unsaved draft.")
         app.navigationBars["System Prompt"].swipeDown()
         XCTAssertTrue(app.navigationBars["System Prompt"].exists, "Interactive dismissal must not discard a dirty prompt.")
-        XCTAssertEqual(app.textViews["settings-system-prompt"].value as? String, draft)
+        XCTAssertEqual(promptField(app).value as? String, draft)
         let notices = app.descendants(matching: .any).matching(identifier: "session-notice")
         let notice = notices.firstMatch
         XCTAssertEqual(notices.count, 1, "The reopened sheet must own one action notice.")
@@ -160,7 +181,7 @@ import XCTest
         wait(NSPredicate(format: "exists == false"), on: notice)
         XCTAssertFalse(error.exists, "Dismissing must clear the visible save error, not reveal a fallback notice.")
         XCTAssertTrue(app.navigationBars["System Prompt"].exists, "Dismissing the error must not dismiss its sheet.")
-        XCTAssertEqual(app.textViews["settings-system-prompt"].value as? String, draft)
+        XCTAssertEqual(promptField(app).value as? String, draft)
         XCTAssertEqual(done.label, "Apply", "Dismissing the error must not retry or accept the failed save.")
         XCTAssertTrue(done.isEnabled)
     }
@@ -174,6 +195,6 @@ import XCTest
         XCTAssertTrue(error.waitForExistence(timeout: 10))
         XCTAssertTrue(app.navigationBars["System Prompt"].exists)
         XCTAssertEqual(app.buttons["settings-done"].label, "Apply")
-        XCTAssertEqual(app.textViews["settings-system-prompt"].value as? String, draft)
+        XCTAssertEqual(promptField(app).value as? String, draft)
     }
 }
