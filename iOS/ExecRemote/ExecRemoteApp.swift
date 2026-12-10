@@ -860,7 +860,7 @@ private struct HostFolderPicker: View {
                     LabeledContent("Location") {
                         Text(verbatim: displayed.path)
                             .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.trailing)
+                            .multilineTextAlignment(.leading)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .accessibilityElement(children: .combine)
