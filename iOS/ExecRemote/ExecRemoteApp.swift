@@ -519,13 +519,14 @@ struct ConversationScreen: View {
                         cancel: { rowID in
                             Task { await store.cancelQueuedMessage(rowID: rowID, conversationID: conversationID) }
                         })
-                        .padding(.horizontal, TranscriptMessageStyle.rowInset - bottomOverlayInset)
+                        .padding(.horizontal, TranscriptMessageStyle.rowInset)
                 }
                 if let failure = current.snapshot["operation"]["error"].string ?? current.snapshot["storageError"].string {
                     Text(failure).font(.caption).foregroundStyle(.red).textSelection(.enabled)
                         .padding(10)
                         .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
                         .background(Color(uiColor: .systemBackground), in: RoundedRectangle(cornerRadius: 12))
+                        .padding(.horizontal, bottomOverlayInset)
                 }
                 if current.snapshot["approval"] != .null {
                     let target = RemoteStore.ApprovalTarget(snapshot: current.snapshot)
@@ -551,12 +552,13 @@ struct ConversationScreen: View {
                     }
                     .padding(12).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
                     .disabled(target.map { store.canApprove($0) } != true)
+                    .padding(.horizontal, bottomOverlayInset)
                 }
-                RemoteChatComposer(store: store)
+                RemoteChatComposer(store: store, horizontalInset: bottomOverlayInset)
             }
             .fixedSize(horizontal: false, vertical: true)
             .disabled(store.selected != conversationID)
-            .padding(.horizontal, bottomOverlayInset).padding(.vertical, 8)
+            .padding(.vertical, 8)
             // The queue and restored multiline drafts both affect scroll clearance.
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { bottomOverlayHeight = $0 }
         }
@@ -567,7 +569,9 @@ struct ConversationScreen: View {
 }
 
 private struct RemoteChatComposer: View {
+    private let buttonWidth: CGFloat = 48
     let store: RemoteStore
+    let horizontalInset: CGFloat
     @FocusState private var focused: Bool
     @State private var fieldHeight: CGFloat = 48
     @State private var importingAttachments = false
@@ -620,26 +624,36 @@ private struct RemoteChatComposer: View {
     }
     private var addAttachments: some View { ComposerAttachments(store: store, dismissKeyboard: { focused = false }, working: $importingAttachments) }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if !store.draftAttachments.isEmpty { ComposerAttachmentStrip(store: store) }
-            if #available(iOS 26.0, *) {
-                GlassEffectContainer(spacing: 8) {
-                    HStack(alignment: .bottom, spacing: 8) {
-                        addAttachments.buttonStyle(.glass).buttonBorderShape(.circle)
-                        field.glassEffect(.regular, in: RoundedRectangle(cornerRadius: 26)).overlay { outline }
-                        action.buttonStyle(.glassProminent).frame(width: 48, height: fieldHeight)
-                    }
-                }
-            } else {
+    @ViewBuilder private var controls: some View {
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: 8) {
                 HStack(alignment: .bottom, spacing: 8) {
-                    addAttachments.buttonStyle(.plain).background(.regularMaterial, in: Circle())
-                    field.background(.regularMaterial, in: RoundedRectangle(cornerRadius: 26)).overlay { outline }
-                    action.buttonStyle(.plain).foregroundStyle(.white)
-                        .frame(width: 48, height: fieldHeight)
-                        .background(.tint, in: Capsule())
+                    addAttachments.buttonStyle(.glass).buttonBorderShape(.capsule)
+                        .frame(width: buttonWidth, height: fieldHeight)
+                    field.glassEffect(.regular, in: RoundedRectangle(cornerRadius: 26)).overlay { outline }
+                    action.buttonStyle(.glassProminent).frame(width: buttonWidth, height: fieldHeight)
                 }
             }
+        } else {
+            HStack(alignment: .bottom, spacing: 8) {
+                addAttachments.buttonStyle(.plain)
+                    .frame(width: buttonWidth, height: fieldHeight)
+                    .background(.regularMaterial, in: Capsule())
+                field.background(.regularMaterial, in: RoundedRectangle(cornerRadius: 26)).overlay { outline }
+                action.buttonStyle(.plain).foregroundStyle(.white)
+                    .frame(width: buttonWidth, height: fieldHeight)
+                    .background(.tint, in: Capsule())
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !store.draftAttachments.isEmpty {
+                ComposerAttachmentStrip(store: store)
+                    .contentMargins(.horizontal, horizontalInset, for: .scrollContent)
+            }
+            controls.padding(.horizontal, horizontalInset)
         }
         .onPreferenceChange(ComposerFieldHeightKey.self) { fieldHeight = $0 }
         .accessibilityElement(children: .contain)

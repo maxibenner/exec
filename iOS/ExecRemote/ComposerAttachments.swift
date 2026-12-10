@@ -24,10 +24,10 @@ struct ComposerAttachments: View {
         } label: {
             Group {
                 if working || store.isSendingAttachments { ProgressView() }
-                else { Image(systemName: "plus").font(.body.weight(.semibold)) }
+                else { Image(systemName: "paperclip").font(.body.weight(.semibold)) }
             }
-            .frame(width: 48, height: 48)
-            .contentShape(Circle())
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Capsule())
         }
         .accessibilityLabel("Add Attachments")
         .accessibilityIdentifier("add-attachments")
@@ -127,9 +127,7 @@ struct ComposerAttachmentStrip: View {
                         }
                         Text(item.name).lineLimit(1).frame(maxWidth: 150)
                         Button { store.removeAttachment(item.id) } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                                .frame(width: 36, height: 44)
-                                .contentShape(Rectangle())
+                            ComposerRemoveLabel()
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Remove \(item.name)")

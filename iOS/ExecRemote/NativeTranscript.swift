@@ -1142,6 +1142,19 @@ enum TranscriptMessageStyle {
     }
 }
 
+/// A small, neutral dismiss glyph inside a full-size touch target.
+struct ComposerRemoveLabel: View {
+    static let hitSize: CGFloat = 44
+
+    var body: some View {
+        Image(systemName: "xmark.circle.fill")
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .frame(width: Self.hitSize, height: Self.hitSize)
+            .contentShape(Rectangle())
+    }
+}
+
 struct QueuedMessageBubbles: View {
     let messages: [RemoteJSON]
     let canCancel: (String) -> Bool
@@ -1162,15 +1175,13 @@ struct QueuedMessageBubbles: View {
         let message: RemoteJSON
     }
 
-    private static let cancelHitSize: CGFloat = 44
-
     private var bubbles: some View {
         let rows = messages.compactMap { message in message["id"].string.map { Row(id: $0, message: message) } }
         return VStack(spacing: 8) {
             ForEach(rows) { row in
                 let shape = RoundedRectangle(cornerRadius: 10)
-                QueuedMessageText(message: row.message, rowID: row.id, cancelWidth: Self.cancelHitSize)
-                    .frame(minHeight: Self.cancelHitSize, alignment: .leading)
+                QueuedMessageText(message: row.message, rowID: row.id, cancelWidth: ComposerRemoveLabel.hitSize)
+                    .frame(minHeight: ComposerRemoveLabel.hitSize, alignment: .leading)
                     .background {
                         shape.fill(Color(uiColor: .systemBackground))
                             .overlay { shape.fill(ToolCardAppearance.fill) }
@@ -1185,26 +1196,12 @@ struct QueuedMessageBubbles: View {
 
     private func cancelButton(for rowID: String, isEnabled: Bool) -> some View {
         Button(role: .destructive) { cancel(rowID) } label: {
-            Image(systemName: "xmark")
-                .font(.system(size: 13, weight: .bold))
-                .foregroundStyle(Color(uiColor: .systemBackground))
-                .frame(width: 28, height: 28)
-                .background(Color(uiColor: .label).opacity(isEnabled ? 0.8 : 0.6), in: Circle())
-                .frame(width: Self.cancelHitSize, height: Self.cancelHitSize)
-                .contentShape(Rectangle())
+            ComposerRemoveLabel()
         }
-        .buttonStyle(QueueCancelStyle())
+        .buttonStyle(.plain)
         .disabled(!isEnabled)
         .accessibilityLabel("Cancel Queued Message")
         .accessibilityIdentifier("cancel-queued-message-\(rowID)")
-    }
-
-    // Dim only the disk when unavailable. The default disabled treatment would
-    // dim the already-muted disk *and* its glyph a second time.
-    private struct QueueCancelStyle: ButtonStyle {
-        func makeBody(configuration: Configuration) -> some View {
-            configuration.label.opacity(configuration.isPressed ? 0.75 : 1)
-        }
     }
 }
 
@@ -1287,7 +1284,7 @@ private typealias BindImage = (TranscriptImageTile, MarkdownImageSource, String,
         let size: CGSize
         if outgoing {
             // Bound tall screenshots without reducing the deferred download target below 44 pt.
-            let maxHeight: CGFloat = 320
+            let maxHeight: CGFloat = 144
             var column = CGSize.zero
             for tile in tiles {
                 let ratio = tile.aspectRatio
