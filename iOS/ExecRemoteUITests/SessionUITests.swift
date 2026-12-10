@@ -1233,14 +1233,10 @@ import UIKit
         XCTAssertLessThan(scan.frame.width, screen.width * 0.8)
         XCTAssertLessThan(scan.frame.maxY, manual.frame.minY)
         XCTAssertLessThan(manual.frame.minY - scan.frame.maxY, manual.frame.height)
-        XCTAssertLessThan(settings.frame.maxX, screen.minX + screen.width / 4)
-        XCTAssertGreaterThan(settings.frame.minY, screen.maxY - screen.height / 5)
+        XCTAssertFalse(settings.exists)
         XCTAssertFalse(app.buttons["New Session"].exists)
         capture("pair-device", app: app)
 
-        settings.tap()
-        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
-        app.buttons["settings-done"].tap()
         scan.tap()
         let scanner = app.navigationBars["Pair via QR Code"]
         XCTAssertTrue(scanner.waitForExistence(timeout: 5))
@@ -1251,7 +1247,7 @@ import UIKit
     func testUnpairedActionsRemainReachableAtAccessibilitySize() {
         let app = launchUnpaired(["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"])
         let manual = app.buttons["Set Up Manually"]
-        XCTAssertTrue(app.buttons["home-settings"].isHittable)
+        XCTAssertFalse(app.buttons["home-settings"].exists)
         if !manual.isHittable { app.scrollViews.firstMatch.swipeUp() }
         manual.tap()
         XCTAssertTrue(app.alerts["Set Up Manually"].waitForExistence(timeout: 5))

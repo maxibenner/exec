@@ -140,10 +140,8 @@ import XCTest
         }
     }
 
-    func testClientLabelCanBeSetBeforePairingAndSurvivesNavigation() {
-        let app = XCUIApplication()
-        app.launchArguments = ["--ui-fixture", "--unpaired-fixture"]
-        app.launch()
+    func testClientLabelSurvivesNavigation() {
+        let app = launch()
         openSettings(app)
         let general = app.buttons["settings-link-General"]
         general.tap()

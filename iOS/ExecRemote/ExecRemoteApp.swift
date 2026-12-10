@@ -136,9 +136,11 @@ struct RootView: View {
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                SessionControls(settings: store.showSettings, create: store.host == nil ? nil : { creating = true })
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 8)
+                if store.host != nil {
+                    SessionControls(settings: store.showSettings, create: { creating = true })
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 8)
+                }
             }
             .background(Color(uiColor: store.host == nil ? .systemBackground : .systemGroupedBackground))
             .overlay(alignment: .bottom) {
@@ -319,7 +321,7 @@ struct RootView: View {
             Text("Create a pairing invitation on your host in Exec → Settings → Remote Access.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
-            VStack(spacing: 8) {
+            VStack(spacing: 12) {
                 Button("Scan Pairing QR Code") { pairingMethod = .qr }
                     .modifier(PrimaryActionButtonStyle())
                     .controlSize(.large)
@@ -398,7 +400,7 @@ private let sessionButtonSize: CGFloat = 48
 
 private struct SessionControls: View {
     let settings: () -> Void
-    let create: (() -> Void)?
+    let create: () -> Void
 
     var body: some View {
         HStack {
@@ -422,14 +424,12 @@ private struct SessionControls: View {
         .frame(width: sessionButtonSize, height: sessionButtonSize)
         .accessibilityIdentifier("home-settings")
         Spacer()
-        if let create {
-            Button(action: create) {
-                Label("New Session", systemImage: "plus")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            .modifier(PrimaryActionButtonStyle())
-            .frame(width: sessionButtonSize, height: sessionButtonSize)
+        Button(action: create) {
+            Label("New Session", systemImage: "plus")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .modifier(PrimaryActionButtonStyle())
+        .frame(width: sessionButtonSize, height: sessionButtonSize)
     }
 }
 
