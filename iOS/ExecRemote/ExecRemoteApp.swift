@@ -408,8 +408,7 @@ private struct SessionControls: View {
 
     @ViewBuilder private var controls: some View {
         Button(action: settings) {
-            Label("Settings", systemImage: "gearshape")
-                .font(.body.weight(.light))
+            Label { Text("Settings") } icon: { SettingsGlyph(symbol: "gearshape") }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(width: sessionButtonSize, height: sessionButtonSize)

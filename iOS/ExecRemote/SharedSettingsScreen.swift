@@ -22,7 +22,7 @@ struct SharedSettingsScreen: View {
             case .general: [Color(red: 0.79, green: 0.81, blue: 0.83), Color(red: 0.49, green: 0.52, blue: 0.56)]
             case .hosts: [Color(red: 0.88, green: 0.40, blue: 1), Color(red: 0.58, green: 0.05, blue: 0.94)]
             case .model: [.cyan, .blue]
-            case .prompt: [.orange, .pink]
+            case .prompt: [Color(red: 0.15, green: 0.73, blue: 0.45), Color(red: 0.03, green: 0.51, blue: 0.35)]
             case .about: []
             }
         }
@@ -131,7 +131,7 @@ struct SharedSettingsScreen: View {
                     Text(page.rawValue)
                 } icon: {
                     if let symbol = page.symbol {
-                        SettingsTile(symbol: symbol, enamel: page.enamel, weight: page == .general ? .light : .semibold)
+                        SettingsTile(symbol: symbol, enamel: page.enamel)
                     } else {
                         AboutAppIcon(size: 27)
                     }
@@ -225,11 +225,24 @@ private struct AboutAppIcon: View {
     }
 }
 
+/// The same centered glyph is used on the home button and inside Settings tiles.
+struct SettingsGlyph: View {
+    let symbol: String
+    @ScaledMetric(relativeTo: .body) private var edge = 17.0
+
+    var body: some View {
+        Image(systemName: symbol)
+            .resizable()
+            .scaledToFit()
+            .fontWeight(.regular)
+            .frame(width: edge, height: edge)
+    }
+}
+
 /// In-app artwork with an enamel face and a fine rim.
 private struct SettingsTile: View {
     let symbol: String
     let enamel: [Color]
-    let weight: Font.Weight
     @ScaledMetric(relativeTo: .body) private var size = 27.0
 
     var body: some View {
@@ -241,8 +254,7 @@ private struct SettingsTile: View {
                                                                  startPoint: .top, endPoint: .bottom), lineWidth: 0.8)
             }
             .overlay {
-                Image(systemName: symbol)
-                    .font(.system(size: size * 0.55, weight: weight))
+                SettingsGlyph(symbol: symbol)
                     .foregroundStyle(LinearGradient(colors: [.white, .white.opacity(0.90)], startPoint: .top, endPoint: .bottom))
             }
             .overlay { shape.strokeBorder(.black.opacity(0.14), lineWidth: 0.5) }
