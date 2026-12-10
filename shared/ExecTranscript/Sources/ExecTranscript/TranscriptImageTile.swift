@@ -48,7 +48,7 @@ import UniformTypeIdentifiers
         configuration.cornerStyle = .capsule
         configuration.contentInsets = .zero
         configuration.baseForegroundColor = .label
-        configuration.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold)
+        configuration.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
         download.configuration = configuration
         download.isAccessibilityElement = false // The entire tile is one VoiceOver target.
         download.addTarget(self, action: #selector(startLoading), for: .primaryActionTriggered)
@@ -141,7 +141,7 @@ import UniformTypeIdentifiers
         switch state {
         case .unavailable: accessibilityValue = "Preview unavailable"
         case .ready:
-            download.configuration?.image = UIImage(systemName: "arrow.down.to.line")
+            download.configuration?.image = UIImage(systemName: "tray.and.arrow.down")
             accessibilityValue = "Download image"
         case .failed:
             download.configuration?.image = UIImage(systemName: "arrow.clockwise")
