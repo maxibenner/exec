@@ -30,6 +30,7 @@ private func checkpoint(catalog: String = "1", session: String = "1", epoch: Str
     private var notices: AsyncThrowingStream<RemoteChangeNotification, Error>.Continuation?
     private(set) var notice = checkpoint()
     private(set) var handshake: (credential: PairedHost, saved: SavedHosts)?
+    var reportedType: RemoteHostType?
     var isSubscribed: Bool { notices != nil }
     var isConnected: Bool { get async { await base.isConnected } }
 
@@ -38,10 +39,11 @@ private func checkpoint(catalog: String = "1", session: String = "1", epoch: Str
         self.persistence = persistence
     }
 
-    func connect(_ host: PairedHost) async throws {
+    func connect(_ host: PairedHost) async throws -> RemoteHostType? {
         persistence.connections.append("connect \(record.name)")
         handshake = (host, persistence.saved)
-        try await base.connect(host)
+        _ = try await base.connect(host)
+        return reportedType
     }
 
     func disconnect() async {
@@ -328,13 +330,18 @@ private func checkpoint(catalog: String = "1", session: String = "1", epoch: Str
         workspace.sceneChanged(.active)
         var invitation = a.record.credential.invitation
         invitation.secret = String(repeating: "1", count: 64)
-        await workspace.pair(String(decoding: try JSONEncoder().encode(invitation), as: UTF8.self))
+        a.reportedType = .mac
+        var untrusted = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(invitation)) as? [String: Any])
+        untrusted["hostType"] = "server"
+        await workspace.pair(String(decoding: try JSONSerialization.data(withJSONObject: untrusted), as: UTF8.self))
         let store = workspace.activeStore
         try await until { store.lastChangeNotification == a.notice }
 
         let initial = try XCTUnwrap(a.handshake)
         let host = try XCTUnwrap(initial.saved.hosts.first)
         XCTAssertEqual(host.name, "Host")
+        XCTAssertNil(host.effectiveHostType, "Never seed discovery from an invitation.")
+        XCTAssertEqual(fixture.persistence.saved.hosts.first?.discoveredHostType, .mac)
         XCTAssertEqual(initial.saved.selectedID, host.id)
         XCTAssertEqual(initial.credential.deviceName, "Pairing phone")
         XCTAssertEqual(host.credential.deviceName, ClientLabel.fallback)
@@ -342,6 +349,7 @@ private func checkpoint(catalog: String = "1", session: String = "1", epoch: Str
         XCTAssertEqual(host.credential.devicePrivateKey, initial.credential.devicePrivateKey)
         XCTAssertEqual(host.credential.invitation.secret, invitation.secret)
         XCTAssertNil(fixture.persistence.saved.hosts.first?.credential.invitation.secret)
+        workspace.setHostTypeOverride(.server, for: host.id)
         workspace.renameHost(host.id, to: "Office Mac")
         store.drafts["session"] = "Keep this draft"
 
@@ -353,6 +361,8 @@ private func checkpoint(catalog: String = "1", session: String = "1", epoch: Str
         let retry = try XCTUnwrap(a.handshake)
         XCTAssertEqual(retry.saved.hosts.map(\.id), [host.id])
         XCTAssertEqual(retry.saved.hosts.first?.name, "Office Mac")
+        XCTAssertEqual(retry.saved.hosts.first?.discoveredHostType, .mac)
+        XCTAssertEqual(retry.saved.hosts.first?.hostTypeOverride, .server)
         XCTAssertEqual(retry.saved.selectedID, host.id)
         XCTAssertEqual(retry.saved.hosts.first?.credential.devicePrivateKey, host.credential.devicePrivateKey)
         XCTAssertEqual(retry.credential.devicePrivateKey, host.credential.devicePrivateKey)
@@ -361,6 +371,48 @@ private func checkpoint(catalog: String = "1", session: String = "1", epoch: Str
         XCTAssertEqual(fixture.persistence.saved.hosts.first?.credential.invitation.secret, invitation.secret)
         XCTAssertTrue(workspace.activeStore === store)
         XCTAssertEqual(store.drafts["session"], "Keep this draft")
+    }
+
+    func testHostTypeOverrideIsLocalAndSurvivesAReadyInFlight() async throws {
+        let fixture = try await makeFixture()
+        let (workspace, a, b) = (fixture.workspace, fixture.a, fixture.b)
+        a.reportedType = .server
+        await a.base.holdNextConnection()
+        workspace.sceneChanged(.active)
+        try await until { await a.base.waitingForConnection }
+        workspace.setHostTypeOverride(.mac, for: a.record.id)
+        workspace.setHostTypeOverride(.server, for: b.record.id)
+        await a.base.releaseConnection()
+        try await until { a.isSubscribed }
+
+        XCTAssertEqual(fixture.persistence.saved.hosts.map(\.discoveredHostType), [.server, nil])
+        XCTAssertEqual(fixture.persistence.saved.hosts.map(\.effectiveHostType), [.mac, .server])
+        fixture.persistence.failsWrites = true
+        workspace.setHostTypeOverride(nil, for: a.record.id)
+        XCTAssertEqual(workspace.activeStore.error, "Directory write failed.")
+        XCTAssertEqual(workspace.savedHosts.first?.hostTypeOverride, .mac)
+        fixture.persistence.failsWrites = false
+        workspace.setHostTypeOverride(nil, for: a.record.id)
+        XCTAssertEqual(fixture.persistence.saved.hosts.map(\.hostTypeOverride), [nil, .server])
+        XCTAssertEqual(workspace.savedHosts.map(\.effectiveHostType), [.server, .server])
+        XCTAssertEqual(fixture.persistence.connections, ["connect A"])
+        XCTAssertEqual(fixture.persistence.saved.selectedID, a.record.id)
+    }
+
+    func testDiscoveryUpdatesOnReconnectButMissingReportKeepsLastKnownType() async throws {
+        let fixture = try await makeFixture()
+        let (workspace, a, b) = (fixture.workspace, fixture.a, fixture.b)
+        a.reportedType = .server
+        _ = try await start(fixture)
+        XCTAssertEqual(fixture.persistence.saved.hosts.first?.effectiveHostType, .server)
+        for report: RemoteHostType? in [.mac, nil] {
+            await workspace.selectHost(b.record.id)
+            try await until { b.isSubscribed }
+            a.reportedType = report
+            await workspace.selectHost(a.record.id)
+            try await until { a.isSubscribed }
+            XCTAssertEqual(fixture.persistence.saved.hosts.map(\.effectiveHostType), [.mac, nil])
+        }
     }
 
     func testRenameTargetsInactiveHostAndPersistsOnlyValidNames() async throws {

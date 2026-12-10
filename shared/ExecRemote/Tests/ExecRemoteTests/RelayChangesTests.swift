@@ -222,7 +222,7 @@ final class RelayChangesTests: XCTestCase, @unchecked Sendable {
             let offer = await host.nextCommand()
             XCTAssertEqual(offer, .object(["transportOffer": .string("offer")]))
             try await host.frame(.object(["transportAnswer": answer]))
-            try await connect.value // no ack
+            _ = try await connect.value // no ack
             let select = await host.nextCommand()
             XCTAssertEqual(select, .object(["transportSelect": .string(open ? "direct" : "relay")]))
             XCTAssertEqual(host.directPipe.isClosed, !open)
@@ -272,7 +272,7 @@ final class RelayChangesTests: XCTestCase, @unchecked Sendable {
             case 2: host.pipe.push("{\"transportAnswer\":null}") // unauthenticated
             default: connect.cancel()
             }
-            do { try await connect.value; XCTFail("Handshake succeeded") } catch { }
+            do { _ = try await connect.value; XCTFail("Handshake succeeded") } catch { }
             let commands = await host.commands
             XCTAssertEqual(commands.count, 1)
             XCTAssertTrue(host.pipe.isClosed && host.directPipe.isClosed)
@@ -517,6 +517,22 @@ final class RelayChangesTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testAuthenticatedHostTypeRecognizesOnlyKnownStringsWithoutProbing() async throws {
+        let cases: [(RemoteJSON?, RemoteHostType?)] = [(.string("mac"), .mac), (.string("server"), .server),
+                                                       (nil, nil), (.string("future"), nil), (.null, nil), (.bool(true), nil)]
+        for (field, expected) in cases {
+            var fields: [String: RemoteJSON] = ["changeNotifications": .bool(true), "attachmentUploads": .bool(true)]
+            fields["hostType"] = field
+            let host = try FakeHost(readyFields: fields)
+            let client = RelayClient(makeSocket: { _ in FakeSocket(host) })
+            let reported = try await client.connect(host.paired)
+            XCTAssertEqual(reported, expected)
+            let commands = await host.commands
+            XCTAssertTrue(commands.isEmpty)
+            await client.disconnect()
+        }
+    }
+
     func testKnownCapabilityMustBeBooleanButUnknownReadyFieldsAreIgnored() async throws {
         for malformed: RemoteJSON in [.null, .string("true"), .number(1), .array([]), .object([:])] {
             let host = try FakeHost(readyFields: ["changeNotifications": malformed]), socket = FakeSocket(host)
@@ -536,7 +552,7 @@ final class RelayChangesTests: XCTestCase, @unchecked Sendable {
     func testUnauthenticatedReadyCannotAdvertiseCapabilitiesOrAuthorizeAPI() async throws {
         let host = try FakeHost()
         // A relay can inject plaintext, but cannot manufacture the authenticated ready.
-        host.pipe.push(#"{"ready":true,"changeNotifications":true}"#)
+        host.pipe.push(#"{"ready":true,"changeNotifications":true,"hostType":"mac"}"#)
         let client = RelayClient(makeSocket: { _ in FakeSocket(host) })
         do { try await client.connect(host.paired); XCTFail("Plaintext ready authenticated") } catch {}
         do { _ = try await client.request("DELETE", "/v1/conversations/never"); XCTFail("Unauthenticated API dispatched") } catch {}

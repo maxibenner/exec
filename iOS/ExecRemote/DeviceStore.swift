@@ -6,11 +6,27 @@ struct SavedHost: Identifiable, Codable {
     let id: UUID
     var name: String
     var credential: PairedHost
+    var discoveredHostType: RemoteHostType?
+    var hostTypeOverride: RemoteHostType?
+    var effectiveHostType: RemoteHostType? { hostTypeOverride ?? discoveredHostType }
 
-    init(id: UUID = UUID(), name: String, credential: PairedHost) {
+    init(id: UUID = UUID(), name: String, credential: PairedHost,
+         discoveredHostType: RemoteHostType? = nil, hostTypeOverride: RemoteHostType? = nil) {
         self.id = id
         self.name = name
         self.credential = credential
+        self.discoveredHostType = discoveredHostType
+        self.hostTypeOverride = hostTypeOverride
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(UUID.self, forKey: .id)
+        name = try values.decode(String.self, forKey: .name)
+        credential = try values.decode(PairedHost.self, forKey: .credential)
+        // Missing or unrecognized appearance metadata must never strand a pairing.
+        discoveredHostType = try? values.decode(RemoteHostType.self, forKey: .discoveredHostType)
+        hostTypeOverride = try? values.decode(RemoteHostType.self, forKey: .hostTypeOverride)
     }
 }
 

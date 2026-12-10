@@ -104,9 +104,10 @@ actor FakeAgentTransport: AgentTransport {
             "EXEC_AGENT_URL": "https://other-backend.example", "EXEC_AGENT_HOST": "0.0.0.0",
             "EXEC_AGENT_PORT": "19876", "EXEC_AGENT_INSECURE_NO_AUTH": "1",
             "EXEC_AGENT_ALLOW_INSECURE_HTTP": "1", "EXEC_AGENT_TOKEN": Self.apiToken,
-            "EXEC_AGENT_NATIVE_TOKEN": Self.nativeToken,
+            "EXEC_AGENT_NATIVE_TOKEN": Self.nativeToken, "EXEC_AGENT_HOST_TYPE": "server",
             "DEEPSEEK_API_KEY": "test-only", "OPENAI_SESSION_JSON": "test-only"])
         try expect(environment == ["PATH": "/usr/bin:/bin", "HOME": "/isolated-home",
+                                   "EXEC_AGENT_HOST_TYPE": "mac",
                                    "EXEC_AGENT_TOKEN": configuration.token,
                                    "EXEC_AGENT_NATIVE_TOKEN": configuration.nativeToken])
         try expect(configuration.transport.host == "127.0.0.1" && configuration.transport.port == 8765)

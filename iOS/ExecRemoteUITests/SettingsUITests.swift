@@ -125,6 +125,21 @@ import XCTest
         XCTAssertTrue(app.buttons["Travel Mac"].isSelected)
     }
 
+    func testHostTypeOverrideAndAutomaticDiscovery() {
+        let app = launch(["--multi-host-fixture", "--server-host-fixture"])
+        openSettings(app)
+        app.buttons["settings-link-Remote Hosts"].tap()
+        let host = app.buttons["Studio Mac"]
+        XCTAssertEqual(host.value as? String, "Server", "Use the connection report, not the host name.")
+        for (choice, expected) in [("Mac", "Mac"), ("Automatic", "Server")] {
+            app.buttons["Actions for Studio Mac"].tap()
+            app.buttons["Host Type"].tap()
+            app.buttons[choice].tap()
+            XCTAssertEqual(host.value as? String, expected)
+            XCTAssertTrue(host.isSelected)
+        }
+    }
+
     func testClientLabelCanBeSetBeforePairingAndSurvivesNavigation() {
         let app = XCUIApplication()
         app.launchArguments = ["--ui-fixture", "--unpaired-fixture"]

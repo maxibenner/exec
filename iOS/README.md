@@ -76,7 +76,9 @@ Published HTML is the exception to on-demand image loading: when an interactive 
 
 Tap the gear on the sessions page to open Settings. **General** contains automatic session titles and auto mode. **Default Model** and **System Prompt** have their own pages. Edits to shared settings require a connection.
 
-**Remote Hosts** lists your saved hosts. Tap **+** and choose **Pair via QR Code** for the camera or **Set Up Manually** to paste an invitation without camera access. Cancel either to stay on Remote Hosts. Tap a saved host to switch, or use its row menu to rename or forget it; forgetting requires confirmation. The host name above the session list is also a shortcut for switching hosts.
+**Remote Hosts** lists your saved hosts. Tap **+** and choose **Pair via QR Code** for the camera or **Set Up Manually** to paste an invitation. Back out of the scanner or cancel manual entry to stay on Remote Hosts. Tap a host to switch, or use its **…** menu to rename or forget it; forgetting requires confirmation.
+
+**Host Type** defaults to **Automatic**. An updated host identifies itself on connection: the Mac app shows a monitor and a standalone backend shows a server rack, even when it runs on macOS. iOS remembers that icon offline. A host that hasn’t reported a type has a generic network icon. Choose **Mac** or **Server** in its **… → Host Type** menu to override the icon on this device without reconnecting.
 
 **Apply** appears when the system prompt was edited. It dismisses immediately and sends one store-owned `PATCH /v1/library` in the background; failure reopens the preserved draft without retrying. The **×** closes unchanged settings without writing. Background library refreshes do not overwrite a dirty draft. An unchanged sheet can close offline; an unsaved prompt cannot be dismissed by swiping or applied while offline.
 

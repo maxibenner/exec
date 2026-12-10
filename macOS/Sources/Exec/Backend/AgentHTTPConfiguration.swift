@@ -63,6 +63,7 @@ struct AgentHTTPConfiguration {
         var environment = inherited.filter { !$0.key.hasPrefix("EXEC_AGENT_") }
         environment.removeValue(forKey: "DEEPSEEK_API_KEY")
         environment.removeValue(forKey: "OPENAI_SESSION_JSON")
+        environment["EXEC_AGENT_HOST_TYPE"] = "mac"
         environment["EXEC_AGENT_TOKEN"] = token
         environment["EXEC_AGENT_NATIVE_TOKEN"] = nativeToken
         return environment

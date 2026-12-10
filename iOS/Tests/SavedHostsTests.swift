@@ -9,7 +9,7 @@ final class SavedHostsTests: XCTestCase {
         var paired = try decoder.decode(PairedHost.self, from: legacyData())
         paired.invitation.secret = nil
         let pending = try decoder.decode(PairedHost.self, from: legacyData(keyByte: 2))
-        let work = SavedHost(name: "Work Mac", credential: paired)
+        let work = SavedHost(name: "Work Mac", credential: paired, discoveredHostType: .server, hostTypeOverride: .mac)
         let home = SavedHost(name: "Home Mac", credential: pending)
         let directory = SavedHosts(hosts: [work, home], selectedID: home.id)
 
@@ -18,6 +18,9 @@ final class SavedHostsTests: XCTestCase {
         XCTAssertEqual(decoded.hosts.map(\.id), [work.id, home.id])
         XCTAssertEqual(decoded.hosts.map(\.name), [work.name, home.name])
         XCTAssertEqual(decoded.selectedID, home.id)
+        XCTAssertEqual(decoded.hosts.map(\.discoveredHostType), [.server, nil])
+        XCTAssertEqual(decoded.hosts.map(\.hostTypeOverride), [.mac, nil])
+        XCTAssertEqual(decoded.hosts.map(\.effectiveHostType), [.mac, nil])
         for (actual, expected) in zip(decoded.hosts, directory.hosts) {
             assertCredential(actual.credential, matches: expected.credential)
         }
@@ -32,6 +35,7 @@ final class SavedHostsTests: XCTestCase {
         XCTAssertEqual(first.hosts.count, 1)
         let host = try XCTUnwrap(first.hosts.first)
         XCTAssertEqual(host.name, "Paired Host")
+        XCTAssertNil(host.effectiveHostType)
         XCTAssertEqual(first.selectedID, host.id)
         XCTAssertEqual(second.hosts.first?.id, host.id)
         assertCredential(host.credential, matches: expected)
@@ -39,6 +43,23 @@ final class SavedHostsTests: XCTestCase {
         let persisted = try SavedHostsCodec.decode(SavedHostsCodec.encode(first))
         XCTAssertEqual(persisted.hosts.map(\.id), [host.id])
         XCTAssertEqual(persisted.selectedID, host.id)
+    }
+
+    func testLegacyDirectoryAndUnknownHostTypesKeepThePairingUsable() throws {
+        let id = UUID(), credential = try JSONSerialization.jsonObject(with: legacyData())
+        let expected = try JSONDecoder().decode(PairedHost.self, from: legacyData())
+        for metadata: [String: Any] in [[:], ["discoveredHostType": "future", "hostTypeOverride": false]] {
+            var record = metadata
+            record["id"] = id.uuidString; record["name"] = "Office Mac"; record["credential"] = credential
+            let directory: [String: Any] = ["hosts": [record], "selectedID": id.uuidString]
+            let data = try JSONSerialization.data(withJSONObject: ["version": 1, "directory": directory])
+            let loaded = try SavedHostsCodec.decode(data)
+            let host = try XCTUnwrap(loaded.hosts.first)
+            XCTAssertEqual(loaded.selectedID, id)
+            XCTAssertEqual(host.id, id)
+            XCTAssertNil(host.effectiveHostType)
+            assertCredential(host.credential, matches: expected)
+        }
     }
 
     func testEmptyDirectoryRoundTripsAsVersionedData() throws {

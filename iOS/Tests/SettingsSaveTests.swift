@@ -26,7 +26,7 @@ private actor SettingsTransport: RemoteTransport {
     func setPrompt(_ prompt: String) {
         merge(.object(["settings": .object(["systemPrompt": .string(prompt)])]))
     }
-    func connect(_ host: PairedHost) { isConnected = true }
+    func connect(_ host: PairedHost) -> RemoteHostType? { isConnected = true; return nil }
     func disconnect() { isConnected = false }
     func request(_ method: String, _ path: String, body: RemoteJSON?) async throws -> RemoteJSON {
         guard isConnected else { throw RemoteFailure("Disconnected.") }

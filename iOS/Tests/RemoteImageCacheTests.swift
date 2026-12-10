@@ -19,7 +19,7 @@ private extension RemoteStore {
     var image: RemoteJSON
     init(_ data: Data) { image = .object(["data": .string(data.base64EncodedString()), "mediaType": .string("image/png")]) }
     var isConnected: Bool { get async { await base.isConnected } }
-    func connect(_ host: PairedHost) async throws { try await base.connect(host) }
+    func connect(_ host: PairedHost) async throws -> RemoteHostType? { try await base.connect(host) }
     func disconnect() async { await base.disconnect() }
     func request(_ method: String, _ path: String, body: RemoteJSON?) async throws -> RemoteJSON {
         let response = try await base.request(method, path, body: body)

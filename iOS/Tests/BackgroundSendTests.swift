@@ -21,6 +21,7 @@ import ExecRemote
     private let steer = "/v1/conversations/session/steer"
 
     private func makeStore(_ transport: any RemoteTransport, _ time: FakeBackgroundTime,
+                           saveHost: @escaping (PairingUpdate) throws -> Void = { _ in },
                            deadline: ActionBufferClock = ActionBufferClock(),
                            now: @escaping () -> ContinuousClock.Instant = { .now }) throws -> RemoteStore {
         let key = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation.base64EncodedString()
@@ -33,7 +34,7 @@ import ExecRemote
         // No wall-clock polling in these tests. Only explicit clock releases run it.
         let observationClock = ActionBufferClock()
         let store = RemoteStore(client: transport, backgroundTime: time, loadHost: { host },
-                                saveHost: { _ in }, forgetHost: {},
+                                saveHost: saveHost, forgetHost: {},
                                 sleep: { _ in try await observationClock.sleep() },
                                 bufferNow: now, bufferSleep: { try await deadline.sleep() })
         addTeardownBlock {
@@ -174,9 +175,10 @@ import ExecRemote
         }
     }
 
-    func testOfflineQueuedIntentGetsOneBackgroundConnectionAndInitialAttempt() async throws {
-        let transport = ActionReadinessTransport(), time = FakeBackgroundTime()
-        let store = try makeStore(transport, time)
+    func testOfflineQueuedIntentGetsOneBackgroundConnectionAndDefersHostTypeWrite() async throws {
+        let transport = ActionReadinessTransport(reportedType: .server), time = FakeBackgroundTime()
+        var saved: [PairingUpdate] = []
+        let store = try makeStore(transport, time, saveHost: { saved.append($0) })
         store.selected = "session"; store.drafts["session"] = "Queued offline"
         store.beginSend()
         XCTAssertNotNil(store.pendingMessage)
@@ -188,6 +190,11 @@ import ExecRemote
         XCTAssertEqual(connections, 1)
         XCTAssertEqual(requests, ["GET " + sync, "POST " + turns])
         XCTAssertNil(store.pendingMessage)
+        XCTAssertTrue(saved.isEmpty, "Do not access the locked directory during a background handoff.")
+        await transport.hold("CONNECT", "")
+        store.sceneChanged(.active)
+        try await until { !saved.isEmpty }
+        XCTAssertEqual(saved.map(\.reportedType), [.server])
     }
 
     func testElapsedDeadlinePreventsLateTaskEntryOrQueuedDispatchEvenBeforeTimerRuns() async throws {

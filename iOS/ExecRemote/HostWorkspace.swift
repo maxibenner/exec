@@ -14,7 +14,7 @@ import ExecRemote
     @ObservationIgnored private var scene: RemoteStore.SceneState?
     private let load: () throws -> SavedHosts
     private let save: (SavedHosts) throws -> Void
-    private let makeStore: (SavedHost, @escaping (PairedHost) throws -> Void) -> RemoteStore
+    private let makeStore: (SavedHost, @escaping (PairingUpdate) throws -> Void) -> RemoteStore
 
     var savedHosts: [SavedHost] { directory.hosts }
     var selectedHostID: UUID? { directory.selectedID }
@@ -24,7 +24,7 @@ import ExecRemote
 
     init(load: @escaping () throws -> SavedHosts = { try DeviceStore.loadHosts() },
          save: @escaping (SavedHosts) throws -> Void = { try DeviceStore.saveHosts($0) },
-         makeStore: @escaping (SavedHost, @escaping (PairedHost) throws -> Void) -> RemoteStore) {
+         makeStore: @escaping (SavedHost, @escaping (PairingUpdate) throws -> Void) -> RemoteStore) {
         self.load = load
         self.save = save
         self.makeStore = makeStore
@@ -104,6 +104,18 @@ import ExecRemote
         } catch { activeStore.error = error.localizedDescription }
     }
 
+    func setHostTypeOverride(_ type: RemoteHostType?, for id: UUID) {
+        // Purely local appearance: editing an inactive host must not select or connect it.
+        guard didLoadDirectory, !isChangingHost, let index = savedHosts.firstIndex(where: { $0.id == id }),
+              savedHosts[index].hostTypeOverride != type else { return }
+        var next = directory
+        next.hosts[index].hostTypeOverride = type
+        do {
+            try save(next)
+            directory = next
+        } catch { activeStore.error = error.localizedDescription }
+    }
+
     func forgetHost(_ id: UUID) async {
         guard canChangeHost, let index = savedHosts.firstIndex(where: { $0.id == id }) else { return }
         var next = directory
@@ -156,11 +168,17 @@ import ExecRemote
 
     private func store(for record: SavedHost) -> RemoteStore {
         if let existing = stores[record.id] { return existing }
-        let store = makeStore(record) { [weak self] credential in
-            guard let self, !isChangingHost, let index = directory.hosts.firstIndex(where: { $0.id == record.id }),
-                  directory.hosts[index].credential.invitation.secret != credential.invitation.secret else { return }
+        let store = makeStore(record) { [weak self] update in
+            guard let self, !isChangingHost, let index = directory.hosts.firstIndex(where: { $0.id == record.id }) else { return }
+            // Merge into the current record, not the snapshot at connection start:
+            // an override may have changed, and a legacy ready must not erase a known type.
+            let current = directory.hosts[index]
+            let discovered = update.reportedType ?? current.discoveredHostType
+            guard current.credential.invitation.secret != update.credential.invitation.secret ||
+                  current.discoveredHostType != discovered else { return }
             var next = directory
-            next.hosts[index].credential = credential
+            next.hosts[index].credential = update.credential
+            next.hosts[index].discoveredHostType = discovered
             try save(next)
             directory = next
         }
