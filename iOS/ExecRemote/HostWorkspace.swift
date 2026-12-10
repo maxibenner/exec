@@ -2,7 +2,7 @@ import Foundation
 import Observation
 import ExecRemote
 
-/// Keeps each Mac's sessions, drafts and transcript cache in its own store.
+/// Keeps each host's sessions, drafts and transcript cache in its own store.
 /// Only the selected store is given a foreground observer or allowed to connect.
 @MainActor @Observable final class HostWorkspace {
     private var directory = SavedHosts()
@@ -18,7 +18,9 @@ import ExecRemote
 
     var savedHosts: [SavedHost] { directory.hosts }
     var selectedHostID: UUID? { directory.selectedID }
-    var canChangeHost: Bool { didLoadDirectory && !isChangingHost && !activeStore.hasPendingCommands }
+    var canChangeHost: Bool {
+        didLoadDirectory && !isChangingHost && !activeStore.hasPendingCommands && !activeStore.settings.hasUnsavedChanges
+    }
 
     init(load: @escaping () throws -> SavedHosts = { try DeviceStore.loadHosts() },
          save: @escaping (SavedHosts) throws -> Void = { try DeviceStore.saveHosts($0) },
@@ -73,7 +75,7 @@ import ExecRemote
                 $0.credential.invitation.route == invitation.route && $0.credential.invitation.hostKey == invitation.hostKey
             }) {
                 // A fresh invitation can recover a revoked or interrupted pairing,
-                // but should not register a second device or discard this Mac's cache.
+                // but should not register a second device or discard this host's cache.
                 next.hosts[index].credential.invitation = invitation
                 next.selectedID = next.hosts[index].id
                 await applyHostChange(to: next, replacingCredential: true)
@@ -91,7 +93,7 @@ import ExecRemote
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard canChangeHost, !name.isEmpty, let index = savedHosts.firstIndex(where: { $0.id == id }) else { return }
         guard !savedHosts.contains(where: { $0.id != id && $0.name.caseInsensitiveCompare(name) == .orderedSame }) else {
-            activeStore.error = "Another Mac already uses that name."
+            activeStore.error = "Another host already uses that name."
             return
         }
         var next = directory
@@ -112,10 +114,10 @@ import ExecRemote
 
     private func nextHostName() -> String {
         let names = Set(savedHosts.map { $0.name.lowercased() })
-        if savedHosts.isEmpty { return "Mac" }
+        if savedHosts.isEmpty { return "Host" }
         var number = savedHosts.count + 1
-        while names.contains("mac \(number)") { number += 1 }
-        return "Mac \(number)"
+        while names.contains("host \(number)") { number += 1 }
+        return "Host \(number)"
     }
 
     private func applyHostChange(to next: SavedHosts, forgetting forgotten: SavedHost? = nil,
@@ -133,7 +135,7 @@ import ExecRemote
         let changesActiveStore = selectedHostID != next.selectedID || replacingCredential
         if changesActiveStore, selectedHostID != nil { await activeStore.deactivateHost() }
         if let forgotten {
-            // Even a Mac not opened this launch can have images on disk. Use its
+            // Even a host not opened this launch can have images on disk. Use its
             // store's cache without activating it or starting a connection.
             store(for: forgotten).purgeCachedImages()
             stores.removeValue(forKey: forgotten.id)

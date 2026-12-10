@@ -56,7 +56,7 @@ enum SavedHostsCodec {
                 directory = try values.decode(SavedHosts.self, forKey: .directory)
             } else {
                 let credential = try PairedHost(from: decoder)
-                let host = SavedHost(id: Self.legacyID, name: "Paired Mac", credential: credential)
+                let host = SavedHost(id: Self.legacyID, name: "Paired Host", credential: credential)
                 directory = SavedHosts(hosts: [host], selectedID: host.id)
             }
         }

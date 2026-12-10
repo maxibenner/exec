@@ -55,7 +55,7 @@ import ExecTranscript
 struct RootView: View {
     @Bindable var store: RemoteStore
     let workspace: HostWorkspace
-    @State private var scanning = false
+    @State private var pairingMethod: PairingMethod?
     @State private var creating = false
     @State private var createdSession: String?
     @State private var pendingHostAction: SettingsHostAction?
@@ -144,7 +144,7 @@ struct RootView: View {
             }
             .background(Color(uiColor: store.host == nil ? .systemBackground : .systemGroupedBackground))
             .overlay(alignment: .bottom) {
-                if !store.settings.isPresented && !creating && !scanning {
+                if !store.settings.isPresented && !creating && pairingMethod == nil {
                     SessionNotice(message: Binding(get: { store.visibleError }, set: { store.error = $0 })).padding(.bottom, 72)
                 }
             }
@@ -152,16 +152,9 @@ struct RootView: View {
                 ConversationScreen(store: store, conversationID: id)
                     .id(id)
             }
-            .sheet(isPresented: $scanning) {
-                ScannerView { text in
-                    guard scanning else { return }
-                    scanning = false
-                    Task { if canChangeHost { await workspace.pair(text) } }
-                }
-            }
             .sheet(isPresented: $store.settings.isPresented, onDismiss: settingsDidDismiss) {
                 SharedSettingsScreen(store: store, workspace: workspace) { action in
-                    guard canChangeHost, !store.settings.hasUnsavedChanges else { return }
+                    guard canChangeHost else { return }
                     if case .forget(let id) = action, id != workspace.selectedHostID {
                         Task { await workspace.forgetHost(id) }
                     } else {
@@ -223,7 +216,7 @@ struct RootView: View {
         pendingHostAction = nil
         guard canChangeHost else { return }
         switch action {
-        case .connect: scanning = true
+        case .pair(let invitation): Task { if canChangeHost { await workspace.pair(invitation) } }
         case .select(let id): Task { if canChangeHost { await workspace.selectHost(id) } }
         case .forget(let id): Task { if canChangeHost { await workspace.forgetHost(id) } }
         }
@@ -314,7 +307,7 @@ struct RootView: View {
                 .accessibilityHidden(true)
             Text("Pair Device")
                 .font(.headline)
-            Text("On your Mac, open Exec → Settings → Remote Access.")
+            Text("Create a pairing invitation on your host in Exec → Settings → Remote Access.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -322,15 +315,20 @@ struct RootView: View {
         .padding(.horizontal, 32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .safeAreaInset(edge: .bottom) {
-            Button { scanning = true } label: {
-                Text("Scan Pairing QR Code")
-                    .frame(maxWidth: .infinity)
+            VStack(spacing: 12) {
+                Button { pairingMethod = .qr } label: {
+                    Text("Scan Pairing QR Code").frame(maxWidth: .infinity)
+                }
+                .modifier(PrimaryActionButtonStyle())
+                .controlSize(.large)
+                Button("Set Up Manually") { pairingMethod = .manual }
             }
-            .modifier(PrimaryActionButtonStyle())
-            .controlSize(.large)
             .disabled(store.isConnecting || !canChangeHost)
             .padding()
         }
+        .modifier(PairingPresentation(method: $pairingMethod, canPair: canChangeHost) { invitation in
+            Task { if canChangeHost { await workspace.pair(invitation) } }
+        })
     }
 }
 

@@ -80,7 +80,7 @@ import XCTest
         openSettings(app)
     }
 
-    func testRemoteHostsShowsSavedMacsAndGuardsRemoval() {
+    func testRemoteHostsShowsSavedHostsAndGuardsRemoval() {
         let app = launch(["--multi-host-fixture"])
         func capture(_ name: String) {
             let attachment = XCTAttachment(screenshot: app.screenshot())
@@ -99,6 +99,7 @@ import XCTest
         XCTAssertFalse(app.buttons["Travel Mac"].isSelected)
         XCTAssertTrue(app.navigationBars.buttons["Connect Host"].isHittable)
         XCTAssertFalse(app.buttons["Forget Host"].exists)
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label ==[c] %@", "Paired Hosts")).firstMatch.exists)
         capture("Exec-Remote-Hosts")
         let actions = app.buttons["Actions for Travel Mac"]
         actions.tap()

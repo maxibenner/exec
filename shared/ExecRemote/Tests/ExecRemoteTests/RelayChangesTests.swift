@@ -287,7 +287,7 @@ final class RelayChangesTests: XCTestCase, @unchecked Sendable {
     func testLegacyHostDoesNotReceiveUploadsAndCanStillServeRequests() async throws {
         let (client, host) = try await connected()
         await assertFailure(Task { try await client.request("POST", Self.uploadPath, body: Self.uploadBody("AA==")) },
-                            kind: .notDispatched, message: "Update the agent on the Mac to upload attachments.")
+                            kind: .notDispatched, message: "Update the agent on the host to upload attachments.")
         let commands = await host.commands
         XCTAssertTrue(commands.isEmpty)
         try await health(client, host)

@@ -7,7 +7,7 @@ A thin SwiftUI client for accessing the Rust backend remotely. It contains no ag
 
 1. Start the relay as described in [`relay/README.md`](../relay/README.md).
 2. Build/open the current Mac app; configure **Settings → Remote Access** with `ws://127.0.0.1:8787` enabled.
-3. On the Mac, create a pairing QR code and click **Copy to clipboard** beneath it. In the simulator, tap **Scan Pairing QR Code**, paste the copied text into **Pairing code** on the **Camera Unavailable** screen, and tap **Pair Device**. Manual entry uses the same invitation validation and connection flow as scanning on a physical device.
+3. On the Mac, create a pairing QR code and click **Copy to clipboard** beneath it. On the unpaired simulator, tap **Set Up Manually**, paste the invitation into the alert, and tap **Pair Device**. On a device with a camera, **Scan Pairing QR Code** opens the scanner. Manual entry uses the same invitation validation and connection flow as scanning on a physical device.
 
 Launch without `--ui-fixture` to connect to the real backend. Use the isolated UI fixtures below for checks without network or Keychain access.
 
@@ -74,7 +74,9 @@ Published HTML is the exception to on-demand image loading: when an interactive 
 
 ## Settings
 
-Tap the gear on the sessions page to open Settings. **General** contains automatic session titles and auto mode. **Default Model** and **System Prompt** have their own pages. Edits to shared settings require a connection. **Remote Hosts** lists your saved Macs and lets you switch, connect, rename, or forget a host; forgetting requires confirmation. The host name above the session list remains a shortcut for switching Macs.
+Tap the gear on the sessions page to open Settings. **General** contains automatic session titles and auto mode. **Default Model** and **System Prompt** have their own pages. Edits to shared settings require a connection.
+
+**Remote Hosts** lists your saved hosts. Tap **+** and choose **Pair via QR Code** for the camera or **Set Up Manually** to paste an invitation without camera access. Cancel either to stay on Remote Hosts. Tap a saved host to switch, or use its row menu to rename or forget it; forgetting requires confirmation. The host name above the session list is also a shortcut for switching hosts.
 
 **Apply** appears when the system prompt was edited. It dismisses immediately and sends one store-owned `PATCH /v1/library` in the background; failure reopens the preserved draft without retrying. The **×** closes unchanged settings without writing. Background library refreshes do not overwrite a dirty draft. An unchanged sheet can close offline; an unsaved prompt cannot be dismissed by swiping or applied while offline.
 
