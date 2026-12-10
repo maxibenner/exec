@@ -192,6 +192,32 @@ import UIKit
         attachment.lifetime = .keepAlways
         add(attachment)
     }
+    func testComposerAttachmentMenuOpensCameraOrShowsUnavailableNotice() {
+        let app = launch()
+        app.buttons["session-fixture-1"].tap()
+        let plus = element("add-attachments", in: app)
+        let composer = element("message-composer", in: app)
+        XCTAssertTrue(plus.waitForExistence(timeout: 5))
+        XCTAssertTrue(composer.exists)
+        XCTAssertLessThan(plus.frame.maxX, composer.frame.minX)
+        plus.tap()
+        XCTAssertTrue(app.buttons["Choose Files"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Photo Library"].exists)
+        let camera = app.buttons["Take Photo"]
+        XCTAssertTrue(camera.exists)
+        camera.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        // Camera support varies by simulator runtime. A native camera view or
+        // the in-app unavailable notice both show that the menu action ran.
+        let notice = element("session-notice", in: app)
+        let cameraMode = element("Camera Mode", in: app)
+        if !cameraMode.exists && !notice.exists {
+            let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+            let allow = springboard.alerts.buttons["Allow"]
+            if allow.exists { allow.tap() }
+        }
+        XCTAssertTrue(cameraMode.waitForExistence(timeout: 3) || notice.exists)
+    }
+
     func testConnectionPillStaysAtTopWhenKeyboardOpens() throws {
         let app = launch(["--offline-actions-fixture"])
         let root = try assertOfflineBanner(app, over: ["host-picker": .any])

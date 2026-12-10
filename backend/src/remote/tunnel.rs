@@ -20,6 +20,10 @@ use tokio_tungstenite::{
 use tokio_util::sync::CancellationToken;
 
 const MAX_FRAME: usize = 1024 * 1024;
+const MAX_COMMAND: usize = 192 * 1024;
+const UPLOAD_CHUNK: usize = 128 * 1024;
+const MAX_UPLOAD_BASE64: usize = crate::core::MAX_FILE_BYTES.div_ceil(3) * 4;
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Serialize, Deserialize)]
 struct Envelope {
@@ -117,6 +121,92 @@ struct Command {
     path: String,
     body: Option<Value>,
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UploadStart {
+    id: String,
+    upload_path: String,
+    name: String,
+    size: usize,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UploadChunk {
+    id: String,
+    offset: usize,
+    upload_data: String,
+}
+
+// One partial body per authenticated client. Only the complete body leaves
+// this task; close, revocation, timeout and malformed frames drop the buffer.
+struct Upload {
+    start: UploadStart,
+    body: Vec<u8>,
+    received: usize,
+    deadline: tokio::time::Instant,
+}
+impl Upload {
+    fn new(start: UploadStart) -> Result<Self> {
+        if !valid_id(&start.id)
+            || !upload_route("POST", &start.upload_path)
+            || start.name.len() > 1024
+            || start.size > MAX_UPLOAD_BASE64
+            || !start.size.is_multiple_of(4)
+        {
+            return Err(Error::Internal);
+        }
+        let name = serde_json::to_string(&start.name).map_err(|_| Error::Internal)?;
+        let prefix = format!(r#"{{"name":{name},"base64":""#);
+        let mut body = Vec::with_capacity(prefix.len() + start.size + 2);
+        body.extend_from_slice(prefix.as_bytes());
+        Ok(Self {
+            start,
+            body,
+            received: 0,
+            deadline: tokio::time::Instant::now() + UPLOAD_TIMEOUT,
+        })
+    }
+
+    fn append(&mut self, chunk: UploadChunk) -> Result<bool> {
+        let data = chunk.upload_data.as_bytes();
+        let remaining = self.start.size - self.received;
+        if tokio::time::Instant::now() >= self.deadline
+            || chunk.id != self.start.id
+            || chunk.offset != self.received
+            || data.len() != remaining.min(UPLOAD_CHUNK)
+        {
+            return Err(Error::Internal);
+        }
+        let done = data.len() == remaining;
+        let unpadded = if done {
+            data.strip_suffix(b"==")
+                .or_else(|| data.strip_suffix(b"="))
+                .unwrap_or(data)
+        } else {
+            data
+        };
+        if !unpadded
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+        {
+            return Err(Error::Internal);
+        }
+        self.body.extend_from_slice(data);
+        self.received += data.len();
+        if done {
+            self.body.extend_from_slice(b"\"}");
+        }
+        Ok(done)
+    }
+}
+
+async fn upload_expiry(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Offer {
@@ -490,7 +580,7 @@ impl RemoteAccess {
         let ready = crypto::seal(
             &mut sender,
             &serde_json::to_vec(
-                &json!({"ready":true,"version":crypto::VERSION,"deviceID":device,"changeNotifications":true,"directWebRTC":true}),
+                &json!({"ready":true,"version":crypto::VERSION,"deviceID":device,"changeNotifications":true,"directWebRTC":true,"attachmentUploads":true}),
             )
             .unwrap(),
         )?;
@@ -507,6 +597,7 @@ impl RemoteAccess {
         let mut observation = None;
         let mut transport = Transport::Relay(out);
         let mut first_packet = true;
+        let mut upload: Option<Upload> = None;
         loop {
             // Discard buffered commands after a peer closes; never start a new mutation.
             if transport.relay_closed(&incoming) {
@@ -518,6 +609,7 @@ impl RemoteAccess {
                     if !self.device_exists(&device).await { return Err(Error::Internal); }
                     continue;
                 },
+                _ = upload_expiry(upload.as_ref().map(|upload| upload.deadline)) => break,
                 notice = next_notice(&mut observation) => {
                     if transport.relay_closed(&incoming) || !self.device_exists(&device).await { break; }
                     let value = serde_json::to_vec(&json!({"notification": notice?}))
@@ -552,15 +644,46 @@ impl RemoteAccess {
                     .await?;
                 continue;
             }
-            let command: Command =
-                serde_json::from_slice(&plaintext).map_err(|_| Error::Internal)?;
-            if uuid::Uuid::parse_str(&command.id).is_err() {
+            if plaintext.len() > MAX_COMMAND {
                 return Err(Error::Internal);
             }
+            let (id, method, path, body, staged) = if let Some(partial) = upload.as_mut() {
+                let chunk = serde_json::from_slice(&plaintext).map_err(|_| Error::Internal)?;
+                if !partial.append(chunk)? {
+                    upload_ack(&transport, &mut sender, &partial.start.id, partial.received)
+                        .await?;
+                    continue;
+                }
+                let complete = upload.take().unwrap();
+                (
+                    complete.start.id,
+                    "POST".into(),
+                    complete.start.upload_path,
+                    complete.body,
+                    true,
+                )
+            } else if let Ok(start) = serde_json::from_slice::<UploadStart>(&plaintext) {
+                let partial = Upload::new(start)?;
+                upload_ack(&transport, &mut sender, &partial.start.id, 0).await?;
+                upload = Some(partial);
+                continue;
+            } else {
+                let command: Command =
+                    serde_json::from_slice(&plaintext).map_err(|_| Error::Internal)?;
+                if uuid::Uuid::parse_str(&command.id).is_err() {
+                    return Err(Error::Internal);
+                }
+                let body = command
+                    .body
+                    .map(|v| serde_json::to_vec(&v).unwrap())
+                    .unwrap_or_default();
+                (command.id, command.method, command.path, body, false)
+            };
+            if transport.relay_closed(&incoming) || !self.device_exists(&device).await {
+                break;
+            }
             let host = host.upgrade().ok_or(Error::Internal)?;
-            let (status, bytes) = if command.method == "GET"
-                && command.path == "/v1/changes/subscribe"
-            {
+            let (status, bytes) = if method == "GET" && path == "/v1/changes/subscribe" {
                 // Register BEFORE reading/responding. A change during the initial
                 // reply remains in the watch slot and cannot fall through a gap.
                 let (observer, initial) = ChangeObserver::new(host.subscribe_changes());
@@ -570,19 +693,38 @@ impl RemoteAccess {
                     bytes::Bytes::from(serde_json::to_vec(&initial).map_err(|_| Error::Internal)?),
                 )
             } else {
-                let body = command
-                    .body
-                    .map(|v| serde_json::to_vec(&v).unwrap())
-                    .unwrap_or_default();
+                let upload_slot = if staged {
+                    match self.upload_slots.clone().try_acquire_owned() {
+                        Ok(slot) => Some(slot),
+                        Err(_) => {
+                            let error = json!({"error":"Attachment upload capacity is full. No work was accepted.","delivery":"rejected"});
+                            reply_body(
+                                &transport,
+                                &mut sender,
+                                &id,
+                                503,
+                                &serde_json::to_vec(&error).unwrap(),
+                            )
+                            .await?;
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let request = Request::builder()
-                    .method(command.method.as_str())
-                    .uri(&command.path)
+                    .method(method.as_str())
+                    .uri(path)
                     .header("content-type", "application/json")
                     .body(Body::from(body))
                     .map_err(|_| Error::Internal)?;
                 // No wait-for-change in the request path. Busy requests simply
                 // coalesce watch updates until their complete reply is sealed.
-                let response = crate::service::remote_request(host, request).await;
+                let response = if upload_slot.is_some() {
+                    crate::service::remote_request_with_upload(host, request, upload_slot).await
+                } else {
+                    crate::service::remote_request(host, request).await
+                };
                 let status = response.status().as_u16();
                 let bytes = to_bytes(response.into_body(), 32 * 1024 * 1024)
                     .await
@@ -592,7 +734,7 @@ impl RemoteAccess {
             if transport.relay_closed(&incoming) || !self.device_exists(&device).await {
                 break;
             }
-            reply_body(&transport, &mut sender, &command.id, status, &bytes).await?;
+            reply_body(&transport, &mut sender, &id, status, &bytes).await?;
         }
         Ok(())
     }
@@ -613,6 +755,15 @@ async fn send(out: &ClientOutput, data: Value) -> Result<()> {
         data: data.to_string(),
     })
     .await
+}
+async fn upload_ack(
+    out: &Transport<'_>,
+    sender: &mut Sender,
+    id: &str,
+    offset: usize,
+) -> Result<()> {
+    let value = json!({"id":id,"uploadAck":offset});
+    encrypted(out, sender, &serde_json::to_vec(&value).unwrap()).await
 }
 async fn reply_body(
     out: &Transport<'_>,
@@ -670,6 +821,69 @@ mod tests {
             catalog: revision.into(),
             conversations: [("session".into(), revision.into())].into(),
         }
+    }
+
+    #[test]
+    fn upload_rejects_bad_size_offset_id_and_padding() {
+        let id = crate::core::new_id();
+        let start = |size| UploadStart {
+            id: id.clone(),
+            upload_path: format!("/v1/conversations/{id}/files"),
+            name: "quote\".txt".into(),
+            size,
+        };
+        assert!(Upload::new(start(MAX_UPLOAD_BASE64 + 4)).is_err());
+        assert!(Upload::new(start(3)).is_err());
+        let mut upload = Upload::new(start(UPLOAD_CHUNK + 4)).unwrap();
+        let append = |upload: &mut Upload, id: &str, offset, data: String| {
+            upload.append(UploadChunk {
+                id: id.into(),
+                offset,
+                upload_data: data,
+            })
+        };
+        assert!(append(&mut upload, &id, 4, "A".repeat(UPLOAD_CHUNK)).is_err());
+        assert!(append(&mut upload, "wrong", 0, "A".repeat(UPLOAD_CHUNK)).is_err());
+        assert!(append(&mut upload, &id, 0, "A".repeat(UPLOAD_CHUNK + 1)).is_err());
+        assert!(append(&mut upload, &id, 0, "AAA=".repeat(UPLOAD_CHUNK / 4)).is_err());
+        assert!(!append(&mut upload, &id, 0, "/".repeat(UPLOAD_CHUNK)).unwrap());
+        assert!(append(&mut upload, &id, 0, "AA==".into()).is_err());
+        assert!(append(&mut upload, &id, UPLOAD_CHUNK, "A\"==".into()).is_err());
+        assert!(append(&mut upload, &id, UPLOAD_CHUNK, "AA==".into()).unwrap());
+        let body: Value = serde_json::from_slice(&upload.body).unwrap();
+        assert_eq!(body["name"], "quote\".txt");
+        assert_eq!(body["base64"], format!("{}AA==", "/".repeat(UPLOAD_CHUNK)));
+    }
+
+    #[test]
+    fn full_size_upload_reconstructs_existing_request_body() {
+        let id = crate::core::new_id();
+        let bytes = vec![255; crate::core::MAX_FILE_BYTES];
+        let encoded = crypto::encode(&bytes);
+        assert_eq!(encoded.len(), MAX_UPLOAD_BASE64);
+        let mut upload = Upload::new(UploadStart {
+            id: id.clone(),
+            upload_path: format!("/v1/conversations/{id}/files"),
+            name: "max.bin".into(),
+            size: encoded.len(),
+        })
+        .unwrap();
+        for (index, chunk) in encoded.as_bytes().chunks(UPLOAD_CHUNK).enumerate() {
+            let offset = index * UPLOAD_CHUNK;
+            assert_eq!(
+                upload
+                    .append(UploadChunk {
+                        id: id.clone(),
+                        offset,
+                        upload_data: String::from_utf8(chunk.to_vec()).unwrap(),
+                    })
+                    .unwrap(),
+                offset + chunk.len() == encoded.len()
+            );
+        }
+        let result: Value = serde_json::from_slice(&upload.body).unwrap();
+        assert_eq!(result["name"], "max.bin");
+        assert_eq!(result["base64"].as_str().unwrap(), encoded);
     }
 
     #[tokio::test(start_paused = true)]

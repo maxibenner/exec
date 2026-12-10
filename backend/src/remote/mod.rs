@@ -61,6 +61,8 @@ pub(crate) struct RemoteAccess {
     transactions: tokio_util::task::TaskTracker,
     // Disconnected hellos must not accumulate tasks behind a stalled write.
     authorization_slots: Arc<Semaphore>,
+    // Accepted uploads can outlive a disconnected session.
+    upload_slots: Arc<Semaphore>,
     #[cfg(test)]
     write_pause: std::sync::Mutex<Option<Arc<WritePause>>>,
 }
@@ -160,6 +162,7 @@ impl RemoteAccess {
             authorization_revision,
             transactions: tokio_util::task::TaskTracker::new(),
             authorization_slots: Arc::new(Semaphore::new(MAX_CLIENTS)),
+            upload_slots: Arc::new(Semaphore::new(MAX_CLIENTS)),
             #[cfg(test)]
             write_pause: std::sync::Mutex::new(None),
         }))
@@ -340,6 +343,14 @@ impl RemoteAccess {
 }
 
 /// Deliberate, fixed remote-client capability set. New API routes are denied by default.
+fn upload_route(method: &str, path: &str) -> bool {
+    method == "POST"
+        && matches!(
+            path.split('/').collect::<Vec<_>>().as_slice(),
+            ["", "v1", "conversations", cid, "files" | "images"] if valid_id(cid)
+        )
+}
+
 pub(crate) fn permits(method: &str, path: &str) -> bool {
     if path.contains('%') {
         return false;
@@ -386,6 +397,9 @@ pub(crate) fn permits(method: &str, path: &str) -> bool {
             "/v1/conversations" | "/v1/workspaces/browse" | "/v1/tools/availability"
         )
     {
+        return true;
+    }
+    if upload_route(method, path) {
         return true;
     }
     let parts: Vec<_> = path.split('/').collect();
@@ -636,6 +650,29 @@ mod tests {
         assert!(!permits("PUT", &route));
         assert!(!permits("POST", &format!("{route}?force=true")));
         assert!(!permits("POST", "/v1/conversations/not-an-id/clear"));
+    }
+
+    #[test]
+    fn attachments_only_allow_exact_conversation_posts() {
+        let cid = crate::core::new_id();
+        for kind in ["files", "images"] {
+            let route = format!("/v1/conversations/{cid}/{kind}");
+            assert!(permits("POST", &route));
+            for method in ["GET", "PUT", "DELETE", "PATCH", "HEAD"] {
+                assert!(!permits(method, &route));
+            }
+            for invalid in [
+                format!("/v1/{kind}"),
+                route.replace(&cid, "bad"),
+                route.replace(&cid, &cid.replace('-', "")),
+                format!("{route}/"),
+                format!("{route}/extra"),
+                format!("{route}?raw=true"),
+                format!("{route}%2f"),
+            ] {
+                assert!(!permits("POST", &invalid), "{invalid}");
+            }
+        }
     }
 
     #[test]

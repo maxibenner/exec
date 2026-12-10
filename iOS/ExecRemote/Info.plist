@@ -11,7 +11,7 @@
 <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
 <key>LSRequiresIPhoneOS</key><true/>
 <key>NSPhotoLibraryAddUsageDescription</key><string>Save transcript images you choose to your photo library.</string>
-<key>NSCameraUsageDescription</key><string>Scan a pairing QR code displayed by your Exec agent.</string>
+<key>NSCameraUsageDescription</key><string>Scan a pairing QR code or take a photo to attach to a message.</string>
 <key>NSLocalNetworkUsageDescription</key><string>Connect directly to your Exec agent or development relay on the local network.</string>
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
 <key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>

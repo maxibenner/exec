@@ -112,6 +112,7 @@ import ExecRemote
             store.snapshot = .object(cached)
             store.selected = nil
         }
+        if arguments.contains("--open-composer-fixture") { store.selected = "fixture-1" }
         return store
     }
 

@@ -60,8 +60,10 @@ struct SecureChannel {
             info: Data("exec-remote-v2:client:\(challenge)".utf8), authenticatedBy: privateKey)
         responseInfo = Data("exec-remote-v2:host:\(challenge):\(sender.encapsulatedKey.base64EncodedString())".utf8)
     }
-    mutating func seal(_ value: RemoteJSON, initial: Bool = false) throws -> RemoteJSON {
-        var packet: [String: RemoteJSON] = ["ciphertext": .string(try sender.seal(JSONEncoder().encode(value)).base64EncodedString())]
+    mutating func seal(_ value: RemoteJSON, initial: Bool = false, upload: Bool = false) throws -> RemoteJSON {
+        let encoder = JSONEncoder()
+        if upload { encoder.outputFormatting = .withoutEscapingSlashes }
+        var packet: [String: RemoteJSON] = ["ciphertext": .string(try sender.seal(encoder.encode(value)).base64EncodedString())]
         if initial {
             packet["encapsulatedKey"] = .string(sender.encapsulatedKey.base64EncodedString())
             packet["publicKey"] = .string(privateKey.publicKey.rawRepresentation.base64EncodedString())
@@ -154,6 +156,16 @@ public actor RelayClient {
     private let requestTimeout: Duration
     private var lastAuthenticatedTraffic = ContinuousClock.now
     private var supportsChanges = false
+    private var supportsUploads = false
+    private static let uploadChunk = 128 * 1024
+    private static let uploadBase64Limit = (8 * 1024 * 1024 + 2) / 3 * 4
+
+    private struct Upload {
+        let base64: Data
+        var offset = 0
+        var ack: Int?
+        var sending = false
+    }
 
     private struct Pending {
         let id: String
@@ -161,7 +173,9 @@ public actor RelayClient {
         var continuation: CheckedContinuation<RemoteJSON, Error>?
         let observationID: UUID?
         let cancellation: RelayRequestCancellation
-        var dispatched = false // becomes uncertain only at the socket handoff
+        var upload: Upload?
+        // Upload staging cannot have effects; only the final handoff can dispatch.
+        var dispatched = false
         var bytes = Data()
         var status: Int?
     }
@@ -211,7 +225,7 @@ public actor RelayClient {
         relayMonitor?.cancel(); relayMonitor = nil; relay?.close(); relay = nil
         socket?.close(); socket = nil; channel = nil; connecting = false
         pump?.cancel(); pump = nil; timeout?.cancel(); timeout = nil
-        watchdog?.cancel(); watchdog = nil; supportsChanges = false
+        watchdog?.cancel(); watchdog = nil; supportsChanges = false; supportsUploads = false
         if let request = active {
             request.continuation?.resume(throwing: request.dispatched ? error : Self.notDispatched(error))
         }
@@ -295,6 +309,10 @@ public actor RelayClient {
                 if let capability = fields["changeNotifications"] {
                     guard case .bool(let enabled) = capability else { throw Self.interrupted }
                     supportsChanges = enabled
+                }
+                if let capability = fields["attachmentUploads"] {
+                    guard case .bool(let enabled) = capability else { throw Self.interrupted }
+                    supportsUploads = enabled
                 }
                 if let capability = fields["directWebRTC"] {
                     guard case .bool(let enabled) = capability else { throw Self.interrupted }
@@ -408,12 +426,51 @@ public actor RelayClient {
         continuation?.finish()
     }
 
+    private static func isUpload(_ method: String, _ path: String) -> Bool {
+        guard method == "POST" else { return false }
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        return parts.count == 5 && parts[0].isEmpty && parts[1] == "v1" && parts[2] == "conversations"
+            && parts[3].utf8.count == 36 && UUID(uuidString: String(parts[3])) != nil
+            && (parts[4] == "files" || parts[4] == "images")
+    }
+
     private func perform(_ method: String, _ path: String, body: RemoteJSON? = nil, observationID: UUID? = nil) async throws -> RemoteJSON {
         try Task.checkCancellation()
         guard isConnected else { throw RemoteFailure("Connect to the agent first.", kind: .notDispatched) }
         guard queue.count < 64 else { throw RemoteFailure("Too many pending requests.", kind: .notDispatched) }
         let id = UUID().uuidString.lowercased(), expected = generation
-        let value: RemoteJSON = .object(["id": .string(id), "method": .string(method), "path": .string(path), "body": body ?? .null])
+        let value: RemoteJSON
+        let upload: Upload?
+        if Self.isUpload(method, path) {
+            guard supportsUploads else {
+                throw RemoteFailure("Update the agent on the Mac to upload attachments.", kind: .notDispatched)
+            }
+            // Never retain an arbitrary queue of multi-megabyte attachments.
+            guard active?.upload == nil, !queue.contains(where: { $0.upload != nil }) else {
+                throw RemoteFailure("Another attachment upload is pending.", kind: .notDispatched)
+            }
+            guard case .object(let fields) = body, fields.count == 2,
+                  let name = fields["name"]?.string, name.utf8.count <= 1024,
+                  let base64 = fields["base64"]?.string else {
+                throw RemoteFailure("Invalid attachment upload.", kind: .notDispatched)
+            }
+            let utf8 = base64.utf8, size = utf8.count
+            guard size <= Self.uploadBase64Limit else {
+                throw RemoteFailure("The attachment exceeds 8 MiB.", kind: .notDispatched)
+            }
+            let padding = utf8.suffix(2).reversed().prefix(while: { $0 == 61 }).count
+            guard size.isMultiple(of: 4), size / 4 * 3 - padding <= 8 * 1024 * 1024,
+                  utf8.dropLast(padding).allSatisfy({
+                      (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 43 || $0 == 47
+                  }) else {
+                throw RemoteFailure("Invalid attachment data or size (8 MiB maximum).", kind: .notDispatched)
+            }
+            upload = Upload(base64: Data(utf8))
+            value = .object(["id": .string(id), "uploadPath": .string(path), "name": .string(name), "size": .number(Double(size))])
+        } else {
+            upload = nil
+            value = .object(["id": .string(id), "method": .string(method), "path": .string(path), "body": body ?? .null])
+        }
         let size: Int
         do { size = try JSONEncoder().encode(value).count }
         catch { throw RemoteFailure("Could not encode the request. It was not sent.", kind: .notDispatched) }
@@ -422,7 +479,7 @@ public actor RelayClient {
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
-                queue.append(Pending(id: id, value: value, continuation: continuation, observationID: observationID, cancellation: cancellation))
+                queue.append(Pending(id: id, value: value, continuation: continuation, observationID: observationID, cancellation: cancellation, upload: upload))
                 startNext()
             }
         } onCancel: {
@@ -442,7 +499,7 @@ public actor RelayClient {
         }
     }
     private func startNext() {
-        guard active == nil, let socket else { return }
+        guard active == nil, socket != nil else { return }
         while !queue.isEmpty {
             beforeDispatch() // synchronous race-test seam; no suspension before sealing
             let candidate = queue.removeFirst()
@@ -453,31 +510,56 @@ public actor RelayClient {
             active = candidate
             break
         }
-        guard active != nil else { return }
-        let expected = generation
+        guard let request = active else { return }
+        sendFrame(request.value, ack: request.upload == nil ? nil : 0, startsRequest: true)
+    }
+
+    private func sendFrame(_ value: RemoteJSON, ack: Int?, startsRequest: Bool = false) {
+        guard let socket, let request = active else { return }
+        let expected = generation, id = request.id
         do {
             // Commit the sender context BEFORE suspension. Never copy it across await.
-            let packet = try channel!.seal(active!.value)
-            let text = try Self.text(packet), id = active!.id
+            let text = try Self.text(channel!.seal(value, upload: request.upload != nil))
+            active!.upload?.ack = ack
+            active!.upload?.sending = true
             Task { [weak self] in
-                await self?.send(text, id: id, socket: socket, generation: expected)
+                await self?.send(text, id: id, socket: socket, generation: expected, final: ack == nil, startsRequest: startsRequest)
             }
         } catch {
-            // HPKE may have advanced locally, but nothing reached the socket.
+            // HPKE may have advanced locally, but this frame never reached the socket.
             fail(RemoteFailure("Could not encode or encrypt the request. It was not sent.", kind: .notDispatched), generation: expected)
         }
     }
-    private func send(_ text: String, id: String, socket: any RelaySocket, generation expected: UUID) async {
+
+    private func send(_ text: String, id: String, socket: any RelaySocket, generation expected: UUID, final: Bool, startsRequest: Bool) async {
         guard generation == expected, active?.id == id else { return }
-        // From this handoff onward even a failed send can follow remote effects.
-        active!.dispatched = true
-        let deadline = requestTimeout
-        timeout = Task { [weak self] in
-            do { try await Task.sleep(for: deadline) } catch { return }
-            await self?.expireRequest(id, generation: expected)
+        if startsRequest {
+            let deadline = active!.upload == nil ? requestTimeout : .seconds(120)
+            timeout = Task { [weak self] in
+                do { try await Task.sleep(for: deadline) } catch { return }
+                await self?.expireRequest(id, generation: expected)
+            }
+        }
+        if final {
+            // From this handoff onward even a failed send can follow remote effects.
+            active!.dispatched = true
+            active!.upload = nil
         }
         do { try await socket.send(text) }
-        catch { fail(Self.interrupted, generation: expected) }
+        catch { fail(Self.interrupted, generation: expected); return }
+        guard generation == expected, active?.id == id, !final else { return }
+        active!.upload?.sending = false
+        advanceUpload()
+    }
+
+    private func advanceUpload() {
+        guard let request = active, let upload = request.upload,
+              upload.ack == nil, !upload.sending else { return }
+        let end = min(upload.offset + Self.uploadChunk, upload.base64.count)
+        let data = String(decoding: upload.base64[upload.offset..<end], as: UTF8.self)
+        active!.upload!.offset = end
+        sendFrame(.object(["id": .string(request.id), "offset": .number(Double(upload.offset)), "uploadData": .string(data)]),
+                  ack: end == upload.base64.count ? nil : end)
     }
 
     private struct APIRejection: Error {
@@ -503,7 +585,14 @@ public actor RelayClient {
             if observation?.ready == true { observation?.continuation.yield(change) }
             return true
         }
-        guard Set(fields.keys) == Set(["id", "status", "body", "done"]), active != nil else { throw Self.interrupted }
+        if let ack = fields["uploadAck"] {
+            guard fields.count == 2, let request = active, request.id == fields["id"]?.string,
+                  let offset = request.upload?.ack, ack == .number(Double(offset)) else { throw Self.interrupted }
+            active!.upload!.ack = nil
+            advanceUpload()
+            return true
+        }
+        guard Set(fields.keys) == Set(["id", "status", "body", "done"]), active?.dispatched == true else { throw Self.interrupted }
         let reply = try value.decoded(Reply.self)
         guard UUID(uuidString: reply.id) != nil, reply.id == active!.id,
               (100...599).contains(reply.status), active!.status == nil || active!.status == reply.status,

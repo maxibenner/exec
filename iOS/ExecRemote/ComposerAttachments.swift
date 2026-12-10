@@ -1,0 +1,223 @@
+import AVFoundation
+import ImageIO
+import PhotosUI
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+
+/// The system pickers hand off copies to the draft; only Send uploads them.
+struct ComposerAttachments: View {
+    let store: RemoteStore
+    let dismissKeyboard: () -> Void
+    @State private var target: RemoteStore.AttachmentTarget?
+    @State private var showingFiles = false
+    @State private var showingPhotos = false
+    @State private var showingCamera = false
+    @State private var photoItems: [PhotosPickerItem] = []
+    @Binding var working: Bool
+
+    var body: some View {
+        Menu {
+            Button("Choose Files", systemImage: "folder") { open { showingFiles = true } }
+            Button("Photo Library", systemImage: "photo.on.rectangle") { open { showingPhotos = true } }
+            Button("Take Photo", systemImage: "camera") { openCamera() }
+        } label: {
+            Group {
+                if working || store.isSendingAttachments { ProgressView() }
+                else { Image(systemName: "plus").font(.body.weight(.semibold)) }
+            }
+            .frame(width: 48, height: 48)
+            .contentShape(Circle())
+        }
+        .accessibilityLabel("Add Attachments")
+        .accessibilityIdentifier("add-attachments")
+        .disabled(!store.canAttach || working)
+        .fileImporter(isPresented: $showingFiles, allowedContentTypes: [.data], allowsMultipleSelection: true) { result in
+            guard let target else { return }
+            switch result {
+            case let .success(urls):
+                importItems(urls, for: target, limit: 4) { url in
+                    try await Task.detached(priority: .userInitiated) { try AttachmentImport.file(url) }.value
+                }
+            case let .failure(error):
+                store.addAttachments([], to: target, error: error.localizedDescription)
+            }
+        }
+        .photosPicker(isPresented: $showingPhotos, selection: $photoItems, maxSelectionCount: 8, matching: .images)
+        .onChange(of: photoItems) { _, items in
+            guard !items.isEmpty, let target else { return }
+            photoItems = []
+            importItems(items, for: target, limit: 8) { item in
+                guard let data = try await item.loadTransferable(type: Data.self) else { throw AttachmentImport.unreadable }
+                return try await Task.detached(priority: .userInitiated) {
+                    try AttachmentImport.photo(data, name: "Photo.jpg")
+                }.value
+            }
+        }
+        .fullScreenCover(isPresented: $showingCamera) {
+            AttachmentCamera { image in
+                showingCamera = false
+                guard let image, let target else { return }
+                importItems([image], for: target, limit: 1) { image in
+                    // UIImagePickerController applies capture orientation when encoding.
+                    guard let data = image.jpegData(compressionQuality: 0.9) else { throw AttachmentImport.unreadable }
+                    return try await Task.detached(priority: .userInitiated) {
+                        try AttachmentImport.photo(data, name: "Camera Photo.jpg")
+                    }.value
+                }
+            }
+            .ignoresSafeArea()
+        }
+    }
+
+    private func open(_ action: () -> Void) {
+        guard let scope = store.attachmentTarget, store.canAttach else { return }
+        target = scope
+        dismissKeyboard()
+        action()
+    }
+
+    private func openCamera() {
+        open {
+            guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
+                store.error = "No camera is available. Choose a photo from your library instead."
+                return
+            }
+            let scope = target
+            Task {
+                let allowed = await AVCaptureDevice.requestAccess(for: .video)
+                guard scope == store.attachmentTarget, store.canAttach else { return }
+                if allowed { showingCamera = true }
+                else { store.error = "Allow camera access for Exec Remote in Settings to take a photo." }
+            }
+        }
+    }
+
+    private func importItems<T>(_ items: [T], for target: RemoteStore.AttachmentTarget, limit: Int,
+                                load: @escaping @MainActor (T) async throws -> RemoteStore.DraftAttachment) {
+        working = true
+        Task { @MainActor in
+            defer { working = false }
+            var failure: String? = items.count > limit ? "You can attach up to \(limit) items of this type per message." : nil
+            var imported: [RemoteStore.DraftAttachment] = []
+            for item in items.prefix(limit) {
+                guard target == store.attachmentTarget, store.canAttach else { return }
+                do { imported.append(try await load(item)) }
+                catch { failure = error.localizedDescription }
+            }
+            store.addAttachments(imported, to: target, error: failure)
+        }
+    }
+}
+
+struct ComposerAttachmentStrip: View {
+    let store: RemoteStore
+
+    var body: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 8) {
+                ForEach(store.draftAttachments) { item in
+                    HStack(spacing: 7) {
+                        if let preview = item.preview, let image = UIImage(data: preview) {
+                            Image(uiImage: image).resizable().scaledToFill()
+                                .frame(width: 28, height: 28).clipShape(RoundedRectangle(cornerRadius: 5))
+                                .accessibilityHidden(true)
+                        } else {
+                            Image(systemName: item.kind == .photo ? "photo" : "doc").accessibilityHidden(true)
+                        }
+                        Text(item.name).lineLimit(1).frame(maxWidth: 150)
+                        Button { store.removeAttachment(item.id) } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                                .frame(width: 36, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Remove \(item.name)")
+                    }
+                    .font(.subheadline)
+                    .padding(.leading, 12)
+                    .background(.regularMaterial, in: Capsule())
+                }
+            }
+        }
+        .scrollIndicators(.hidden)
+    }
+}
+
+private enum AttachmentImport: LocalizedError {
+    case tooLarge, unreadable
+
+    var errorDescription: String? {
+        switch self {
+        case .tooLarge: "Attachments must be 8 MiB or smaller."
+        case .unreadable: "This attachment could not be opened."
+        }
+    }
+
+    static func file(_ url: URL) throws -> RemoteStore.DraftAttachment {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        var coordinationError: NSError?
+        var result: Result<Data, Error> = .failure(AttachmentImport.unreadable)
+        NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { readable in
+            result = Result {
+                guard try readable.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { throw unreadable }
+                let handle = try FileHandle(forReadingFrom: readable)
+                defer { try? handle.close() }
+                let max = RemoteStore.DraftAttachment.maxBytes
+                var bytes = Data()
+                while bytes.count <= max {
+                    guard let chunk = try handle.read(upToCount: min(64 * 1024, max + 1 - bytes.count)), !chunk.isEmpty else { break }
+                    bytes.append(chunk)
+                }
+                guard bytes.count <= max else { throw tooLarge }
+                return bytes
+            }
+        }
+        if let coordinationError { throw coordinationError }
+        return .init(kind: .file, name: url.lastPathComponent, data: try result.get())
+    }
+
+    static func photo(_ data: Data, name: String) throws -> RemoteStore.DraftAttachment {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { throw unreadable }
+        func jpeg(pixels: Int, quality: Double) -> Data? {
+            let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                            kCGImageSourceCreateThumbnailWithTransform: true,
+                                            kCGImageSourceThumbnailMaxPixelSize: pixels]
+            let output = NSMutableData()
+            guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+                  let destination = CGImageDestinationCreateWithData(output, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+            // Encode from rendered pixels, without the original photo's location or EXIF metadata.
+            CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+            return CGImageDestinationFinalize(destination) ? output as Data : nil
+        }
+        guard let normalized = jpeg(pixels: 2048, quality: 0.86) else { throw unreadable }
+        guard normalized.count <= RemoteStore.DraftAttachment.maxBytes else { throw tooLarge }
+        return .init(kind: .photo, name: name, data: normalized, preview: jpeg(pixels: 96, quality: 0.8))
+    }
+}
+
+private struct AttachmentCamera: UIViewControllerRepresentable {
+    let finished: (UIImage?) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(finished: finished) }
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = .camera
+        picker.mediaTypes = [UTType.image.identifier]
+        picker.delegate = context.coordinator
+        return picker
+    }
+    func updateUIViewController(_ controller: UIImagePickerController, context: Context) {}
+
+    final class Coordinator: NSObject, UINavigationControllerDelegate, UIImagePickerControllerDelegate {
+        let finished: (UIImage?) -> Void
+        init(finished: @escaping (UIImage?) -> Void) { self.finished = finished }
+
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) { finished(nil) }
+        func imagePickerController(_ picker: UIImagePickerController,
+                                   didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+            finished(info[.originalImage] as? UIImage)
+        }
+    }
+}

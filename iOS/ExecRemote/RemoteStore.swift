@@ -87,17 +87,79 @@ extension RelayClient: RemoteTransport {}
         }
     }
 
+    struct DraftAttachment: Identifiable, Sendable {
+        enum Kind: Sendable { case file, photo }
+        static let maxBytes = 8 * 1024 * 1024
+        let id = UUID()
+        let kind: Kind
+        let name: String
+        let data: Data
+        let preview: Data?
+        fileprivate var uploaded: RemoteJSON?
+
+        init(kind: Kind, name: String, data: Data, preview: Data? = nil) {
+            self.kind = kind; self.name = name; self.data = data; self.preview = preview
+        }
+
+        var label: String { name }
+    }
+
+    struct AttachmentTarget: Equatable {
+        fileprivate let conversation: String
+        fileprivate let selection: UUID
+    }
+    private var attachmentSelection = UUID()
+    private var attachmentDrafts: [String: [DraftAttachment]] = [:]
+    private var attachmentSends: [String: UUID] = [:]
+    var draftAttachments: [DraftAttachment] { selected.flatMap { attachmentDrafts[$0] } ?? [] }
+    var attachmentTarget: AttachmentTarget? {
+        selected.map { AttachmentTarget(conversation: $0, selection: attachmentSelection) }
+    }
+    var isSendingAttachments: Bool {
+        guard let id = selected else { return false }
+        if case .reserved(let message) = sending[id], !message.attachments.isEmpty { return true }
+        return attachmentSends[id] != nil
+    }
+    var canAttach: Bool {
+        selected != nil && host != nil && !isSendingAttachments && pendingMessage?.conversationID != selected
+    }
+    func addAttachments(_ items: [DraftAttachment], to target: AttachmentTarget, error importError: String? = nil) {
+        guard target == attachmentTarget, canAttach else { return }
+        var attachments = draftAttachments
+        var problem = importError
+        for item in items {
+            let sameKind = attachments.filter { $0.kind == item.kind }
+            guard item.data.count <= DraftAttachment.maxBytes else { problem = "Attachments must be 8 MiB or smaller."; continue }
+            if item.kind == .file, sameKind.count >= 4 {
+                problem = "You can attach up to four files per message."; continue
+            }
+            if item.kind == .photo, sameKind.count >= 8 || sameKind.reduce(item.data.count, { $0 + $1.data.count }) > 16 * 1024 * 1024 {
+                problem = "You can attach up to eight photos totaling 16 MiB per message."; continue
+            }
+            attachments.append(item)
+        }
+        attachmentDrafts[target.conversation] = attachments
+        if let problem { error = problem }
+    }
+    func removeAttachment(_ id: UUID) {
+        guard let selected else { return }
+        attachmentDrafts[selected]?.removeAll { $0.id == id }
+    }
+
     struct PendingMessage: Identifiable {
         let id = UUID()
         let expiresAt: ContinuousClock.Instant
         let conversationID: String
         let text: String
         let placement: RemoteOptimisticMessages.Placement
+        let attachments: [DraftAttachment]
+        fileprivate let attachmentSelection: UUID
         fileprivate var target: MessageTarget
         var rowID: String { "local-\(id.uuidString)" }
         // Transient transcript input only; never an authoritative snapshot.
         var transcriptMessage: RemoteJSON {
-            .object(["id": .string(rowID), "role": .string("user"), "text": .string(text)])
+            .object(["id": .string(rowID), "role": .string("user"), "text": .string(text),
+                     "attachmentLabels": .array(attachments.map { .string($0.label) })])
         }
     }
     fileprivate enum MessageTarget: Equatable {
@@ -120,6 +182,7 @@ extension RelayClient: RemoteTransport {}
     var selected: String? {
         didSet {
             guard selected != oldValue else { return }
+            attachmentSelection = UUID()
             illustrationGeneration = UUID()
             immediateSend = nil
             if pendingMessage?.conversationID != selected { cancelPendingMessage() }
@@ -385,7 +448,8 @@ extension RelayClient: RemoteTransport {}
     }
     var canSend: Bool {
         guard hostIsActive, host != nil, let id = selected, pendingMessage == nil,
-              !(drafts[id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+              !isSendingAttachments,
+              !draftAttachments.isEmpty || !(drafts[id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         return !isUpdatingConversation(id) && !isCancelling(id) && !uncertainSends.contains(id)
     }
     var canStop: Bool {
@@ -965,7 +1029,7 @@ extension RelayClient: RemoteTransport {}
         optimisticMessages = [:]
         deletions = RemoteSessionDeletions(); deferredHistoryRefreshes = []
         snapshotGeneration += 1
-        selected = nil; snapshot = .null; conversations = []; drafts = [:]
+        selected = nil; snapshot = .null; conversations = []; drafts = [:]; attachmentDrafts = [:]; attachmentSends = [:]
         hasLoadedConversations = false
     }
     @discardableResult func refresh() async throws -> Bool {
@@ -1422,6 +1486,7 @@ extension RelayClient: RemoteTransport {}
             cancellingOperations.removeValue(forKey: id)
             uncertainSends.remove(id)
             drafts.removeValue(forKey: id)
+            attachmentDrafts.removeValue(forKey: id)
         } catch {
             mutations.remove(.conversation(id))
             guard generation == hostGeneration else { return }
@@ -1450,16 +1515,19 @@ extension RelayClient: RemoteTransport {}
     /// Capture text/target and acquire background time in the button action, not
     /// in a later SwiftUI task that may start only after the scene backgrounds.
     @discardableResult func beginSend() -> Task<Void, Never>? {
-        guard !sceneIsBackground, canSend, let id = selected, let text = drafts[id] else { return nil }
+        guard !sceneIsBackground, canSend, let id = selected else { return nil }
+        let text = drafts[id] ?? "", attachments = draftAttachments
         let target = messageTarget(id)
         // A catalog entry can guide validation, but is not a resident transcript.
         // Capture appearance once; later validation must not recolor or reroute input.
         let placement: RemoteOptimisticMessages.Placement = target == .newTurn && snapshot.id == id
             && !RemoteMessageSubmission.isActive(snapshot) ? .transcript : .queue
         let message = PendingMessage(expiresAt: bufferNow().advanced(by: .seconds(30)),
-                                     conversationID: id, text: text, placement: placement, target: target)
+                                     conversationID: id, text: text, placement: placement, attachments: attachments,
+                                     attachmentSelection: attachmentSelection, target: target)
         beginSendIntent(message.id)
         drafts[id] = ""
+        attachmentDrafts.removeValue(forKey: id)
         if canModifyHost, conversationConnections[id] == connectionGeneration, sending[id] == nil, target != .unresolved {
             // Reserve the slot synchronously so a second button action depends on it.
             sending[id] = .reserved(message)
@@ -1484,31 +1552,76 @@ extension RelayClient: RemoteTransport {}
     func send() async { await beginSend()?.value }
     private func performSend(_ message: PendingMessage, target: MessageTarget) async {
         let id = message.conversationID, text = message.text, intent = message.id
-        defer { finishSendIntent(intent) }
-        guard !Task.isCancelled, bufferNow() < message.expiresAt, connected, sending[id]?.id == intent,
-              !sceneIsBackground || backgroundEnd != nil,
-              !isUpdatingConversation(id), !isCancelling(id) else {
+        let selection = message.attachmentSelection, generation = hostGeneration, connection = connectionGeneration
+        var attachments = message.attachments
+        defer {
+            if attachmentSends[id] == intent { attachmentSends.removeValue(forKey: id) }
+            finishSendIntent(intent)
+        }
+        func canDispatch() -> Bool {
+            !Task.isCancelled && connected && sending[id]?.id == intent
+                && (!sceneIsBackground || backgroundEnd != nil) && !isUpdatingConversation(id) && !isCancelling(id)
+                && generation == hostGeneration && connection == connectionGeneration
+        }
+        func restoreUnsent() {
+            guard generation == hostGeneration else { return }
             if immediateSend?.rowID == message.rowID { immediateSend = nil }
             if sending[id]?.id == intent { sending.removeValue(forKey: id) }
             if pendingMessage?.target == .afterSend(intent) { cancelPendingMessage() }
-            restoreDraft(text, for: id); return
+            restoreDraft(text, attachments: attachments, for: id)
         }
-        let path: String, body: RemoteJSON
+        guard canDispatch(), bufferNow() < message.expiresAt else { restoreUnsent(); return }
+        let path: String
+        var body: [String: RemoteJSON] = ["text": .string(text)]
         switch target {
-        case .newTurn:
-            path = "/v1/conversations/\(id)/turns"; body = .object(["text": .string(text)])
+        case .newTurn: path = "/v1/conversations/\(id)/turns"
         case .operation(let operation):
-            path = "/v1/conversations/\(id)/steer"; body = .object(["operationID": .string(operation), "text": .string(text)])
-        default:
-            sending.removeValue(forKey: id)
-            restoreDraft(text, for: id); return
+            path = "/v1/conversations/\(id)/steer"; body["operationID"] = .string(operation)
+        default: restoreUnsent(); return
         }
-        let flight = intent, generation = hostGeneration, connection = connectionGeneration
+        if !attachments.isEmpty {
+            attachmentSends[id] = intent
+            var images: [RemoteJSON] = [], files: [RemoteJSON] = []
+            do {
+                for index in attachments.indices {
+                    guard canDispatch(), selected == id, attachmentSelection == selection else { restoreUnsent(); return }
+                    let item = attachments[index], photo = item.kind == .photo
+                    let route = photo ? "images" : "files"
+                    let reference: RemoteJSON
+                    if let uploaded = item.uploaded { reference = uploaded }
+                    else {
+                        reference = try await client.request("POST", "/v1/conversations/\(id)/\(route)", body: .object([
+                            "name": .string(item.name), "base64": .string(item.data.base64EncodedString())]))
+                        guard UUID(uuidString: reference.id) != nil else {
+                            throw RemoteFailure("The host returned an invalid attachment reference.", kind: .notDispatched)
+                        }
+                        attachments[index].uploaded = reference
+                    }
+                    if photo { images.append(reference) } else { files.append(.string(reference.id)) }
+                }
+                guard canDispatch(), selected == id, attachmentSelection == selection else { restoreUnsent(); return }
+                // Uploading can outlast an operation. Never convert a steer into a new turn.
+                let refreshed = try await refreshConversation(id, newerThan: readTickets[id, default: 0])
+                guard canDispatch(), selected == id, attachmentSelection == selection else { restoreUnsent(); return }
+                guard refreshed, messageTargetAfterUpload(id) == target else {
+                    throw RemoteFailure("The conversation changed while preparing attachments.", kind: .notDispatched)
+                }
+                body["images"] = .array(images)
+                body["files"] = .array(files)
+            } catch {
+                restoreUnsent()
+                guard generation == hostGeneration, !Task.isCancelled else { return }
+                if selected == id { self.error = "\(error.localizedDescription) Your message is back in the draft." }
+                if !sceneIsBackground { await recordDisconnectedFailure(error, connection: connection) }
+                return
+            }
+        }
+        let flight = intent
         sending[id] = .dispatched(flight); error = nil; snapshotGeneration += 1
         let localID = optimisticMessages[id, default: RemoteOptimisticMessages()].begin(
-            text: text, snapshot: syncStates[id]?.snapshot ?? snapshot, placement: message.placement, id: message.rowID)
+            text: text, snapshot: syncStates[id]?.snapshot ?? snapshot, placement: message.placement, id: message.rowID, attachmentLabels: attachments.map(\.label))
         do {
-            let response = try await client.request("POST", path, body: body)
+            let response = try await client.request("POST", path, body: .object(body))
             guard generation == hostGeneration else { return }
             let needsSnapshot = optimisticMessages[id]?.accept(localID, response: response) ?? false
             if var send = immediateSend, send.rowID == localID, case .submitting(let read) = send.phase {
@@ -1521,6 +1634,7 @@ extension RelayClient: RemoteTransport {}
                 if pendingMessage?.target == .afterSend(flight) { pendingMessage?.target = .operation(operation) }
             } else if pendingMessage?.target == .afterSend(flight) { cancelPendingMessage() }
             sending.removeValue(forKey: id)
+            if attachmentSends[id] == intent { attachmentSends.removeValue(forKey: id) }
             snapshotGeneration += 1
             scheduleBufferedMessage()
             finishSendIntent(intent) // ACK, not history download, ends the assertion.
@@ -1533,8 +1647,12 @@ extension RelayClient: RemoteTransport {}
             // The dependent input is definitely unsent. Restore both drafts in
             // order, but never replay the command that crossed dispatch.
             if pendingMessage?.conversationID == id { cancelPendingMessage() }
-            restoreDraft(text, for: id)
+            // An uncertain command may already have consumed the uploaded resources.
             let kind = (error as? RemoteFailure)?.kind ?? .uncertain
+            if kind == .uncertain {
+                for index in attachments.indices { attachments[index].uploaded = nil }
+            }
+            restoreDraft(text, attachments: attachments, for: id)
             switch kind {
             case .notDispatched, .rejected:
                 self.error = "\(error.localizedDescription) Your message is back in the draft."
@@ -1559,9 +1677,19 @@ extension RelayClient: RemoteTransport {}
         do { try await refreshConversation(id) }
         catch { if generation == hostGeneration { await reportReadFailure(error, connection: connection) } }
     }
-    private func restoreDraft(_ text: String, for id: String) {
-        let newer = drafts[id] ?? ""
-        drafts[id] = newer.isEmpty ? text : text + "\n\n" + newer
+    private func messageTargetAfterUpload(_ id: String) -> MessageTarget {
+        guard let value = syncStates[id]?.snapshot else { return .unresolved }
+        if RemoteMessageSubmission.isActive(value) {
+            return value["operation"]["id"].string.map(MessageTarget.operation) ?? .unresolved
+        }
+        return .newTurn
+    }
+    private func restoreDraft(_ text: String, attachments: [DraftAttachment] = [], for id: String) {
+        if !text.isEmpty {
+            let newer = drafts[id] ?? ""
+            drafts[id] = newer.isEmpty ? text : text + "\n\n" + newer
+        }
+        if !attachments.isEmpty { attachmentDrafts[id] = attachments + (attachmentDrafts[id] ?? []) }
     }
     // Include the synchronous button action / task handoff as well as a
     // buffered follow-up. Neither is part of the reconciliation baseline.
@@ -1666,7 +1794,7 @@ extension RelayClient: RemoteTransport {}
         pendingMessage = nil
         bufferDeadline?.cancel(); bufferDeadline = nil
         bufferTask?.cancel(); bufferTask = nil; bufferTaskID = nil
-        restoreDraft(message.text, for: message.conversationID)
+        restoreDraft(message.text, attachments: message.attachments, for: message.conversationID)
         finishSendIntent(message.id)
     }
     private func scheduleBufferedMessage() {

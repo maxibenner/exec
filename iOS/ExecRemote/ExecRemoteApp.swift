@@ -570,11 +570,15 @@ private struct RemoteChatComposer: View {
     let store: RemoteStore
     @FocusState private var focused: Bool
     @State private var fieldHeight: CGFloat = 48
+    @State private var importingAttachments = false
     private var draft: Binding<String> {
         Binding(get: { store.selected.flatMap { store.drafts[$0] } ?? "" },
                 set: { if let id = store.selected { store.drafts[id] = $0 } })
     }
-    private var stopping: Bool { RemoteMessageSubmission.showsStop(snapshot: store.displaySnapshot, draft: draft.wrappedValue) }
+    private var stopping: Bool {
+        !store.isSendingAttachments && store.draftAttachments.isEmpty
+            && RemoteMessageSubmission.showsStop(snapshot: store.displaySnapshot, draft: draft.wrappedValue)
+    }
     private var field: some View {
         TextField("Message", text: draft, axis: .vertical)
             .focused($focused)
@@ -612,19 +616,24 @@ private struct RemoteChatComposer: View {
         }
         .accessibilityLabel(unsent != nil ? "Cancel Unsent Message" : stopping ? "Stop" : (store.active ? "Queue Message" : "Send"))
         .buttonBorderShape(.capsule)
-        .disabled(unsent == nil && !(stopping ? store.canStop : store.canSend))
+        .disabled(unsent == nil && !(stopping ? store.canStop : (store.canSend && !importingAttachments)))
     }
+    private var addAttachments: some View { ComposerAttachments(store: store, dismissKeyboard: { focused = false }, working: $importingAttachments) }
+
     var body: some View {
-        Group {
+        VStack(alignment: .leading, spacing: 8) {
+            if !store.draftAttachments.isEmpty { ComposerAttachmentStrip(store: store) }
             if #available(iOS 26.0, *) {
                 GlassEffectContainer(spacing: 8) {
                     HStack(alignment: .bottom, spacing: 8) {
+                        addAttachments.buttonStyle(.glass).buttonBorderShape(.circle)
                         field.glassEffect(.regular, in: RoundedRectangle(cornerRadius: 26)).overlay { outline }
                         action.buttonStyle(.glassProminent).frame(width: 48, height: fieldHeight)
                     }
                 }
             } else {
                 HStack(alignment: .bottom, spacing: 8) {
+                    addAttachments.buttonStyle(.plain).background(.regularMaterial, in: Circle())
                     field.background(.regularMaterial, in: RoundedRectangle(cornerRadius: 26)).overlay { outline }
                     action.buttonStyle(.plain).foregroundStyle(.white)
                         .frame(width: 48, height: fieldHeight)

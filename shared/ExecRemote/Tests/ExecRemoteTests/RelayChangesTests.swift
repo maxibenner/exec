@@ -168,8 +168,8 @@ private final class DispatchHook: @unchecked Sendable {
 }
 
 final class RelayChangesTests: XCTestCase, @unchecked Sendable {
-    private func connected(livenessTimeout: Duration = .seconds(70), beforeDispatch: @escaping @Sendable () -> Void = {}) async throws -> (RelayClient, FakeHost) {
-        let host = try FakeHost(), socket = FakeSocket(host)
+    private func connected(livenessTimeout: Duration = .seconds(70), readyFields: [String: RemoteJSON] = ["changeNotifications": .bool(true)], beforeDispatch: @escaping @Sendable () -> Void = {}) async throws -> (RelayClient, FakeHost) {
+        let host = try FakeHost(readyFields: readyFields), socket = FakeSocket(host)
         let client = RelayClient(livenessTimeout: livenessTimeout, beforeDispatch: beforeDispatch, makeSocket: { _ in socket })
         try await client.connect(host.paired)
         return (client, host)
@@ -276,6 +276,82 @@ final class RelayChangesTests: XCTestCase, @unchecked Sendable {
             let commands = await host.commands
             XCTAssertEqual(commands.count, 1)
             XCTAssertTrue(host.pipe.isClosed && host.directPipe.isClosed)
+        }
+    }
+
+    private static let uploadPath = "/v1/conversations/12345678-1234-1234-1234-123456789abc/files"
+    private static func uploadBody(_ base64: String) -> RemoteJSON {
+        .object(["name": .string("asset.bin"), "base64": .string(base64)])
+    }
+
+    func testLegacyHostDoesNotReceiveUploadsAndCanStillServeRequests() async throws {
+        let (client, host) = try await connected()
+        await assertFailure(Task { try await client.request("POST", Self.uploadPath, body: Self.uploadBody("AA==")) },
+                            kind: .notDispatched, message: "Update the agent on the Mac to upload attachments.")
+        let commands = await host.commands
+        XCTAssertTrue(commands.isEmpty)
+        try await health(client, host)
+        await client.disconnect()
+    }
+
+    func testCancelledUploadDrainsInOrderAndOnlyOneUploadCanBePending() async throws {
+        let (client, host) = try await connected(readyFields: ["attachmentUploads": .bool(true)])
+        let chunkSize = 128 * 1024
+        let limit = (8 * 1024 * 1024 + 2) / 3 * 4
+        // 8 MiB of 0xff: exercises the worst-case JSON slash escaping.
+        let base64 = String(repeating: "/", count: limit - 2) + "8="
+        let upload = Task { try await client.request("POST", Self.uploadPath, body: Self.uploadBody(base64)) }
+        let start = await host.nextCommand()
+        XCTAssertEqual(start["uploadPath"].string, Self.uploadPath)
+        XCTAssertEqual(start["size"].number, Double(limit))
+        await assertFailure(Task { try await client.request("POST", Self.uploadPath, body: Self.uploadBody("AA==")) }, kind: .notDispatched)
+        let next = Task { try await client.request("GET", "/v1/health") }
+        try await until { await client.queuedRequestCount == 1 }
+        upload.cancel()
+        do { _ = try await upload.value; XCTFail("Cancelled caller returned success") } catch is CancellationError {}
+
+        var offset = 0
+        var final = RemoteJSON.null
+        while offset < limit {
+            try await host.frame(.object(["id": start["id"], "uploadAck": .number(Double(offset))]))
+            let chunk = await host.nextCommand()
+            let count = min(chunkSize, limit - offset)
+            XCTAssertEqual(chunk["offset"].number, Double(offset))
+            XCTAssertEqual(chunk["id"], start["id"])
+            offset += count
+            let expected = offset == limit ? String(repeating: "/", count: count - 2) + "8=" : String(repeating: "/", count: count)
+            XCTAssertTrue(chunk["uploadData"].string == expected)
+            final = chunk
+        }
+        let queued = await client.queuedRequestCount
+        XCTAssertEqual(queued, 1)
+        try await host.reply(final, status: 201)
+        let health = await host.nextCommand()
+        XCTAssertEqual(health["path"].string, "/v1/health")
+        try await host.reply(health)
+        _ = try await next.value
+        let oversized = String(repeating: "A", count: limit + 4)
+        await assertFailure(Task { try await client.request("POST", Self.uploadPath, body: Self.uploadBody(oversized)) }, kind: .notDispatched)
+        await client.disconnect()
+    }
+
+    func testUploadDeliveryChangesOnlyAtFinalHandoff() async throws {
+        for final in [false, true] {
+            let (client, host) = try await connected(readyFields: ["attachmentUploads": .bool(true)])
+            let upload = Task { try await client.request("POST", Self.uploadPath, body: Self.uploadBody("AA==")) }
+            let start = await host.nextCommand()
+            if final {
+                try await host.frame(.object(["id": start["id"], "uploadAck": .number(0)]))
+                let chunk = await host.nextCommand()
+                XCTAssertEqual(chunk["uploadData"].string, "AA==")
+                host.pipe.close()
+            } else {
+                // A wrong authenticated offset fails closed without sending a body.
+                try await host.frame(.object(["id": start["id"], "uploadAck": .number(4)]))
+            }
+            await assertFailure(upload, kind: final ? .uncertain : .notDispatched)
+            let commands = await host.commands
+            XCTAssertEqual(commands.count, final ? 2 : 1)
         }
     }
 

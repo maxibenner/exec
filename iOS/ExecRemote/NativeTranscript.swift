@@ -1121,9 +1121,12 @@ enum TranscriptMessageStyle {
     static func contentWidth(in rowWidth: CGFloat) -> CGFloat { max(100, rowWidth - 2 * rowInset) }
     static func outgoingWidth(in contentWidth: CGFloat) -> CGFloat { contentWidth * 0.85 }
 
-    static func plainText(_ message: RemoteJSON) -> String {
-        let text = message["text"].string ?? ""
-        return message["images"].array.isEmpty ? text : text + "\n[Image attachment]"
+    static func plainText(_ message: RemoteJSON, showsImages: Bool = false) -> String {
+        var lines = [message["text"].string ?? ""].filter { !$0.isEmpty }
+        lines += message["files"].array.compactMap { $0["name"].string }.map { "📎 \($0)" }
+        lines += message["attachmentLabels"].array.compactMap(\.string).map { "📎 \($0)" }
+        if !showsImages, !message["images"].array.isEmpty { lines.append("[Image attachment]") }
+        return lines.joined(separator: "\n")
     }
 
     @MainActor static func configure(_ text: UITextView) {
@@ -1369,7 +1372,7 @@ private typealias BindImage = (TranscriptImageTile, MarkdownImageSource, String,
     }
     func configure(_ message: RemoteJSON, images: [RemoteTranscriptRow.ManagedImage], width: CGFloat,
                    imageAspectRatios: [UUID: CGFloat], bind: @escaping BindImage) {
-        let content = images.isEmpty ? TranscriptMessageStyle.plainText(message) : (message["text"].string ?? "")
+        let content = TranscriptMessageStyle.plainText(message, showsImages: !images.isEmpty)
         let useMarkdown = message["role"].string == "assistant"
         let user = message["role"].string == "user"
         let pastes = user ? MessagePasteRun.resolve(message["pasteRanges"], in: message["text"].string ?? "") : []

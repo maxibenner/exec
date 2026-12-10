@@ -139,6 +139,7 @@ impl Fixture {
                 .unwrap();
         assert_eq!(ready["ready"], true);
         assert_eq!(ready["directWebRTC"], true);
+        assert_eq!(ready["attachmentUploads"], true);
         (
             ready["deviceID"].as_str().unwrap().to_owned(),
             sender,
@@ -265,8 +266,8 @@ async fn revocation_closes_only_that_devices_sessions_on_the_existing_host_socke
     let mut fixture = Fixture::new().await;
     let (revoked_key, revoked_public) = crypto::keypair();
     let invitation = fixture.remote.invite().await.unwrap();
-    let revoked = fixture
-        .authenticate("revoked-1", &revoked_key, invitation["secret"].as_str())
+    let (revoked, mut sender, mut receiver) = fixture
+        .session("revoked-1", &revoked_key, invitation["secret"].as_str())
         .await;
     let same_device = fixture.authenticate("revoked-2", &revoked_key, None).await;
     assert_eq!(same_device, revoked);
@@ -275,6 +276,24 @@ async fn revocation_closes_only_that_devices_sessions_on_the_existing_host_socke
     let healthy = fixture
         .authenticate("healthy", &healthy_key, invitation["secret"].as_str())
         .await;
+
+    let id = crate::core::new_id();
+    let start = json!({"id":id, "uploadPath":format!("/v1/conversations/{id}/files"), "name":"file.bin", "size":UPLOAD_CHUNK + 4});
+    for (value, offset) in [
+        (start, 0),
+        (
+            json!({"id":id, "offset":0, "uploadData":"A".repeat(UPLOAD_CHUNK)}),
+            UPLOAD_CHUNK,
+        ),
+    ] {
+        let data = json!({"ciphertext":crypto::seal(&mut sender, &serde_json::to_vec(&value).unwrap()).unwrap()});
+        fixture.send("data", "revoked-1", data.to_string()).await;
+        let ack = fixture.frame().await;
+        assert_eq!(ack.client, "revoked-1");
+        let ack: Value =
+            serde_json::from_slice(&open_data(&mut receiver, &ack.data).unwrap()).unwrap();
+        assert_eq!(ack, json!({"id":id,"uploadAck":offset}));
+    }
 
     fixture.remote.revoke(&revoked).await.unwrap();
     let mut closed = Vec::new();

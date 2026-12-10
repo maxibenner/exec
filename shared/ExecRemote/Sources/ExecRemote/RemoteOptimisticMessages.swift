@@ -15,6 +15,7 @@ public struct RemoteOptimisticMessages {
     private struct Pending {
         let id: String
         let text: String
+        let attachmentLabels: [String]
         let placement: Placement
         let previousMessageIDs: Set<String>
         let previousLastMessageID: String?
@@ -47,9 +48,9 @@ public struct RemoteOptimisticMessages {
     public init() {}
 
     @discardableResult
-    public mutating func begin(text: String, snapshot: RemoteJSON, placement: Placement, id: String = "local-\(UUID().uuidString)") -> String {
+    public mutating func begin(text: String, snapshot: RemoteJSON, placement: Placement, id: String = "local-\(UUID().uuidString)", attachmentLabels: [String] = []) -> String {
         let messages = Self.messages(snapshot)
-        pending.append(Pending(id: id, text: text, placement: placement,
+        pending.append(Pending(id: id, text: text, attachmentLabels: attachmentLabels, placement: placement,
                                previousMessageIDs: Set(messages.compactMap { $0["id"].string }),
                                previousLastMessageID: messages.last?["id"].string,
                                previousTranscriptTail: snapshot["messages"].array.last?["id"].string,
@@ -146,7 +147,8 @@ public struct RemoteOptimisticMessages {
             if !input.accepted, let read = input.latestRead, input.hasPossibleEcho(in: read.snapshot) { continue }
             let key = input.placement.rawValue
             value[key] = .array((value[key]?.array ?? []) + [
-                .object(["id": .string(input.id), "role": .string("user"), "text": .string(input.text)])
+                .object(["id": .string(input.id), "role": .string("user"), "text": .string(input.text),
+                         "attachmentLabels": .array(input.attachmentLabels.map(RemoteJSON.string))])
             ])
         }
         // A spinner is only a bridge over the unchanged pre-send snapshot.

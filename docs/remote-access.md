@@ -38,15 +38,21 @@ No external STUN or TURN servers are configured. Direct connections therefore ne
 
 Remote `DELETE /v1/conversations/:id` uses the existing durable deletion handler; active work still rejects with 409. The iOS list uses standard full-swipe destructive actions without an extra confirmation dialog. Mac catalog refresh removes deleted conversations. An unsent Mac-local draft is retained as an explicitly read-only **Unsent draft** entry for copying, never resubmitted or silently discarded by another device's deletion.
 
+### Attachment uploads
+
+Paired clients can upload up to 8 MiB per asset with `POST /v1/conversations/:id/files` or `/images`, using `{name, base64}`. The authenticated `ready` frame advertises `attachmentUploads`; without it, the shared client asks the user to update the agent before sending anything.
+
+The ordered channel stages one upload at a time. An `{id, uploadPath, name, size}` frame declares the base64 byte count. The host acknowledges offset zero, then acknowledges each non-final `{id, offset, uploadData}` frame with `{id, uploadAck}` (the next byte offset). Chunks are 128 KiB except for the final remainder. Only the final chunk can dispatch the existing API handler; it gets the ordinary API reply. Staging expires after two minutes or ends on disconnect or revocation. Neither the ordinary 192 KiB request cap nor the 1 MiB frame limit is raised.
+
 ## Request delivery outcomes
 
 `RelayClient` supplies `RemoteFailure.kind` from delivery evidence, not error text or connection status:
 
-- `.notDispatched`: disconnected preflight, full queue, oversized/unencodable request, pre-handoff sealing/encoding failure, or a queued request discarded when the connection ends. No command reached the socket handoff.
+- `.notDispatched`: disconnected preflight, full queue, oversized/unencodable request, pre-handoff sealing/encoding failure, or a queued request discarded when the connection ends. No dispatch-capable frame reached the socket handoff. A partial upload may have been staged but cannot take effect.
 - `.rejected`: a complete authenticated API error explicitly contains `"delivery":"rejected"`. The backend adds this optional, backward-compatible metadata only at proven pre-effect service gates; it is not inferred from status codes.
-- `.uncertain`: any failure after handing the active request to the socket, including send failure, lost/malformed reply or request timeout. API errors without recognized metadata also remain uncertain, including legacy errors, 500s and storage-recovery 409s. The safe API diagnostic is preserved.
+- `.uncertain`: any failure after handing the active request (the final chunk for uploads) to the socket, including send failure, lost/malformed reply or request timeout. API errors without recognized metadata also remain uncertain, including legacy errors, 500s and storage-recovery 409s. The safe API diagnostic is preserved.
 
-Active and queued requests on the same lost connection can therefore have different kinds. No outcome authorizes automatic command replay. Queued cancellation still prevents sealing; cancellation after dispatch detaches the caller while the ordered pump drains the accepted response and advances HPKE. Reconnection never carries old commands forward.
+Active and queued requests on the same lost connection can therefore have different kinds. No outcome authorizes automatic command replay. Queued cancellation still prevents sealing; cancellation after dispatch detaches the caller while the ordered pump drains the accepted response and advances HPKE. An upload whose staging has begun drains in the same order, even if its caller cancels. Reconnection never carries old commands forward.
 
 `GET /v1/library` returns 409 during a pending write rather than an old value. Only a fresh settled successful read may recover a lost client-write acknowledgement; a failed storage acknowledgement requires profile reload before authoritative reads succeed. See [API settlement and error metadata](api.md).
 

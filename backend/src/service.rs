@@ -1638,12 +1638,21 @@ async fn handle(
 
 /// Accepted catalog writes outlive the tunnel task; service shutdown awaits them.
 pub(crate) async fn remote_request(host: Arc<Host>, request: Request<Body>) -> Response<Body> {
+    remote_request_with_upload(host, request, None).await
+}
+
+pub(crate) async fn remote_request_with_upload(
+    host: Arc<Host>,
+    request: Request<Body>,
+    upload_slot: Option<tokio::sync::OwnedSemaphorePermit>,
+) -> Response<Body> {
     let handlers = host.handlers.clone();
     let cancel = host.stop.child_token();
     let changes_stream = request.method() == "GET" && request.uri().path() == "/v1/changes";
     let guard = cancel.clone().drop_guard();
     let response = handlers
         .spawn(async move {
+            let _upload_slot = upload_slot;
             match handle(host, request, cancel, true).await {
                 Ok(response) => response,
                 Err(error) => error.response(),
