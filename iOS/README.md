@@ -86,7 +86,9 @@ Tap the gear on the sessions page to open Settings. **General** contains automat
 
 New Session shows the selected workspace and its path, model and reasoning pickers, and a Tools row. Workspace and Tools open in the same navigation stack. When the draft is ready and the host is connected, tap the blue **Create** button to start the session.
 
-Choose Folder browses directories on the selected Mac. The first row, **Up One Level**, appears only when the Mac supplies an enclosing folder. Tap it to move up, or open a subfolder to move down. Use the top Back button to return to New Session without changing the draft; only **Choose** applies the displayed folder. Workspace browsing is disabled while offline and re-enables after connection recovery. An already-open picker shows a small centered grey **Connect to the host first.** message if disconnected, without an error row; it retains its last valid folder choice and reloads on reconnection. While a directory read is pending, **Choose** still applies the last displayed valid folder.
+The folder picker’s title is the displayed folder’s name; on iOS 26 and later, its host path appears underneath. Tap the title and use **Show Full Path** or **Copy Path** when the path is truncated or no subtitle is available. **Up One Level** appears first only when the host supplies an enclosing folder. Open a subfolder to move down, or use Back (including the edge swipe) to retrace your steps without changing the draft.
+
+Only **Choose** in the top-right applies a folder. The title, path menu, and choice all refer to the last successfully displayed directory, never a pending or failed request. Until the first successful read, **Choose** is disabled. Browsing cannot start offline; an already-open picker shows **Connect to the host first.**, retains its last valid choice, and reloads on reconnection.
 
 The Tools list follows the Mac's visible order without group headings; Wait and Delegate stay enabled and are not listed. Other tool selections start from the host defaults and apply only to the new session.
 
