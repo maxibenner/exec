@@ -32,7 +32,7 @@ import ExecTranscript
 
 protocol RemoteTransport: Sendable {
     var isConnected: Bool { get async }
-    func connect(_ host: PairedHost) async throws
+    func connect(_ host: PairedHost) async throws -> RemoteHostType?
     func disconnect() async
     func changes() async throws -> AsyncThrowingStream<RemoteChangeNotification, Error>?
     func stopChanges() async
@@ -49,6 +49,12 @@ extension RemoteTransport {
     }
 }
 extension RelayClient: RemoteTransport {}
+
+/// One directory write for the pairing credential and optional authenticated report.
+struct PairingUpdate {
+    let credential: PairedHost
+    let reportedType: RemoteHostType?
+}
 
 @MainActor @Observable final class RemoteStore {
     static let hostConnectionRequiredMessage = "Connect to the host first."
@@ -421,14 +427,15 @@ extension RelayClient: RemoteTransport {}
     // Only the switcher retains a fully applied notice across disconnects.
     @ObservationIgnored private var cachedHostNotice: RemoteChangeNotification?
     private let clientLabel: () -> String?
-    private let saveHost: (PairedHost) throws -> Void
+    private let saveHost: (PairingUpdate) throws -> Void
+    @ObservationIgnored private var pendingPairingUpdate: PairingUpdate?
     private let forgetHost: () throws -> Void
     init(client: any RemoteTransport = RelayClient(),
          imageCache: RemoteImageCache? = nil,
          backgroundTime: any SendBackgroundTime = NoSendBackgroundTime(),
          clientLabel: @escaping () -> String? = { nil },
          loadHost: () throws -> PairedHost? = { nil },
-         saveHost: @escaping (PairedHost) throws -> Void = { _ in },
+         saveHost: @escaping (PairingUpdate) throws -> Void = { _ in },
          forgetHost: @escaping () throws -> Void = {},
          sleep: @escaping @Sendable (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
          thinkingSleep: @escaping @Sendable (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
@@ -733,7 +740,7 @@ extension RelayClient: RemoteTransport {}
             let invitation = try PairingInvitation.parse(text)
             let host = PairedHost(invitation: invitation, deviceName: ClientLabel.fallback)
             // Preserve the identity even when pairing acknowledgement is lost.
-            try saveHost(host)
+            try saveHost(PairingUpdate(credential: host, reportedType: nil))
             clearConversationState()
             replaceCredential(host)
             await connect()
@@ -769,13 +776,14 @@ extension RelayClient: RemoteTransport {}
             // Label only the encrypted hello; keep the saved pairing identity untouched.
             var handshake = credential
             handshake.deviceName = ClientLabel.normalized(clientLabel() ?? ClientLabel.fallback)
-            try await client.connect(handshake)
+            let reportedType = try await client.connect(handshake)
             guard generation == connectionGeneration, !Task.isCancelled else { return }
             hasConnectionFailure = false
             host.invitation.secret = nil
             // The paired key is already in memory. Never require a Keychain write
             // while locked; its WhenUnlockedThisDeviceOnly protection is unchanged.
-            if !sceneIsBackground { try saveHost(host) }
+            pendingPairingUpdate = PairingUpdate(credential: host, reportedType: reportedType ?? pendingPairingUpdate?.reportedType)
+            if !sceneIsBackground { persistPendingPairingUpdate() }
             self.host = host
             connected = true
             if sceneIsBackground {
@@ -802,6 +810,18 @@ extension RelayClient: RemoteTransport {}
             reconnectDelay = min(reconnectDelay * 2, 30)
         }
     }
+
+    private func persistPendingPairingUpdate() {
+        guard let pendingPairingUpdate else { return }
+        do {
+            try saveHost(pendingPairingUpdate)
+            self.pendingPairingUpdate = nil
+        } catch {
+            // Keep the accepted key and metadata in memory without blocking an authenticated session.
+            self.error = error.localizedDescription
+        }
+    }
+
     enum SceneState { case active, inactive, background }
 
     func activateHost() {
@@ -815,6 +835,7 @@ extension RelayClient: RemoteTransport {}
         purgeCachedImages()
         if host.map(RemoteImageCache.Namespace.init) != .init(credential) { imageCache.purge(.init(credential)) }
         host = credential
+        pendingPairingUpdate = nil
         cachedHostNotice = nil
     }
 
@@ -853,6 +874,8 @@ extension RelayClient: RemoteTransport {}
                 await setup?.value
                 await teardown?.value
                 guard !Task.isCancelled, generation == sceneGeneration, !sceneIsBackground else { return }
+                // A background send can authenticate while the Keychain is locked.
+                persistPendingPairingUpdate()
                 await observe()
             }
             return
@@ -959,6 +982,7 @@ extension RelayClient: RemoteTransport {}
             purgeCachedImages()
             clearConversationState()
             host = nil
+            pendingPairingUpdate = nil
             // Keep the foreground observer alive for a subsequent pairing.
             await disconnectConnection()
             error = nil

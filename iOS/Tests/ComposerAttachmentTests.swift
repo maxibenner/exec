@@ -8,7 +8,7 @@ private struct AttachmentTransport: RemoteTransport {
     let fileID = "cb29cd8e-85ae-4d0d-af25-fae5765ba142"
     let photoID = "67ba4998-3126-4680-9674-d07796bab472"
     var isConnected: Bool { get async { await base.isConnected } }
-    func connect(_ host: PairedHost) async throws { try await base.connect(host) }
+    func connect(_ host: PairedHost) async throws -> RemoteHostType? { try await base.connect(host) }
     func disconnect() async { await base.disconnect() }
     func request(_ method: String, _ path: String, body: RemoteJSON?) async throws -> RemoteJSON {
         let value = try await base.request(method, path, body: body)

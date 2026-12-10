@@ -26,6 +26,9 @@ actor ActionReadinessTransport: RemoteTransport {
     private var held: Set<String> = []
     private var waiters: [String: [UUID: CheckedContinuation<Void, Error>]] = [:]
 
+    private let reportedType: RemoteHostType?
+    init(reportedType: RemoteHostType? = nil) { self.reportedType = reportedType }
+
     func setFailConnections(_ value: Bool) { failConnections = value }
     static let syncPrefix = String(repeating: "a", count: 64)
     func setSnapshot(_ value: RemoteJSON) { snapshots[value["id"].string!] = value }
@@ -71,11 +74,12 @@ actor ActionReadinessTransport: RemoteTransport {
     private func cancelWaiter(_ id: UUID, key: String) {
         waiters[key]?.removeValue(forKey: id)?.resume(throwing: CancellationError())
     }
-    func connect(_ host: PairedHost) async throws {
+    func connect(_ host: PairedHost) async throws -> RemoteHostType? {
         connectionAttempts += 1
         try await waitIfHeld("CONNECT ")
         if failConnections { throw RemoteFailure("Host unavailable.") }
         isConnected = true
+        return reportedType
     }
     func disconnect() async {
         disconnections += 1

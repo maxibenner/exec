@@ -152,7 +152,8 @@ struct SharedSettingsScreen: View {
             case .hosts:
                 Section(header: Text("Paired Hosts").foregroundStyle(Color(uiColor: .label))) {
                     ForEach(workspace.savedHosts) { host in
-                        RemoteHostRow(name: host.name, isCurrent: host.id == workspace.selectedHostID,
+                        RemoteHostRow(host: host, isCurrent: host.id == workspace.selectedHostID,
+                                      setType: { workspace.setHostTypeOverride($0, for: host.id) },
                                       select: { hostAction(.select(host.id)) },
                                       rename: { workspace.renameHost(host.id, to: $0) },
                                       forget: { hostAction(.forget(host.id)) })
@@ -298,8 +299,17 @@ private struct SettingsTile: View {
 }
 
 private struct RemoteHostRow: View {
-    let name: String
+    let host: SavedHost
     let isCurrent: Bool
+    let setType: (RemoteHostType?) -> Void
+    private var name: String { host.name }
+    private var appearance: (symbol: String, label: String) {
+        switch host.effectiveHostType {
+        case .mac: ("desktopcomputer", "Mac")
+        case .server: ("server.rack", "Server")
+        case nil: ("network", "Remote host")
+        }
+    }
     let select: () -> Void
     let rename: (String) -> Void
     let forget: () -> Void
@@ -320,21 +330,29 @@ private struct RemoteHostRow: View {
                         }
                     }
                 } icon: {
-                    Image(systemName: "desktopcomputer")
-                        .foregroundStyle(isCurrent ? Color.accentColor : .secondary)
+                    Image(systemName: appearance.symbol)
+                        .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(Text(verbatim: name))
+            .accessibilityValue(Text(appearance.label))
             .accessibilityAddTraits(isCurrent ? .isSelected : [])
 
             Menu {
                 Button("Rename", systemImage: "pencil") { draftName = name; renaming = true }
+                Picker("Host Type", selection: Binding(get: { host.hostTypeOverride }, set: setType)) {
+                    Text("Automatic").tag(nil as RemoteHostType?)
+                    Label("Mac", systemImage: "desktopcomputer").tag(RemoteHostType.mac as RemoteHostType?)
+                    Label("Server", systemImage: "server.rack").tag(RemoteHostType.server as RemoteHostType?)
+                }
+                .pickerStyle(.menu)
                 Button("Forget Host", systemImage: "trash", role: .destructive) { forgetting = true }
             } label: {
                 Image(systemName: "ellipsis.circle")
+                    .foregroundStyle(Color(uiColor: .secondaryLabel))
                     .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
             }

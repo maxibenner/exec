@@ -37,7 +37,8 @@ import ExecRemote
         let unpaired = arguments.contains("--unpaired-fixture")
         let demos = !unpaired && arguments.contains("--multi-host-fixture") ? DemoMac.allCases : []
         let demoRecords = demos.map { demo in
-            (demo: demo, host: SavedHost(name: demo.name, credential: credential(named: demo.name, marker: demo.rawValue)))
+            (demo: demo, host: SavedHost(name: demo.name, credential: credential(named: demo.name, marker: demo.rawValue),
+                                         discoveredHostType: .mac))
         }
         let hosts: [SavedHost]
         if unpaired {
@@ -78,7 +79,7 @@ import ExecRemote
         self.folders = folders
     }
 
-    private func makeStore(for record: SavedHost, saveCredential: @escaping (PairedHost) throws -> Void) -> RemoteStore {
+    private func makeStore(for record: SavedHost, saveCredential: @escaping (PairingUpdate) throws -> Void) -> RemoteStore {
         let arguments = ProcessInfo.processInfo.arguments
         let offlineActions = arguments.contains("--offline-actions-fixture")
         let recovering = arguments.contains("--recovering-host-fixture")
@@ -382,7 +383,7 @@ private actor FixtureTransport: RemoteTransport {
 
     init(fixture: RemoteUIFixture) { self.fixture = fixture }
 
-    func connect(_ host: PairedHost) async throws {
+    func connect(_ host: PairedHost) async throws -> RemoteHostType? {
         connectionAttempts += 1
         let arguments = ProcessInfo.processInfo.arguments
         if connectionAttempts == 1, arguments.contains("--delayed-startup-fixture")
@@ -402,6 +403,7 @@ private actor FixtureTransport: RemoteTransport {
             throw RemoteFailure("Fixture host is offline.")
         }
         isConnected = true
+        return arguments.contains("--server-host-fixture") ? .server : .mac
     }
     func disconnect() { isConnected = false }
     func request(_ method: String, _ path: String, body: RemoteJSON?) async throws -> RemoteJSON {

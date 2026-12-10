@@ -77,7 +77,7 @@ actor FakeTransport: RemoteTransport {
     }
     func releaseRequest() { requestWaiter?.resume(); requestWaiter = nil }
 
-    func connect(_ host: PairedHost) async throws {
+    func connect(_ host: PairedHost) async throws -> RemoteHostType? {
         connectionAttempts += 1
         if holdConnection {
             holdConnection = false
@@ -86,6 +86,7 @@ actor FakeTransport: RemoteTransport {
         try Task.checkCancellation()
         if failConnections { throw RemoteFailure("Host unavailable.") }
         isConnected = true
+        return nil
     }
     func disconnect() {
         disconnections += 1

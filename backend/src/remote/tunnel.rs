@@ -113,6 +113,20 @@ struct Hello {
     name: String,
     invitation: Option<String>,
 }
+
+fn ready_payload(device: &str, launch_role: Option<&str>) -> Value {
+    // Display hint only: a standalone agent is a server even when running on macOS.
+    let host_type = if launch_role == Some("mac") {
+        "mac"
+    } else {
+        "server"
+    };
+    json!({
+        "ready": true, "version": crypto::VERSION, "deviceID": device, "hostType": host_type,
+        "changeNotifications": true, "directWebRTC": true, "attachmentUploads": true,
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Command {
@@ -577,12 +591,10 @@ impl RemoteAccess {
             .map_err(|_| Error::Internal)?;
         let response_context = crypto::response_context(&challenge, &client_encapsulated);
         let (enc, mut sender) = crypto::sender(key, &peer, &response_context, "host")?;
+        let launch_role = std::env::var("EXEC_AGENT_HOST_TYPE").ok();
         let ready = crypto::seal(
             &mut sender,
-            &serde_json::to_vec(
-                &json!({"ready":true,"version":crypto::VERSION,"deviceID":device,"changeNotifications":true,"directWebRTC":true,"attachmentUploads":true}),
-            )
-            .unwrap(),
+            &serde_json::to_vec(&ready_payload(&device, launch_role.as_deref())).unwrap(),
         )?;
         send(
             out,
@@ -815,6 +827,17 @@ mod connection_tests;
 mod tests {
     use super::*;
 
+    #[test]
+    fn ready_host_type_only_reports_mac_for_explicit_app_role() {
+        for (role, expected) in [
+            (None, "server"),
+            (Some("other"), "server"),
+            (Some("mac"), "mac"),
+        ] {
+            assert_eq!(ready_payload("fixture", role)["hostType"], expected);
+        }
+    }
+
     fn change(revision: &str) -> ChangeNotification {
         ChangeNotification {
             epoch: "epoch".into(),
@@ -1028,6 +1051,7 @@ mod tests {
         let challenge: Value =
             serde_json::from_str(&frames.recv().await.unwrap().envelope.data).unwrap();
         assert!(challenge.get("changeNotifications").is_none());
+        assert!(challenge.get("hostType").is_none());
         let challenge = challenge["challenge"].as_str().unwrap();
         let (enc, mut sender) =
             crypto::sender(&peer_private, &public, challenge, "client").unwrap();
@@ -1058,6 +1082,7 @@ mod tests {
             serde_json::from_slice(&crypto::open(&mut receiver, &packet.ciphertext).unwrap())
                 .unwrap();
         assert_eq!(ready["ready"], true);
+        assert!(matches!(ready["hostType"].as_str(), Some("mac" | "server")));
         // Capability is authenticated inside ready, never an unauthenticated
         // challenge flag. Unsubscribed clients receive no unsolicited notices.
         assert_eq!(ready["changeNotifications"], true);

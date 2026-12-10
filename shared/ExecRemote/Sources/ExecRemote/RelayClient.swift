@@ -1,6 +1,11 @@
 import Foundation
 import CryptoKit
 
+/// Appearance metadata only; never used to authorize requests or infer capabilities.
+public enum RemoteHostType: String, Codable, CaseIterable, Sendable {
+    case mac, server
+}
+
 public struct PairingInvitation: Codable, Sendable {
     public let version: Int
     public let relay: String
@@ -276,7 +281,9 @@ public actor RelayClient {
         return RemoteFailure("Connection ended before the request was sent. It was not retried.", kind: .notDispatched)
     }
 
-    public func connect(_ host: PairedHost) async throws {
+    /// Returns only this authenticated handshake's recognized host type, if any.
+    @discardableResult
+    public func connect(_ host: PairedHost) async throws -> RemoteHostType? {
         try Task.checkCancellation()
         guard !connecting, active == nil else { throw RemoteFailure("A request is still in progress.") }
         disconnect()
@@ -290,7 +297,7 @@ public actor RelayClient {
         }
         defer { deadline.cancel() }
         do {
-            try await withTaskCancellationHandler {
+            return try await withTaskCancellationHandler {
                 // The handshake owns receives until the pump starts; never two readers.
                 let challenge = try await Self.receive(socket)
                 guard generation == expected else { throw CancellationError() }
@@ -334,6 +341,7 @@ public actor RelayClient {
                         }
                     } catch { await self?.fail(Self.interrupted, generation: expected) }
                 }
+                return fields["hostType"]?.string.flatMap(RemoteHostType.init(rawValue:))
             } onCancel: {
                 socket.close()
                 Task { await self.fail(CancellationError(), generation: expected) }
