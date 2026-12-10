@@ -86,10 +86,7 @@ struct RootView: View {
                                     }
                                 } header: {
                                     Text(group.day.title(now: context.date))
-                                        .font(.title3.bold())
                                         .foregroundStyle(Color(uiColor: .label))
-                                        .textCase(nil)
-                                        .padding(.vertical, 8)
                                 }
                             }
                         }
