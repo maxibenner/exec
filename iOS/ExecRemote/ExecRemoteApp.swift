@@ -894,17 +894,31 @@ private struct HostFolderPicker: View {
                 .accessibilityIdentifier("host-folder-list")
             }
         }
-        .background(Color(uiColor: .systemGroupedBackground))
-        .navigationTitle(displayed.map { folderName($0.path) } ?? "Choose Folder")
-        .navigationBarTitleDisplayMode(.inline)
-        .modifier(FolderSubtitle(path: displayed?.path))
-        .toolbarTitleMenu {
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             if let path = displayed?.path {
-                Button("Show Full Path", systemImage: "folder") { showingPath = true }
-                Button("Copy Path", systemImage: "doc.on.doc") { UIPasteboard.general.string = path }
+                Button { showingPath = true } label: {
+                    Text(verbatim: path)
+                        .font(.footnote).foregroundStyle(.secondary)
+                        .lineLimit(2).truncationMode(.middle)
+                        .padding(.horizontal, 20)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .background(.bar)
+                .accessibilityLabel("Folder path")
+                .accessibilityValue(path)
+                .accessibilityHint("Shows the full path.")
+                .accessibilityIdentifier("host-folder-path")
             }
         }
+        .background(Color(uiColor: .systemGroupedBackground))
+        .navigationTitle(resolved.map { previous == nil ? "Choose Folder" : folderName($0.path) } ?? "Choose Folder")
+        .navigationBarTitleDisplayMode(.inline)
         .alert("Folder Path", isPresented: $showingPath) {
+            if let path = displayed?.path {
+                Button("Copy Path") { UIPasteboard.general.string = path }
+            }
             Button("Done", role: .cancel) {}
         } message: { Text(verbatim: displayed?.path ?? "") }
         .toolbar {
@@ -943,18 +957,6 @@ private struct HostFolderPicker: View {
         } catch {
             guard !Task.isCancelled, key == request else { return }
             failure = error.localizedDescription
-        }
-    }
-}
-
-private struct FolderSubtitle: ViewModifier {
-    let path: String?
-
-    func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            content.navigationSubtitle(path ?? "")
-        } else {
-            content
         }
     }
 }

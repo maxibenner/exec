@@ -528,7 +528,7 @@ import UIKit
         XCTAssertTrue(workspace.waitForExistence(timeout: 5))
         XCTAssertTrue(workspace.isEnabled)
         workspace.tap()
-        let folderBar = app.navigationBars["Workspace"]
+        let folderBar = app.navigationBars["Choose Folder"]
         XCTAssertTrue(folderBar.waitForExistence(timeout: 5))
         let child = app.buttons["host-folder-/Fixture/Workspace/Sources"]
         XCTAssertTrue(child.waitForExistence(timeout: 5))
@@ -921,7 +921,7 @@ import UIKit
         capture("host-recovered-unchanged-sheet-layout", app: app)
         wait(NSPredicate(format: "enabled == true"), on: workspace)
         workspace.tap()
-        let folderBar = app.navigationBars["Workspace"]
+        let folderBar = app.navigationBars["Choose Folder"]
         XCTAssertTrue(folderBar.waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["host-folder-/Fixture/Workspace/Sources"].waitForExistence(timeout: 5),
                       "Automatic recovery must re-enable normal host-folder browsing.")
@@ -972,7 +972,11 @@ import UIKit
         XCTAssertTrue(example.waitForExistence(timeout: 5))
         XCTAssertEqual(list.buttons.firstMatch.label, up.label)
         XCTAssertFalse(element("host-folder-location", in: app).exists)
-        let bar = app.navigationBars["Projects"]
+        let bar = app.navigationBars["Choose Folder"]
+        let footer = app.buttons["host-folder-path"]
+        XCTAssertEqual(footer.value as? String, "/Fixture/Projects")
+        XCTAssertGreaterThan(footer.frame.minY, app.frame.midY)
+        XCTAssertFalse(bar.buttons["Choose Folder"].exists, "The title is not a menu.")
         let choose = bar.buttons["Choose"]
         XCTAssertTrue(choose.exists)
         XCTAssertEqual(choose.value as? String, "/Fixture/Projects")
@@ -984,18 +988,19 @@ import UIKit
         let childChoose = app.navigationBars["Example"].buttons["Choose"]
         assertSameFrame(childChoose.frame, chooseFrame)
         XCTAssertEqual(childChoose.value as? String, "/Fixture/Projects/Example")
+        XCTAssertEqual(footer.value as? String, "/Fixture/Projects/Example")
         XCTAssertFalse(app.buttons["Cancel"].exists)
         up.tap()
         XCTAssertTrue(example.waitForExistence(timeout: 5))
         assertSameFrame(choose.frame, chooseFrame)
         XCTAssertEqual(choose.value as? String, "/Fixture/Projects")
-        bar.buttons["Projects"].tap()
-        XCTAssertTrue(app.buttons["Copy Path"].isHittable)
-        app.buttons["Show Full Path"].tap()
+        XCTAssertEqual(footer.value as? String, "/Fixture/Projects")
+        footer.tap()
         let pathAlert = app.alerts["Folder Path"]
         XCTAssertTrue(pathAlert.staticTexts["/Fixture/Projects"].exists)
+        XCTAssertTrue(pathAlert.buttons["Copy Path"].isHittable)
         pathAlert.buttons["Done"].tap()
-        app.navigationBars["Projects"].buttons.firstMatch.tap()
+        bar.buttons.firstMatch.tap()
         XCTAssertTrue(workspace.waitForExistence(timeout: 5), "Nested Up must pop, not stack another parent page.")
         XCTAssertTrue(workspace.label.contains("/Fixture/Projects/Horizon"), "Back discards folder browsing.")
 
@@ -1028,7 +1033,7 @@ import UIKit
         workspace.tap()
         app.buttons["host-folder-/Fixture/Workspace/Unavailable"].tap()
         XCTAssertTrue(app.staticTexts["Fixture folder is unavailable."].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.navigationBars["Workspace"].exists, "A failed read cannot become the displayed location.")
+        XCTAssertEqual(app.buttons["host-folder-path"].value as? String, "/Fixture/Workspace", "A failed read cannot become the displayed location.")
         let choose = app.buttons["Choose"]
         XCTAssertEqual(choose.value as? String, "/Fixture/Workspace")
         app.buttons["host-folder-/Fixture/Workspace/Sources"].tap()
@@ -1153,7 +1158,7 @@ import UIKit
         XCTAssertTrue(sources.waitForExistence(timeout: 5))
         sources.tap()
         XCTAssertTrue(sources.isEnabled, "Folder rows must stay interactive during reads.")
-        let choose = app.navigationBars["Workspace"].buttons["Choose"]
+        let choose = app.navigationBars["Choose Folder"].buttons["Choose"]
         XCTAssertTrue(choose.isEnabled, "The displayed valid folder remains selectable while loading.")
         XCTAssertEqual(choose.value as? String, "/Fixture/Workspace")
         choose.tap()
