@@ -701,7 +701,7 @@ struct NewChatScreen: View {
         let availabilityRequest = store.toolAvailabilityRequest(model: selectedModel, settings: store.library["settings"])
         NavigationStack(path: $path) {
             Form {
-                Section("Workspace") {
+                Section {
                     NavigationLink(value: SessionSetupPage.folder(name: workspaceName, path: workspace.isEmpty ? nil : workspace, enclosingPath: nil)) {
                         Label {
                             VStack(alignment: .leading, spacing: 3) {
@@ -716,6 +716,8 @@ struct NewChatScreen: View {
                     }
                     .disabled(!store.connected)
                     .accessibilityIdentifier("new-session-workspace")
+                } header: {
+                    Text("Workspace").foregroundStyle(Color(uiColor: .label))
                 }
                 Section {
                     Picker("Model", selection: $model) {
