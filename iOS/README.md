@@ -86,9 +86,9 @@ Tap the gear on the sessions page to open Settings. **General** contains automat
 
 New Session shows the selected workspace and its path, model and reasoning pickers, and a Tools row. Workspace and Tools open in the same navigation stack. When the draft is ready and the host is connected, tap the blue **Create** button to start the session.
 
-The folder picker opens with a plain **Choose Folder** title. Opening a subfolder shows its name in the navigation bar. The current host path stays in a footer below the list; tap it to see or copy the full path. **Up One Level** appears first only when the host supplies an enclosing folder. Open a subfolder to move down, or use Back (including the edge swipe) to retrace your steps without changing the draft.
+The folder picker opens with a plain **Choose Folder** title. Opening a subfolder shows its name in the navigation bar. The read-only **Location** row above the folder list shows the full host path; touch and hold it to copy the path. **up one level** appears first among the navigation rows only when the host supplies an enclosing folder. Open a subfolder to move down, or use Back (including the edge swipe) to retrace your steps without changing the draft.
 
-Only **Choose** in the top-right applies a folder. The footer and choice refer to the last successfully displayed directory, never a pending or failed request. Until the first successful read, **Choose** is disabled. Browsing cannot start offline; an already-open picker shows **Connect to the host first.**, retains its last valid choice, and reloads on reconnection.
+Only **Choose** in the top-right applies a folder. **Location** and the choice refer to the last successfully displayed directory, never a pending or failed request. Until the first successful read, **Choose** is disabled. Browsing cannot start offline; an already-open picker shows **Connect to the host first.**, retains its last valid choice, and reloads on reconnection.
 
 The Tools list follows the Mac's visible order without group headings; Wait and Delegate stay enabled and are not listed. Other tool selections start from the host defaults and apply only to the new session.
 

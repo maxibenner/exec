@@ -841,7 +841,6 @@ private struct HostFolderPicker: View {
     @State private var resolved: HostFolderListing?
     @State private var attempt = 0
     @State private var failure: String?
-    @State private var showingPath = false
 
     init(store: RemoteStore, initialPath: String?, previous: HostFolderListing?, choose: @escaping (String) -> Void) {
         self.store = store; self.previous = previous; self.choose = choose
@@ -855,75 +854,67 @@ private struct HostFolderPicker: View {
 
     var body: some View {
         let key = request
-        Group {
+        List {
+            if let displayed {
+                Section {
+                    LabeledContent("Location") {
+                        Text(verbatim: displayed.path)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.trailing)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("Location")
+                    .accessibilityValue(Text(verbatim: displayed.path))
+                    .accessibilityIdentifier("host-folder-path")
+                    .contextMenu {
+                        Button("Copy Path", systemImage: "doc.on.doc") { UIPasteboard.general.string = displayed.path }
+                    }
+                }
+                if store.connected {
+                    Section {
+                        if let parent = displayed.parent, parent.hasPrefix("/"), parent != displayed.path {
+                            Button("up one level", systemImage: "arrow.turn.left.up") {
+                                if parent == previous?.path {
+                                    dismiss() // Reuse the enclosing page already in the Back stack.
+                                } else {
+                                    requestedPath = parent
+                                    attempt += 1
+                                }
+                            }
+                        }
+                        ForEach(displayed.directories, id: \.path) { directory in
+                            folderRow(directory, in: displayed)
+                                .accessibilityIdentifier("host-folder-\(directory.path)")
+                        }
+                        if displayed.directories.isEmpty {
+                            Text("No subfolders").foregroundStyle(.secondary)
+                        }
+                    } footer: {
+                        if displayed.truncated { Text("This folder is too large to list completely. Some folders are not shown.") }
+                    }
+                }
+            }
+            if store.connected, let failure {
+                Section {
+                    Text(failure).foregroundStyle(.secondary)
+                    Button("Try Again") { attempt += 1 }
+                }
+            }
+        }
+        .accessibilityIdentifier("host-folder-list")
+        .overlay {
             if !store.connected {
                 Text(RemoteStore.hostConnectionRequiredMessage)
                     .font(.footnote).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .accessibilityIdentifier("host-folder-offline")
-            } else {
-                List {
-                    if let displayed {
-                        Section {
-                            if let parent = displayed.parent, parent.hasPrefix("/"), parent != displayed.path {
-                                Button("Up One Level", systemImage: "arrow.turn.up.left") {
-                                    if parent == previous?.path {
-                                        dismiss() // Reuse the enclosing page already in the Back stack.
-                                    } else {
-                                        requestedPath = parent
-                                        attempt += 1
-                                    }
-                                }
-                            }
-                            ForEach(displayed.directories, id: \.path) { directory in
-                                folderRow(directory, in: displayed)
-                                    .accessibilityIdentifier("host-folder-\(directory.path)")
-                            }
-                            if displayed.directories.isEmpty {
-                                Text("No subfolders").foregroundStyle(.secondary)
-                            }
-                        } footer: {
-                            if displayed.truncated { Text("This folder is too large to list completely. Some folders are not shown.") }
-                        }
-                    }
-                    if let failure {
-                        Section {
-                            Text(failure).foregroundStyle(.secondary)
-                            Button("Try Again") { attempt += 1 }
-                        }
-                    }
-                }
-                .overlay { if displayed == nil && failure == nil { ProgressView().accessibilityLabel("Loading folders") } }
-                .accessibilityIdentifier("host-folder-list")
-            }
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if let path = displayed?.path {
-                Button { showingPath = true } label: {
-                    Text(verbatim: path)
-                        .font(.footnote).foregroundStyle(.secondary)
-                        .lineLimit(2).truncationMode(.middle)
-                        .padding(.horizontal, 20)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .background(.bar)
-                .accessibilityLabel("Folder path")
-                .accessibilityValue(path)
-                .accessibilityHint("Shows the full path.")
-                .accessibilityIdentifier("host-folder-path")
+            } else if displayed == nil && failure == nil {
+                ProgressView().accessibilityLabel("Loading folders")
             }
         }
         .background(Color(uiColor: .systemGroupedBackground))
         .navigationTitle(resolved.map { previous == nil ? "Choose Folder" : folderName($0.path) } ?? "Choose Folder")
         .navigationBarTitleDisplayMode(.inline)
-        .alert("Folder Path", isPresented: $showingPath) {
-            if let path = displayed?.path {
-                Button("Copy Path") { UIPasteboard.general.string = path }
-            }
-            Button("Done", role: .cancel) {}
-        } message: { Text(verbatim: displayed?.path ?? "") }
         .toolbar {
             ToolbarItem(id: "host-folder-choose", placement: .confirmationAction) {
                 Button("Choose") { if let displayed { choose(displayed.path) } }
