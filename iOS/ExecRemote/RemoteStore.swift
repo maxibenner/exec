@@ -624,7 +624,7 @@ struct PairingUpdate {
                   photo.matches(reference, byteCount: item.data.count) else { continue }
             recentUploadedPhotos.removeAll { $0.conversation == cid && $0.asset == asset }
             recentUploadedPhotos.append(.init(conversation: cid, asset: asset, attachment: item))
-            imageCache.seedUpload(item.data, namespace, cid, asset: asset)
+            imageCache.seedUpload(item.data, namespace, cid, asset: asset, mediaType: photo.mediaType)
         }
         while recentUploadedPhotos.count > 32
             || recentUploadedPhotos.reduce(0, { $0 + $1.attachment.data.count }) > DraftAttachment.maxPhotoBytes {

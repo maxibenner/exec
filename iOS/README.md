@@ -62,7 +62,7 @@ Store tests additionally use a manually released thinking-delay clock and fake c
 
 Tap the **paperclip** left of the message field to choose files, select photos, or take a photo on a camera-equipped device. Picked items appear above the composer and can be removed before sending. You can send attachments without typing a message. The photo picker does not require full library access; the camera asks for permission on first use. Library and camera photos are resized to at most 2048 pixels on their longest edge and sent as JPEGs without the original metadata. Files are sent as chosen.
 
-Each attachment can be up to 8 MiB. A message can include up to four files and eight photos (16 MiB total for photos). Upload starts on Send and requires a host that supports remote attachment uploads. To open a chat directly on the simulator without pairing, launch with `--ui-fixture --open-composer-fixture`. You can check the menu and picker presentation in the simulator. Verify actual camera capture on an iPhone or iPad.
+Each attachment can be up to 8 MiB. A message can include up to four files and eight photos (16 MiB total for photos). Upload starts on Send and requires a host that supports remote attachment uploads. Sent photos preview immediately from the composer bytes. After upload, those bytes go into the same host- and conversation-scoped cache as downloaded images, so the sender does not have to download them again. To open a chat directly on the simulator without pairing, launch with `--ui-fixture --open-composer-fixture`. You can check the menu and picker presentation in the simulator. Verify actual camera capture on an iPhone or iPad.
 
 ## Transcript artifacts
 

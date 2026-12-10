@@ -139,21 +139,27 @@ struct RemoteImageCache: Sendable {
         return try await withCheckedThrowingContinuation { continuation in
             Self.io.async {
                 guard let (type, encoded) = Self.payload(response, for: image), encoded.utf8.count <= ((image.limit + 2) / 3) * 4,
-                      let data = Data(base64Encoded: String(encoded)), data.count <= image.limit,
-                      Self.mediaType(data, for: image) == type else {
+                      let data = Data(base64Encoded: String(encoded)),
+                      let payload = store(data, type: type, for: image, at: url) else {
                     continuation.resume(throwing: RemoteFailure("Invalid or oversized image response.")); return
                 }
-                // A full/unwritable cache must not prevent viewing valid host bytes.
-                try? write(data, to: url)
-                continuation.resume(returning: (data, type))
+                continuation.resume(returning: payload)
             }
         }
     }
 
-    /// Queue already-verified upload bytes before a history read can expose the asset.
-    @MainActor func seedUpload(_ data: Data, _ host: Namespace, _ conversation: UUID, asset: UUID) {
-        let url = file(host, conversation, Key(messageID: "", source: .asset(asset)))
-        Self.io.async { try? write(data, to: url) }
+    /// Queue the original upload bytes in the same asset slot as a download before history can expose them.
+    @MainActor func seedUpload(_ data: Data, _ host: Namespace, _ conversation: UUID, asset: UUID, mediaType: String) {
+        let image = Key(messageID: "", source: .asset(asset))
+        let url = file(host, conversation, image)
+        Self.io.async { _ = store(data, type: mediaType, for: image, at: url) }
+    }
+
+    private func store(_ data: Data, type: String, for image: Key, at url: URL) -> (Data, String)? {
+        guard data.count <= image.limit, Self.mediaType(data, for: image) == type else { return nil }
+        // A full or unwritable cache must not prevent viewing valid bytes.
+        try? write(data, to: url)
+        return (data, type)
     }
 
     private func write(_ data: Data, to url: URL) throws {
