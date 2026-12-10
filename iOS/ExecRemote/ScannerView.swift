@@ -62,6 +62,9 @@ private struct ScannerView: View {
                     ProgressView()
                 } else if authorization == .authorized && DataScannerViewController.isSupported && DataScannerViewController.isAvailable && failure == nil {
                     CameraScanner(scanned: scanned, failed: { failure = $0 })
+                        .clipShape(RoundedRectangle(cornerRadius: 24))
+                        // Match the native Back button’s inset.
+                        .padding([.horizontal, .bottom], 16)
                         .ignoresSafeArea(edges: .bottom)
                 } else {
                     ContentUnavailableView {
