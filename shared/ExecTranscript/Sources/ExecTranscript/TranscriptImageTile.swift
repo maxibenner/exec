@@ -1,5 +1,6 @@
 #if canImport(UIKit)
 import ImageIO
+import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
@@ -33,6 +34,12 @@ import UniformTypeIdentifiers
 
     private let preview = UIImageView()
     private let download = UIButton(type: .system)
+    private let downloadArrow = UIHostingConfiguration {
+        SendArrowGlyph()
+            .rotationEffect(.degrees(180))
+            .foregroundStyle(.primary)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }.margins(.all, 0).minSize(width: 0, height: 0).makeContentView()
     private let spinner = UIActivityIndicatorView(style: .medium)
 
     public override init(frame: CGRect) {
@@ -49,6 +56,12 @@ import UniformTypeIdentifiers
         configuration.contentInsets = .zero
         configuration.baseForegroundColor = .label
         download.configuration = configuration
+        downloadArrow.backgroundColor = .clear
+        downloadArrow.isUserInteractionEnabled = false
+        downloadArrow.accessibilityElementsHidden = true
+        downloadArrow.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        downloadArrow.frame = download.bounds
+        download.addSubview(downloadArrow)
         download.isAccessibilityElement = false // The entire tile is one VoiceOver target.
         download.addTarget(self, action: #selector(startLoading), for: .primaryActionTriggered)
         addSubview(preview); addSubview(download); addSubview(spinner)
@@ -132,6 +145,7 @@ import UniformTypeIdentifiers
 
     private func render() {
         download.isHidden = state != .ready && state != .failed
+        downloadArrow.isHidden = state != .ready
         if state == .loading { spinner.startAnimating() } else { spinner.stopAnimating() }
         accessibilityTraits = download.isHidden ? .image : [.button, .image]
         preview.isUserInteractionEnabled = state == .displayed && open != nil
@@ -140,8 +154,7 @@ import UniformTypeIdentifiers
         switch state {
         case .unavailable: accessibilityValue = "Preview unavailable"
         case .ready:
-            download.configuration?.preferredSymbolConfigurationForImage = .init(pointSize: 17, weight: .medium)
-            download.configuration?.image = UIImage(systemName: "arrow.down")
+            download.configuration?.image = nil // The shared, rotated send glyph supplies the label.
             accessibilityValue = "Download image"
         case .failed:
             download.configuration?.preferredSymbolConfigurationForImage = .init(pointSize: 15, weight: .medium)

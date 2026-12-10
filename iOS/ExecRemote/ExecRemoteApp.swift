@@ -610,10 +610,16 @@ private struct RemoteChatComposer: View {
             else if stopping { Task { await store.stop() } }
             else { store.beginSend() }
         } label: {
-            Image(systemName: unsent != nil ? "xmark" : stopping ? "stop.fill" : "arrow.up")
-                .font(.body.weight(.semibold))
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(Capsule())
+            Group {
+                if unsent != nil || stopping {
+                    Image(systemName: unsent != nil ? "xmark" : "stop.fill")
+                        .font(.body.weight(.semibold))
+                } else {
+                    SendArrowGlyph()
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Capsule())
         }
         .accessibilityLabel(unsent != nil ? "Cancel Unsent Message" : stopping ? "Stop" : (store.active ? "Queue Message" : "Send"))
         .buttonBorderShape(.capsule)
