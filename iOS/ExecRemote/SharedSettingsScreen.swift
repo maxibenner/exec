@@ -4,15 +4,16 @@ import SwiftUI
 enum SettingsHostAction { case connect, select(UUID), forget(UUID) }
 
 struct SharedSettingsScreen: View {
-    private enum Page: String, Hashable {
-        case general = "General", hosts = "Remote Hosts", model = "Default Model", prompt = "System Prompt"
+    private enum Page: String, Hashable, CaseIterable {
+        case general = "General", hosts = "Remote Hosts", model = "Default Model", prompt = "System Prompt", about = "About"
 
-        var icon: String {
+        var symbol: String? {
             switch self {
             case .general: "gearshape.fill"
             case .hosts: "globe"
             case .model: "cpu"
             case .prompt: "doc.text.fill"
+            case .about: nil
             }
         }
         // A light top plane and a deeper lower edge give each tile its own material.
@@ -22,6 +23,7 @@ struct SharedSettingsScreen: View {
             case .hosts: [Color(red: 0.88, green: 0.40, blue: 1), Color(red: 0.58, green: 0.05, blue: 0.94)]
             case .model: [Color(red: 0.47, green: 0.62, blue: 0.98), Color(red: 0.25, green: 0.23, blue: 0.63)]
             case .prompt: [Color(red: 0.36, green: 0.82, blue: 0.80), Color(red: 0.06, green: 0.43, blue: 0.48)]
+            case .about: []
             }
         }
         func matches(_ search: String) -> Bool {
@@ -30,6 +32,7 @@ struct SharedSettingsScreen: View {
             case .general: "General Automatic session titles Auto mode for new chats"
             case .model: "Default Model Automatic"
             case .prompt: "System Prompt Instructions"
+            case .about: AboutAppInfo.current.searchTerms
             }
             return search.isEmpty || terms.localizedCaseInsensitiveContains(search)
         }
@@ -71,7 +74,10 @@ struct SharedSettingsScreen: View {
                         if Page.prompt.matches(query) { row(.prompt, value: store.settings.hasUnsavedChanges ? "Edited" : nil) }
                     }
                 }
-                if ![Page.general, .hosts, .model, .prompt].contains(where: { $0.matches(query) }) {
+                if Page.about.matches(query) {
+                    Section { row(.about, value: AboutAppInfo.current.version) }
+                }
+                if !Page.allCases.contains(where: { $0.matches(query) }) {
                     ContentUnavailableView.search(text: query).listRowBackground(Color.clear)
                 }
             }
@@ -124,7 +130,11 @@ struct SharedSettingsScreen: View {
                 Label {
                     Text(page.rawValue)
                 } icon: {
-                    SettingsTile(symbol: page.icon, enamel: page.enamel)
+                    if let symbol = page.symbol {
+                        SettingsTile(symbol: symbol, enamel: page.enamel)
+                    } else {
+                        AboutAppIcon(size: 27)
+                    }
                 }
             }
             .frame(minHeight: 34)
@@ -135,6 +145,20 @@ struct SharedSettingsScreen: View {
     @ViewBuilder private func detail(_ page: Page) -> some View {
         Form {
             switch page {
+            case .about:
+                Section {
+                    VStack(spacing: 12) {
+                        AboutAppIcon(size: 76)
+                        Text(AboutAppInfo.current.name).font(.title2.weight(.semibold))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .listRowBackground(Color.clear)
+                }
+                Section {
+                    LabeledContent("Version", value: AboutAppInfo.current.version)
+                    LabeledContent("Build", value: AboutAppInfo.current.build)
+                }
             case .hosts:
                 RemoteHostSettings(workspace: workspace, hostAction: hostAction)
             case .general:
@@ -167,11 +191,39 @@ struct SharedSettingsScreen: View {
                 }
             }
         }
-        .disabled(page == .hosts ? (!workspace.canChangeHost || store.settings.hasUnsavedChanges) : !store.canEditSharedSettings)
+        .disabled(detailIsDisabled(page))
+    }
+
+    private func detailIsDisabled(_ page: Page) -> Bool {
+        switch page {
+        case .about: false
+        case .hosts: !workspace.canChangeHost || store.settings.hasUnsavedChanges
+        case .general, .model, .prompt: !store.canEditSharedSettings
+        }
     }
 
     private func patch(_ value: [String: RemoteJSON]) {
         Task { await store.mutate("PATCH", "/v1/library", .object(value)) }
+    }
+}
+
+private struct AboutAppIcon: View {
+    @ScaledMetric var size: CGFloat
+
+    private static let image = AboutAppInfo.current.iconNames.lazy.compactMap {
+        UIImage(named: $0, in: .main, compatibleWith: nil)
+    }.first
+
+    var body: some View {
+        if let image = Self.image {
+            Image(uiImage: image)
+                .renderingMode(.original)
+                .resizable()
+                .scaledToFit()
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: size * 0.22, style: .continuous))
+                .accessibilityHidden(true)
+        }
     }
 }
 
