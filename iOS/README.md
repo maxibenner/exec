@@ -74,7 +74,7 @@ Published HTML is the exception to on-demand image loading: when an interactive 
 
 ## Settings
 
-Tap the gear on the sessions page to open the searchable Settings index. **General** contains automatic session titles and auto mode. **Default Model** and **System Prompt** have their own pages. Edits to shared settings require a connection. **Remote Hosts** lists your saved Macs and lets you switch, connect, rename, or forget a host; forgetting requires confirmation. The host name above the session list remains a shortcut for switching Macs.
+Tap the gear on the sessions page to open Settings. **General** contains automatic session titles and auto mode. **Default Model** and **System Prompt** have their own pages. Edits to shared settings require a connection. **Remote Hosts** lists your saved Macs and lets you switch, connect, rename, or forget a host; forgetting requires confirmation. The host name above the session list remains a shortcut for switching Macs.
 
 **Apply** appears when the system prompt was edited. It dismisses immediately and sends one store-owned `PATCH /v1/library` in the background; failure reopens the preserved draft without retrying. The **×** closes unchanged settings without writing. Background library refreshes do not overwrite a dirty draft. An unchanged sheet can close offline; an unsaved prompt cannot be dismissed by swiping or applied while offline.
 

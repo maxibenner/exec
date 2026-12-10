@@ -28,6 +28,4 @@ struct AboutAppInfo {
             return nil
         }.first
     }
-
-    var searchTerms: String { "About \(name) Version \(version) Build \(build)" }
 }

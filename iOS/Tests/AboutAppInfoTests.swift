@@ -25,8 +25,5 @@ final class AboutAppInfoTests: XCTestCase {
         XCTAssertEqual(info.version, "3.7")
         XCTAssertEqual(info.build, "421")
         XCTAssertEqual(info.iconURL?.lastPathComponent, flatIcon.lastPathComponent)
-        for query in ["about", "version 3.7", "build 421"] {
-            XCTAssertTrue(info.searchTerms.localizedCaseInsensitiveContains(query), query)
-        }
     }
 }

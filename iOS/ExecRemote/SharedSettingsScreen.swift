@@ -4,7 +4,7 @@ import SwiftUI
 enum SettingsHostAction { case connect, select(UUID), forget(UUID) }
 
 struct SharedSettingsScreen: View {
-    private enum Page: String, Hashable, CaseIterable {
+    private enum Page: String, Hashable {
         case general = "General", hosts = "Remote Hosts", model = "Default Model", prompt = "System Prompt", about = "About"
 
         var symbol: String? {
@@ -26,23 +26,12 @@ struct SharedSettingsScreen: View {
             case .about: []
             }
         }
-        func matches(_ search: String) -> Bool {
-            let terms = switch self {
-            case .hosts: "Remote Hosts Mac Connect Pair Rename Forget Switch"
-            case .general: "General Automatic session titles Auto mode for new chats"
-            case .model: "Default Model Automatic"
-            case .prompt: "System Prompt Instructions"
-            case .about: AboutAppInfo.current.searchTerms
-            }
-            return search.isEmpty || terms.localizedCaseInsensitiveContains(search)
-        }
     }
 
     @Bindable var store: RemoteStore
     let workspace: HostWorkspace
     let hostAction: (SettingsHostAction) -> Void
     @State private var path: [Page]
-    @State private var search = ""
     @FocusState private var editingPrompt: Bool
 
     init(store: RemoteStore, workspace: HostWorkspace, hostAction: @escaping (SettingsHostAction) -> Void) {
@@ -60,32 +49,21 @@ struct SharedSettingsScreen: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
             List {
-                if Page.general.matches(query) || Page.hosts.matches(query) {
-                    Section {
-                        if Page.general.matches(query) { row(.general) }
-                        if Page.hosts.matches(query) { row(.hosts, value: workspace.savedHosts.first { $0.id == workspace.selectedHostID }?.name) }
-                    }
+                Section {
+                    row(.general)
+                    row(.hosts, value: workspace.savedHosts.first { $0.id == workspace.selectedHostID }?.name)
                 }
-                if Page.model.matches(query) || Page.prompt.matches(query) {
-                    Section {
-                        if Page.model.matches(query) { row(.model, value: store.hasLoadedLibrary ? modelName : nil) }
-                        if Page.prompt.matches(query) { row(.prompt, value: store.settings.hasUnsavedChanges ? "Edited" : nil) }
-                    }
+                Section {
+                    row(.model, value: store.hasLoadedLibrary ? modelName : nil)
+                    row(.prompt, value: store.settings.hasUnsavedChanges ? "Edited" : nil)
                 }
-                if Page.about.matches(query) {
-                    Section { row(.about, value: AboutAppInfo.current.version) }
-                }
-                if !Page.allCases.contains(where: { $0.matches(query) }) {
-                    ContentUnavailableView.search(text: query).listRowBackground(Color.clear)
-                }
+                Section { row(.about, value: AboutAppInfo.current.version) }
             }
             .listStyle(.insetGrouped)
             .accessibilityIdentifier("settings-form")
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $search, prompt: "Search Settings")
             .toolbar { ToolbarItem(placement: .topBarTrailing) { finishButton } }
             .navigationDestination(for: Page.self) { page in
                 detail(page)
