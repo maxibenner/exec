@@ -77,8 +77,8 @@ struct SharedSettingsScreen: View {
                         if page == .hosts {
                             ToolbarItem(placement: .primaryAction) {
                                 Menu {
-                                    Button("Pair via QR Code", systemImage: "qrcode.viewfinder") { pairingMethod = .qr }
-                                    Button("Set Up Manually", systemImage: "clipboard") { pairingMethod = .manual }
+                                    Button("Pair via QR Code", systemImage: "camera") { pairingMethod = .qr }
+                                    Button("Set Up Manually", systemImage: "keyboard") { pairingMethod = .manual }
                                 } label: { Label("Connect Host", systemImage: "plus") }
                                 .disabled(detailIsDisabled(.hosts))
                             }
