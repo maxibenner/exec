@@ -670,7 +670,7 @@ private struct ComposerFieldHeightKey: PreferenceKey {
 
 private enum SessionSetupPage: Hashable {
     case tools
-    case folder(title: String, path: String?, enclosingPath: String?)
+    case folder(path: String?, enclosingPath: String?)
 }
 
 // Keep the committing action visible when a compact toolbar overflows.
@@ -701,7 +701,7 @@ struct NewChatScreen: View {
         NavigationStack(path: $path) {
             Form {
                 Section("Workspace") {
-                    NavigationLink(value: SessionSetupPage.folder(title: "Choose Folder", path: workspace.isEmpty ? nil : workspace, enclosingPath: nil)) {
+                    NavigationLink(value: SessionSetupPage.folder(path: workspace.isEmpty ? nil : workspace, enclosingPath: nil)) {
                         Label {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(workspace.isEmpty ? "Choose Folder" : folderName(workspace)).font(.headline)
@@ -763,8 +763,8 @@ struct NewChatScreen: View {
                 switch page {
                 case .tools:
                     toolList(availability: store.toolAvailability(for: availabilityRequest))
-                case .folder(let title, let initial, let enclosingPath):
-                    HostFolderPicker(store: store, title: title, initialPath: initial, enclosingPath: enclosingPath) { selection in
+                case .folder(let initial, let enclosingPath):
+                    HostFolderPicker(store: store, initialPath: initial, enclosingPath: enclosingPath) { selection in
                         workspace = selection
                         path.removeAll()
                     }
@@ -835,7 +835,6 @@ private struct HostFolderPicker: View {
     }
 
     let store: RemoteStore
-    let title: String
     let initialPath: String?
     let enclosingPath: String?
     let choose: (String) -> Void
@@ -847,10 +846,6 @@ private struct HostFolderPicker: View {
     @State private var failure: String?
 
     private var requestedPath: String? { browsedParentPath ?? initialPath }
-    private var navigationTitle: String {
-        if enclosingPath != nil, let browsedParentPath { return folderName(browsedParentPath) }
-        return title
-    }
 
     // Choose always refers to a validated path, even before a child resolves.
     private var selectedPath: String? { resolved?.path ?? enclosingPath }
@@ -900,7 +895,7 @@ private struct HostFolderPicker: View {
                     }
                     if let resolved {
                         ForEach(resolved.directories, id: \.path) { directory in
-                            NavigationLink(value: SessionSetupPage.folder(title: directory.name, path: directory.path, enclosingPath: resolved.path)) {
+                            NavigationLink(value: SessionSetupPage.folder(path: directory.path, enclosingPath: resolved.path)) {
                                 Label(directory.name, systemImage: "folder")
                             }
                             .accessibilityIdentifier("host-folder-\(directory.path)")
@@ -934,7 +929,7 @@ private struct HostFolderPicker: View {
             }
         }
         .background(Color(uiColor: .systemGroupedBackground))
-        .navigationTitle(Text(verbatim: navigationTitle))
+        .navigationTitle("Choose Folder")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(id: "host-folder-choose", placement: .confirmationAction) {
