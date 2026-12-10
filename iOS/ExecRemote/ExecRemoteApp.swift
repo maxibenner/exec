@@ -663,6 +663,22 @@ private struct ComposerFieldHeightKey: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
+private enum SessionSetupPage: Hashable {
+    case tools
+    case folder(path: String?, previous: HostFolderListing?)
+}
+
+// Keep the committing action visible when a compact toolbar overflows.
+private extension ToolbarContent {
+    @ToolbarContentBuilder var prioritizeConfirmation: some ToolbarContent {
+        if #available(iOS 27.0, *) { visibilityPriority(.high) } else { self }
+    }
+}
+
+private func folderName(_ path: String) -> String {
+    path.split(separator: "/").last.map(String.init) ?? "/"
+}
+
 struct NewChatScreen: View {
     let store: RemoteStore
     let created: (String) -> Void
@@ -672,31 +688,30 @@ struct NewChatScreen: View {
     @State private var effort = ""
     @State private var tools = RemoteSessionCreation.ToolSelection(library: .null)
     @State private var initialized = false
-    @State private var choosingFolder = false
+    @State private var path: [SessionSetupPage] = []
     private var selectedModel: RemoteJSON { store.models.first { $0.id == model } ?? .null }
+
     var body: some View {
         let availabilityRequest = store.toolAvailabilityRequest(model: selectedModel, settings: store.library["settings"])
-        let availability = store.toolAvailability(for: availabilityRequest)
-        NavigationStack {
+        NavigationStack(path: $path) {
             Form {
-                Section(header: Text("Workspace").foregroundStyle(Color(uiColor: .label))) {
-                    Button {
-                        guard store.connected else { return }
-                        choosingFolder = true
-                    } label: {
-                        HStack {
-                            Image(systemName: "folder")
-                            Text(workspace.isEmpty ? "Choose Folder" : workspace)
-                                .foregroundStyle(workspace.isEmpty ? .secondary : .primary)
-                                .multilineTextAlignment(.leading)
-                            Spacer()
-                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
-                        }
+                Section("Workspace") {
+                    NavigationLink(value: SessionSetupPage.folder(path: workspace.isEmpty ? nil : workspace, previous: nil)) {
+                        Label {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(workspace.isEmpty ? "Choose Folder" : folderName(workspace)).font(.headline)
+                                if !workspace.isEmpty, workspace != "/" {
+                                    Text(workspace).font(.subheadline).foregroundStyle(.secondary)
+                                        .lineLimit(2).truncationMode(.middle)
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        } icon: { Image(systemName: "folder.fill").foregroundStyle(.tint) }
                     }
                     .disabled(!store.connected)
                     .accessibilityIdentifier("new-session-workspace")
                 }
-                Section(header: Text("Model selection").foregroundStyle(Color(uiColor: .label))) {
+                Section {
                     Picker("Model", selection: $model) {
                         ForEach(store.models, id: \.id) { model in Text(model["name"].string ?? model.id).tag(model.id) }
                     }
@@ -708,55 +723,77 @@ struct NewChatScreen: View {
                         }
                     }
                     .disabled(selectedModel["efforts"].array.isEmpty)
-                }
-                .disabled(!initialized)
-                Section(header: Text("Tools").foregroundStyle(Color(uiColor: .label))) {
-                    ForEach(RemoteSessionCreation.tools) { tool in
-                        Toggle(isOn: Binding(get: { tools.isEnabled(tool.id) },
-                                             set: { tools.setEnabled(tool.id, $0) })) {
-                            Label(tool.label, systemImage: tool.icon)
+                    NavigationLink(value: SessionSetupPage.tools) {
+                        LabeledContent("Tools") {
+                            if initialized {
+                                Text("\(RemoteSessionCreation.tools.count - tools.disabledTools.count) selected")
+                            }
                         }
-                        .disabled(availability[tool.id] != true)
-                        .opacity(availability[tool.id] == true ? 1 : 0.35)
-                        .accessibilityIdentifier("new-session-tool-\(tool.id)")
                     }
+                    .accessibilityIdentifier("new-session-tools")
                 }
                 .disabled(!initialized)
             }
             .accessibilityIdentifier("new-session-form")
-            .sheet(isPresented: $choosingFolder) {
-                HostFolderPicker(store: store, initialPath: workspace) { workspace = $0 }
-            }
             .navigationTitle("New Session")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel", systemImage: "xmark") { dismiss() }.labelStyle(.iconOnly).foregroundStyle(.secondary)
-                        .disabled(store.isCreatingSession)
+                    Button("Cancel", systemImage: "xmark", role: .cancel) { dismiss() }
+                        .labelStyle(.iconOnly).disabled(store.isCreatingSession)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Create") { Task {
-                        let body = RemoteSessionCreation.body(workspace: workspace, model: selectedModel,
-                                                              effort: effort, settings: store.library["settings"], tools: tools)
-                        await store.mutate("POST", "/v1/conversations", body) { value in
-                            created(value.id); dismiss()
-                        }
-                    } }.disabled(!workspace.hasPrefix("/") || !initialized || selectedModel.id.isEmpty || store.isCreatingSession || !store.canModifyHost)
-                        .modifier(PrimaryActionButtonStyle())
-                }
+                    Button("Create", action: createSession)
+                        .disabled(!workspace.hasPrefix("/") || !initialized || selectedModel.id.isEmpty
+                                  || store.isCreatingSession || !store.canModifyHost)
+                }.prioritizeConfirmation
             }
-            .onAppear(perform: initializeDefaults)
-            .onChange(of: store.hasLoadedLibrary) { _, _ in initializeDefaults() }
-            .onChange(of: model) { _, _ in resetEffort() }
-            .task(id: availabilityRequest) {
-                await store.refreshToolAvailability(availabilityRequest)
+            .disabled(store.isCreatingSession)
+            .navigationDestination(for: SessionSetupPage.self) { page in
+                switch page {
+                case .tools:
+                    toolList(availability: store.toolAvailability(for: availabilityRequest))
+                case .folder(let initial, let previous):
+                    HostFolderPicker(store: store, initialPath: initial, previous: previous) { selection in
+                        if let selection { workspace = selection }
+                        path.removeAll()
+                    }
+                }
             }
             .overlay(alignment: .bottom) {
-                if !choosingFolder {
-                    SessionNotice(message: Binding(get: { store.visibleError }, set: { store.error = $0 }))
-                }
+                SessionNotice(message: Binding(get: { store.visibleError }, set: { store.error = $0 }))
             }
         }
+        .onAppear(perform: initializeDefaults)
+        .onChange(of: store.hasLoadedLibrary) { _, _ in initializeDefaults() }
+        .onChange(of: model) { _, _ in resetEffort() }
+        .task(id: availabilityRequest) { await store.refreshToolAvailability(availabilityRequest) }
         .interactiveDismissDisabled(store.isCreatingSession)
+    }
+
+    private func toolList(availability: [String: Bool]) -> some View {
+        Form {
+            ForEach(RemoteSessionCreation.tools) { tool in
+                Toggle(isOn: Binding(get: { tools.isEnabled(tool.id) }, set: { tools.setEnabled(tool.id, $0) })) {
+                    Label(tool.label, systemImage: tool.icon)
+                }
+                .disabled(availability[tool.id] != true)
+                .accessibilityIdentifier("new-session-tool-\(tool.id)")
+            }
+        }
+        .accessibilityIdentifier("new-session-tools-list")
+        .navigationTitle("Tools")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func createSession() {
+        let body = RemoteSessionCreation.body(workspace: workspace, model: selectedModel,
+                                              effort: effort, settings: store.library["settings"], tools: tools)
+        Task {
+            await store.mutate("POST", "/v1/conversations", body) { value in
+                created(value.id); dismiss()
+            }
+        }
     }
     private func initializeDefaults() {
         guard !initialized, store.hasLoadedLibrary || store.library != .null else { return }
@@ -771,98 +808,134 @@ struct NewChatScreen: View {
     }
 }
 
-/// Native navigation/list controls over the agent's read-only directory endpoint.
-/// UIDocumentPicker would select an iPhone folder, not a workspace on the host.
+/// Paths come from the host, never from a phone URL or an inferred ancestor.
+private struct HostFolderListing: Decodable, Hashable {
+    struct Directory: Decodable, Hashable { let name: String; let path: String }
+    let path: String
+    let parent: String?
+    let directories: [Directory]
+    let truncated: Bool
+}
+
 private struct HostFolderPicker: View {
-    private struct LoadRequest: Hashable {
-        let path: String?
-        let connected: Bool
+    private struct LoadRequest: Equatable {
+        var path: String?
+        var attempt: Int
+        var connected: Bool
     }
 
     let store: RemoteStore
-    let choose: (String) -> Void
-    @Environment(\.dismiss) private var dismiss
-    @State private var listing: RemoteJSON = .null
+    let previous: HostFolderListing?
+    let finish: (String?) -> Void
     @State private var requestedPath: String?
-    @State private var readGeneration = 0
+    @State private var resolved: HostFolderListing?
+    @State private var attempt = 0
     @State private var failure: String?
-    init(store: RemoteStore, initialPath: String, choose: @escaping (String) -> Void) {
-        self.store = store; self.choose = choose
-        _requestedPath = State(initialValue: initialPath.isEmpty ? nil : initialPath)
+
+    init(store: RemoteStore, initialPath: String?, previous: HostFolderListing?, finish: @escaping (String?) -> Void) {
+        self.store = store; self.previous = previous; self.finish = finish
+        _requestedPath = State(initialValue: initialPath)
     }
-    private var currentPath: String? {
-        guard let path = listing["path"].string, path.hasPrefix("/") else { return nil }
-        return path
-    }
+
+    // Until the target is read successfully, both the rows and Choose refer
+    // to the last displayed listing, not the speculative request path.
+    private var displayed: HostFolderListing? { resolved ?? previous }
+    private var request: LoadRequest { LoadRequest(path: requestedPath, attempt: attempt, connected: store.connected) }
+
     var body: some View {
-        NavigationStack {
-            Group {
-                if !store.connected {
-                    Text(RemoteStore.hostConnectionRequiredMessage)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .accessibilityIdentifier("host-folder-offline")
-                } else {
-                    List {
+        let key = request
+        Group {
+            if !store.connected {
+                Text(RemoteStore.hostConnectionRequiredMessage)
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityIdentifier("host-folder-offline")
+            } else {
+                List {
+                    if let displayed {
                         Section {
-                            if let parent = listing["parent"].string {
-                                Button("back up", systemImage: "arrow.turn.left.up") { requestedPath = parent }
+                            ForEach(displayed.directories, id: \.path) { directory in
+                                folderRow(directory, in: displayed)
+                                    .accessibilityIdentifier("host-folder-\(directory.path)")
                             }
-                            ForEach(listing["directories"].array, id: \.folderPath) { directory in
-                                Button { requestedPath = directory["path"].string } label: {
-                                    Label(directory["name"].string ?? "Folder", systemImage: "folder")
-                                        .foregroundStyle(.tint)
-                                }
-                                .accessibilityIdentifier("host-folder-\(directory.folderPath)")
+                            if displayed.directories.isEmpty {
+                                Text("No subfolders").foregroundStyle(.secondary)
                             }
                         } header: {
-                            if let currentPath {
-                                Text(currentPath).font(.callout).textCase(nil).textSelection(.enabled)
-                                    .padding(.bottom, 8)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(folderName(displayed.path)).font(.title2.bold()).foregroundStyle(.primary)
+                                if displayed.path != "/" {
+                                    Text(displayed.path).font(.subheadline).foregroundStyle(.secondary)
+                                }
                             }
+                            .textCase(nil).accessibilityElement(children: .combine)
+                            .accessibilityIdentifier("host-folder-location")
+                        } footer: {
+                            if displayed.truncated { Text("This folder is too large to list completely. Some folders are not shown.") }
                         }
-                        if listing["truncated"].bool {
-                            Text("This folder is too large to list completely. Some folders are not shown.").font(.caption)
-                        }
-                        if let failure { Text(failure).foregroundStyle(.red) }
                     }
-                    .accessibilityIdentifier("host-folder-list")
+                    if let failure {
+                        Section {
+                            Text(failure).foregroundStyle(.secondary)
+                            Button("Try Again") { attempt += 1 }
+                        }
+                    }
                 }
+                .overlay { if displayed == nil && failure == nil { ProgressView().accessibilityLabel("Loading folders") } }
+                .accessibilityIdentifier("host-folder-list")
             }
-            .background(Color(uiColor: .systemGroupedBackground))
-            .navigationTitle("Choose Folder")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel", systemImage: "xmark") { dismiss() }.labelStyle(.iconOnly).foregroundStyle(.secondary)
+        }
+        .background(Color(uiColor: .systemGroupedBackground))
+        .navigationTitle(resolved.map { previous == nil ? "Choose Folder" : folderName($0.path) } ?? "Choose Folder")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Choose") { if let displayed { finish(displayed.path) } }
+                    .accessibilityValue(displayed?.path ?? "")
+                    .disabled(displayed == nil)
+            }.prioritizeConfirmation
+            if previous == nil, let parent = displayed?.parent {
+                // Back exits this first page. Only the server knows whether
+                // there is an enclosing folder above the initial workspace.
+                ToolbarItem(placement: .bottomBar) {
+                    Button("Enclosing Folder") { requestedPath = parent; attempt += 1 }
+                        .disabled(!store.connected)
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    // A pending or failed read does not invalidate the displayed folder.
-                    Button("Choose") { if let currentPath { choose(currentPath); dismiss() } }
-                        .disabled(currentPath == nil)
-                        .modifier(PrimaryActionButtonStyle())
-                }
-            }
-            .task(id: LoadRequest(path: requestedPath, connected: store.connected)) {
-                readGeneration += 1
-                let generation = readGeneration
-                failure = nil
-                guard store.connected else { return }
-                do {
-                    // Drain already-issued reads even after navigation or dismissal;
-                    // cancelling a secure-channel receive would close the shared socket.
-                    let path = requestedPath
-                    let request = Task { try await store.browseFolders(path, showHidden: false) }
-                    let value = try await request.value
-                    guard generation == readGeneration, !Task.isCancelled else { return }
-                    listing = value
-                } catch {
-                    guard generation == readGeneration, !Task.isCancelled else { return }
-                    failure = error.localizedDescription
+            } else if previous != nil {
+                ToolbarItem(placement: .bottomBar) {
+                    Button("Cancel", role: .cancel) { finish(nil) }
                 }
             }
         }
+        .task(id: key) { await load(key) }
+    }
+
+    @ViewBuilder private func folderRow(_ directory: HostFolderListing.Directory, in listing: HostFolderListing) -> some View {
+        let label = Label(directory.name, systemImage: "folder")
+        if resolved == nil {
+            // Selecting a sibling during a read replaces the pending target;
+            // it must not add another copy of the same parent to Back history.
+            Button { requestedPath = directory.path; attempt += 1 } label: { label }
+        } else {
+            NavigationLink(value: SessionSetupPage.folder(path: directory.path, previous: listing)) { label }
+        }
+    }
+
+    private func load(_ key: LoadRequest) async {
+        guard !Task.isCancelled, key == request else { return }
+        failure = nil
+        guard key.connected else { return }
+        do {
+            // Drain the issued read: cancelling a secure-channel receive would
+            // close the shared socket. Only the still-visible request may apply it.
+            let read = Task { try await store.browseFolders(key.path, showHidden: false) }
+            let listing = try await read.value.decoded(HostFolderListing.self)
+            guard !Task.isCancelled, key == request else { return }
+            guard listing.path.hasPrefix("/") else { throw RemoteFailure("Invalid host folder path.") }
+            resolved = listing
+        } catch {
+            guard !Task.isCancelled, key == request else { return }
+            failure = error.localizedDescription
+        }
     }
 }
-private extension RemoteJSON { var folderPath: String { self["path"].string ?? "" } }

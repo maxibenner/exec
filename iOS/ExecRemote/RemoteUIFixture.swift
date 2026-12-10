@@ -393,7 +393,11 @@ private actor FixtureTransport: RemoteTransport {
             // Leave the foreground transcript observable before any fresh read can succeed.
             try await Task.sleep(for: .seconds(12))
         }
-        if folderConnectionLost || arguments.contains("--settings-offline") || arguments.contains("--offline-actions-fixture")
+        if folderConnectionLost {
+            guard arguments.contains("--recover-folder-read") else { throw RemoteFailure("Fixture host is offline.") }
+            try await Task.sleep(for: .seconds(4))
+        }
+        if arguments.contains("--settings-offline") || arguments.contains("--offline-actions-fixture")
             || (arguments.contains("--recovering-host-fixture") && connectionAttempts == 1) {
             throw RemoteFailure("Fixture host is offline.")
         }
@@ -412,7 +416,7 @@ private actor FixtureTransport: RemoteTransport {
             precondition(method == "GET", "Offline actions must not dispatch host mutations.")
         }
         guard isConnected else { throw RemoteFailure("Fixture is disconnected.") }
-        if ProcessInfo.processInfo.arguments.contains("--folder-disconnect-fixture"),
+        if !folderConnectionLost, ProcessInfo.processInfo.arguments.contains("--folder-disconnect-fixture"),
            method == "POST", path == "/v1/workspaces/browse", body?["path"].string == "/Fixture/Workspace/Sources" {
             folderConnectionLost = true
             isConnected = false

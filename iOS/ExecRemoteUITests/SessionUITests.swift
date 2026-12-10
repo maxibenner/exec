@@ -539,14 +539,29 @@ import UIKit
         XCTAssertEqual(message.frame.midX, app.frame.midX, accuracy: 3)
         XCTAssertGreaterThan(message.frame.midY, folderBar.frame.maxY + 80)
         XCTAssertLessThan(message.frame.midY, app.frame.maxY - 80)
-        XCTAssertFalse(app.tables["host-folder-list"].exists, "Offline guidance must not appear in a white error row.")
+        XCTAssertFalse(element("host-folder-list", in: app).exists, "Offline guidance must not appear in a white error row.")
         XCTAssertFalse(app.staticTexts["Fixture folder connection lost."].exists)
-        XCTAssertTrue(folderBar.buttons["Cancel"].isEnabled)
+        XCTAssertTrue(app.buttons["Cancel"].isEnabled)
+        XCTAssertEqual(folderBar.buttons["Choose"].value as? String, "/Fixture/Workspace")
         XCTAssertTrue(folderBar.buttons["Choose"].isEnabled, "Keep the last valid folder choice available after a failed read.")
         capture("folder-picker-centered-offline-message", app: app)
-        folderBar.buttons["Cancel"].tap()
+        app.buttons["Cancel"].tap()
         XCTAssertTrue(app.navigationBars["New Session"].waitForExistence(timeout: 5))
         XCTAssertFalse(workspace.isEnabled)
+    }
+
+    func testOpenFolderPickerReloadsRequestedDirectoryAfterReconnect() {
+        let app = launch(["--folder-disconnect-fixture", "--recover-folder-read"])
+        app.buttons["New Session"].tap()
+        let workspace = app.buttons["new-session-workspace"]
+        workspace.tap()
+        app.buttons["host-folder-/Fixture/Workspace/Sources"].tap()
+        XCTAssertTrue(element("host-folder-offline", in: app).waitForExistence(timeout: 5))
+        XCTAssertEqual(app.buttons["Choose"].value as? String, "/Fixture/Workspace")
+        // No retry tap or re-navigation: the host reconnect triggers a fresh read.
+        XCTAssertTrue(app.buttons["host-folder-/Fixture/Workspace/Sources/App"].waitForExistence(timeout: 20))
+        app.buttons["Choose"].tap()
+        XCTAssertTrue(workspace.label.contains("/Fixture/Workspace/Sources"))
     }
 
     private func queuedBubbles(_ app: XCUIApplication) -> XCUIElementQuery {
@@ -879,7 +894,7 @@ import UIKit
         capture("host-recovered-unchanged-root-layout", app: app)
     }
 
-    func testAutomaticReconnectDoesNotMoveNewSessionSheetOrScrollInsets() throws {
+    func testAutomaticReconnectDoesNotMoveNewSessionForm() throws {
         let app = launch(["--recovering-host-fixture"])
         app.buttons["New Session"].tap()
         XCTAssertTrue(app.navigationBars["New Session"].waitForExistence(timeout: 5))
@@ -890,33 +905,26 @@ import UIKit
         XCTAssertFalse(app.buttons["Create"].isEnabled)
         let workspace = app.buttons["new-session-workspace"]
         XCTAssertFalse(workspace.isEnabled)
-        let form = element("new-session-form", in: app)
-        scrollToBottom(form)
-        // Scrolling can collapse the native navigation bar. Compare recovery
-        // with the settled post-scroll layout, not the initial expanded bar.
         var endTargets = targets
-        endTargets["new-session-tool-shell"] = .switch
+        endTargets["new-session-tools"] = .button
+        endTargets["new-session-workspace"] = .button
         let offlineEnd = try stableLayout(app, matching: endTargets)
-        let offlineLastRow = try frame("new-session-tool-shell", in: offlineEnd)
-        XCTAssertTrue(app.switches["new-session-tool-shell"].isHittable)
+        XCTAssertTrue(app.buttons["new-session-tools"].isHittable)
         XCTAssertTrue(connectionBanner(app).exists)
 
         wait(NSPredicate(format: "exists == false"), on: connectionBanner(app), timeout: 40)
         let onlineEnd = try stableLayout(app, matching: endTargets)
-        assertSameFrame(try frame("new-session-tool-shell", in: onlineEnd), offlineLastRow)
-        for name in targets.keys { assertSameFrame(try frame(name, in: onlineEnd), try frame(name, in: offlineEnd)) }
+        for name in endTargets.keys { assertSameFrame(try frame(name, in: onlineEnd), try frame(name, in: offlineEnd)) }
         wait(NSPredicate(format: "enabled == true"), on: app.buttons["Create"])
         XCTAssertTrue(app.buttons["Cancel"].isHittable)
         capture("host-recovered-unchanged-sheet-layout", app: app)
-        form.swipeDown()
-        form.swipeDown()
         wait(NSPredicate(format: "enabled == true"), on: workspace)
         workspace.tap()
         let folderBar = app.navigationBars["Choose Folder"]
         XCTAssertTrue(folderBar.waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["host-folder-/Fixture/Workspace/Sources"].waitForExistence(timeout: 5),
                       "Automatic recovery must re-enable normal host-folder browsing.")
-        folderBar.buttons["Cancel"].tap()
+        folderBar.buttons.firstMatch.tap()
         app.navigationBars["New Session"].buttons["Cancel"].tap()
     }
 
@@ -935,11 +943,77 @@ import UIKit
         }
     }
 
+    @discardableResult private func openTools(_ app: XCUIApplication) -> XCUIElement {
+        app.buttons["new-session-tools"].tap()
+        XCTAssertTrue(app.navigationBars["Tools"].waitForExistence(timeout: 5))
+        return element("new-session-tools-list", in: app)
+    }
+
+    private func leaveTools(_ app: XCUIApplication) {
+        app.navigationBars["Tools"].buttons.firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["New Session"].waitForExistence(timeout: 5))
+    }
+
+    func testFolderHierarchyAboveInitialWorkspaceAndCancelOrChoose() {
+        let app = launch(["--multi-host-fixture"])
+        app.buttons["New Session"].tap()
+        let workspace = app.buttons["new-session-workspace"]
+        XCTAssertTrue(workspace.label.contains("/Fixture/Projects/Horizon"))
+        XCTAssertTrue(app.buttons["new-session-tools"].isHittable)
+        XCTAssertFalse(app.switches["new-session-tool-shell"].exists)
+        capture("Exec-New-Session", app: app)
+        workspace.tap()
+        let up = app.buttons["Enclosing Folder"]
+        up.tap()
+        let example = app.buttons["host-folder-/Fixture/Projects/Example"]
+        XCTAssertTrue(example.waitForExistence(timeout: 5))
+        capture("Exec-Choose-Folder", app: app)
+        example.tap()
+        app.navigationBars["Example"].buttons.firstMatch.tap()
+        XCTAssertTrue(example.isHittable, "Native Back returns to the enclosing directory.")
+        up.tap()
+        XCTAssertTrue(app.buttons["host-folder-/Fixture/Projects"].waitForExistence(timeout: 5))
+        up.tap()
+        let fixture = app.buttons["host-folder-/Fixture"]
+        XCTAssertTrue(fixture.waitForExistence(timeout: 5))
+        XCTAssertFalse(up.exists, "No inferred parent above the host root.")
+        XCTAssertFalse(app.buttons["back up"].exists)
+        fixture.tap()
+        app.buttons["host-folder-/Fixture/Workspace"].tap()
+        app.buttons["Cancel"].tap()
+        XCTAssertTrue(workspace.label.contains("/Fixture/Projects/Horizon"), "Cancel discards all browsing.")
+        workspace.tap()
+        up.tap()
+        example.tap()
+        app.navigationBars["Example"].buttons["Choose"].tap()
+        XCTAssertTrue(workspace.label.contains("/Fixture/Projects/Example"))
+    }
+
+    func testFolderFailureAndLateSiblingReplyKeepLastValidChoice() {
+        let app = launch(["--slow-folders"])
+        app.buttons["New Session"].tap()
+        let workspace = app.buttons["new-session-workspace"]
+        workspace.tap()
+        app.buttons["host-folder-/Fixture/Workspace/Unavailable"].tap()
+        XCTAssertTrue(app.staticTexts["Fixture folder is unavailable."].waitForExistence(timeout: 5))
+        let choose = app.buttons["Choose"]
+        XCTAssertEqual(choose.value as? String, "/Fixture/Workspace")
+        app.buttons["host-folder-/Fixture/Workspace/Sources"].tap()
+        app.buttons["host-folder-/Fixture/Workspace/Tests"].tap()
+        wait(NSPredicate(format: "value == %@", "/Fixture/Workspace/Tests"), on: choose)
+        // Observe through the delayed Sources response, not just before it arrives.
+        let stale = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value != %@", "/Fixture/Workspace/Tests"), object: choose)
+        stale.isInverted = true
+        XCTAssertEqual(XCTWaiter.wait(for: [stale], timeout: 4), .completed)
+        choose.tap()
+        XCTAssertTrue(workspace.label.contains("/Fixture/Workspace/Tests"))
+    }
+
     func testNewSessionToolsFollowVisibleMacOrderWithoutOrchestrationOrGroupHeadings() throws {
         let app = launch()
         app.buttons["New Session"].tap()
         XCTAssertTrue(app.navigationBars["New Session"].waitForExistence(timeout: 5))
-        let form = element("new-session-form", in: app)
+        let form = openTools(app)
         var identifiers: [String] = []
         for _ in 0..<5 {
             let toggles = descendants(try form.snapshot()).filter {
@@ -980,7 +1054,7 @@ import UIKit
         let app = launch(["--tool-availability-fixture"])
         app.buttons["New Session"].tap()
         XCTAssertTrue(app.navigationBars["New Session"].waitForExistence(timeout: 5))
-        let form = element("new-session-form", in: app)
+        let form = openTools(app)
         scrollToBottom(form)
         let editable = app.switches["new-session-tool-edit_file"]
         wait(NSPredicate(format: "enabled == true"), on: editable)
@@ -999,10 +1073,10 @@ import UIKit
         XCTAssertEqual(screenshot.value as? String, "1")
         editable.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.5)).tap()
         XCTAssertEqual(editable.value as? String, "0")
-        form.swipeDown(); form.swipeDown()
+        leaveTools(app)
         app.buttons["new-session-model"].tap()
         app.buttons["Fixture Basic"].tap()
-        scrollToBottom(form)
+        scrollToBottom(openTools(app))
         wait(NSPredicate(format: "enabled == true"), on: editable)
         XCTAssertEqual(editable.value as? String, "0", "A configuration availability refresh must not reinitialize the draft")
         XCTAssertEqual(screenshot.value as? String, "1")
@@ -1015,7 +1089,7 @@ import UIKit
         let app = launch(["--slow-tool-availability"])
         app.buttons["New Session"].tap()
         XCTAssertTrue(app.navigationBars["New Session"].waitForExistence(timeout: 5))
-        scrollToBottom(element("new-session-form", in: app))
+        scrollToBottom(openTools(app))
         let shell = app.switches["new-session-tool-shell"]
         let screenshot = app.switches["new-session-tool-take_screenshot"]
         XCTAssertFalse(shell.isEnabled)
@@ -1032,7 +1106,7 @@ import UIKit
         let app = launch(["--slow-folders"])
         app.buttons["New Session"].tap()
         XCTAssertTrue(app.navigationBars["New Session"].waitForExistence(timeout: 5))
-        let form = element("new-session-form", in: app)
+        let form = openTools(app)
         let shell = app.switches["new-session-tool-shell"]
         scrollToBottom(form)
         XCTAssertTrue(shell.waitForExistence(timeout: 5))
@@ -1040,7 +1114,7 @@ import UIKit
         XCTAssertEqual(shell.value as? String, "0")
         shell.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.5)).tap()
         XCTAssertEqual(shell.value as? String, "1")
-        app.swipeDown()
+        leaveTools(app)
         app.buttons["new-session-workspace"].tap()
         let sources = app.buttons["host-folder-/Fixture/Workspace/Sources"]
         XCTAssertTrue(sources.waitForExistence(timeout: 5))
@@ -1048,12 +1122,14 @@ import UIKit
         XCTAssertTrue(sources.isEnabled, "Folder rows must stay interactive during reads.")
         let choose = app.navigationBars["Choose Folder"].buttons["Choose"]
         XCTAssertTrue(choose.isEnabled, "The displayed valid folder remains selectable while loading.")
-        capture("folder-read-pending", app: app)
+        XCTAssertEqual(choose.value as? String, "/Fixture/Workspace")
         choose.tap()
         XCTAssertTrue(app.navigationBars["New Session"].waitForExistence(timeout: 5))
-        scrollToBottom(form)
+        XCTAssertTrue(app.buttons["new-session-workspace"].label.contains("/Fixture/Workspace"))
+        scrollToBottom(openTools(app))
         XCTAssertTrue(shell.waitForExistence(timeout: 5))
         XCTAssertEqual(shell.value as? String, "1", "Returning from the picker must not reset the draft.")
+        leaveTools(app)
         XCTAssertTrue(app.buttons["Create"].isEnabled)
         app.buttons["Create"].tap()
         XCTAssertTrue(app.navigationBars["New Session 1"].waitForExistence(timeout: 10), app.debugDescription)
