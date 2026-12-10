@@ -38,17 +38,14 @@ struct RemoteAccessSettingsView: View {
                 Text("Exec must remain open and the Mac awake. Exec attempts to connect devices directly using WebRTC, with a relay as fallback. You can also [host your own relay](https://github.com/maxibenner/exec/tree/main/relay)")
                     .tint(AppColors.systemAccent)
             }
-            if status["enabled"].bool || !status["devices"].array.isEmpty {
+            let devices = status["devices"].array
+            if status["enabled"].bool || !devices.isEmpty {
                 Section {
-                    if status["devices"].array.isEmpty {
-                        Text("No paired devices").foregroundStyle(.secondary)
+                    if devices.isEmpty {
+                        pairedDeviceRow(nil)
                     }
-                    ForEach(status["devices"].array, id: \.selfID) { device in
-                        HStack {
-                            Text(device["name"].string ?? "Device")
-                            Spacer()
-                            Button("Revoke") { requestRevocation(of: device["id"].string) }
-                        }
+                    ForEach(devices, id: \.selfID) { device in
+                        pairedDeviceRow(device)
                     }
                 } header: {
                     Text("Paired Devices")
@@ -93,6 +90,24 @@ struct RemoteAccessSettingsView: View {
         .onDisappear {
             invitation = nil
             revokePrompt.cancel()
+        }
+    }
+
+    private func pairedDeviceRow(_ device: AgentJSON?) -> some View {
+        HStack {
+            if let device {
+                Text(device["name"].string ?? "Device")
+            } else {
+                Text("No paired devices").foregroundStyle(.secondary)
+            }
+            Spacer()
+            let revoke = Button("Revoke") { requestRevocation(of: device?["id"].string) }
+            if device != nil {
+                revoke
+            } else {
+                // Match the native row height without displaying a control.
+                revoke.hidden().accessibilityHidden(true)
+            }
         }
     }
 
