@@ -23,8 +23,11 @@ struct NativeTranscript: UIViewControllerRepresentable {
     typealias ImageData = @MainActor (String, String, MarkdownImageSource, Bool) async throws -> (Data, String)?
     typealias IllustrationImage = @MainActor (String, RemoteTranscriptRow.IllustrationImages, String, Bool) async throws -> String?
     typealias ImageRatio = @MainActor (String, String, MarkdownImageSource) async -> CGFloat?
+    typealias LocalPhoto = (id: UUID, data: Data, mime: String, preview: Data?)
+    typealias LocalImage = @MainActor (String, String, UUID) -> LocalPhoto?
     var imageData: ImageData = { _, _, _, _ in nil }
     var imageRatio: ImageRatio = { _, _, _ in nil }
+    var localImage: LocalImage = { _, _, _ in nil }
     var illustrationImage: IllustrationImage = { _, _, _, _ in nil }
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeUIViewController(context: Context) -> UITableViewController {
@@ -53,6 +56,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
         context.coordinator.imagePresenter.presenter = controller
         context.coordinator.imageData = imageData
         context.coordinator.imageRatio = imageRatio
+        context.coordinator.localImage = localImage
         context.coordinator.illustrationImage = illustrationImage
         table.contentInset.bottom = bottomPadding + 12
         table.verticalScrollIndicatorInsets.bottom = bottomPadding
@@ -78,6 +82,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
         }
         var imageData: ImageData = { _, _, _, _ in nil }
         var imageRatio: ImageRatio = { _, _, _ in nil }
+        var localImage: LocalImage = { _, _, _ in nil }
         var illustrationImage: IllustrationImage = { _, _, _, _ in nil }
         var photoSaver = TranscriptPhotoSaver()
         fileprivate let imagePresenter = TranscriptImagePresenter()
@@ -223,16 +228,21 @@ struct NativeTranscript: UIViewControllerRepresentable {
         private func configure(_ tile: TranscriptImageTile, source: MarkdownImageSource, label: String, ratio: CGFloat?,
                                messageID: String, scope: UUID) {
             guard imagePresenter.scope == scope, let cid = imagePresenter.conversationID else { tile.reset(); return }
-            // A message may be reconfigured without being dequeued. Include the owner generation,
-            // message and typed source so a reused tile never keeps another reference's bytes.
-            let key = "\(scope):\(messageID.utf8.count):\(messageID):\(source)"
+            let local: LocalPhoto? = if case let .asset(asset) = source { localImage(cid, messageID, asset) } else { nil }
+            // A message may be reconfigured without being dequeued. Keep the
+            // same raster when a verified upload replaces its provisional ID.
+            let identity = local.map { "local-photo:\($0.id)" } ?? "\(source)"
+            let key = "\(scope):\(messageID.utf8.count):\(messageID):\(identity)"
+            let provisional = items[messageID]?.message["provisionalImages"].bool == true
             let current = { [weak self] in !Task.isCancelled && self?.imagePresenter.scope == scope }
-            tile.configure(key: key, label: label, aspectRatio: ratio, cached: { [weak self] in
-                guard current() else { return nil }
+            tile.configure(key: key, label: label, aspectRatio: ratio,
+                           local: local.map { ($0.data, $0.mime, $0.preview) }, cached: { [weak self] in
+                guard current(), !provisional else { return nil }
                 let bytes = try? await self?.imageData(cid, messageID, source, true)
                 return current() ? bytes : nil
             }, load: { [weak self] in
                 guard current() else { throw CancellationError() }
+                guard !provisional else { throw RemoteFailure("Image is unavailable.") }
                 let bytes = try await self?.imageData(cid, messageID, source, false)
                 guard current() else { throw CancellationError() }
                 guard let bytes else { throw RemoteFailure("Image is unavailable.") }
@@ -258,7 +268,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
                 guard let self, let tile, tile.window != nil, self.items[messageID] != nil else { return }
                 self.imagePresenter.show(data, mime: mime, action: .preview(label, tile.transitionSource()), in: scope)
             }, metadata: { [weak self] in
-                guard current(), ratio == nil else { return nil }
+                guard current(), !provisional, ratio == nil else { return nil }
                 let measured = await self?.imageRatio(cid, messageID, source)
                 return current() ? measured : nil
             })
@@ -1160,6 +1170,7 @@ struct ComposerRemoveLabel: View {
 
 struct QueuedMessageBubbles: View {
     let messages: [RemoteJSON]
+    let localPreview: (String, UUID) -> Data?
     let canCancel: (String) -> Bool
     let cancel: (String) -> Void
 
@@ -1183,7 +1194,34 @@ struct QueuedMessageBubbles: View {
         return VStack(spacing: 8) {
             ForEach(rows) { row in
                 let shape = RoundedRectangle(cornerRadius: 10)
-                QueuedMessageText(message: row.message, rowID: row.id, cancelWidth: ComposerRemoveLabel.hitSize)
+                let images = row.message["images"].array
+                let previews = images.compactMap { value -> (thumbnail: UIImage, name: String)? in
+                    guard let image = RemoteTranscriptRow.ManagedImage(value),
+                          let bytes = localPreview(row.id, image.id), let thumbnail = UIImage(data: bytes) else { return nil }
+                    return (thumbnail, image.name ?? "Image")
+                }
+                let text = TranscriptMessageStyle.plainText(row.message, showsImages: previews.count == images.count)
+                VStack(alignment: .leading, spacing: 0) {
+                    if !previews.isEmpty {
+                        ScrollView(.horizontal) {
+                            HStack(spacing: 6) {
+                                ForEach(previews.indices, id: \.self) { index in
+                                    let preview = previews[index]
+                                    Image(uiImage: preview.thumbnail).resizable().scaledToFill()
+                                        .frame(width: 32, height: 32).clipShape(RoundedRectangle(cornerRadius: 5))
+                                        .accessibilityLabel(Text(verbatim: preview.name))
+                                }
+                            }
+                        }
+                        .scrollIndicators(.hidden)
+                        .padding(.leading, TranscriptMessageStyle.outgoingInsets.left)
+                        .padding(.trailing, ComposerRemoveLabel.hitSize)
+                        .padding(.vertical, 8)
+                    }
+                    if !text.isEmpty || previews.isEmpty {
+                        QueuedMessageText(message: row.message, rowID: row.id, content: text, cancelWidth: ComposerRemoveLabel.hitSize)
+                    }
+                }
                     .frame(minHeight: ComposerRemoveLabel.hitSize, alignment: .leading)
                     .background {
                         shape.fill(Color(uiColor: .systemBackground))
@@ -1211,6 +1249,7 @@ struct QueuedMessageBubbles: View {
 private struct QueuedMessageText: UIViewRepresentable {
     let message: RemoteJSON
     let rowID: String
+    let content: String
     let cancelWidth: CGFloat
 
     func makeUIView(context: Context) -> MessagePasteTextView {
@@ -1233,7 +1272,7 @@ private struct QueuedMessageText: UIViewRepresentable {
         }
         if view.textContainerInset != insets { view.textContainerInset = insets }
         let pastes = MessagePasteRun.resolve(message["pasteRanges"], in: message["text"].string ?? "")
-        view.update(source: TranscriptMessageStyle.plainText(message), pastes: pastes, surface: .neutral)
+        view.update(source: content, pastes: pastes, surface: .neutral)
         view.accessibilityIdentifier = "queued-message-\(rowID)"
     }
 

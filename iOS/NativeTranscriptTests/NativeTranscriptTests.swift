@@ -141,6 +141,63 @@ import ExecTranscript
         XCTAssertTrue(ancestor === table && table.isScrollEnabled)
     }
 
+    func testOutgoingPhotoRendersWithoutDownloadAndKeepsTileWhenUploadSuppliesAssetID() async throws {
+        let (window, table, coordinator) = mount()
+        defer { coordinator.detach(table); window.isHidden = true }
+        let draft = UUID(), uploaded = UUID(), uncached = UUID()
+        func png(width: CGFloat, height: CGFloat) -> Data {
+            let size = CGSize(width: width, height: height)
+            return UIGraphicsImageRenderer(size: size).pngData { context in
+                UIColor.systemRed.setFill(); context.fill(CGRect(origin: .zero, size: size))
+            }
+        }
+        let original = png(width: 150, height: 75), thumbnail = png(width: 30, height: 15)
+        coordinator.localImage = { cid, rowID, asset in
+            guard cid == "fixture", rowID == "local-photo", asset == draft || asset == uploaded else { return nil }
+            return (draft, original, "image/png", thumbnail)
+        }
+        coordinator.imageData = { _, _, source, cacheOnly in
+            XCTAssertEqual(source, .asset(uncached), "A local photo should use its existing bytes")
+            XCTAssertTrue(cacheOnly, "Mounting a tile must not download")
+            return nil
+        }
+        func message(_ id: String, _ asset: UUID, provisional: Bool = false) -> RemoteJSON {
+            .object(["id": .string(id), "role": .string("user"), "text": .string(""),
+                     "images": .array([.object(["id": .string(asset.uuidString), "name": .string("Photo"),
+                                               "width": .number(2), "height": .number(1)])]),
+                     "provisionalImages": .bool(provisional)])
+        }
+        func publish(_ asset: UUID, provisional: Bool) {
+            let snapshot: RemoteJSON = .object(["id": .string("fixture"), "messages": .array([
+                message("remote-photo", uncached), message("local-photo", asset, provisional: provisional)
+            ])])
+            coordinator.update(conversationID: "fixture", snapshot: snapshot, showsThinkingIndicator: false,
+                               viewState: TranscriptViewState(generation: 0), table: table)
+        }
+        func tile(for rowID: String) throws -> TranscriptImageTile {
+            func findTile(_ view: UIView) -> TranscriptImageTile? {
+                if let tile = view as? TranscriptImageTile { return tile }
+                return view.subviews.lazy.compactMap(findTile).first
+            }
+            let row = try XCTUnwrap(table.visibleCells.first { $0.accessibilityIdentifier == "transcript-message-\(rowID)" })
+            return try XCTUnwrap(findTile(row))
+        }
+
+        publish(draft, provisional: true)
+        try await settle(table)
+        let local = try tile(for: "local-photo"), generation = local.generation
+        XCTAssertNil(local.accessibilityValue)
+        XCTAssertNotNil(local.subviews.compactMap { ($0 as? UIImageView)?.image }.first)
+        XCTAssertEqual(try tile(for: "remote-photo").accessibilityValue, "Download image")
+
+        publish(uploaded, provisional: false)
+        try await settle(table)
+        let reconciled = try tile(for: "local-photo")
+        XCTAssertTrue(reconciled === local)
+        XCTAssertEqual(reconciled.generation, generation, "The same bytes should not remount as a download tile")
+        XCTAssertNil(reconciled.accessibilityValue)
+    }
+
     func testManagedMarkdownTilesWrapAndRemeasureWhenDimensionsArrive() async throws {
         let (window, table, coordinator) = mount()
         defer { coordinator.detach(table); window.isHidden = true }

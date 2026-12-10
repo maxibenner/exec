@@ -472,7 +472,7 @@ struct ConversationScreen: View {
                              saveViewState: { id, value in store.saveTranscriptViewState(value, for: id) },
                              bottomPadding: bottomOverlayHeight, hasEarlier: store.connected && store.selected == conversationID && store.hasEarlierMessages,
                              loadEarlier: { if store.selected == conversationID { await store.loadEarlier() } },
-                             imageData: store.imageData, imageRatio: store.imageRatio,
+                             imageData: store.imageData, imageRatio: store.imageRatio, localImage: store.localImage,
                              illustrationImage: { cid, publication, name, cacheOnly in
                                  guard store.illustrationGeneration == imageGeneration else { throw CancellationError() }
                                  return try await store.illustrationImage(cid, publication, name, cacheOnly)
@@ -511,6 +511,7 @@ struct ConversationScreen: View {
             VStack(spacing: 10) {
                 if !queued.isEmpty {
                     QueuedMessageBubbles(messages: queued,
+                        localPreview: { rowID, asset in store.localImage(conversationID, rowID, asset)?.preview },
                         canCancel: { store.canCancelQueuedMessage(rowID: $0, conversationID: conversationID) },
                         cancel: { rowID in
                             Task { await store.cancelQueuedMessage(rowID: rowID, conversationID: conversationID) }

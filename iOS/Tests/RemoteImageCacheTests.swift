@@ -147,6 +147,30 @@ private extension RemoteStore {
         XCTAssertNil(file)
     }
 
+    func testUploadedAndDownloadedAssetsShareTheDiskCache() async throws {
+        let encoded = try XCTUnwrap(pixel.split(separator: ",").last.map(String.init))
+        let bytes = try XCTUnwrap(Data(base64Encoded: encoded))
+        let cache = cache(limit: bytes.count), namespace = RemoteImageCache.Namespace(try host())
+        let response: RemoteJSON = .object(["data": .string(encoded), "mediaType": .string("image/png")])
+        _ = try await cache.store(response, namespace, cid, assetKey(asset))
+
+        let upload = UUID(), key = RemoteImageCache.Key(messageID: "canonical-row", source: .asset(upload))
+        cache.seedUpload(bytes, namespace, cid, asset: upload, mediaType: "image/jpeg")
+        let invalid = await cache.read(namespace, cid, key)
+        XCTAssertNil(invalid, "Uploads use the same content validation as downloads.")
+
+        cache.seedUpload(bytes, namespace, cid, asset: upload, mediaType: "image/png")
+        let reopened = RemoteImageCache(root: cache.root, byteLimit: bytes.count)
+        let restored = await reopened.read(namespace, cid, key)
+        let evicted = await reopened.read(namespace, cid, assetKey(asset))
+        XCTAssertEqual(restored?.0, bytes)
+        XCTAssertEqual(restored?.1, "image/png")
+        XCTAssertNil(evicted, "Uploads and downloads share the same disk budget.")
+        reopened.purge(namespace, conversation: cid)
+        let purged = await cache.read(namespace, cid, key)
+        XCTAssertNil(purged)
+    }
+
     func testOnDemandScopedGETAndOfflineReuseAfterRestart() async throws {
         let cache = cache(), (store, peer, credential) = try await setup(cache)
         let initial = await peer.base.requests

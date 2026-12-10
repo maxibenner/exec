@@ -13,7 +13,7 @@ import UniformTypeIdentifiers
         fileprivate var symbol: String { self == .files ? "square.and.arrow.down" : "photo" }
     }
     private typealias Payload = (Data, String)
-    private enum State { case unavailable, ready, loading, failed, displayed }
+    private enum State { case unavailable, preparing, ready, loading, failed, displayed }
     private var state = State.unavailable { didSet { render() } }
     private var key: String?
     public private(set) var generation = UUID()
@@ -73,9 +73,11 @@ import UniformTypeIdentifiers
     required init?(coder: NSCoder) { fatalError("Use init(frame:)") }
     deinit { task?.cancel() }
 
+    /// Use a composer's thumbnail immediately while preparing the usual bounded raster.
     /// `cached` must only read local bytes. On a miss, `metadata` may request dimensions only.
     /// `load` runs only on activation; `save` receives the original bytes and MIME type, not the thumbnail.
     public func configure(key: String, label: String, aspectRatio: CGFloat?,
+                          local: (data: Data, mime: String, preview: Data?)? = nil,
                           cached: @escaping @MainActor () async -> (Data, String)?,
                           load: @escaping @MainActor () async throws -> (Data, String),
                           save: @escaping @MainActor (SaveDestination, Data, String) -> Void,
@@ -88,15 +90,23 @@ import UniformTypeIdentifiers
         self.load = load; self.save = save; self.open = open; providedRatio = Self.valid(aspectRatio)
         guard self.key != key else { return } // A streaming update isn't a new mount.
         task?.cancel(); generation = UUID(); self.key = key
-        original = nil; decodedRatio = nil; metadataRatio = nil; preview.image = nil; state = .ready
+        original = nil; decodedRatio = nil; metadataRatio = nil; preview.image = nil
+        if let local, let thumbnail = local.preview.flatMap({ UIImage(data: $0) }) {
+            preview.image = thumbnail; original = (local.data, local.mime); state = .displayed
+        } else {
+            state = local == nil ? .ready : .preparing
+        }
         task = Task { [weak self] in
             guard !Task.isCancelled else { return }
-            if let payload = await cached(), !Task.isCancelled,
+            let payload: Payload? = if let local { (local.data, local.mime) } else { await cached() }
+            if let payload, !Task.isCancelled,
                let thumb = await TranscriptThumbnailDecoder.shared.decode(payload), !Task.isCancelled {
                 self?.display(thumb, payload: payload)
                 return
             }
-            guard !Task.isCancelled, self?.providedRatio == nil, Self.valid(self?.layoutHint) == nil,
+            guard !Task.isCancelled else { return }
+            if local != nil { self?.original = nil; self?.preview.image = nil; self?.state = .ready }
+            guard self?.providedRatio == nil, Self.valid(self?.layoutHint) == nil,
                   let ratio = Self.valid(await metadata()), !Task.isCancelled, let self else { return }
             let oldRatio = self.aspectRatio
             self.metadataRatio = ratio
@@ -153,6 +163,7 @@ import UniformTypeIdentifiers
         accessibilityCustomActions = nil
         switch state {
         case .unavailable: accessibilityValue = "Preview unavailable"
+        case .preparing: accessibilityValue = nil
         case .ready:
             download.configuration?.image = nil // The shared, rotated send glyph supplies the label.
             accessibilityValue = "Download image"
