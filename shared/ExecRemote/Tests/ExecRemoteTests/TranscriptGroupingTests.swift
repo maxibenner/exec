@@ -145,6 +145,21 @@ final class TranscriptProjectionTests: XCTestCase {
         }
     }
 
+    func testGeneratedTileOmitsSyntheticCaptionButKeepsImageNameAndAuthoredText() {
+        let asset = UUID()
+        for name in ["Generated image", "Diagram"] {
+            let image: RemoteJSON = .object(["id": .string(asset.uuidString), "name": .string(name)])
+            let details: RemoteJSON = .object(["type": .string("image"), "origin": .string("generated"), "image": image])
+            let caption = "Generated image: \(name)"
+            let user: RemoteJSON = .object(["id": .string("input"), "role": .string("user"), "text": .string(caption),
+                                            "images": .array([image])])
+            let projected = rows([user, plan("gen", tool: "generate_image", text: caption), result("gen", details: details)])
+            XCTAssertEqual(projected.map { $0.message["text"].string }, [caption, caption, ""])
+            XCTAssertEqual(projected.last?.images.map(\.id), [asset])
+            XCTAssertEqual(projected.last?.images.first?.name, name)
+        }
+    }
+
     func testManagedRowsBindPublicImagesWithoutDuplicatingMarkdownReferences() {
         let uploaded = UUID(), generated = UUID(), shown = UUID(), other = UUID()
         let revision = String(repeating: "a", count: 64)
@@ -162,7 +177,9 @@ final class TranscriptProjectionTests: XCTestCase {
                         plan("private", tool: "inspect_file"), result("private", details: details(other, "image", "generated")),
                         plan("mismatch", tool: "show_file", arguments: args), result("mismatch", details: details(other, "shown_image")),
                         plan("reply", tool: "shell", text: md)]
-        let images = rows(messages).map(\.images)
+        let projected = rows(messages)
+        XCTAssertEqual(projected.first { $0.id == "result-show" }?.message["text"].string, "Summary")
+        let images = projected.map(\.images)
         XCTAssertEqual(images.map { $0.map(\.id) }, [[uploaded], [generated], [shown], [], []])
         XCTAssertEqual(images.flatMap { $0 }.map(\.aspectRatio), [2, 2, 2])
     }
