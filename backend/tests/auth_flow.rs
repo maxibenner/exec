@@ -181,6 +181,16 @@ async fn browser_authentication_is_manager_owned_targeted_and_settles_before_shu
     );
     let second = client.connect_browser("openai").await.unwrap();
     assert_ne!(second.attempt.id, challenge.attempt.id);
+    // A delayed cancel from the old UI must not interrupt the new login.
+    assert!(
+        client
+            .cancel_connection(&challenge.attempt.id)
+            .await
+            .is_err()
+    );
+    let current = client.connection_attempt().await.unwrap().unwrap();
+    assert_eq!(current.id, second.attempt.id);
+    assert_eq!(current.state, "running");
     service.close().await.unwrap();
     assert_eq!(manager.connection_attempt().unwrap().state, "interrupted");
 }

@@ -3,6 +3,7 @@ use super::private_json::PrivateJson;
 use crate::{Error, Result};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 pub(super) struct AccountSlot {
@@ -40,10 +41,23 @@ impl AccountSlot {
     }
 
     pub async fn save(&self, credential: Option<Value>) -> Result<()> {
+        self.save_if_active(credential, None).await
+    }
+
+    pub async fn save_if_active(
+        &self,
+        credential: Option<Value>,
+        cancel: Option<CancellationToken>,
+    ) -> Result<()> {
         let initial_name = self.initial_name.lock().unwrap().clone();
         let extra = account_kind(&self.id).is_some();
         self.file
             .modify(self.id.clone(), move |entry| {
+                // Sign-in can be cancelled while waiting for the shared document lock.
+                // Once admitted here, finish the durable transaction before settling.
+                if let Some(cancel) = cancel {
+                    crate::check_cancel(&cancel)?;
+                }
                 if credential.is_some() && extra && entry.is_some() == initial_name.is_some() {
                     return Err(Error::Invalid(
                         "Provider account storage has changed. Restart before retrying.",
