@@ -113,6 +113,8 @@ import Foundation
             ("Syntax highlighting preserves streamed selection and rejects reused-view results", { try await CodeSyntaxTests().streamedCodeAndReuseRejectOldColors() }),
             ("Welcome onboarding only opens automatically without a provider", { try await OnboardingTests().launchWaitsForProviderStateAndChecksOnlyOnce() }),
             ("Welcome onboarding requires a provider and cannot be skipped", { try await OnboardingTests().requiresConnectionAndCompletion() }),
+            ("Browser Connect retry replaces a slow challenge and reports only the current error", { try await BrowserConnectRetryTests().replacesSlowChallengeAndReportsCurrentError() }),
+            ("Browser Connect retry switches provider or keeps an account that already completed", { try await BrowserConnectRetryTests().switchesProviderOrKeepsCompletedAccount() }),
             ("Provider accounts add, rename and reconnect without changing model routing", { try await ProviderAdditionTests().namedAccountsKeepModelRouting() }),
             ("Provider accounts appear only after successful OAuth and report separate usage", { try await ProviderAdditionTests().browserAccountsWaitForCompletion() }),
             ("Provider addition preserves running and saving sessions without replacing credentials", { try await ProviderAdditionTests().addsOnlyADisconnectedProviderWhileRunningOrSaving() }),

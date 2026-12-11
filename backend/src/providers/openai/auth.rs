@@ -323,15 +323,22 @@ impl Authentication {
         }
         Ok(Some(lease))
     }
-    async fn save(&self, session: Option<Session>) -> Result<()> {
+    async fn save(
+        &self,
+        session: Option<Session>,
+        cancel: Option<CancellationToken>,
+    ) -> Result<()> {
         let result = self
             .slot
-            .save(session.as_ref().map(serde_json::to_value).transpose()?)
+            .save_if_active(
+                session.as_ref().map(serde_json::to_value).transpose()?,
+                cancel,
+            )
             .await;
         let mut state = self.state.lock().unwrap();
         if result.is_ok() {
             state.session = session;
-        } else {
+        } else if !matches!(result, Err(Error::Cancelled)) {
             state.blocked = true;
             state.session = None;
         }
@@ -418,7 +425,7 @@ impl Authentication {
             let mut pending = current.clone();
             pending.requires_reconnect = true;
             // Persist the consumed-token marker BEFORE sending any refresh bytes.
-            this.save(Some(pending)).await?;
+            this.save(Some(pending), None).await?;
             let response = this
                 .exchange(form(&[
                     ("grant_type", "refresh_token"),
@@ -427,7 +434,7 @@ impl Authentication {
                 ]))
                 .await?;
             let updated = Self::replacement(&response, Some(&current))?;
-            this.save(Some(updated.clone())).await?;
+            this.save(Some(updated.clone()), None).await?;
             Ok(updated)
         });
         tokio::select! {biased;_=cancel.cancelled()=>Err(Error::Cancelled),r=task=>r.map_err(|_|failure())?}
@@ -508,47 +515,7 @@ impl Authentication {
                 device_code: None,
             })
             .map_err(|_| Error::Cancelled)?;
-        let receive = async {
-            // Only one valid callback is accepted. Invalid requests never consume the exchange.
-            for _ in 0..32 {
-                let (mut stream, peer) = listener.accept().await?;
-                if !peer.ip().is_loopback() {
-                    continue;
-                }
-                let read = async {
-                    let mut bytes = Vec::new();
-                    let mut byte = [0];
-                    while bytes.len() < 8192 {
-                        if stream.read(&mut byte).await? == 0 {
-                            break;
-                        }
-                        bytes.push(byte[0]);
-                        if bytes.ends_with(b"\r\n\r\n") {
-                            break;
-                        }
-                    }
-                    Ok::<_, Error>(bytes)
-                };
-                let bytes = tokio::time::timeout(Duration::from_secs(3), read)
-                    .await
-                    .map_err(|_| failure())??;
-                let code = callback(&bytes, &state);
-                let response = if code.is_ok() {
-                    "HTTP/1.1 200 OK\r\nContent-Length: 38\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\nSign-in received. Return to Exec now.\n"
-                } else {
-                    "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                };
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    stream.write_all(response.as_bytes()),
-                )
-                .await;
-                if let Ok(code) = code {
-                    return Ok(code);
-                }
-            }
-            Err(failure())
-        };
+        let receive = receive_callback(listener, &state);
         let code = tokio::select! {biased;_=cancel.cancelled()=>return Err(Error::Cancelled),r=tokio::time::timeout(Duration::from_secs(300),receive)=>r.map_err(|_|failure())??};
         self.finish_connect(&code, &verifier, REDIRECT, Some(&nonce), cancel)
             .await
@@ -572,6 +539,7 @@ impl Authentication {
                 ("code_verifier", verifier),
             ]))
             .await?;
+        check_cancel(&cancel)?;
         let id = value["id_token"].as_str().ok_or_else(failure)?;
         let keys = transport::json(
             self.transport.as_ref(),
@@ -584,7 +552,7 @@ impl Authentication {
                 body: None,
             },
             128 * 1024,
-            CancellationToken::new(),
+            cancel.clone(),
         )
         .await?;
         let (subject, identity_account) = match nonce {
@@ -611,7 +579,7 @@ impl Authentication {
             ));
         }
         check_cancel(&cancel)?;
-        self.save(Some(session)).await
+        self.save(Some(session), Some(cancel)).await
     }
     pub async fn disconnect(self: &Arc<Self>) -> Result<()> {
         if self.environment {
@@ -646,7 +614,7 @@ impl Authentication {
         } else {
             true
         };
-        self.save(None).await?;
+        self.save(None, None).await?;
         if !revoked {
             return Err(Error::Invalid(
                 "Disconnected locally; remote revocation was not confirmed. Review ChatGPT sessions.",
@@ -658,6 +626,48 @@ impl Authentication {
         self.tasks.close();
         self.tasks.wait().await;
     }
+}
+async fn receive_callback(listener: tokio::net::TcpListener, state: &str) -> Result<String> {
+    // Only one valid callback is accepted. Invalid requests never consume the exchange.
+    for _ in 0..32 {
+        let (mut stream, peer) = listener.accept().await?;
+        if !peer.ip().is_loopback() {
+            continue;
+        }
+        let read = async {
+            let mut bytes = Vec::new();
+            let mut byte = [0];
+            while bytes.len() < 8192 {
+                if stream.read(&mut byte).await? == 0 {
+                    break;
+                }
+                bytes.push(byte[0]);
+                if bytes.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Ok::<_, Error>(bytes)
+        };
+        let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(3), read).await else {
+            // A closed/stalled tab isn't a failure of the current attempt.
+            continue;
+        };
+        let code = callback(&bytes, state);
+        let response = if code.is_ok() {
+            "HTTP/1.1 200 OK\r\nContent-Length: 38\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\nSign-in received. Return to Exec now.\n"
+        } else {
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        };
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            stream.write_all(response.as_bytes()),
+        )
+        .await;
+        if let Ok(code) = code {
+            return Ok(code);
+        }
+    }
+    Err(failure())
 }
 fn callback(bytes: &[u8], state: &str) -> Result<String> {
     let text = std::str::from_utf8(bytes).map_err(|_| failure())?;
@@ -722,6 +732,133 @@ mod tests {
                 "s"
             )
             .is_err()
+        );
+    }
+    #[tokio::test]
+    async fn stale_callback_does_not_consume_the_replacement_listener() {
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let receive = tokio::spawn(async move { receive_callback(listener, "second").await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for (query, status) in [
+                ("state=first&code=old", "400"),
+                ("state=second&code=new", "200"),
+            ] {
+                let mut stream = TcpStream::connect(address).await.unwrap();
+                let request =
+                    format!("GET /auth/callback?{query} HTTP/1.1\r\nHost: localhost:1455\r\n\r\n");
+                stream.write_all(request.as_bytes()).await.unwrap();
+                let mut response = String::new();
+                stream.read_to_string(&mut response).await.unwrap();
+                assert!(response.starts_with(&format!("HTTP/1.1 {status} ")));
+            }
+            assert_eq!(receive.await.unwrap().unwrap(), "new");
+        })
+        .await
+        .unwrap();
+    }
+
+    struct HeldExchange(tokio::sync::Notify);
+    #[async_trait::async_trait]
+    impl Transport for HeldExchange {
+        async fn send(
+            &self,
+            request: Request,
+            _: CancellationToken,
+        ) -> Result<crate::providers::HttpResponse> {
+            assert!(
+                matches!(request.endpoint, Endpoint::Token),
+                "obsolete exchange must not fetch keys"
+            );
+            self.0.notified().await;
+            Ok(crate::providers::HttpResponse {
+                status: 200,
+                content_type: Some("application/json".into()),
+                body: Box::pin(futures_util::stream::once(async {
+                    Ok(bytes::Bytes::from_static(br#"{"id_token":"test"}"#))
+                })),
+            })
+        }
+    }
+
+    async fn local_auth(transport: Arc<dyn Transport>) -> (tempfile::TempDir, Arc<Authentication>) {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let auth = Authentication::open(root.path().join("credentials.json"), None, transport)
+            .await
+            .unwrap();
+        (root, auth)
+    }
+
+    #[tokio::test]
+    async fn cancellation_discards_in_flight_browser_token_response() {
+        let transport = Arc::new(HeldExchange(Default::default()));
+        let (root, auth) = local_auth(transport.clone()).await;
+        let cancel = CancellationToken::new();
+        let mut pending = std::pin::pin!(auth.finish_connect(
+            "code",
+            "verifier",
+            REDIRECT,
+            Some("nonce"),
+            cancel.clone()
+        ));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        cancel.cancel();
+        transport.0.notify_one();
+        assert!(matches!(pending.await, Err(Error::Cancelled)));
+        assert!(!auth.connection().connected);
+        assert!(!root.path().join("credentials.json").exists());
+    }
+
+    #[tokio::test]
+    async fn cancelled_sign_in_waiting_for_storage_keeps_the_committed_session() {
+        use std::fs;
+        let (root, auth) = local_auth(Arc::new(HeldExchange(Default::default()))).await;
+        let path = root.path().join("credentials.json");
+        let access = format!(
+            "e30.{}.test",
+            B64.encode(br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"test"}}"#)
+        );
+        let previous = Session {
+            access_token: access,
+            refresh_token: "previous".into(),
+            account_id: "test".into(),
+            subject: "test".into(),
+            expires_at: now() + 3600,
+            requires_reconnect: false,
+        };
+        auth.save(Some(previous.clone()), None).await.unwrap();
+        let before = fs::read(&path).unwrap();
+        let lock = fs::File::open(root.path().join("credentials.json.lock")).unwrap();
+        lock.lock().unwrap();
+        let cancel = CancellationToken::new();
+        let mut pending = std::pin::pin!(auth.save(
+            Some(Session {
+                refresh_token: "obsolete".into(),
+                ..previous
+            }),
+            Some(cancel.clone())
+        ));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        cancel.cancel();
+        drop(lock);
+        assert!(matches!(pending.await, Err(Error::Cancelled)));
+        assert!(before == fs::read(path).unwrap());
+        assert!(auth.connection().connected);
+        assert!(
+            auth.state
+                .lock()
+                .unwrap()
+                .session
+                .as_ref()
+                .unwrap()
+                .refresh_token
+                == "previous"
         );
     }
     #[test]

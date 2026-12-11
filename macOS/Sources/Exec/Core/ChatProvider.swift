@@ -140,9 +140,17 @@ struct ProviderConnection: Identifiable, Equatable {
     func connect(id: String, credential: String?, displayName: String?) async throws
     func rename(id: String, displayName: String) async throws
     func disconnect(id: String, stopRunning: Bool) async throws
-    func cancelConnection() async
+    var hasBrowserAttempt: Bool { get }
+    func requestConnectionCancellation()
     func isModelAvailable(_ model: String) -> Bool
     func providerID(for model: String) -> String?
+}
+
+/// The service has observed a terminal, unsuccessful browser attempt. A transport
+/// error (unknown outcome) must not be treated as permission to start its replacement.
+struct BrowserSignInEnded: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
 }
 
 extension ChatProvider {

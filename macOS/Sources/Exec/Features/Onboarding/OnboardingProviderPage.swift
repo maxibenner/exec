@@ -20,7 +20,7 @@ struct OnboardingProviderPage: View {
                 .frame(maxWidth: .infinity)
                 .padding(8)
             }
-            if store.authenticating { ProgressView().controlSize(.small).accessibilityLabel("Connecting provider") }
+            if store.showsConnectionProgress { ProgressView().controlSize(.small).accessibilityLabel("Connecting provider") }
         }
         .sheet(item: $keyRequest) { provider in
             ProviderConnectionSheet(providerName: provider.name, authentication: provider.authentication,

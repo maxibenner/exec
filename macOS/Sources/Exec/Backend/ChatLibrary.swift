@@ -7,13 +7,25 @@ import Observation
     private(set) var models: [ChatModel] = []
     enum SettingsTab: CaseIterable { case modelsAndTools, tools, systemPrompt, accounts, remoteAccess, usage, updates }
     var settingsTab = SettingsTab.modelsAndTools
-    var connectionError: String?
+    private var accountError: String?
+    private var synchronizationError: String?
+    var connectionError: String? {
+        get { accountError ?? synchronizationError }
+        set { accountError = newValue; synchronizationError = nil }
+    }
     private(set) var pendingProviderRemoval: ProviderConnection?
     private(set) var openingSessionID: UUID?
     private(set) var navigating = false
-    private enum ProviderChange { case adding, removing, renaming }
+    private enum ProviderChange { case adding, browserSignIn, removing, renaming }
     private var providerChange: ProviderChange?
-    var authenticating: Bool { providerChange == .adding || providerChange == .removing }
+    private struct ProviderAddition {
+        let id: String
+        let credential: String?
+        let name: String?
+    }
+    private var queuedAddition: ProviderAddition?
+    var showsConnectionProgress: Bool { providerChange == .adding || removingProvider }
+    var authenticating: Bool { showsConnectionProgress || providerChange == .browserSignIn }
     var removingProvider: Bool { providerChange == .removing }
     private var navigationError: String?
     private var modelRefreshError: String?
@@ -235,12 +247,18 @@ import Observation
     var canReorderSessions: Bool { canModify }
     var accountBusy: Bool { providerChange != nil || defaultsTask != nil }
     var canManageProviders: Bool { !navigating && !accountBusy && pendingProviderRemoval == nil }
-    var addableProviders: [ProviderConnection] {
-        canManageProviders ? connections.filter { $0.kind?.rawValue == $0.id && ($0.manageable || $0.account != nil) } : []
+    private var canStartConnection: Bool {
+        !navigating && defaultsTask == nil && pendingProviderRemoval == nil &&
+            (providerChange == nil || (providerChange == .browserSignIn && (provider.hasBrowserAttempt || queuedAddition != nil)))
     }
-    var connectableProviders: [ProviderConnection] {
-        canManageProviders ? connections.filter { $0.kind != nil && $0.manageable && $0.account == nil } : []
+    private var addCandidates: [ProviderConnection] {
+        connections.filter { $0.kind?.rawValue == $0.id && ($0.manageable || $0.account != nil) }
     }
+    private var connectCandidates: [ProviderConnection] {
+        connections.filter { $0.kind != nil && $0.manageable && $0.account == nil }
+    }
+    var addableProviders: [ProviderConnection] { canStartConnection ? addCandidates : [] }
+    var connectableProviders: [ProviderConnection] { canStartConnection ? connectCandidates : [] }
     func suggestedProviderName(for connection: ProviderConnection) -> String? {
         guard let kind = connection.kind, connectedProviders.contains(where: { $0.kind == kind }) else { return nil }
         let names = Set(connections.map { $0.name.lowercased() })
@@ -309,12 +327,16 @@ import Observation
         (destination ?? current).send()
     }
     func stop() {
-        if removingProvider || (authenticating && !current.busy) { Task { await provider.cancelConnection() } }
+        if removingProvider || (authenticating && !current.busy) { cancelConnection() }
         else { current.stop() }
+    }
+    private func cancelConnection() {
+        queuedAddition = nil
+        provider.requestConnectionCancellation()
     }
     func stopAll() {
         navigationTask?.cancel()
-        Task { await provider.cancelConnection() }
+        cancelConnection()
         modelTask?.cancel()
         for item in conversations { item.cancelPendingCommands(); if item.busy { item.stop() } }
     }
@@ -344,7 +366,7 @@ import Observation
                     } catch is CancellationError { return }
                     catch {
                         guard !Task.isCancelled else { return }
-                        self?.connectionError = error.localizedDescription
+                        self?.synchronizationError = error.localizedDescription
                         do { try await sleep(.milliseconds(delay)) } catch { return }
                         delay = min(delay * 2, 8_000)
                     }
@@ -375,7 +397,7 @@ import Observation
         guard try await refreshCatalog() else { return false }
         guard !navigating else { return false }
         for conversation in openConversations { conversation.reconnectIfNeeded() }
-        connectionError = nil
+        synchronizationError = nil
         return true
     }
     func connect(providerID: String, credential: String? = nil, displayName: String? = nil) {
@@ -389,7 +411,35 @@ import Observation
             guard connectableProviders.contains(where: { $0.id == providerID }) else { return }
             name = nil
         }
-        accountOperation(.adding) { try await self.provider.connect(id: providerID, credential: credential, displayName: name) }
+        queuedAddition = ProviderAddition(id: providerID, credential: credential, name: name)
+        if providerChange == .browserSignIn {
+            // Keep one owner of the challenge, polling loop, and catalog refresh. The
+            // replacement never races another task's cancellation or completion.
+            provider.requestConnectionCancellation()
+        } else {
+            let browser = connections.first { $0.id == providerID }?.authentication == .browser
+            accountOperation(browser ? .browserSignIn : .adding) { try await self.runProviderAdditions() }
+        }
+    }
+
+    private func runProviderAdditions() async throws {
+        defer { queuedAddition = nil }
+        while let request = queuedAddition {
+            queuedAddition = nil
+            let candidates = request.name == nil ? connectCandidates : addCandidates
+            guard let connection = candidates.first(where: { $0.id == request.id }) else { return }
+            providerChange = connection.authentication == .browser ? .browserSignIn : .adding
+            do {
+                try await provider.connect(id: request.id, credential: request.credential, displayName: request.name)
+                // Persistence can win the race with cancel. Keep that account; do not
+                // reconnect its base slot or create a second named account for a retry.
+                if queuedAddition?.id == request.id { return }
+            } catch is BrowserSignInEnded where queuedAddition != nil {
+                // Only a known terminal result permits a second mutation. Recheck the
+                // provider list, not the sheet's snapshot, before dispatching it.
+                try await provider.refreshConnections()
+            }
+        }
     }
     func renameProvider(_ id: String, displayName: String) {
         guard let name = ProviderConnection.validDisplayName(displayName),
