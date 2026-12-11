@@ -58,14 +58,14 @@ import SwiftUI
             try await Task.sleep(for: .milliseconds(100))
         }
         let next = sheet.frame.width - 48, previous = next - 72
-        for _ in 0..<3 { try await click(next) }
+        for _ in 0..<4 { try await click(next) }
         try expect(!finished) // Without a provider, Next must not reach Done.
         try await transport.reply("/v1/providers", .array([.object([
             "id": .string("openai"), "name": .string("OpenAI"), "connected": .bool(true)
         ])]))
         try await provider.refreshConnections()
         try await Task.sleep(for: .milliseconds(100))
-        for x in [next, previous, next, next] {
+        for x in [next, previous, next, next, next] {
             try await click(x)
             try expect(!finished)
         }
