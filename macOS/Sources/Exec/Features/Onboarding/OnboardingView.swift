@@ -1,3 +1,4 @@
+import ExecTranscript
 import SwiftUI
 
 struct OnboardingView: View {
@@ -104,9 +105,12 @@ struct OnboardingView: View {
             case .shortcuts: OnboardingShortcutsPage()
             case .hint:
                 if let artwork = Self.hintArtwork {
+                    let shape = RoundedRectangle(cornerRadius: ToolCardAppearance.cornerRadius)
                     Image(nsImage: artwork)
                         .resizable().scaledToFit()
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .clipShape(shape)
+                        .overlay { shape.strokeBorder(ToolCardAppearance.outline).allowsHitTesting(false) }
+                        .padding(.horizontal, 16)
                         .accessibilityLabel("Selected text with the Investigate magnifying glass above it.")
                 }
             }
