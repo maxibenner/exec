@@ -42,20 +42,22 @@ import SwiftUI
             window.close(); store.closePresentations()
             prefs.removePersistentDomain(forName: suite)
         }
-        try expect(window.attachedSheet == nil && NSApp.modalWindow == nil)
-        window.cancelOperation(nil)
+        try await SessionLifecycleTests.wait("welcome attaches to main window") { window.attachedSheet != nil }
+        guard let sheet = window.attachedSheet else { throw CheckFailure(description: "Missing welcome sheet") }
+        try expect(window.isVisible && sheet.sheetParent === window)
+        sheet.cancelOperation(nil)
         try await Task.sleep(for: .milliseconds(100))
-        try expect(!finished)
+        try expect(window.attachedSheet === sheet && !finished)
         func click(_ x: CGFloat) async throws {
             for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-                let event = NSEvent.mouseEvent(with: type, location: NSPoint(x: x, y: (window.contentView!.bounds.height - 480) / 2 + 27), modifierFlags: [],
-                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                let event = NSEvent.mouseEvent(with: type, location: NSPoint(x: x, y: 27), modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: sheet.windowNumber,
                     context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)!
-                window.sendEvent(event)
+                sheet.sendEvent(event)
             }
             try await Task.sleep(for: .milliseconds(100))
         }
-        let next = window.frame.width / 2 + 270 - 48, previous = next - 72
+        let next = sheet.frame.width - 48, previous = next - 72
         for _ in 0..<3 { try await click(next) }
         try expect(!finished) // Without a provider, Next must not reach Done.
         try await transport.reply("/v1/providers", .array([.object([
@@ -68,7 +70,7 @@ import SwiftUI
             try expect(!finished)
         }
         try await click(next)
-        try await SessionLifecycleTests.wait("Done finishes welcome") { finished }
+        try await SessionLifecycleTests.wait("Done finishes welcome") { finished && window.attachedSheet == nil }
     }
 }
 
@@ -78,8 +80,8 @@ struct WelcomeTestHost: View {
     @State private var presented = true
 
     var body: some View {
-        OnboardingGate(store: store, isPresented: $presented) { Color.clear }
-            .frame(width: 720, height: 600)
+        Color.clear.frame(width: 720, height: 600)
+            .onboardingSheet(store: store, isPresented: $presented)
             .onChange(of: presented) { _, value in if !value { finished() } }
     }
 }

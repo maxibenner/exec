@@ -93,21 +93,19 @@ struct OnboardingView: View {
     }
 }
 
-/// Present inside the normal application window, not in an AppKit modal session.
-/// Chat is not mounted until Done; Escape and window close cannot dismiss setup separately.
-struct OnboardingGate<Content: View>: View {
-    let store: ChatLibrary?
-    @Binding var isPresented: Bool
-    @ViewBuilder let content: () -> Content
+extension View {
+    /// Allow the standard app Quit action while this sheet is attached, without making it dismissible.
+    func allowsQuitDuringOnboarding() -> some View {
+        background(WindowReference { $0?.preventsApplicationTerminationWhenModal = false })
+    }
 
-    var body: some View {
-        if isPresented, let store {
-            OnboardingView(store: store) { isPresented = false }
-                .background(.background, in: RoundedRectangle(cornerRadius: 16))
-                .shadow(color: .black.opacity(0.1), radius: 12, y: 3)
-                .frame(minWidth: 720, maxWidth: .infinity, minHeight: 480, maxHeight: .infinity)
-        } else {
-            content()
+    func onboardingSheet(store: ChatLibrary?, isPresented: Binding<Bool>) -> some View {
+        sheet(isPresented: isPresented) {
+            if let store {
+                OnboardingView(store: store) { isPresented.wrappedValue = false }
+                    .interactiveDismissDisabled()
+                    .allowsQuitDuringOnboarding()
+            }
         }
     }
 }

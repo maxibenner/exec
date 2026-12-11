@@ -64,7 +64,8 @@ import SwiftUI
 
     private var chatWindow: some Scene {
         Window("", id: "chat") {
-            OnboardingGate(store: startup.store, isPresented: $showsWelcome) { chatContent }
+            chatContent
+                .onboardingSheet(store: startup.store, isPresented: $showsWelcome)
                 .onChange(of: startup.store != nil, initial: true) { _, _ in
                     if let store = startup.store, welcomeOnLaunch.shouldPresent(for: store) {
                         showsWelcome = true

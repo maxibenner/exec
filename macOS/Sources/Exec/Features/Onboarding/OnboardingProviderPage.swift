@@ -27,6 +27,7 @@ struct OnboardingProviderPage: View {
                                     suggestedName: nil, canConnect: canConnect(provider)) { key, _ in
                 store.connect(providerID: provider.id, credential: key)
             }
+            .allowsQuitDuringOnboarding()
         }
         .alert("Provider Connection", isPresented: Binding(
             get: { store.connectionError != nil }, set: { if !$0 { store.connectionError = nil } }

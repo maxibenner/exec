@@ -16,7 +16,7 @@ import SwiftUI
                 process.waitUntilExit()
                 return process.terminationStatus
             }.value
-            try expect(status == 0)
+            guard status == 0 else { throw CheckFailure(description: "Quit probe \(arguments) exited \(status)") }
         }
     }
 
@@ -50,14 +50,23 @@ import SwiftUI
             let provider = AgentAccounts(api: AgentAPI(transport: FakeAgentTransport()))
             let store = ChatLibrary(provider: provider, preferences: UserDefaults(suiteName: suite)!)
             delegate.tested.store = store
-            let host = WelcomeTestHost(store: store) { exit(1) } // Quitting must not finish onboarding.
+            var quitRequested = false
+            let host = WelcomeTestHost(store: store) {
+                // AppKit may tear down the sheet during termination, but it must still be attached at Quit.
+                if !quitRequested { exit(2) }
+            }
             let window = NSWindow(contentViewController: NSHostingController(rootView: host))
             window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
             window.orderFront(nil)
             window.contentView?.layoutSubtreeIfNeeded()
-            guard window.isVisible, window.attachedSheet == nil, app.modalWindow == nil else { exit(1) }
             welcome = window
-            DispatchQueue.main.async { requestQuit() }
+            Task { @MainActor in
+                try await SessionLifecycleTests.wait("welcome sheet before Command-Q") { window.attachedSheet != nil }
+                guard window.isVisible, let sheet = window.attachedSheet, sheet.sheetParent === window,
+                      !sheet.preventsApplicationTerminationWhenModal else { exit(3) }
+                quitRequested = true
+                requestQuit()
+            }
         } else if CommandLine.arguments.contains("--run-loop") {
             RunLoop.main.perform(inModes: [.default]) { MainActor.assumeIsolated { requestQuit() } }
         } else {
