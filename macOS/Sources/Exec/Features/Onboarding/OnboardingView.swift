@@ -15,7 +15,7 @@ struct OnboardingView: View {
             case .provider: "Connect a Provider"
             case .tools: "Choose your default tools"
             case .shortcuts: "Keyboard shortcuts"
-            case .hint: "Did you know"
+            case .hint: "Hints"
             }
         }
 
@@ -24,7 +24,7 @@ struct OnboardingView: View {
             case .provider: "puzzlepiece.extension"
             case .tools: "slider.horizontal.3"
             case .shortcuts: "keyboard"
-            case .hint: "lightbulb"
+            case .hint: "magnifyingglass"
             }
         }
 
@@ -33,53 +33,23 @@ struct OnboardingView: View {
             case .provider: "Connect an account or provide an API key."
             case .tools: "New sessions will start with this selection."
             case .shortcuts: "Exec works better with shortcuts. These are the most important ones."
-            case .hint: "Highlight text to ask more questions without polluting session context."
+            case .hint: "Highlight text to follow up without polluting session context."
             }
         }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            GeometryReader { area in
-                ScrollView {
-                    VStack(spacing: 24) {
-                        VStack(spacing: 7) {
-                            ZStack {
-                                if page == .provider, let welcomeArtwork {
-                                    welcomeArtwork.resizable().scaledToFit()
-                                } else {
-                                    RoundedRectangle(cornerRadius: 14).fill(Color.accentColor.opacity(0.09))
-                                    Image(systemName: page.symbol)
-                                        .font(.system(size: 28, weight: .medium))
-                                        .symbolRenderingMode(.hierarchical)
-                                        .foregroundStyle(Color.accentColor)
-                                }
-                            }
-                            .frame(width: 56, height: 56)
-                            .accessibilityHidden(true)
-                            .padding(.bottom, 6)
-                            Text(page.title).font(.title.bold()).accessibilityAddTraits(.isHeader)
-                                .accessibilityValue("Step \(page.rawValue + 1) of \(Page.allCases.count)")
-                            Text(page.subtitle).foregroundStyle(.secondary)
-                        }
-                        .multilineTextAlignment(.center)
-
-                        switch page {
-                        case .provider: OnboardingProviderPage(store: store)
-                        case .tools: OnboardingToolsPage(store: store)
-                        case .shortcuts: OnboardingShortcutsPage()
-                        case .hint:
-                            Image("InvestigateHint")
-                                .resizable().scaledToFit()
-                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .accessibilityLabel("Selected text with the Investigate magnifying glass above it.")
-                        }
+            if page == .hint {
+                pageContent.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                GeometryReader { area in
+                    ScrollView {
+                        pageContent.frame(maxWidth: .infinity, minHeight: area.size.height)
                     }
-                    .padding(.horizontal, 28).padding(.vertical, 24)
-                    .frame(maxWidth: .infinity, minHeight: area.size.height)
+                    .scrollBounceBehavior(.basedOnSize)
+                    .id(page)
                 }
-                .scrollBounceBehavior(.basedOnSize)
-                .id(page)
             }
 
             Divider()
@@ -100,6 +70,50 @@ struct OnboardingView: View {
             .padding(.horizontal, 24).padding(.vertical, 16)
         }
         .frame(width: 540, height: 480)
+    }
+
+    private static let hintArtwork = Bundle.main.url(forResource: "InvestigateHint", withExtension: "png")
+        .flatMap { NSImage(contentsOf: $0) }
+
+    private var pageContent: some View {
+        VStack(spacing: 24) {
+            VStack(spacing: 7) {
+                ZStack {
+                    if page == .provider, let welcomeArtwork {
+                        welcomeArtwork.resizable().scaledToFit()
+                    } else {
+                        if page != .hint {
+                            RoundedRectangle(cornerRadius: 14).fill(Color.accentColor.opacity(0.09))
+                        }
+                        Image(systemName: page.symbol)
+                            .font(.system(size: 28, weight: .medium))
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+                .frame(width: 56, height: 56)
+                .accessibilityHidden(true)
+                .padding(.bottom, 6)
+                Text(page.title).font(.title.bold()).accessibilityAddTraits(.isHeader)
+                    .accessibilityValue("Step \(page.rawValue + 1) of \(Page.allCases.count)")
+                Text(page.subtitle).foregroundStyle(.secondary)
+            }
+            .multilineTextAlignment(.center)
+
+            switch page {
+            case .provider: OnboardingProviderPage(store: store)
+            case .tools: OnboardingToolsPage(store: store)
+            case .shortcuts: OnboardingShortcutsPage()
+            case .hint:
+                if let artwork = Self.hintArtwork {
+                    Image(nsImage: artwork)
+                        .resizable().scaledToFit()
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .accessibilityLabel("Selected text with the Investigate magnifying glass above it.")
+                }
+            }
+        }
+        .padding(.horizontal, 28).padding(.vertical, 24)
     }
 }
 
