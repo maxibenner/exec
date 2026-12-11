@@ -325,6 +325,8 @@ import Foundation
             ("Stale remote polls cannot replace toggle acknowledgements", { try await RemoteAccessSettingsCacheTests().stalePollDoesNotReplaceToggleAcknowledgement() }),
             ("Remote toggles use acknowledgements and reconcile without replay", { try await RemoteAccessSettingsCacheTests().toggleUsesAcknowledgementAndReconcilesWithoutRetry() }),
             ("Pairing QR prepares stable scan and copy content", { try RemoteAccessSettingsTests().pairingQRCodePreparesStableScanAndCopyContent() }),
+            ("Image preview anchors pinch zoom and bounds two-finger panning", { try ChatImageViewportTests().anchoredZoomAndBoundedPan() }),
+            ("Image preview clips the zoomed crop and resets on selection", { try ChatImageViewportTests().clippedRenderingAndSelectionReset() }),
             ("Media popup dismissal immediately releases backdrop and card hit targets", { try MediaPopupHitTestingTests().dismissalImmediatelyReleasesPane() }),
             ("Pairing popup keeps a white QR container and stable clipboard content in both appearances", { try PairingQRCodePopupTests().readableCodeAndStableCopyInBothAppearances() }),
             ("Remote settings commit once and disable with an invalid draft", { try await RemoteAccessSettingsTests().savesOnCommitAndDisablesWithInvalidDraft() }),

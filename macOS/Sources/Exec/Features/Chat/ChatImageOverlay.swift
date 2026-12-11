@@ -44,7 +44,7 @@ enum ChatImageOrigin {
     }
 
     private let gallery: ChatImageGallery?
-    private var index: Int
+    fileprivate private(set) var index: Int
     private var localPreview: ChatImagePreview?
     @ObservationIgnored fileprivate weak var owner: TranscriptState?
     @ObservationIgnored private weak var transcript: TranscriptScrollView?
@@ -234,10 +234,8 @@ struct ChatMediaOverlay: View {
     @ViewBuilder private func imageBody(_ state: ChatMediaPreview.ImageState, size: CGSize) -> some View {
         switch state {
         case let .ready(image):
-            Image(nsImage: image.image).resizable().scaledToFit()
+            ChatImageViewport(preview: image, index: preview.index)
                 .frame(width: size.width, height: size.height)
-                .clipShape(.rect(cornerRadius: ChatImageAppearance.cornerRadius))
-                .accessibilityLabel(Text(verbatim: image.label))
         case .loading, .unavailable:
             RoundedRectangle(cornerRadius: ChatImageAppearance.cornerRadius)
                 .fill(Color(nsColor: .quaternarySystemFill))
