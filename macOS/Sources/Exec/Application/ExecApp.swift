@@ -9,7 +9,7 @@ import SwiftUI
     @State private var windowGeometry = MainWindowGeometry()
     @State private var hasPresentedMainWindow = false
     @State private var welcomeOnLaunch = WelcomeOnLaunch()
-    @State private var welcomeWindow = OnboardingWindow()
+    @State private var showsWelcome = false
     @State private var hasStarted = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openWindow) private var openWindow
@@ -64,67 +64,72 @@ import SwiftUI
 
     private var chatWindow: some Scene {
         Window("", id: "chat") {
-            ChatWindowLayout(initiallyShowsSidebar: sidebarVisibility.isVisible,
-                             sidebarRevealRequest: startup.windows?.sidebarRevealRequest ?? 0,
-                             onSidebarVisibilityChange: { sidebarVisibility.isVisible = $0 }) {
-                sidebarWithFooter {
-                    if let store = startup.store, let windows = startup.windows {
-                        SessionSidebar(store: store, open: { windows.openSession($0) }, delete: {
-                            windows.requestSessionDeletion($0.id)
-                        })
-                    } else {
-                        Color.clear
+            OnboardingGate(store: startup.store, isPresented: $showsWelcome) { chatContent }
+                .onChange(of: startup.store != nil, initial: true) { _, _ in
+                    if let store = startup.store, welcomeOnLaunch.shouldPresent(for: store) {
+                        showsWelcome = true
                     }
                 }
-            } detail: {
-                if let error = startup.error {
-                    VStack(spacing: 16) {
-                        Text(error).textSelection(.enabled)
-                        Button("Try Again", action: start)
-                    }
-                    .padding().frame(maxWidth: 480)
-                } else if let store = startup.store, let windows = startup.windows {
-                    ChatView(store: store, windows: windows)
-                        .overlay {
-                            // Keep the first-frame empty state visible while the
-                            // blank runner restores, without remounting ChatView.
-                            if !initiallyHasSavedSessions, store.current.isRestoringSession,
-                               !store.hasConversation(store.current) {
-                                NoSessionsView()
-                            }
-                        }
-                } else if !initiallyHasSavedSessions {
-                    NoSessionsView()
+                .background(WindowReference { windowGeometry.observe($0) })
+                .task {
+                    // macOS 14 lacks suppressed scene launch; retain its existing path.
+                    if #unavailable(macOS 15.0), startup.store == nil, startup.error == nil { start() }
+                }
+                .onChange(of: scenePhase, initial: true) { _, phase in
+                    if phase == .active { updater.checkSilentlyIfNeeded() }
+                }
+                .onChange(of: startup.windows.map(ObjectIdentifier.init), initial: true) { _, _ in
+                    delegate.connect(to: startup.windows)
+                }
+        }
+        .defaultSize(width: 980, height: 700)
+        .commands {
+            if !showsWelcome { SessionCommands(store: startup.store, windows: startup.windows) }
+            TranscriptCommands()
+            CommandGroup(after: .help) {
+                Button("Welcome to Exec…") {
+                    openWindow(id: "chat")
+                    showsWelcome = true
+                }
+                .disabled(startup.store == nil || showsWelcome)
+            }
+        }
+    }
+
+    private var chatContent: some View {
+        ChatWindowLayout(initiallyShowsSidebar: sidebarVisibility.isVisible,
+                         sidebarRevealRequest: startup.windows?.sidebarRevealRequest ?? 0,
+                         onSidebarVisibilityChange: { sidebarVisibility.isVisible = $0 }) {
+            sidebarWithFooter {
+                if let store = startup.store, let windows = startup.windows {
+                    SessionSidebar(store: store, open: { windows.openSession($0) }, delete: {
+                        windows.requestSessionDeletion($0.id)
+                    })
                 } else {
                     Color.clear
                 }
             }
-            .onChange(of: startup.store != nil, initial: true) { _, _ in
-                if let store = startup.store, welcomeOnLaunch.shouldPresent(for: store) {
-                    welcomeWindow.show(store: store)
+        } detail: {
+            if let error = startup.error {
+                VStack(spacing: 16) {
+                    Text(error).textSelection(.enabled)
+                    Button("Try Again", action: start)
                 }
-            }
-            .background(WindowReference { windowGeometry.observe($0) })
-            .task {
-                // macOS 14 lacks suppressed scene launch; retain its existing path.
-                if #unavailable(macOS 15.0), startup.store == nil, startup.error == nil { start() }
-            }
-            .onChange(of: scenePhase, initial: true) { _, phase in
-                if phase == .active { updater.checkSilentlyIfNeeded() }
-            }
-            .onChange(of: startup.windows.map(ObjectIdentifier.init), initial: true) { _, _ in
-                delegate.connect(to: startup.windows)
-            }
-        }
-        .defaultSize(width: 980, height: 700)
-        .commands {
-            SessionCommands(store: startup.store, windows: startup.windows)
-            TranscriptCommands()
-            CommandGroup(after: .help) {
-                Button("Welcome to Exec…") {
-                    if let store = startup.store { welcomeWindow.show(store: store) }
-                }
-                .disabled(startup.store == nil)
+                .padding().frame(maxWidth: 480)
+            } else if let store = startup.store, let windows = startup.windows {
+                ChatView(store: store, windows: windows)
+                    .overlay {
+                        // Keep the first-frame empty state visible while the
+                        // blank runner restores, without remounting ChatView.
+                        if !initiallyHasSavedSessions, store.current.isRestoringSession,
+                           !store.hasConversation(store.current) {
+                            NoSessionsView()
+                        }
+                    }
+            } else if !initiallyHasSavedSessions {
+                NoSessionsView()
+            } else {
+                Color.clear
             }
         }
     }

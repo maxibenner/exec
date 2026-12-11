@@ -4,7 +4,7 @@ struct OnboardingView: View {
     let store: ChatLibrary
     /// Optional first-page mascot; uses the same decorative space as the page symbol.
     var welcomeArtwork: Image? = nil
-    let dismiss: () -> Void
+    let finish: () -> Void
     @State private var page: Page = .provider
 
     private enum Page: Int, CaseIterable {
@@ -82,7 +82,7 @@ struct OnboardingView: View {
                 }
                 .disabled(page == .provider)
                 Button(page == .shortcuts ? "Done" : "Next") {
-                    if let next = Page(rawValue: page.rawValue + 1) { page = next } else { dismiss() }
+                    if let next = Page(rawValue: page.rawValue + 1) { page = next } else { finish() }
                 }
                 .disabled(page == .provider && !store.hasConnectedProvider)
                 .keyboardShortcut(.defaultAction)
@@ -90,7 +90,25 @@ struct OnboardingView: View {
             .padding(.horizontal, 24).padding(.vertical, 16)
         }
         .frame(width: 540, height: 480)
-        .onExitCommand { dismiss() }
+    }
+}
+
+/// Present inside the normal application window, not in an AppKit modal session.
+/// Chat is not mounted until Done; Escape and window close cannot dismiss setup separately.
+struct OnboardingGate<Content: View>: View {
+    let store: ChatLibrary?
+    @Binding var isPresented: Bool
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if isPresented, let store {
+            OnboardingView(store: store) { isPresented = false }
+                .background(.background, in: RoundedRectangle(cornerRadius: 16))
+                .shadow(color: .black.opacity(0.1), radius: 12, y: 3)
+                .frame(minWidth: 720, maxWidth: .infinity, minHeight: 480, maxHeight: .infinity)
+        } else {
+            content()
+        }
     }
 }
 

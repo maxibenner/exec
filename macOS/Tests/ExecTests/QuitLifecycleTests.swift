@@ -1,13 +1,14 @@
 import AppKit
+import SwiftUI
 
 @MainActor struct QuitLifecycleTests {
     /// Exercise AppKit itself, not just direct delegate calls. This subprocess
     /// owns no helper, profile, credentials or user windows.
     func commandQuitAwaitsShutdown() async throws {
-        for runLoopOrigin in [false, true] {
+        for arguments in [[], ["--run-loop"], ["--onboarding"]] {
             let process = Process()
             process.executableURL = Bundle.main.executableURL
-            process.arguments = ["--quit-appkit"] + (runLoopOrigin ? ["--run-loop"] : [])
+            process.arguments = ["--quit-appkit"] + arguments
             process.environment = ["PATH": "/usr/bin:/bin"]
             process.standardInput = FileHandle.nullDevice
             try process.run()
@@ -43,13 +44,27 @@ import AppKit
                 characters: "q", charactersIgnoringModifiers: "q", isARepeat: false, keyCode: 12),
                   menu.performKeyEquivalent(with: event) else { exit(1) }
         }
-        if CommandLine.arguments.contains("--run-loop") {
+        var welcome: NSWindow?
+        if CommandLine.arguments.contains("--onboarding") {
+            let suite = "exec-quit-welcome-\(UUID())"
+            let provider = AgentAccounts(api: AgentAPI(transport: FakeAgentTransport()))
+            let store = ChatLibrary(provider: provider, preferences: UserDefaults(suiteName: suite)!)
+            delegate.tested.store = store
+            let host = WelcomeTestHost(store: store) { exit(1) } // Quitting must not finish onboarding.
+            let window = NSWindow(contentViewController: NSHostingController(rootView: host))
+            window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
+            window.orderFront(nil)
+            window.contentView?.layoutSubtreeIfNeeded()
+            guard window.isVisible, window.attachedSheet == nil, app.modalWindow == nil else { exit(1) }
+            welcome = window
+            DispatchQueue.main.async { requestQuit() }
+        } else if CommandLine.arguments.contains("--run-loop") {
             RunLoop.main.perform(inModes: [.default]) { MainActor.assumeIsolated { requestQuit() } }
         } else {
             // This caller must unwind before main-actor cleanup can run.
             DispatchQueue.main.async { requestQuit() }
         }
-        withExtendedLifetime(delegate) { app.run() }
+        withExtendedLifetime((delegate, welcome)) { app.run() }
     }
 }
 
