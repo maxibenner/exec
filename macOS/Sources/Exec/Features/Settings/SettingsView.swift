@@ -83,7 +83,7 @@ private extension ChatLibrary.SettingsTab {
         case .modelsAndTools: "gearshape"
         case .tools: "wrench.and.screwdriver"
         case .systemPrompt: "text.alignleft"
-        case .accounts: "person.crop.circle"
+        case .accounts: "puzzlepiece.extension"
         case .remoteAccess: "iphone.and.arrow.forward"
         case .usage: "chart.bar"
         case .updates: "arrow.triangle.2.circlepath"

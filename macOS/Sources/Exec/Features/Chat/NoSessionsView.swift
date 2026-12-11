@@ -10,9 +10,14 @@ struct NoSessionsView: View {
                 .accessibilityHidden(true)
             VStack(spacing: 6) {
                 Text("No Sessions").font(.headline.bold())
-                Text("Press ⌘T to create one.")
-                    .font(.callout).foregroundStyle(.secondary)
-                    .accessibilityLabel("Press Command T to create one.")
+                HStack(spacing: 4) {
+                    Text("Press").foregroundStyle(.secondary)
+                    ShortcutKeycaps(keys: ["⌘", "T"])
+                    Text("to create one.").foregroundStyle(.secondary)
+                }
+                .font(.callout)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Press Command T to create one.")
             }
         }
         .multilineTextAlignment(.center)

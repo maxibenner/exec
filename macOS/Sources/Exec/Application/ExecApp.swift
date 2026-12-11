@@ -8,9 +8,8 @@ import SwiftUI
     @StateObject private var updater = SparkleUpdater()
     @State private var windowGeometry = MainWindowGeometry()
     @State private var hasPresentedMainWindow = false
-    @AppStorage("onboarding.showOnStartup") private var showOnStartup = true
-    @State private var checkedWelcomePreference = false
-    @State private var showsWelcome = false
+    @State private var welcomeOnLaunch = WelcomeOnLaunch()
+    @State private var welcomeWindow = OnboardingWindow()
     @State private var hasStarted = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openWindow) private var openWindow
@@ -100,15 +99,10 @@ import SwiftUI
                     Color.clear
                 }
             }
-            .sheet(isPresented: $showsWelcome) {
-                if let store = startup.store {
-                    OnboardingView(store: store, showOnStartup: $showOnStartup)
+            .onChange(of: startup.store != nil, initial: true) { _, _ in
+                if let store = startup.store, welcomeOnLaunch.shouldPresent(for: store) {
+                    welcomeWindow.show(store: store)
                 }
-            }
-            .onChange(of: startup.store != nil, initial: true) { _, ready in
-                guard ready, !checkedWelcomePreference else { return }
-                checkedWelcomePreference = true
-                showsWelcome = showOnStartup
             }
             .background(WindowReference { windowGeometry.observe($0) })
             .task {
@@ -128,10 +122,9 @@ import SwiftUI
             TranscriptCommands()
             CommandGroup(after: .help) {
                 Button("Welcome to Exec…") {
-                    openWindow(id: "chat")
-                    showsWelcome = true
+                    if let store = startup.store { welcomeWindow.show(store: store) }
                 }
-                .disabled(startup.store == nil || showsWelcome)
+                .disabled(startup.store == nil)
             }
         }
     }

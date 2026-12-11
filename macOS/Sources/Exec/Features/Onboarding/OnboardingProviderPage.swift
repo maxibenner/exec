@@ -12,19 +12,13 @@ struct OnboardingProviderPage: View {
                     if store.connections.isEmpty {
                         Text("No providers available").foregroundStyle(.secondary)
                     }
-                    // Usually one pair, but named accounts can add more rows.
-                    let providers = store.connections
-                    ForEach(Array(stride(from: 0, to: providers.count, by: 2)), id: \.self) { index in
-                        if index > 0 { Divider() }
-                        if index + 1 < providers.count {
-                            OnboardingColumns { connection(providers[index]) } trailing: { connection(providers[index + 1]) }
-                        } else {
-                            connection(providers[index])
-                        }
+                    ForEach(store.connections) { provider in
+                        if provider.id != store.connections.first?.id { Divider() }
+                        connection(provider)
                     }
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 12)
+                .padding(8)
             }
             if store.authenticating { ProgressView().controlSize(.small).accessibilityLabel("Connecting provider") }
         }
@@ -40,26 +34,28 @@ struct OnboardingProviderPage: View {
     }
 
     private func connection(_ provider: ProviderConnection) -> some View {
-        VStack(spacing: 8) {
+        let connected = provider.account != nil
+        return HStack(spacing: 12) {
             Image(systemName: provider.authentication == .apiKey ? "key.fill" : "person.crop.circle")
-                .font(.title).symbolRenderingMode(.hierarchical).foregroundStyle(.secondary)
-                .accessibilityHidden(true)
-            Text(provider.name).font(.headline).multilineTextAlignment(.center)
-            Text(provider.authentication == .apiKey ? "API key" : "Browser sign-in")
-                .font(.subheadline).foregroundStyle(.secondary)
-            Group {
-                if provider.account != nil {
-                    Label("Connected", systemImage: "checkmark.circle").foregroundStyle(.secondary)
-                } else {
-                    Button("Connect…") {
-                        if provider.authentication == .apiKey { keyRequest = provider }
-                        else { store.connect(providerID: provider.id) }
-                    }
-                    .disabled(!canConnect(provider))
-                    .accessibilityLabel("Connect \(provider.name)")
-                }
+                .font(.title2).symbolRenderingMode(.hierarchical)
+                .foregroundStyle(connected ? Color.accentColor : Color.secondary)
+                .frame(width: 28).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(provider.name).font(.headline)
+                Text(provider.authentication == .apiKey ? "API key" : "Browser sign-in")
+                    .font(.subheadline).foregroundStyle(.secondary)
             }
-            .padding(.top, 5)
+            Spacer()
+            if connected {
+                Label("Connected", systemImage: "checkmark.circle.fill").foregroundStyle(Color.accentColor)
+            } else {
+                Button("Connect…") {
+                    if provider.authentication == .apiKey { keyRequest = provider }
+                    else { store.connect(providerID: provider.id) }
+                }
+                .disabled(!canConnect(provider))
+                .accessibilityLabel("Connect \(provider.name)")
+            }
         }
     }
 

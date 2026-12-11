@@ -2,10 +2,9 @@ import SwiftUI
 
 struct OnboardingView: View {
     let store: ChatLibrary
-    @Binding var showOnStartup: Bool
     /// Optional first-page mascot; uses the same decorative space as the page symbol.
     var welcomeArtwork: Image? = nil
-    @Environment(\.dismiss) private var dismiss
+    let dismiss: () -> Void
     @State private var page: Page = .provider
 
     private enum Page: Int, CaseIterable {
@@ -13,7 +12,7 @@ struct OnboardingView: View {
 
         var title: String {
             switch self {
-            case .provider: "Connect a provider"
+            case .provider: "Connect a Provider"
             case .tools: "Choose your default tools"
             case .shortcuts: "Keyboard shortcuts"
             }
@@ -29,9 +28,9 @@ struct OnboardingView: View {
 
         var subtitle: String {
             switch self {
-            case .provider: "Connect an account to chat, or add one later in Settings."
-            case .tools: "These tools will be available in new sessions."
-            case .shortcuts: "Move between sessions and messages without reaching for the mouse."
+            case .provider: "Connect an account or provide an API key."
+            case .tools: "New sessions will start with this selection."
+            case .shortcuts: "Exec works better with shortcuts. These are the most important ones."
             }
         }
     }
@@ -77,7 +76,6 @@ struct OnboardingView: View {
 
             Divider()
             HStack {
-                Toggle("Show on startup", isOn: $showOnStartup).toggleStyle(.checkbox)
                 Spacer()
                 Button("Previous") {
                     if let previous = Page(rawValue: page.rawValue - 1) { page = previous }
@@ -86,11 +84,23 @@ struct OnboardingView: View {
                 Button(page == .shortcuts ? "Done" : "Next") {
                     if let next = Page(rawValue: page.rawValue + 1) { page = next } else { dismiss() }
                 }
+                .disabled(page == .provider && !store.hasConnectedProvider)
                 .keyboardShortcut(.defaultAction)
             }
             .padding(.horizontal, 24).padding(.vertical, 16)
         }
         .frame(width: 540, height: 480)
         .onExitCommand { dismiss() }
+    }
+}
+
+/// Check once per app launch, after restoration has loaded provider connections.
+struct WelcomeOnLaunch {
+    private var checked = false
+
+    @MainActor mutating func shouldPresent(for store: ChatLibrary?) -> Bool {
+        guard !checked, let store else { return false }
+        checked = true
+        return !store.hasConnectedProvider
     }
 }
