@@ -8,6 +8,9 @@ import SwiftUI
     @StateObject private var updater = SparkleUpdater()
     @State private var windowGeometry = MainWindowGeometry()
     @State private var hasPresentedMainWindow = false
+    @AppStorage("onboarding.showOnStartup") private var showOnStartup = true
+    @State private var checkedWelcomePreference = false
+    @State private var showsWelcome = false
     @State private var hasStarted = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openWindow) private var openWindow
@@ -97,6 +100,16 @@ import SwiftUI
                     Color.clear
                 }
             }
+            .sheet(isPresented: $showsWelcome) {
+                if let store = startup.store {
+                    OnboardingView(store: store, showOnStartup: $showOnStartup)
+                }
+            }
+            .onChange(of: startup.store != nil, initial: true) { _, ready in
+                guard ready, !checkedWelcomePreference else { return }
+                checkedWelcomePreference = true
+                showsWelcome = showOnStartup
+            }
             .background(WindowReference { windowGeometry.observe($0) })
             .task {
                 // macOS 14 lacks suppressed scene launch; retain its existing path.
@@ -113,6 +126,13 @@ import SwiftUI
         .commands {
             SessionCommands(store: startup.store, windows: startup.windows)
             TranscriptCommands()
+            CommandGroup(after: .help) {
+                Button("Welcome to Exec…") {
+                    openWindow(id: "chat")
+                    showsWelcome = true
+                }
+                .disabled(startup.store == nil || showsWelcome)
+            }
         }
     }
 
