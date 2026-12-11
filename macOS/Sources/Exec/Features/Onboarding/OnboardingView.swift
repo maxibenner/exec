@@ -8,13 +8,14 @@ struct OnboardingView: View {
     @State private var page: Page = .provider
 
     private enum Page: Int, CaseIterable {
-        case provider, tools, shortcuts
+        case provider, tools, shortcuts, hint
 
         var title: String {
             switch self {
             case .provider: "Connect a Provider"
             case .tools: "Choose your default tools"
             case .shortcuts: "Keyboard shortcuts"
+            case .hint: "Did you know"
             }
         }
 
@@ -23,6 +24,7 @@ struct OnboardingView: View {
             case .provider: "puzzlepiece.extension"
             case .tools: "slider.horizontal.3"
             case .shortcuts: "keyboard"
+            case .hint: "lightbulb"
             }
         }
 
@@ -31,6 +33,7 @@ struct OnboardingView: View {
             case .provider: "Connect an account or provide an API key."
             case .tools: "New sessions will start with this selection."
             case .shortcuts: "Exec works better with shortcuts. These are the most important ones."
+            case .hint: "Highlight text to ask more questions without polluting session context."
             }
         }
     }
@@ -65,6 +68,11 @@ struct OnboardingView: View {
                         case .provider: OnboardingProviderPage(store: store)
                         case .tools: OnboardingToolsPage(store: store)
                         case .shortcuts: OnboardingShortcutsPage()
+                        case .hint:
+                            Image("InvestigateHint")
+                                .resizable().scaledToFit()
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .accessibilityLabel("Selected text with the Investigate magnifying glass above it.")
                         }
                     }
                     .padding(.horizontal, 28).padding(.vertical, 24)
@@ -76,12 +84,14 @@ struct OnboardingView: View {
 
             Divider()
             HStack {
+                Text("Page \(page.rawValue + 1) of \(Page.allCases.count)")
+                    .foregroundStyle(.secondary)
                 Spacer()
                 Button("Previous") {
                     if let previous = Page(rawValue: page.rawValue - 1) { page = previous }
                 }
                 .disabled(page == .provider)
-                Button(page == .shortcuts ? "Done" : "Next") {
+                Button(page == Page.allCases.last ? "Done" : "Next") {
                     if let next = Page(rawValue: page.rawValue + 1) { page = next } else { finish() }
                 }
                 .disabled(page == .provider && !store.hasConnectedProvider)
