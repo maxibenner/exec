@@ -412,7 +412,10 @@ import os
         try expect(session.contains("let unavailable = status?.available != true") && session.contains(".disabled(unavailable)"))
         try expect(session.contains("if !unavailable { conversation.setToolEnabled(tool.name, $0) }"))
         try expect(!session.replacingOccurrences(of: ".help(\"Session tools\")", with: "").contains(".help("))
-        try expect(defaults.contains("let unavailable = status?.available == false"))
+        let onboarding = try String(contentsOf: root.appendingPathComponent("Sources/Exec/Features/Onboarding/OnboardingToolsPage.swift"), encoding: .utf8)
+        for selector in [defaults, onboarding] {
+            try expect(selector.contains("unavailable: availability.status(for: tool.name, query: query)?.available == false"))
+        }
         let compactDefaults = defaults.filter { !$0.isWhitespace }
         try expect(compactDefaults.contains("Label(tool.label,systemImage:tool.icon).opacity(unavailable?0.35:1)"))
         try expect(defaults.contains("set: { store.setDefaultToolEnabled(tool.name, $0) }"))
