@@ -13,6 +13,8 @@ Current supported providers are OpenAI via subscriptions and DeepSeek via API ke
 Exec is meant to be a lean, day-to-day, independent, cross-platform agent harness. Run it on your personal computer, or on a server as an always-on assistant.
 The frontend is purposefully kept minimal to slot comfortable into existing workflows. For example, Exec does not contain a voice dictation mode, but it can easily be used with tools like [Handy](https://handy.computer). It also does not include a native file viewer, but it does include / commands to open the current workspace in either the Finder or Terminal to easily check e.g. `git status` there.
 
+![Exec in dark mode comparing two oak forest paintings by Robert Zünd, with a tool-run badge, illustrated color palette, and reasoning indicator](docs/assets/exec-oak-forest-7b2cdda3.png)
+
 ## Get started
 
 [Download for MacOS](https://github.com/maxibenner/exec/releases/latest/download/Exec-macOS-arm64.dmg)
@@ -42,12 +44,6 @@ The optional [relay](relay/README.md) and [minimal iOS client](iOS/README.md) le
 | Interrupt turn                  | Esc              |
 
 Slash commands: `/model`, `/reasoning`, `/auto-approve`, `/compact`, `/fork`, `/clear`, `/finder`, `/terminal`.
-
-In the macOS composer, each text paste appears as an inline badge such as **300 pasted characters**. Type on either side or delete the badge as one item. Copying or sending it uses the original text, including line breaks.
-
-On macOS, select a passage in the transcript, right-click, and choose **Investigate…** to ask a side question. It inherits the session’s model and reasoning settings without adding a turn. It can read files, list directories, search text, search the web and fetch pages only when those tools are enabled and available in the session. An answer can show a relevant earlier tool result as an expandable card. Close the answer to return to the transcript; click the tinted passage to reopen it without another model call. Where highlights overlap, clicking opens the newest answer at that point. Completed answers live in a local temporary cache, not the conversation history.
-
-![Exec in dark mode comparing two oak forest paintings by Robert Zünd, with a tool-run badge, illustrated color palette, and reasoning indicator](docs/assets/exec-oak-forest-7b2cdda3.png)
 
 ## Development
 
