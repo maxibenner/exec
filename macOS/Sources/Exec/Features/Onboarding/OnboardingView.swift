@@ -82,9 +82,7 @@ struct OnboardingView: View {
                     if page == .provider, let welcomeArtwork {
                         welcomeArtwork.resizable().scaledToFit()
                     } else {
-                        if page != .hint {
-                            RoundedRectangle(cornerRadius: 14).fill(Color.accentColor.opacity(0.09))
-                        }
+                        RoundedRectangle(cornerRadius: 14).fill(Color.accentColor.opacity(0.09))
                         Image(systemName: page.symbol)
                             .font(.system(size: 28, weight: .medium))
                             .symbolRenderingMode(.hierarchical)
