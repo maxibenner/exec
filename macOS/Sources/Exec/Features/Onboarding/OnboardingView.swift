@@ -105,12 +105,12 @@ struct OnboardingView: View {
             case .shortcuts: OnboardingShortcutsPage()
             case .hint:
                 if let artwork = Self.hintArtwork {
-                    let shape = RoundedRectangle(cornerRadius: ToolCardAppearance.cornerRadius)
+                    let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
                     Image(nsImage: artwork)
                         .resizable().scaledToFit()
                         .clipShape(shape)
                         .overlay { shape.strokeBorder(ToolCardAppearance.outline).allowsHitTesting(false) }
-                        .padding(.horizontal, 16)
+                        .frame(maxWidth: 384)
                         .accessibilityLabel("Selected text with the Investigate magnifying glass above it.")
                 }
             }
