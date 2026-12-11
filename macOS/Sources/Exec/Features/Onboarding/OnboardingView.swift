@@ -3,6 +3,8 @@ import SwiftUI
 struct OnboardingView: View {
     let store: ChatLibrary
     @Binding var showOnStartup: Bool
+    /// Optional first-page mascot; uses the same decorative space as the page symbol.
+    var welcomeArtwork: Image? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var page: Page = .provider
 
@@ -17,45 +19,61 @@ struct OnboardingView: View {
             }
         }
 
+        var symbol: String {
+            switch self {
+            case .provider: "puzzlepiece.extension"
+            case .tools: "slider.horizontal.3"
+            case .shortcuts: "keyboard"
+            }
+        }
+
         var subtitle: String {
             switch self {
-            case .provider: "Use a provider account to chat. You can also connect later in Settings."
-            case .tools: "Choose which tools are available in new sessions. Existing sessions won’t change."
-            case .shortcuts: "Navigate sessions and control the conversation from your keyboard."
+            case .provider: "Connect an account to chat, or add one later in Settings."
+            case .tools: "These tools will be available in new sessions."
+            case .shortcuts: "Move between sessions and messages without reaching for the mouse."
             }
         }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("Welcome to Exec").font(.headline)
-                    Spacer()
-                    Text("Step \(page.rawValue + 1) of \(Page.allCases.count)")
-                        .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
-                }
-                HStack(spacing: 5) {
-                    ForEach(Page.allCases, id: \.self) { segment in
-                        Capsule().fill(segment.rawValue <= page.rawValue ? Color.accentColor : Color.secondary.opacity(0.18))
-                    }
-                }
-                .frame(height: 3)
-                .accessibilityHidden(true)
-                Text(page.title).font(.title.bold()).accessibilityAddTraits(.isHeader)
-                    .padding(.top, 10)
-                Text(page.subtitle).foregroundStyle(.secondary)
-            }
-            .padding([.top, .horizontal], 24)
+            GeometryReader { area in
+                ScrollView {
+                    VStack(spacing: 24) {
+                        VStack(spacing: 7) {
+                            ZStack {
+                                if page == .provider, let welcomeArtwork {
+                                    welcomeArtwork.resizable().scaledToFit()
+                                } else {
+                                    RoundedRectangle(cornerRadius: 14).fill(Color.accentColor.opacity(0.09))
+                                    Image(systemName: page.symbol)
+                                        .font(.system(size: 28, weight: .medium))
+                                        .symbolRenderingMode(.hierarchical)
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                            .frame(width: 56, height: 56)
+                            .accessibilityHidden(true)
+                            .padding(.bottom, 6)
+                            Text(page.title).font(.title.bold()).accessibilityAddTraits(.isHeader)
+                                .accessibilityValue("Step \(page.rawValue + 1) of \(Page.allCases.count)")
+                            Text(page.subtitle).foregroundStyle(.secondary)
+                        }
+                        .multilineTextAlignment(.center)
 
-            Group {
-                switch page {
-                case .provider: OnboardingProviderPage(store: store)
-                case .tools: ToolsSettingsView(store: store).scrollContentBackground(.hidden)
-                case .shortcuts: OnboardingShortcutsPage()
+                        switch page {
+                        case .provider: OnboardingProviderPage(store: store)
+                        case .tools: OnboardingToolsPage(store: store)
+                        case .shortcuts: OnboardingShortcutsPage()
+                        }
+                    }
+                    .padding(.horizontal, 28).padding(.vertical, 24)
+                    .frame(maxWidth: .infinity, minHeight: area.size.height)
                 }
+                .scrollBounceBehavior(.basedOnSize)
+                .id(page)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 
             Divider()
             HStack {
