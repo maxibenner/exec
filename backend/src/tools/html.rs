@@ -103,15 +103,15 @@ pub async fn authorized_html_snapshot(
 
 // Shared by the author (who installs the listener) and the publisher (who declares its inputs).
 const LIVE_SOURCE_HELP: &str = concat!(
-    "For live HTML, declare up to four fixed, named sources at show_file. Authoring and publishing do not read them; inspect_file and remote clients stay offline. ",
+    "For live HTML, declare up to 12 fixed, named sources at show_file. Authoring and publishing do not read them; inspect_file and remote clients stay offline. ",
     "The native macOS viewer automatically reads permitted sources only while the verified publication is in the viewport of the focused session and window and the app is active. Public HTTPS URLs require Fetch Content (fetch_content); safe workspace-relative files require workspace tools and Read File (read_file). Neither requires separate review or approval. ",
     "All code in the illustration, including remote libraries, can read delivered local data and display sensitive workspace contents without prompting. Declare only files suitable for that use. The page has no direct file, network or host access. ",
     "Viewing or reopening can contact the listed servers. Each request discloses the requested URL, client IP and timing. Never put secrets or private data in a URL: the server receives the path and query even when the model wrote them. ",
     "Set refresh:false for static text, images and all libraries: they load once per renderer. Use refresh:true only for text or images that actually change; the viewer reads them initially and about every 30 seconds while active, without a persistent stream. Listen with window.addEventListener('exec-source', ({detail:{name,kind,value}})=>{ /* update the view */ }); ",
     "For a live dashboard you may instead declare at most one stream: a fixed public HTTPS URL serving text/event-stream. Set refresh:false and omit sha256. Each complete SSE data message supplies a string on exec-source; never open an EventSource or socket in the page. EOF, limits or errors end that stream for this visibility period. ",
-    "Text (plain text, CSV or JSON) arrives as a UTF-8 string and images (PNG or JPEG) as image data URLs. On failure the event has value:null. For images you can also use <img data-exec-source=\"name\">. ",
+    "Text (plain text, CSV or JSON, up to 4 MiB) arrives as a UTF-8 string and images (PNG or JPEG, up to 64 MiB) as image data URLs. On failure the event has value:null. For images you can also use <img data-exec-source=\"name\">. ",
     "For a clickable inline preview of a local text source named notes, use <details><summary>Preview notes</summary><pre data-exec-source=\"notes\"></pre></details>. The text is displayed literally; collapsing the preview does not prevent the read. ",
-    "For each script source, declare one browser-ready classic (UMD/IIFE) bundle, at most 1 MiB of nonblank UTF-8 without NUL. Use a workspace .js file or an exact public HTTPS URL serving text/javascript or application/javascript. Unpinned libraries can change even at versioned URLs. An optional trusted sha256 digest pins the exact bytes, not their safety; never fabricate a pin. ",
+    "For each script source, declare one browser-ready classic (UMD/IIFE) bundle, at most 4 MiB of nonblank UTF-8 without NUL. Use a workspace .js file or an exact public HTTPS URL serving text/javascript or application/javascript. Unpinned libraries can change even at versioned URLs. An optional trusted sha256 digest pins the exact bytes, not their safety; never fabricate a pin. ",
     "Listen on window for 'exec-library' with detail:{name,available}; it reports availability after insertion, not that the expected global exists. Verify that global before use. ",
     "When the publication becomes inactive the viewer cancels pending reads; it resumes automatically when active again. A failed source is not retried in the same visibility period. There are no host source buttons. Disable the corresponding permissions before viewing to block future reads; revocation cannot undo prior requests or disclosures. ",
     "Include a useful static fallback. preferred_height is an initial estimate; live HTML fits its content in the transcript up to 32,768 points. Growing the page does not expand its authorized read footprint. No raw fetch, imports, workers or writes; HTTPS reads use no redirects, proxies or credentials."
@@ -129,7 +129,7 @@ impl Tool for CreateIllustration {
         ToolDefinition {
             name: ILLUSTRATION_TOOL_NAME.into(),
             description: [concat!(
-                "Save a private illustration draft in this conversation without displaying it. Supply the entire self-contained HTML document (up to 24 KiB UTF-8). Use expected_revision 'new' to create it or its exact current SHA-256 to replace it. Manual mode requires approval before saving. ",
+                "Save a private illustration draft in this conversation without displaying it. Supply the entire self-contained HTML document (up to 256 KiB UTF-8). Use expected_revision 'new' to create it or its exact current SHA-256 to replace it. Manual mode requires approval before saving. ",
                 "Exec supplies its native macOS stylesheet when rendering; do not link, copy, or reset it. Unless the user explicitly requests a different style, follow the app's light and dark appearance. ",
                 "Keep the page, outer wrapper, and drawing surface transparent. Use zero outer margin and padding (the viewer supplies the inset). Let content set the natural height; avoid a fixed page height or 100vh. ",
                 "Use meaningful semantic elements such as headings, figures with captions, tables with headers, and labeled form controls. Inherit system fonts, including for drawing labels. ",
@@ -141,7 +141,7 @@ impl Tool for CreateIllustration {
                 json!({
                     "path":{"type":"string","maxLength":255,"pattern":"^[A-Za-z0-9][A-Za-z0-9._-]*\\.html$","description":"A single safe ASCII .html basename, never a workspace path or URL."},
                     "expected_revision":{"type":"string","pattern":"^(new|[0-9a-f]{64})$"},
-                    "html":{"type":"string","minLength":1,"maxLength":MAX_HTML_BYTES,"description":"The complete nonblank document, at most 24 KiB of UTF-8."}
+                    "html":{"type":"string","minLength":1,"maxLength":MAX_HTML_BYTES,"description":"The complete nonblank document, at most 256 KiB of UTF-8."}
                 }),
                 &["path", "expected_revision", "html"],
             ),
@@ -208,7 +208,7 @@ impl Tool for ShowFile {
         let path = json!({"type":"string","description":"A .html or .svg session basename, or asset:<UUID> for an available conversation PNG or JPEG. Never a workspace or host path.","maxLength":255});
         let revision = json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":"Exact current session file revision, or the image metadata's sha256."});
         let sources = json!({
-            "type":"array", "maxItems":4,
+            "type":"array", "maxItems":12,
             "description":"Optional for .html only. Omitted, null or [] means no live sources.",
             "items":schema(json!({
                 "name":{"type":"string","pattern":"^[A-Za-z][A-Za-z0-9_-]{0,31}$","description":"Unique source name within this publication."},
@@ -341,7 +341,7 @@ mod tests {
         assert!(def.parameters["properties"].get("sources").is_none());
         for description in [&def.description, &publisher.description] {
             for hint in [
-                "up to four fixed, named sources at show_file",
+                "up to 12 fixed, named sources at show_file",
                 "in the viewport of the focused session and window and the app is active",
                 "resumes automatically",
                 "HTTPS URLs require Fetch Content (fetch_content)",
@@ -380,7 +380,7 @@ mod tests {
             json!(["path", "revision", "title", "summary"])
         );
         assert_eq!(manifest["type"], "array");
-        assert_eq!(manifest["maxItems"], 4);
+        assert_eq!(manifest["maxItems"], 12);
         assert_eq!(manifest["items"]["additionalProperties"], false);
         assert_eq!(
             manifest["items"]["required"],

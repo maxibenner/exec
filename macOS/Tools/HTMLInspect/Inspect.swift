@@ -14,25 +14,26 @@ private struct Unavailable: Error {}
 }
 
 @main private enum Inspect {
-    // Big-endian UInt16 width, UTF-8 basename NUL source. Never accept a path or URL.
-    private static let maxInput = 2 + 255 + 1 + 24 * 1024
-    private static let height = 360
-    private static func input() throws -> (Int, String, String) {
+    // Big-endian UInt16 width and height, UTF-8 basename NUL source. Never accept a path or URL.
+    private static let maxSource = 256 * 1024
+    private static let maxInput = 4 + 255 + 1 + maxSource
+    private static func input() throws -> (Int, Int, String, String) {
         var data = Data()
         while let chunk = try FileHandle.standardInput.read(upToCount: min(8192, maxInput + 1 - data.count)), !chunk.isEmpty {
             data.append(chunk)
             guard data.count <= maxInput else { throw Unavailable() }
         }
-        guard data.count >= 2 else { throw Unavailable() }
+        guard data.count >= 4 else { throw Unavailable() }
         let width = Int(data[0]) << 8 | Int(data[1])
-        guard (240...1440).contains(width), let nul = data.dropFirst(2).firstIndex(of: 0),
-              (1...255).contains(nul - 2), data.count - nul - 1 <= 24 * 1024,
-              let name = String(data: data[2..<nul], encoding: .ascii),
+        let height = Int(data[2]) << 8 | Int(data[3])
+        guard (180...2160).contains(height), (240...1440).contains(width), let nul = data.dropFirst(4).firstIndex(of: 0),
+              (1...255).contains(nul - 4), data.count - nul - 1 <= maxSource,
+              let name = String(data: data[4..<nul], encoding: .ascii),
               name.wholeMatch(of: /[a-zA-Z0-9][a-zA-Z0-9._-]*\.(?:html|svg)/) != nil,
               !data[(nul + 1)...].contains(0),
               let source = String(data: data[(nul + 1)...], encoding: .utf8),
               !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw Unavailable() }
-        return (width, name, source)
+        return (width, height, name, source)
     }
 
     // No bridge in the page world, no arbitrary JS, URLs, exception strings or resource contents.
@@ -60,7 +61,7 @@ private struct Unavailable: Error {}
 
     // Normalize Retina snapshots to exactly one opaque sRGB pixel per CSS pixel. Only
     // draw the image returned by WKWebView: no screen, window or view-hierarchy capture.
-    @MainActor private static func png(_ image: NSImage, width: Int) throws -> Data {
+    @MainActor private static func png(_ image: NSImage, width: Int, height: Int) throws -> Data {
         guard let source = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
               let space = CGColorSpace(name: CGColorSpace.sRGB),
               let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
@@ -76,7 +77,7 @@ private struct Unavailable: Error {}
         return png
     }
 
-    @MainActor private static func render(width: Int, name: String, source: String) async throws -> Data {
+    @MainActor private static func render(width: Int, height: Int, name: String, source: String) async throws -> Data {
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
         let bounds = NSRect(x: 0, y: 0, width: width, height: height)
         // Never order front, activate or load a file URL.
@@ -110,7 +111,7 @@ private struct Unavailable: Error {}
                 var packet = try JSONSerialization.data(withJSONObject: facts)
                 guard packet.count <= 8192 else { throw Unavailable() }
                 packet.append(0)
-                packet.append(try png(image, width: width))
+                packet.append(try png(image, width: width, height: height))
                 return packet
             }
             try await Task.sleep(for: .milliseconds(20))
@@ -145,8 +146,8 @@ private struct Unavailable: Error {}
                   SecTaskCopyValueForEntitlement(task, "com.apple.security.app-sandbox" as CFString, nil) as? Bool == true,
                   ipDenied("127.0.0.1"), ipDenied("::1")
             else { throw Unavailable() }
-            let (width, name, source) = try input()
-            let output = try await render(width: width, name: name, source: source)
+            let (width, height, name, source) = try input()
+            let output = try await render(width: width, height: height, name: name, source: source)
             try FileHandle.standardOutput.write(contentsOf: output)
         } catch { exit(1) } // No guest data or framework diagnostics in tool errors.
     }

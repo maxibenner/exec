@@ -5,13 +5,14 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, Metadata, OpenOptions},
+    fs::{self, File, Metadata, OpenOptions},
     io::Read,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 use tokio_util::sync::CancellationToken;
 pub const FILE_LIMIT: usize = 1024 * 1024;
+const RANGE_FILE_LIMIT: usize = 64 * 1024 * 1024;
 pub const OUTPUT_LIMIT: usize = 32 * 1024;
 pub fn revision(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
@@ -118,24 +119,85 @@ impl Workspace {
         }
         Ok((target, info))
     }
-    pub fn read(&self, path: &str) -> Result<TextFile> {
+    fn open_regular(&self, path: &str, limit: usize) -> Result<(File, Metadata)> {
         let (pathbuf, checked) = self.path(path, false)?;
         let checked = checked.unwrap();
-        if !checked.is_file() || checked.len() > FILE_LIMIT as u64 {
-            return Err(failure(
-                "Read requires a regular UTF-8 file of at most 1 MiB.",
-            ));
+        if !checked.is_file() || checked.len() > limit as u64 {
+            return Err(failure(format!(
+                "Read requires a regular UTF-8 file of at most {} MiB.",
+                limit >> 20
+            )));
         }
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(pathbuf)?;
         let info = file.metadata()?;
-        if !info.is_file() || info.len() > FILE_LIMIT as u64 || !same_file(&info, &checked) {
+        if !info.is_file() || info.len() > limit as u64 || !same_file(&info, &checked) {
             return Err(failure(
-                "File changed or is not a regular file of at most 1 MiB.",
+                "File changed or exceeds the regular file size limit.",
             ));
         }
+        Ok((file, info))
+    }
+    fn verify_read(&self, path: &str, file: &File, info: &Metadata) -> Result<()> {
+        let (_, latest) = self.path(path, false)?;
+        if !unchanged(info, &file.metadata()?)
+            || latest.as_ref().is_none_or(|m| !unchanged(info, m))
+        {
+            return Err(failure("File changed during reading; read it again."));
+        }
+        Ok(())
+    }
+    // Deliver complete UTF-8 fragments; hash the original bytes exactly once.
+    pub fn stream_text(&self, path: &str, mut visit: impl FnMut(&str)) -> Result<String> {
+        let (mut file, info) = self.open_regular(path, RANGE_FILE_LIMIT)?;
+        let mut hash = Sha256::new();
+        let mut buf = vec![0; 64 * 1024];
+        let mut carry = 0;
+        let mut total = 0;
+        loop {
+            check_cancel(&self.cancel)?;
+            let n = file.read(&mut buf[carry..])?;
+            if n == 0 {
+                if carry != 0 {
+                    return Err(failure("File is not valid UTF-8 text."));
+                }
+                break;
+            }
+            total += n;
+            if total > RANGE_FILE_LIMIT {
+                return Err(failure(format!(
+                    "File exceeds {} MiB.",
+                    RANGE_FILE_LIMIT >> 20
+                )));
+            }
+            let bytes = &buf[..carry + n];
+            if bytes[carry..].contains(&0) {
+                return Err(failure(
+                    "File contains NUL bytes; only UTF-8 text is supported.",
+                ));
+            }
+            hash.update(&bytes[carry..]);
+            match std::str::from_utf8(bytes) {
+                Ok(s) => {
+                    visit(s);
+                    carry = 0;
+                }
+                Err(e) if e.error_len().is_none() => {
+                    let valid = e.valid_up_to();
+                    visit(std::str::from_utf8(&bytes[..valid]).unwrap());
+                    carry = bytes.len() - valid;
+                    buf.copy_within(valid..valid + carry, 0);
+                }
+                Err(_) => return Err(failure("File is not valid UTF-8 text.")),
+            }
+        }
+        self.verify_read(path, &file, &info)?;
+        Ok(format!("{:x}", hash.finalize()))
+    }
+    pub fn read(&self, path: &str) -> Result<TextFile> {
+        let (file, info) = self.open_regular(path, FILE_LIMIT)?;
         let mut data = vec![];
         (&file)
             .take((FILE_LIMIT + 1) as u64)
@@ -144,12 +206,7 @@ impl Workspace {
         if data.len() > FILE_LIMIT {
             return Err(failure("File exceeds 1 MiB."));
         }
-        let (_, latest) = self.path(path, false)?;
-        if !unchanged(&info, &file.metadata()?)
-            || latest.as_ref().is_none_or(|m| !unchanged(&info, m))
-        {
-            return Err(failure("File changed during reading; read it again."));
-        }
+        self.verify_read(path, &file, &info)?;
         text(&data)?;
         Ok(TextFile { data, info })
     }
@@ -175,5 +232,43 @@ impl Workspace {
         }
         names.sort();
         Ok((names, truncated))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_stops_on_cancellation_and_rejects_replaced_path() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("text");
+        fs::write(&path, vec![b'x'; 200_000]).unwrap();
+        let workspace =
+            Workspace::new(root.path().to_str().unwrap(), CancellationToken::new()).unwrap();
+        let mut visited = 0;
+        let result = workspace.stream_text("text", |chunk| {
+            visited += chunk.len();
+            workspace.cancel.cancel();
+        });
+        assert!(result.is_err() && (1..200_000).contains(&visited));
+
+        let workspace =
+            Workspace::new(root.path().to_str().unwrap(), CancellationToken::new()).unwrap();
+        let replacement = root.path().join("new");
+        fs::write(&replacement, b"other").unwrap();
+        let mut first = true;
+        let result = workspace.stream_text("text", |_| {
+            if first {
+                fs::rename(&replacement, &path).unwrap();
+                first = false;
+            }
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("changed during reading")
+        );
     }
 }

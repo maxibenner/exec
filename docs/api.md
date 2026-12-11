@@ -679,7 +679,7 @@ Each run of visible actions starts behind a collapsed badge: **Ran 1 tool** for 
 
 ## Session files: create an illustration, edit, inspect, and show
 
-`edit_file` and `read_file` accept `scope: "workspace" | "session"`. Omitting scope or sending `null` retains workspace behavior. Session scope addresses a private, conversation-owned UTF-8 file (up to 24 KiB) by a single ASCII basename, not an arbitrary path into the profile. It works even when workspace tools are off. Scope never falls back to the other location. Editing uses the same approval policy and unique exact replacement as a workspace edit. For example:
+`edit_file` and `read_file` accept `scope: "workspace" | "session"`. Omitting scope or sending `null` retains workspace behavior. Session scope addresses a private, conversation-owned UTF-8 file (up to 256 KiB) by a single ASCII basename, not an arbitrary path into the profile. It works even when workspace tools are off. Scope never falls back to the other location. Workspace `read_file` streams ranges from UTF-8 files up to 256 MiB and returns the full-file revision. Each call still returns at most 400 lines and 32 KiB; the 1 MiB edit and search file limits are unchanged. Editing uses the same approval policy and unique exact replacement as a workspace edit. For example:
 
 ```json
 {"scope":"session","path":"bindings.html","expected_revision":"new","old_text":"","new_text":"<!doctype html><h1>Bookbinding</h1>"}
@@ -689,7 +689,7 @@ Subsequent edits supply the returned SHA-256 revision and a unique `old_text`. `
 
 **Create Illustration** (under **Modify**) and **Show File** (under **Inspect**) are independent switches in the macOS session menu and **Settings → Tools**. Global defaults apply to new sessions; existing sessions retain their selection. You can draft without permission to publish, or publish an existing file without permission to draft. **Show File** also controls `inspect_file`, which has no separate toggle. General file editing remains a separate permission.
 
-`create_illustration(path, expected_revision, html)` saves a complete, nonblank HTML document (up to 24 KiB of UTF-8) as a private session file. Use a single `.html` basename and `"new"` for a new file or the exact current SHA-256 to replace one. Manual mode requires approval. The result gives the path and revision, not a publication. The authoring tool supplies the native styling guidance when the model creates the drawing; the publishing tool does not.
+`create_illustration(path, expected_revision, html)` saves a complete, nonblank HTML document (up to 256 KiB of UTF-8) as a private session file. Use a single `.html` basename and `"new"` for a new file or the exact current SHA-256 to replace one. Manual mode requires approval. The result gives the path and revision, not a publication. The authoring tool supplies the native styling guidance when the model creates the drawing; the publishing tool does not.
 
 The macOS system accent (`var(--exec-accent)`) is the default recommendation for interactive marks and selections, not a required palette. HTML that uses the variable follows accent changes in place; a prompt can request other colors or styling, and authored overrides keep their colors.
 
@@ -697,19 +697,19 @@ In the bundled catalog, old `inspect_html` or `show_html` opt-outs migrate to **
 
 The publication `path` is always a conversation-owned file or image, not a URL or workspace path. Use the exact session file `revision`, or the `sha256` from the owned image’s metadata.
 
-- **`inspect_file(path, revision, width?)`** inspects without publishing. For PNG/JPEG the model gets image metadata and, if it supports vision, the original pixels. For HTML/SVG the packaged macOS helper samples its own offline WebKit view and returns text, layout dimensions, observed error/policy-event counts and a viewport image for vision models. Width is 240–1,440 CSS pixels (default 640), height 360. There is no desktop or window capture. Turning off Show File stops private inspection pixels from being attached to later requests; it cannot retract content previously sent to a provider.
+- **`inspect_file(path, revision, width?, height?)`** inspects without publishing. For PNG/JPEG the model gets image metadata and, if it supports vision, the original pixels. For HTML/SVG the packaged macOS helper samples its own offline WebKit view and returns text, layout dimensions, observed error/policy-event counts and a viewport image for vision models. Width is 240–1,440 CSS pixels (default 640), height is 180–2,160 CSS pixels (default 360). There is no desktop or window capture. Turning off Show File stops private inspection pixels from being attached to later requests; it cannot retract content previously sent to a provider.
 - **`show_file(path, revision, title, summary, preferred_height?, sources?)`** publishes that immutable revision directly in the macOS transcript, not as executable Markdown. `summary` is the recorded plain-text takeaway and accessibility description, not a visual placeholder. `preferred_height` is 180–520 points (default 320). Later edits cannot alter a publication. Managed raster images reuse the original asset; SVG is rendered as an image, not active markup.
 
-HTML runs in a nonpersistent WebKit view **without direct file, network, or native tool access**. The viewer and private inspector apply Exec’s stylesheet before authored scripts run. Unpainted areas let the chat show through. Show File does not round published content’s corners. For HTML and SVG, with or without sources, `preferred_height` is an initial estimate. The row fits the document at the transcript width and resizes when content changes, between 48 and 32,768 points. Wheel and trackpad gestures scroll the transcript even at that ceiling; content beyond it is not given a taller row. Private inspection still uses the fixed viewport above.
+HTML runs in a nonpersistent WebKit view **without direct file, network, or native tool access**. The viewer and private inspector apply Exec’s stylesheet before authored scripts run. Unpainted areas let the chat show through. Show File does not round published content’s corners. For HTML and SVG, with or without sources, `preferred_height` is an initial estimate. The row fits the document at the transcript width and resizes when content changes, between 48 and 32,768 points. Wheel and trackpad gestures scroll the transcript even at that ceiling; content beyond it is not given a taller row. Private inspection still uses the requested viewport above.
 
 ### Libraries, images and live data in HTML illustrations (macOS)
 
-Write an offline fallback in `create_illustration`. To opt in to external inputs, declare up to four sources on the HTML publication’s `show_file.sources`. Omitted, `null` or `[]` keeps it offline. Each entry has a unique ASCII `name`, a `kind`, a fixed `source` and an explicit `refresh`:
+Write an offline fallback in `create_illustration`. To opt in to external inputs, declare up to 12 sources on the HTML publication’s `show_file.sources`. Omitted, `null` or `[]` keeps it offline. Each entry has a unique ASCII `name`, a `kind`, a fixed `source` and an explicit `refresh`:
 
 | `kind` | What the viewer delivers | When it reads |
 |---|---|---|
-| `text`, `image` | UTF-8 plain text/CSV/JSON (128 KiB), or a PNG/JPEG data URL (64 MiB of image bytes) | `refresh:false` loads a static asset once per mount. `refresh:true` reads initially and about every 30 seconds while eligible. |
-| `script` | A classic UMD/IIFE library (up to 1 MiB); workspace `.js` or HTTPS `application/javascript` / `text/javascript` | `refresh:false` only. Libraries normally load once per mount and are inserted in declaration order. |
+| `text`, `image` | UTF-8 plain text/CSV/JSON (4 MiB), or a PNG/JPEG data URL (64 MiB of image bytes) | `refresh:false` loads a static asset once per mount. `refresh:true` reads initially and about every 30 seconds while eligible. |
+| `script` | A classic UMD/IIFE library (up to 4 MiB); workspace `.js` or HTTPS `application/javascript` / `text/javascript` | `refresh:false` only. Libraries normally load once per mount and are inserted in declaration order. |
 | `stream` | A string for each complete SSE `data` message | `refresh:false` only: one open feed, not polling. At most one stream per publication; it must be public HTTPS `text/event-stream`. Omit `sha256`. |
 
 Older manifests with omitted or `null` `refresh` still poll text and images, never scripts. For text and images, `exec-source` supplies `detail:{name,kind,value}`; `value` is `null` on read failure. `<pre data-exec-source="notes"></pre>` and `<img data-exec-source="photo" alt="Survey site">` need no listener. For libraries, listen for `exec-library` on `window` with `detail:{name,available}` and check the expected global: insertion does not guarantee successful execution. Only scripts accept an optional `sha256` pin (64 lowercase hex characters). A pin verifies bytes, not safety; an unpinned library can change even at a versioned URL.
@@ -1478,7 +1478,7 @@ The `generate_image` tool accepts `{prompt,transparent_background,input_image_id
   uploads, pending input and cleanup-only reservations do not make an image available.
 - The selected image adapter determines the input-count limit: Exec's OpenAI adapter allows at most
   **5 input images**; other providers default to no image-input support. Inputs retain the PNG/JPEG,
-  8 MiB per-image, 8192-pixel side and 32-million-pixel tool limits, with **16 MiB combined** checked from reference
+  32 MiB per-image, 8192-pixel side and 32-million-pixel input limits, with **32 MiB combined** checked from reference
   metadata before loading any source. Loaded bytes must match the source's integrity metadata.
 - Malformed, duplicate, unavailable, unsupported, over-limit or unreadable inputs fail before
   provider generation; they are never silently discarded or converted to text-only generation.

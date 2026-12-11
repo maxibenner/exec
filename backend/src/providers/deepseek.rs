@@ -211,7 +211,11 @@ impl Decoder {
                 }
                 let args: Value =
                     serde_json::from_str(&call.arguments).map_err(|_| invalid.clone())?;
-                if !valid_json_depth(&args, 0) {
+                if !valid_json_depth(&args, 0)
+                    || (call.name == "edit_file"
+                        && call.arguments.len() > 32768
+                        && args["scope"] != "session")
+                {
                     return Err(invalid);
                 }
                 events.push(ProviderEvent::ToolCall(ToolCall {
@@ -314,10 +318,17 @@ impl Decoder {
                             ToolArgumentActivity::Generic
                         });
                     }
-                    call.arguments.push_str(arguments);
-                    if call.arguments.len() > 32768 {
+                    // JSON escaping can expand each source byte sixfold. Session edits
+                    // carry two replacement fields; their decoded limits are checked in prepare.
+                    let limit = match call.name.as_str() {
+                        "create_illustration" => 6 * MAX_HTML_BYTES + 1024,
+                        "edit_file" => 12 * MAX_SESSION_FILE_BYTES + 1024,
+                        _ => 32768,
+                    };
+                    if call.arguments.len() + arguments.len() > limit {
                         return Err(invalid);
                     }
+                    call.arguments.push_str(arguments);
                 }
                 if call.id.len() > 256 || call.name.len() > 128 {
                     return Err(invalid);

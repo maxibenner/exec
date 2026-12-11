@@ -46,8 +46,16 @@ async fn until_api(
     id: &str,
     predicate: impl Fn(&ConversationSnapshot) -> bool,
 ) -> ConversationSnapshot {
+    until_api_for(client, id, Duration::from_secs(5), predicate).await
+}
+async fn until_api_for(
+    client: &AgentClient,
+    id: &str,
+    timeout: Duration,
+    predicate: impl Fn(&ConversationSnapshot) -> bool,
+) -> ConversationSnapshot {
     let mut events = client.events(id, CancellationToken::new());
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(timeout, async {
         while let Some(frame) = events.next().await {
             match frame.unwrap() {
                 ServiceEvent::Snapshot { snapshot }
@@ -820,9 +828,9 @@ async fn investigate_reuses_session_only_reader_without_opening_workspace_scope(
 #[tokio::test]
 async fn session_files_require_edit_approval_and_publish_without_workspace_tools() {
     use ToolOutcome::{Completed, Denied, Failed, NotExecuted};
-    // Raw byte cap, not encoded JSON length. Read the longest single-line draft intact.
-    let source = format!("<p>{}</p>!", "é\"a".repeat((24 * 1024 - 8) / 4));
-    assert_eq!(source.len(), 24 * 1024);
+    // Raw byte cap, not encoded JSON length. The read preview stays bounded even for a single long line.
+    let source = format!("<p>{}</p>!", "é\"a".repeat((256 * 1024 - 8) / 4));
+    assert_eq!(source.len(), 256 * 1024);
     let revision = exec_agent::tools::revision(source.as_bytes());
     let profile = directory();
     let workspace = directory();
@@ -895,8 +903,12 @@ async fn session_files_require_edit_approval_and_publish_without_workspace_tools
         assert_eq!(availability[legacy]["available"], false, "{legacy}");
     }
     client.submit(&c.id, "Create and show").await.unwrap();
+    // This fixture streams multiple full-size snapshots, including escaped approval text.
+    let timeout = Duration::from_secs(20);
+    let finished =
+        |s: &ConversationSnapshot| s.operation.as_ref().is_some_and(|o| !o.state.active());
     for (id, approve, owned_versions) in [("write", true, 0), ("denied", false, 1)] {
-        let pending = until_api(&client, &c.id, |s| {
+        let pending = until_api_for(&client, &c.id, timeout, |s| {
             s.approval.as_ref().is_some_and(|a| a.call.id == id)
         })
         .await;
@@ -904,13 +916,26 @@ async fn session_files_require_edit_approval_and_publish_without_workspace_tools
         assert_eq!(a.call.name, "edit_file");
         assert_eq!(a.call.arguments["scope"], "session");
         assert!(matches!(a.details, Some(ToolDetails::Edit { .. })));
+        if id == "write" {
+            assert!(
+                a.description
+                    .ends_with(&serde_json::to_string(&source).unwrap())
+            );
+            assert!(matches!(
+                a.details,
+                Some(ToolDetails::Edit {
+                    truncated: true,
+                    ..
+                })
+            ));
+        }
         assert_eq!(pending.resources.len(), owned_versions);
         client
             .approve(&c.id, &a.operation_id, &a.id, approve)
             .await
             .unwrap();
     }
-    let s = terminal(&client, &c.id).await;
+    let s = until_api_for(&client, &c.id, timeout, finished).await;
     assert_eq!(s.resources.len(), 1);
     let file = &s.resources[0];
     assert_eq!(
@@ -927,7 +952,7 @@ async fn session_files_require_edit_approval_and_publish_without_workspace_tools
     assert_eq!(
         tool_result(&s, "read", Completed),
         (
-            format!("Revision: {revision}\n1: {source}\n").as_str(),
+            format!("Revision: {revision}\n[Output truncated at 32 KiB.]").as_str(),
             Value::Null
         )
     );
@@ -955,7 +980,7 @@ async fn session_files_require_edit_approval_and_publish_without_workspace_tools
         .await
         .unwrap();
     client.submit(&c.id, "Continue").await.unwrap();
-    let s = terminal(&client, &c.id).await;
+    let s = until_api_for(&client, &c.id, timeout, finished).await;
     assert!(tool_result(&s, "disabled", NotExecuted).1.is_null());
     for id in [
         "large",

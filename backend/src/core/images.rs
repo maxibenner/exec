@@ -106,8 +106,8 @@ pub trait ImageReader: Send + Sync {
 pub struct GeneratedImage {
     pub bytes: Vec<u8>,
 }
-/// Local decoded-byte limit; providers may impose a tighter input-count limit.
-pub const MAX_IMAGE_GENERATION_INPUT_BYTES: usize = 16 * 1024 * 1024;
+/// Decoded bytes per edit request (and therefore per input), independent of tool outputs.
+pub const MAX_IMAGE_GENERATION_INPUT_BYTES: usize = MAX_MESSAGE_IMAGE_BYTES;
 
 /// Encoded inputs are transient: never serialize or log this request as tool arguments.
 #[derive(Clone)]
@@ -126,20 +126,34 @@ impl ImageGeneration {
                 "Image prompt must be nonempty and at most 16 KiB.",
             ));
         }
-        // Account for base64 expansion and per-image padding without decoding twice.
-        let encoded_limit = MAX_IMAGE_GENERATION_INPUT_BYTES.div_ceil(3) * 4;
-        let mut encoded_bytes = 0usize;
+        let mut total_bytes = 0usize;
         for image in &self.input_images {
+            let encoded = image.base64.as_bytes();
             if !["image/png", "image/jpeg"].contains(&image.media_type.as_str())
-                || image.base64.is_empty()
-                || image.base64.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4
+                || encoded.is_empty()
+                || !encoded.len().is_multiple_of(4)
             {
                 return Err(Error::Invalid("Invalid image generation input."));
             }
-            encoded_bytes = encoded_bytes.saturating_add(image.base64.len());
-        }
-        if encoded_bytes > encoded_limit.saturating_add(self.input_images.len().saturating_mul(4)) {
-            return Err(Error::Invalid("Image generation inputs exceed 16 MiB."));
+            // Managed assets use padded standard base64. Count each input's padding
+            // separately: the limit applies to file bytes, not data URL lengths.
+            let padding = if encoded.ends_with(b"==") {
+                2
+            } else {
+                usize::from(encoded.ends_with(b"="))
+            };
+            let bytes = encoded.len() / 4 * 3 - padding;
+            if bytes > MAX_IMAGE_GENERATION_INPUT_BYTES {
+                return Err(Error::Invalid(
+                    "Each image generation input must be at most 32 MiB.",
+                ));
+            }
+            total_bytes = total_bytes.saturating_add(bytes);
+            if total_bytes > MAX_IMAGE_GENERATION_INPUT_BYTES {
+                return Err(Error::Invalid(
+                    "Image generation inputs exceed 32 MiB combined.",
+                ));
+            }
         }
         Ok(())
     }

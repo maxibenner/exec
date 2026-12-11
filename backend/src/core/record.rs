@@ -686,7 +686,12 @@ impl<'a> FileResultSources<'a> {
                 let Some(width) = integer_or_default(call, "width", 240..=1440, Some(640)) else {
                     return false;
                 };
-                if call.name != "inspect_file" || !only_args(call, &["path", "revision", "width"]) {
+                let Some(height) = integer_or_default(call, "height", 180..=2160, Some(360)) else {
+                    return false;
+                };
+                if call.name != "inspect_file"
+                    || !only_args(call, &["path", "revision", "width", "height"])
+                {
                     return false;
                 }
                 if path.is_some_and(|p| p.starts_with("asset:")) {
@@ -697,7 +702,7 @@ impl<'a> FileResultSources<'a> {
                         && image.validate().is_ok()
                         && image.media_type == "image/png"
                         && u64::from(image.width) == width
-                        && image.height == 360
+                        && u64::from(image.height) == height
                         && image.byte_count <= 3 * 1024 * 1024
                         && reserved
                             .next()
@@ -1099,6 +1104,14 @@ mod file_result_tests {
         rejects(&record, "/resources/1/callID", json!("edit"));
         rejects(&record, "/messages/4/details/image/id", json!(new_id()));
         rejects(&record, "/messages/4/details/image/width", json!(641));
+        let mut tall = record.clone();
+        tall["messages"][3]["calls"][0]["arguments"]["height"] = json!(2160);
+        assert!(parse(&tall).validate().is_err());
+        tall["messages"][4]["details"]["image"]["height"] = json!(2160);
+        parse(&tall).recover().unwrap();
+        tall["messages"][3]["calls"][0]["arguments"]["height"] = json!(2161);
+        tall["messages"][4]["details"]["image"]["height"] = json!(2161);
+        assert!(parse(&tall).validate().is_err());
         rejects(
             &record,
             "/messages/4/details/image/byteCount",
