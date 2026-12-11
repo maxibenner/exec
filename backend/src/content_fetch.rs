@@ -99,10 +99,10 @@ pub use crate::core::FetchedContent;
 use crate::core::IllustrationSourceKind;
 pub(crate) const STREAM_BYTE_LIMIT: usize = 2 * 1024 * 1024;
 pub(crate) const STREAM_DEADLINE: Duration = Duration::from_secs(300);
-pub(crate) const SOURCE_TEXT_LIMIT: usize = 128 * 1024;
+pub(crate) const SOURCE_TEXT_LIMIT: usize = 4 * 1024 * 1024;
 pub(crate) const SOURCE_IMAGE_LIMIT: usize = 64 * 1024 * 1024;
 pub(crate) const SOURCE_IMAGE_DEADLINE: Duration = Duration::from_secs(120);
-pub(crate) const SOURCE_SCRIPT_LIMIT: usize = 1024 * 1024;
+pub(crate) const SOURCE_SCRIPT_LIMIT: usize = 4 * 1024 * 1024;
 #[async_trait]
 pub trait Resolver: Send + Sync {
     async fn resolve(&self, host: &str) -> Result<Vec<SocketAddr>>;

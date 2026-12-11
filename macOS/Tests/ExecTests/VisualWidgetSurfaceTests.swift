@@ -157,8 +157,12 @@ import WebKit
         try await fixture.waitFor("document.body.dataset.last === 'pixel/image/string' && document.querySelector('#pixel').naturalWidth === 1")
         let uri = try await fixture.string("document.querySelector('#pixel').src")
         try expect(uri == pixel)
+        let full = String(repeating: "é", count: 2 * 1024 * 1024)
+        fixture.surface.deliverLiveSource(caption, value: full + " ")
+        fixture.surface.deliverLiveSource(caption, value: full)
+        try await fixture.waitFor("document.querySelector('output').textContent.length === 2097152")
         fixture.surface.deliverLiveSource(caption, value: nil)
-        try await fixture.waitFor("document.body.matches('[data-last=\"caption/text/null\"][data-count=\"3\"]:not([data-malformed])')")
+        try await fixture.waitFor("document.body.matches('[data-last=\"caption/text/null\"][data-count=\"4\"]:not([data-malformed])')")
         try expect(fixture.webView.url == VisualWidgetDocument.shell)
     }
 
@@ -213,14 +217,14 @@ import WebKit
         // A different descriptor (even one with the same name/URL but no pin) cannot revoke or replace it.
         surface.deliverLiveSource(.init(name: addOn.name, kind: .script, source: addOn.source), value: nil)
         surface.deliverLiveSource(.init(name: addOn.name, kind: .script, source: "other.js", sha256: pin), value: nil)
-        for (i, bad) in [" \t\n", "/*\0*/", String(repeating: "é", count: 512 * 1024) + " "].enumerated() {
+        for (i, bad) in [" \t\n", "/*\0*/", String(repeating: "é", count: 2 * 1024 * 1024) + " "].enumerated() {
             surface.deliverLiveSource(base, value: bad)
             try await fixture.waitFor("document.body.dataset.base === '\(i + 2)' && !document.body.dataset.trace")
         }
         surface.deliverLiveSource(image, value: pixel)
         try await fixture.waitFor("document.body.dataset.icon === 'set' && document.images[0].naturalWidth === 1 && !document.images[1].hasAttribute('src')")
 
-        let atLimit = baseCode + String(repeating: " ", count: 1024 * 1024 - baseCode.utf8.count)
+        let atLimit = baseCode + String(repeating: " ", count: 4 * 1024 * 1024 - baseCode.utf8.count)
         surface.deliverLiveSource(base, value: atLimit)
         surface.deliverLiveSource(base, value: baseCode) // Retry races the insertion acknowledgement.
         try await fixture.waitFor("document.body.dataset.trace === 'A:base;B:extra;' && document.body.dataset.guest === 'true'")

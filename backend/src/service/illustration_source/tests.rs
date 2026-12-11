@@ -183,7 +183,12 @@ async fn value(r: Response<Body>) -> Value {
     assert_eq!(r.status(), 200);
     assert_eq!(r.headers()["cache-control"], "no-store");
     assert_eq!(r.headers()["content-type"], "application/json");
-    serde_json::from_slice(&to_bytes(r.into_body(), 4 * 1024 * 1024).await.unwrap()).unwrap()
+    serde_json::from_slice(
+        &to_bytes(r.into_body(), 4 * 1024 * 1024 + 128)
+            .await
+            .unwrap(),
+    )
+    .unwrap()
 }
 
 #[tokio::test]
@@ -393,7 +398,7 @@ async fn remote_scripts_require_javascript_mime_bounded_utf8_and_exact_pinned_by
         f.queue(response(200, "text/javascript", None, bytes));
         assert_eq!(f.get("free").await.status(), 400);
     }
-    let limit = "x".repeat(1024 * 1024);
+    let limit = "x".repeat(4 * 1024 * 1024);
     f.queue(response(
         200,
         "text/javascript",
@@ -453,7 +458,7 @@ async fn workspace_requires_opt_in_enabled_workspace_reader_regular_files_and_bo
     ]);
     let f = Fixture::new(manifest.clone(), true, true).await;
     let path = f.temp.path().join("data.csv");
-    let limit = "x".repeat(SOURCE_TEXT_LIMIT);
+    let limit = "x".repeat(4 * 1024 * 1024);
     fs::write(&path, &limit).unwrap();
     assert_eq!(value(f.get("data").await).await, json!({"value":limit}));
     fs::write(&path, "x".repeat(SOURCE_TEXT_LIMIT + 1)).unwrap();

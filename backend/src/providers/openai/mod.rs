@@ -613,6 +613,14 @@ impl OpenAIProvider {
         body: Option<Value>,
         cancel: CancellationToken,
     ) -> Result<Value> {
+        let body = body.map(|v| v.to_string());
+        if matches!(endpoint, Endpoint::ImageEdits)
+            && body
+                .as_ref()
+                .is_some_and(|s| s.len() > MAX_INLINE_REQUEST_BYTES)
+        {
+            return Err(Error::Invalid("Encoded image edit request exceeds 48 MiB."));
+        }
         let session = self.authentication.credentials(cancel.clone()).await?;
         transport::json(
             self.transport.as_ref(),
@@ -620,7 +628,7 @@ impl OpenAIProvider {
                 session_id: None,
                 client_request_id: None,
                 endpoint,
-                body: body.map(|v| v.to_string()),
+                body,
                 access: Some(session.access_token),
                 account: Some(session.account_id),
             },

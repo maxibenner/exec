@@ -44,7 +44,7 @@ impl Tool for GenerateImage {
                     "input_image_ids": {
                         "type": "array", "items": {"type": "string"},
                         "maxItems": self.provider.max_image_generation_inputs(),
-                        "description": "Ordered, unique managed image IDs from this conversation. At most 16 MiB total. Do not use paths or URLs."
+                        "description": "Ordered, unique managed image IDs from this conversation. PNG or JPEG, at most 32 MiB and 32 megapixels per image, 32 MiB combined. Do not use paths or URLs."
                     }
                 }),
                 &["prompt", "transparent_background"],
@@ -98,17 +98,17 @@ impl Tool for GenerateImage {
                 .iter()
                 .find(|image| image.id == id)
                 .ok_or_else(|| failure("An input image is not available in this conversation."))?;
-            image.validate()?;
-            if image.byte_count > MAX_IMAGE_BYTES
+            if image.byte_count > MAX_IMAGE_GENERATION_INPUT_BYTES
                 || u64::from(image.width) * u64::from(image.height) > MAX_TOOL_IMAGE_PIXELS
             {
                 return Err(failure(
-                    "Each image generation input must be at most 8 MiB and 32 megapixels.",
+                    "Each image generation input must be at most 32 MiB and 32 megapixels.",
                 ));
             }
+            image.validate()?;
             total_bytes = total_bytes.saturating_add(image.byte_count);
             if total_bytes > MAX_IMAGE_GENERATION_INPUT_BYTES {
-                return Err(failure("Input images exceed 16 MiB combined."));
+                return Err(failure("Input images exceed 32 MiB combined."));
             }
             selected.push(image);
         }

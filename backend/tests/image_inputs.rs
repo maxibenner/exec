@@ -90,11 +90,11 @@ async fn invalid_inputs_fail_preparation_without_generation() {
             .await
             .is_err()
     );
-    let oversized: Vec<_> = (0..3)
-        .map(|_| {
+    let oversized: Vec<_> = (0..2)
+        .map(|index| {
             let mut image = original.clone();
             image.id = new_id();
-            image.byte_count = 8 * 1024 * 1024;
+            image.byte_count = 16 * 1024 * 1024 + index;
             image
         })
         .collect();
@@ -104,7 +104,7 @@ async fn invalid_inputs_fail_preparation_without_generation() {
         .await
         .err()
         .unwrap();
-    assert!(matches!(error, exec_agent::Error::Tool(text) if text.contains("16 MiB")));
+    assert!(matches!(error, exec_agent::Error::Tool(text) if text.contains("32 MiB combined")));
     let cancelled = context(vec![original.clone()]);
     let prepared = tool
         .prepare(arguments(json!([original.id])), cancelled.clone())
@@ -115,4 +115,35 @@ async fn invalid_inputs_fail_preparation_without_generation() {
         prepared.execute_output().await,
         Err(exec_agent::Error::Cancelled)
     ));
+}
+
+#[test]
+fn decoded_edit_budget_counts_padding_per_image() {
+    // 32 MiB and 32 MiB + 1 have the same encoded length but different padding.
+    let mut encoded = "A".repeat((32usize * 1024 * 1024).div_ceil(3) * 4 - 1);
+    encoded.push('=');
+    let mut request = ImageGeneration {
+        prompt: "edit".into(),
+        transparent_background: false,
+        input_images: vec![ImageInput {
+            media_type: "image/png".into(),
+            base64: encoded,
+        }],
+    };
+    assert!(request.validate().is_ok());
+    let encoded = &mut request.input_images[0].base64;
+    encoded.pop();
+    encoded.push('A');
+    assert!(request.validate().is_err());
+    // Remove two decoded bytes and add a separately padded one-byte image.
+    let encoded = &mut request.input_images[0].base64;
+    encoded.truncate(encoded.len() - 2);
+    encoded.push_str("==");
+    request.input_images.push(ImageInput {
+        media_type: "image/jpeg".into(),
+        base64: "AA==".into(),
+    });
+    assert!(request.validate().is_ok());
+    request.input_images[1].base64 = "AAA=".into();
+    assert!(request.validate().is_err());
 }

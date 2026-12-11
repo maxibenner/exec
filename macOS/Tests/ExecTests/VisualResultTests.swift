@@ -58,8 +58,8 @@ import os
     }
 
     func onlyVerifiedHTMLPublicationsRender() throws {
-        // Exactly 24 KiB in UTF-8. Character-count validation would accept an extra byte.
-        let source = String(repeating: "é", count: 12 * 1024)
+        // Exactly 256 KiB in UTF-8. Character-count validation would accept an extra byte.
+        let source = String(repeating: "é", count: 128 * 1024)
         func digest(_ text: String) -> String {
             SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
         }
@@ -183,7 +183,9 @@ import os
             try expect(row.toolResult?.visual == nil)
         }
 
-        let invalid: [AgentJSON] = [.object([:]), .array(items + [item("fifth")]), .array([items[0], items[0]]),
+        let full = items + (4..<12).map { item("data\($0)") }
+        try expect(try project(.array(full)).toolResult?.visual?.liveSources.count == 12)
+        let invalid: [AgentJSON] = [.object([:]), .array(full + [item("extra")]), .array([items[0], items[0]]),
             .array([items[0], .null]), .array([.object(["name": .string("x"), "kind": .string("text")])]),
             .array([.object(["name": .string("x"), "kind": .string("text"), "source": .string("x"), "extra": .null])]),
             .array([item("0bad")]), .array([item("name.dot")]), .array([item("K")]), .array([item(name + "a")]),

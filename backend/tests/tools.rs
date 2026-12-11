@@ -63,6 +63,15 @@ fn runtime(root: &std::path::Path, p: Arc<dyn ChatProvider>) -> Arc<Conversation
     Conversation::new(config, None).unwrap()
 }
 #[tokio::test]
+async fn workspace_edits_keep_their_field_and_approval_byte_limits() {
+    let root = directory();
+    // The second input fits the field but exceeds 64 KiB when quoted for approval.
+    for value in ["x".repeat(32769), "\"".repeat(32768)] {
+        let args = json!({"path":"draft.html","expected_revision":"new","old_text":"","new_text":value});
+        assert!(prepare(root.path(), "edit_file", args, CancellationToken::new()).await.is_err());
+    }
+}
+#[tokio::test]
 async fn file_reads_full_revisions_utf8_and_output_bounds() {
     let root = directory();
     let content = "\u{feff}Hello λ\nsecond line\n";
@@ -104,7 +113,87 @@ async fn file_reads_full_revisions_utf8_and_output_bounds() {
     );
 }
 #[tokio::test]
-async fn file_tools_reject_traversal_symlinks_binary_oversized_input() {
+async fn workspace_range_streams_long_lines_without_raising_edit_or_search_limits() {
+    let root = directory();
+    // The first scalar on line 2 straddles a 64 KiB read boundary.
+    let content = format!("{}\n🦀needle\r\n", "x".repeat(17 * 65536 - 2));
+    let path = root.path().join("large");
+    fs::write(&path, &content).unwrap();
+    let hash = revision(content.as_bytes());
+    for (first, last, expected) in [
+        (1, 2, "[Output truncated at 32 KiB.]"),
+        (2, 3, "2: 🦀needle\r\n3: \n"),
+        (4, 4, "Requested range is past end of file (3 lines)."),
+    ] {
+        let out = execute(
+            root.path(),
+            "read_file",
+            json!({"path":"large","start_line":first,"end_line":last}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, format!("Revision: {hash}\n{expected}"));
+    }
+    assert!(
+        prepare(
+            root.path(),
+            "edit_file",
+            json!({"path":"large","expected_revision":hash,"old_text":"needle","new_text":"other"}),
+            CancellationToken::new()
+        )
+        .await
+        .is_err()
+    );
+    let out = execute(
+        root.path(),
+        "search_text",
+        json!({"path":".","query":"needle"}),
+    )
+    .await
+    .unwrap();
+    assert!(out.contains("No matches") && out.contains("incomplete"));
+}
+#[tokio::test]
+async fn workspace_range_validates_suffix_after_requested_lines() {
+    let root = directory();
+    for suffix in [&[0][..], &[0xff], &[0xf0, 0x9f]] {
+        let mut bytes = vec![b'x'; 100000];
+        bytes[1] = b'\n';
+        bytes.extend_from_slice(suffix);
+        fs::write(root.path().join("bad"), bytes).unwrap();
+        assert!(
+            execute(
+                root.path(),
+                "read_file",
+                json!({"path":"bad","start_line":1,"end_line":1})
+            )
+            .await
+            .is_err()
+        );
+    }
+}
+#[tokio::test]
+async fn workspace_range_accepts_exactly_64_mib() {
+    use std::io::Write;
+    let root = directory();
+    let mut file = fs::File::create(root.path().join("large")).unwrap();
+    let block = vec![b'x'; 64 * 1024];
+    for _ in 0..1023 {
+        file.write_all(&block).unwrap();
+    }
+    file.write_all(&block[4..]).unwrap();
+    file.write_all(b"\nend").unwrap();
+    let args = json!({"path":"large","start_line":2,"end_line":2});
+    let out = execute(root.path(), "read_file", args.clone())
+        .await
+        .unwrap();
+    assert!(out.ends_with("\n2: end\n"));
+    file.write_all(b"!").unwrap();
+    let err = execute(root.path(), "read_file", args).await.unwrap_err();
+    assert!(err.to_string().contains("64 MiB"));
+}
+#[tokio::test]
+async fn file_tools_reject_traversal_symlinks_binary_input() {
     let root = directory();
     let outside = directory();
     fs::write(outside.path().join("secret"), "outside").unwrap();
@@ -112,7 +201,6 @@ async fn file_tools_reject_traversal_symlinks_binary_oversized_input() {
     symlink(outside.path().join("secret"), root.path().join("file-link")).unwrap();
     fs::write(root.path().join("binary"), [0, 1]).unwrap();
     fs::write(root.path().join("invalid-utf8"), [255]).unwrap();
-    fs::write(root.path().join("large"), vec![65; 1024 * 1024 + 1]).unwrap();
     for path in [
         "../secret".into(),
         outside.path().join("secret").to_string_lossy().into_owned(),
@@ -120,7 +208,6 @@ async fn file_tools_reject_traversal_symlinks_binary_oversized_input() {
         "file-link".into(),
         "binary".into(),
         "invalid-utf8".into(),
-        "large".into(),
     ] {
         assert!(
             execute(

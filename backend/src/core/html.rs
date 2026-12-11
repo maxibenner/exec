@@ -4,7 +4,7 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-pub const MAX_SESSION_FILE_BYTES: usize = 24 * 1024;
+pub const MAX_SESSION_FILE_BYTES: usize = 256 * 1024;
 pub const MAX_HTML_BYTES: usize = MAX_SESSION_FILE_BYTES;
 
 pub fn valid_session_file_name(name: &str) -> bool {
@@ -60,9 +60,9 @@ pub(crate) fn parse_illustration_sources(
     };
     let items = value
         .as_array()
-        .filter(|v| v.len() <= 4)
+        .filter(|v| v.len() <= 12)
         .ok_or(Error::Invalid(
-            "sources must be an array of at most four items.",
+            "sources must be an array of at most 12 items.",
         ))?;
     if items.is_empty() {
         return Ok(vec![]);
@@ -363,10 +363,10 @@ mod tests {
         ] {
             assert!(illustration_sources(&source_call(tool, path, items.clone())).is_err());
         }
-        let numbered: Vec<_> = (0..5)
+        let numbered: Vec<_> = (0..13)
             .map(|i| json!({"name":format!("data{i}"),"kind":"text","source":"data.txt"}))
             .collect();
-        assert_eq!(parse(json!(&numbered[..4])).unwrap().len(), 4);
+        assert_eq!(parse(json!(&numbered[..12])).unwrap().len(), 12);
         for malformed in [
             json!(numbered),
             json!([data, data]),

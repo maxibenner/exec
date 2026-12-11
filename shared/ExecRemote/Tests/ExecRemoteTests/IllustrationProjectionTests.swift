@@ -43,9 +43,10 @@ final class IllustrationProjectionTests: XCTestCase {
     }
 
     func testAmbiguousInvalidOrOversizedManifestGrantsNoImageNames() {
-        let four = ["a", "b", "c", "d"].map { entry($0) }
-        XCTAssertEqual(images(four)?.names, ["a", "b", "c", "d"])
-        for bad in [four + [entry("e")], [entry("a"), entry("a", "text")], [entry("../p.png")],
+        let names = (0..<12).map { "image\($0)" }
+        let full = names.map { entry($0) }
+        XCTAssertEqual(images(full)?.names, names)
+        for bad in [full + [entry("extra")], [entry("a"), entry("a", "text")], [entry("../p.png")],
                     [entry("é")], [entry(String(repeating: "a", count: 33))], [entry("a", "image", "")],
                     [entry("a", "image", "../private.png")], [entry("a", "image", "https://user@example.org/p.png")],
                     [.object(["name": .string("a"), "kind": .string("image")])], [entry("a"), entry("bad", "other")]] {

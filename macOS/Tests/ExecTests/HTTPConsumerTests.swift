@@ -28,7 +28,7 @@ import Network
         try expect(!Source.acceptsImageURL("data:image/svg+xml;base64,AA=="))
         for kind in [Source.Kind.text, .script] {
             let source = Source(name: "other", kind: kind, source: "other")
-            try expect(source.responseByteLimit == 3 * 1024 * 1024)
+            try expect(source.responseByteLimit == #"{"value":""}"#.utf8.count + 4 * 1024 * 1024 * (kind == .text ? 2 : 6))
         }
     }
 

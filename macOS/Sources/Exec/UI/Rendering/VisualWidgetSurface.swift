@@ -59,7 +59,7 @@ import WebKit
     private var allowUnfittedReveal = false
 
     private static func validLibrary(_ code: String, pin: String?) -> Bool {
-        guard code.utf8.count <= 1024 * 1024, !code.utf8.contains(0),
+        guard code.utf8.count <= VisualWidget.LiveSource.maxScriptBytes, !code.utf8.contains(0),
               code.unicodeScalars.contains(where: { !$0.properties.isWhitespace && $0.value != 0xfeff }) else { return false }
         guard let pin else { return true }
         let digest = SHA256.hash(data: Data(code.utf8)).map { String(format: "%02x", $0) }.joined()
@@ -77,7 +77,10 @@ import WebKit
         switch declared.kind {
         case .script:
             input = value.flatMap { Self.validLibrary($0, pin: declared.sha256) ? $0 : nil }
-        case .text, .stream:
+        case .text:
+            if let value, value.utf8.count > VisualWidget.LiveSource.maxTextBytes { return }
+            input = value
+        case .stream:
             if let value, value.utf8.count > VisualWidget.LiveSource.maxStreamValueBytes { return }
             input = value
         case .image:
@@ -326,7 +329,7 @@ import WebKit
          accentColor: @escaping @MainActor () -> NSColor = { .controlAccentColor }) {
         self.widget = widget
         let sources = VisualWidgetDocument.liveSources(for: widget)
-        liveSources = sources.count <= 4 ? sources : []
+        liveSources = sources.count <= VisualWidget.LiveSource.maxSources ? sources : []
         self.accentColor = accentColor
         self.rowFit = rowFit
         let title = widget.title.isEmpty ? "Interactive visual" : widget.title

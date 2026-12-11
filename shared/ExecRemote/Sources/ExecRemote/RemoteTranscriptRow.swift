@@ -189,7 +189,7 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
               args[name == "show_html" ? "name" : "path"].string == path,
               let revision = details["revision"].string, args["revision"].string == revision,
               let summary = args["summary"].string, let text = result["text"].string, summary.utf8.elementsEqual(text.utf8),
-              let html = details["source"].string, html.utf8.count <= 24 * 1024, !html.utf8.contains(0),
+              let html = details["source"].string, html.utf8.count <= 256 * 1024, !html.utf8.contains(0),
               !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               SHA256.hash(data: Data(html.utf8)).map({ String(format: "%02x", $0) }).joined() == revision else { return nil }
         return .illustration(source: html, revision: revision, caption: caption)
@@ -198,7 +198,7 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
     /// Fail closed on ambiguous or malformed manifests. Actual location / read
     /// policy is enforced on the host; never turn a source string into a request here.
     private static func declaredImageNames(_ value: RemoteJSON, disabled: Set<String>) -> [String] {
-        guard !disabled.contains("show_file"), case let .array(items) = value, items.count <= 4 else { return [] }
+        guard !disabled.contains("show_file"), case let .array(items) = value, items.count <= 12 else { return [] }
         var seen: Set<String> = [], names: [String] = [], hasStream = false
         for item in items {
             guard case let .object(fields) = item,

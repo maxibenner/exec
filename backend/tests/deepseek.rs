@@ -137,6 +137,40 @@ async fn drafting_activity_uses_the_accumulated_call_name_not_argument_text() {
     assert_eq!(phases, [Generic, Illustration, Generic]);
 }
 
+#[tokio::test]
+async fn full_size_draft_arguments_survive_fragmented_streaming() {
+    let html = "\"".repeat(MAX_HTML_BYTES);
+    let args = json!({"path":"full.html", "expected_revision":"new", "html":html}).to_string();
+    let mut data = event(delta(
+        json!({"tool_calls":[{"index":0,"id":"draft","function":{"name":"create_illustration"}}]}),
+        None,
+    ));
+    for chunk in args.as_bytes().chunks(8192) {
+        let fragment =
+            json!({"index":0,"function":{"arguments":std::str::from_utf8(chunk).unwrap()}});
+        data += &event(delta(json!({"tool_calls":[fragment]}), None));
+    }
+    data += &event(delta(json!({}), Some("tool_calls")));
+    data += &event(json!("[DONE]"));
+    let transport = Transport::new(move |_| {
+        let data = data.clone();
+        async move {
+            Ok(response(
+                data,
+                8192,
+                false,
+                Arc::new(AtomicBool::new(false)),
+            ))
+        }
+    });
+    let events = collect(&provider(transport), request()).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ProviderEvent::ToolCall(c) if c.arguments["html"] == html))
+    );
+}
+
 async fn invalid_response(case: usize) {
     let finish = event(delta(json!({}), Some("tool_calls")));
     let done = event(json!("[DONE]"));

@@ -166,7 +166,7 @@ private struct IllustrationPreview: View {
                     if mode == .interactive { mode = .readOnly } else { failed = true }
                 }
                 .id(mode).frame(height: height).allowsHitTesting(mode == .interactive)
-                if mode == .interactive, let receiver, !imageNames.isEmpty, imageNames.count <= 4,
+                if mode == .interactive, let receiver, !imageNames.isEmpty, imageNames.count <= 12,
                    Set(imageNames).count == imageNames.count {
                     IllustrationImages(names: imageNames, load: loadImage, receiver: receiver).id(receiver.id)
                 }
@@ -175,7 +175,7 @@ private struct IllustrationPreview: View {
             }
         }
         .task {
-            guard source.utf8.count <= 24 * 1024,
+            guard source.utf8.count <= 256 * 1024,
                   !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { failed = true; return }
             let compiled = await Self.blocker.value
             guard !Task.isCancelled else { return }

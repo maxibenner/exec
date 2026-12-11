@@ -91,12 +91,16 @@ impl Tool for FileTool {
             };
             properties["scope"] = json!({"type":"string", "enum": scopes, "description":"Omission or null means workspace."});
             if self.workspace_enabled {
-                description.push_str(" Workspace paths are relative to the selected workspace (max 1 MiB, existing parent).");
+                description.push_str(if matches!(self.kind, Kind::Read) {
+                    " Workspace paths are relative to the selected workspace (regular files up to 64 MiB)."
+                } else {
+                    " Workspace paths are relative to the selected workspace (max 1 MiB, existing parent)."
+                });
             } else {
                 description.push_str(" Workspace access is off; set scope to 'session'.");
             }
             if self.session.is_some() {
-                description.push_str(" For scope 'session', path is a private conversation file (max 24 KiB): one ASCII basename starting with a letter or digit, using only letters, digits, dot, underscore and hyphen.");
+                description.push_str(" For scope 'session', path is a private conversation file (max 256 KiB): one ASCII basename starting with a letter or digit, using only letters, digits, dot, underscore and hyphen.");
             }
         }
         ToolDefinition {
@@ -162,15 +166,7 @@ impl Tool for FileTool {
                 execute: Box::new(move || {
                     Box::pin(blocking(move || match kind {
                         Kind::List => list(&workspace, &path),
-                        Kind::Read => {
-                            let file = workspace.read(&path)?;
-                            Ok(read_lines(
-                                text(&file.data)?,
-                                &revision(&file.data),
-                                start,
-                                end,
-                            ))
-                        }
+                        Kind::Read => read_workspace_lines(&workspace, &path, start, end),
                         Kind::Search => search(&workspace, &path, &query),
                         Kind::Edit => unreachable!(),
                     }))
@@ -210,8 +206,12 @@ impl Proposal {
 /// Both scopes use the same revision precondition, unique replacement and approval preview.
 fn propose(args: &Arguments, path: &str, before: Option<&str>, scope: Scope) -> Result<Proposal> {
     let expected = string(args, "expected_revision", 64)?;
-    let old = string(args, "old_text", 32768)?;
-    let new = string(args, "new_text", 32768)?;
+    let limit = match scope {
+        Scope::Workspace => 32768,
+        Scope::Session => MAX_SESSION_FILE_BYTES,
+    };
+    let old = string(args, "old_text", limit)?;
+    let new = string(args, "new_text", limit)?;
     if let Some(before) = before {
         if expected != revision(before.as_bytes()) {
             return Err(failure(
@@ -237,11 +237,9 @@ fn propose(args: &Arguments, path: &str, before: Option<&str>, scope: Scope) -> 
                 "old_text must match exactly once, including overlapping matches.",
             ));
         };
-        // Search byte windows so overlapping matches are rejected too.
-        if original.as_bytes()[index + 1..]
-            .windows(old.len())
-            .any(|w| w == old.as_bytes())
-        {
+        // Include overlapping matches, without scanning large byte windows one by one.
+        let next = original.ceil_char_boundary(index + 1);
+        if original[next..].contains(&old) {
             return Err(failure(
                 "old_text must match exactly once, including overlapping matches.",
             ));
@@ -265,7 +263,7 @@ fn propose(args: &Arguments, path: &str, before: Option<&str>, scope: Scope) -> 
         }
         Scope::Session => {
             if after.len() > MAX_SESSION_FILE_BYTES {
-                return Err(failure("Session file exceeds 24 KiB."));
+                return Err(failure("Session file exceeds 256 KiB."));
             }
             if valid_html_name(path) && after.trim().is_empty() {
                 return Err(failure("An HTML session file must not be blank."));
@@ -290,7 +288,8 @@ fn propose(args: &Arguments, path: &str, before: Option<&str>, scope: Scope) -> 
             ""
         }
     );
-    if approval.len() > 65536 {
+    // Session review is bounded by the two byte-limited, JSON-quoted fields above.
+    if scope == Scope::Workspace && approval.len() > 65536 {
         return Err(failure("Approval exceeds 64 KiB. Propose a smaller edit."));
     }
     Ok(Proposal::new(label, original, after, approval))
@@ -567,18 +566,70 @@ fn line_range(args: &Arguments) -> Result<(usize, usize)> {
     let end = integer(args, "end_line", start, (start + 399).min(MAX_LINE), None)?;
     Ok((start as usize, end as usize))
 }
+fn read_workspace_lines(
+    workspace: &Workspace,
+    path: &str,
+    start: usize,
+    end: usize,
+) -> Result<String> {
+    let mut number = 1;
+    let mut selected = String::new();
+    let hash = workspace.stream_text(path, |chunk| {
+        if number > end {
+            return;
+        }
+        for part in chunk.split_inclusive('\n') {
+            if number >= start {
+                // A prefix this large already forces the formatter to truncate.
+                let remaining = OUTPUT_LIMIT - selected.len();
+                let keep = part.floor_char_boundary(remaining.min(part.len()));
+                selected.push_str(&part[..keep]);
+                if keep < part.len() {
+                    number = end + 1;
+                    break;
+                }
+            }
+            if part.ends_with('\n') {
+                number += 1;
+                if number > end {
+                    break;
+                }
+            }
+        }
+    })?;
+    Ok(render_lines(
+        selected.split('\n'),
+        &hash,
+        start,
+        end,
+        number,
+    ))
+}
 fn read_lines(source: &str, revision: &str, start: usize, end: usize) -> String {
-    let lines: Vec<_> = source.split('\n').collect();
-    let mut output = format!("Revision: {revision}\n");
-    if start > lines.len() {
-        output.push_str(&format!(
-            "Requested range is past end of file ({} lines).",
-            lines.len()
-        ));
-        return output;
+    let lines: Vec<_> = source.split('\n').collect(); // session text is capped at 256 KiB
+    render_lines(
+        lines.iter().copied().skip(start - 1),
+        revision,
+        start,
+        end,
+        lines.len(),
+    )
+}
+fn render_lines<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    revision: &str,
+    start: usize,
+    end: usize,
+    last: usize,
+) -> String {
+    if start > last {
+        return format!(
+            "Revision: {revision}\nRequested range is past end of file ({last} lines)."
+        );
     }
-    for (index, line) in lines.iter().enumerate().take(end).skip(start - 1) {
-        let line = format!("{}: {line}\n", index + 1);
+    let mut output = format!("Revision: {revision}\n");
+    for (number, line) in (start..=end).zip(lines) {
+        let line = format!("{number}: {line}\n");
         if output.len() + line.len() > OUTPUT_LIMIT - 128 {
             output.push_str("[Output truncated at 32 KiB.]");
             break;

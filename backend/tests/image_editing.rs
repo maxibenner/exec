@@ -320,6 +320,37 @@ async fn generation_reports_inline_display_without_suggesting_a_duplicate_embed(
 }
 
 #[tokio::test]
+async fn edit_accepts_managed_upload_larger_than_tool_output_limit() {
+    use image::{
+        ImageEncoder,
+        codecs::png::{CompressionType, FilterType, PngEncoder},
+    };
+    let f = Fixture::new(true, Generation::Success).await;
+    let mut bytes = Vec::new();
+    PngEncoder::new_with_quality(
+        &mut bytes,
+        CompressionType::Uncompressed,
+        FilterType::NoFilter,
+    )
+    .write_image(
+        &vec![0; 2048 * 1536 * 3],
+        2048,
+        1536,
+        image::ExtendedColorType::Rgb8,
+    )
+    .unwrap();
+    assert!(bytes.len() > 8 * 1024 * 1024);
+    let image = f
+        .client
+        .upload_image(&f.id, "reference.png", &bytes)
+        .await
+        .unwrap();
+    generated(&f.generate(Some(json!([image.id])), &[image]).await);
+    f.provider.assert_inputs(0, &[bytes]);
+    f.close().await;
+}
+
+#[tokio::test]
 async fn ordered_uploads_and_generated_sources_produce_reusable_immutable_fork_assets() {
     let f = Fixture::new(true, Generation::Success).await;
     // All three backwards-compatible text-only forms must reach generation with no inputs.

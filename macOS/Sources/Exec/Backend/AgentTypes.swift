@@ -220,7 +220,7 @@ struct FilePublication {
     private static func sources(_ value: AgentJSON?) -> [VisualWidget.LiveSource]? {
         switch value {
         case nil, .null: return []
-        case .array(let items) where items.count <= 4:
+        case .array(let items) where items.count <= VisualWidget.LiveSource.maxSources:
             var sources: [VisualWidget.LiveSource] = []
             for item in items {
                 guard case .object(let fields) = item,
@@ -323,7 +323,7 @@ struct FilePublication {
         guard let type = details["type"].string, type == "html" || type == "svg", path.hasSuffix("." + type),
               details["version"].number == 1, details["name"].string?.utf8.elementsEqual(path.utf8) == true,
               details["revision"].string == revision,
-              let source = details["source"].string, source.utf8.count <= 24 * 1024, !source.utf8.contains(0),
+              let source = details["source"].string, source.utf8.count <= 256 * 1024, !source.utf8.contains(0),
               !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               Self.digest(Data(source.utf8)) == revision else { return nil }
         return type == "svg" ? .svg(name: path, source: source, title: title, summary: summary, preferredHeight: height)
