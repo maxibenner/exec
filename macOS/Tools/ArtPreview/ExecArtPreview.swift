@@ -44,14 +44,25 @@ import WebKit
         let name: AgentJSON = .string("oak-forest.html")
         let call: AgentJSON = .object(["id": .string("records"), "name": .string("show_file"), "arguments": .object([
             "path": name, "title": .string("Oak forest collection records"), "summary": summary, "preferred_height": .number(220), "revision": revision])])
-        let plan: AgentJSON = .object(["id": id(200), "role": .string("assistant"), "status": .string("completed"), "text": .string(""), "calls": .array([call])])
+        // Completed fixture calls exercise the same collapsed history row as a live turn.
+        let reads: [(String, String, String)] = [
+            ("lucerne", "lucerne-record.md", "Eichwald, 1859. Kunstmuseum Luzern, M 87x."),
+            ("zurich", "zurich-record.md", "Eichenwald, 1881–1882. Kunsthaus Zürich, 437.")
+        ]
+        let readCalls: [AgentJSON] = reads.map { key, path, _ in .object([
+            "id": .string(key), "name": .string("read_file"), "arguments": .object(["path": .string(path)])]) }
+        let readResults: [AgentJSON] = reads.enumerated().map { index, record in .object([
+            "id": id(210 + index), "role": .string("tool"), "callID": .string(record.0),
+            "outcome": .string("completed"), "text": .string(record.2)]) }
+        let plan: AgentJSON = .object(["id": id(200), "role": .string("assistant"), "status": .string("completed"), "text": .string(""), "calls": .array(readCalls + [call])])
         let result: AgentJSON = .object(["id": id(201), "role": .string("tool"), "callID": .string("records"), "outcome": .string("completed"), "text": summary,
             "details": .object(["type": .string("html"), "version": .number(1), "name": name, "revision": revision, "source": .string(html)])])
         var catalog: [AgentJSON] = []
         for (i, (title, question, answer)) in pairs.enumerated() {
             var messages = [message(100 + i*2, "user", question), message(101 + i*2, "assistant", answer)]
-            if i == 0 { messages += [plan, result] }
+            if i == 0 { messages += [plan] + readResults + [result] }
             guard case .object(var snapshot) = SidebarCreationFixture.snapshot(workspace: workspace, model: model.id, messages: messages) else { throw ExecError("Invalid fixture snapshot") }
+            if i == 0 { snapshot["operation"] = .object(["id": id(300), "kind": .string("turn"), "state": .string("running")]) }
             snapshot["id"] = id(i + 1)
             snapshot["metadata"] = .object(["title": .string(title), "manuallyNamed": .bool(true), "activityAt": .number(1_748_001_600_000 - Double(i)*86_400_000)])
             let item = AgentJSON.object(snapshot)
@@ -90,7 +101,6 @@ import WebKit
         panel.setFrame(screen.frame, display: true)
         panel.orderFrontRegardless()
         window.level = NSWindow.Level(rawValue: panel.level.rawValue + 1)
-        window.center()
         backdrop = panel
         // The stage always gets out of the way, even without a capture client.
         DispatchQueue.main.asyncAfter(deadline: .now() + 90) { NSApp.terminate(nil) }
@@ -114,9 +124,10 @@ import WebKit
         guard let window, !placed else { return }; placed = true
         Task { @MainActor in
             await Task.yield()
-            let desktop = (window.screen ?? NSScreen.main)!.visibleFrame
+            let screen = (window.screen ?? NSScreen.main)!
+            let desktop = screen.frame
             window.setFrame(NSRect(x: (desktop.midX - 490).rounded(), y: (desktop.midY - 325).rounded(), width: 980, height: 650), display: true)
-            stageBackdrop(behind: window, on: window.screen ?? NSScreen.main!)
+            stageBackdrop(behind: window, on: screen)
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             // No pixels: the production renderer reveals after the sealed guest
@@ -129,16 +140,23 @@ import WebKit
                       let scroll = web.enclosingScrollView as? TranscriptScrollView ?? find(TranscriptScrollView.self, in: root),
                       let editor = ForkComposerEventWindow.editors(in: root).first, !editor.visibleRect.isEmpty,
                       ForkComposerEventWindow.sidebar(in: root)?.isCollapsed == false,
-                      let firstID = fixture?.library.current.messages.first?.id,
+                      let document = scroll.documentView, let footer = scroll.thinkingIndicatorFrame,
+                      let chat = fixture?.library.current,
+                      case let .run(badgeID, 2, false)? = TranscriptItem.project(chat.messages, expandedRuns: []).dropLast().last,
+                      let badge = document.subviews.first(where: { scroll.rowID(containing: $0) == badgeID }),
+                      let firstID = chat.messages.first?.id,
                       let first = scroll.documentView?.subviews.first(where: { scroll.rowID(containing: $0) == firstID }),
                       window.title == ArtFixture.title, window.isKeyWindow else { continue }
                 let prompt = first.convert(first.bounds, to: nil), palette = web.convert(web.bounds, to: nil), input = editor.convert(editor.bounds, to: nil)
-                guard prompt.maxY <= window.contentLayoutRect.maxY + 1, palette.minY > input.maxY,
+                let toolRun = badge.convert(badge.bounds, to: nil), reasoning = document.convert(footer, to: nil)
+                guard abs(window.frame.midX - desktop.midX) <= 0.5, abs(window.frame.midY - desktop.midY) <= 0.5,
+                      toolRun.minY >= palette.maxY, reasoning.maxY <= palette.minY, reasoning.minY > input.maxY,
+                      prompt.maxY <= window.contentLayoutRect.maxY + 1, palette.minY > input.maxY,
                       abs(fit.height - palette.height) < 2 else { continue }
                 let info: [String: Any] = ["title": window.title, "pid": ProcessInfo.processInfo.processIdentifier,
                     "windowNumber": window.windowNumber, "frame": NSStringFromRect(window.frame), "scale": window.backingScaleFactor,
                     "appearance": window.effectiveAppearance.name.rawValue, "prompt": NSStringFromRect(prompt),
-                    "html": NSStringFromRect(palette), "composerEditor": NSStringFromRect(input)]
+                    "badge": NSStringFromRect(toolRun), "html": NSStringFromRect(palette), "reasoning": NSStringFromRect(reasoning), "composerEditor": NSStringFromRect(input)]
                 do { try JSONSerialization.data(withJSONObject: info, options: [.prettyPrinted, .sortedKeys]).write(to: URL(fileURLWithPath: "ready.json"), options: .atomic) }
                 catch { Self.fail("Cannot record window metadata: \(error)") }
                 return
