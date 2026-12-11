@@ -71,6 +71,30 @@ import WebKit
     var fixture: ArtFixture?
     private var started = false
     private var placed = false
+    private var backdrop: NSWindow?
+
+    // A temporary, single-display stage; never alter wallpaper or user settings.
+    private func stageBackdrop(behind window: NSWindow, on screen: NSScreen) {
+        guard let path = ProcessInfo.processInfo.environment["EXEC_PREVIEW_PAINTING"],
+              let painting = NSImage(contentsOfFile: path), NSScreen.screens.count == 1 else { return }
+        let panel = NSWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.ignoresMouseEvents = true
+        panel.hasShadow = false
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 2)
+        let canvas = NSView(frame: NSRect(origin: .zero, size: screen.frame.size))
+        canvas.wantsLayer = true
+        canvas.layer?.contents = painting
+        canvas.layer?.contentsGravity = .resizeAspectFill
+        panel.contentView = canvas
+        panel.setFrame(screen.frame, display: true)
+        panel.orderFrontRegardless()
+        window.level = NSWindow.Level(rawValue: panel.level.rawValue + 1)
+        window.center()
+        backdrop = panel
+        // The stage always gets out of the way, even without a capture client.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 90) { NSApp.terminate(nil) }
+    }
     func prepare() {
         guard !started else { return }; started = true
         NSApp.setActivationPolicy(.regular)
@@ -92,6 +116,7 @@ import WebKit
             await Task.yield()
             let desktop = (window.screen ?? NSScreen.main)!.visibleFrame
             window.setFrame(NSRect(x: (desktop.midX - 490).rounded(), y: (desktop.midY - 325).rounded(), width: 980, height: 650), display: true)
+            stageBackdrop(behind: window, on: window.screen ?? NSScreen.main!)
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             // No pixels: the production renderer reveals after the sealed guest

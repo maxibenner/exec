@@ -23,6 +23,8 @@ import json, os, pathlib, subprocess, sys, tempfile, time
 out = pathlib.Path(sys.argv[1]); run = pathlib.Path(tempfile.mkdtemp(prefix='run-', dir=out))
 home = run / 'home'; home.mkdir(); tmp = run / 'tmp'; tmp.mkdir()
 env = dict(PATH='/usr/bin:/bin', HOME=str(home), CFFIXED_USER_HOME=str(home), TMPDIR=str(tmp)+'/', LANG='en_US.UTF-8', TZ='UTC')
+if os.environ.get('EXEC_PREVIEW_PAINTING'):
+    env['EXEC_PREVIEW_PAINTING'] = str(pathlib.Path(os.environ['EXEC_PREVIEW_PAINTING']).resolve(strict=True))
 with (run/'app.log').open('wb') as log:
     proc = subprocess.Popen([str(out/'ExecArtPreview'), '-AppleLanguages', '(en)', '-AppleLocale', 'en_US', '-ApplePersistenceIgnoreState', 'YES'], cwd=run, env=env,
                             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
