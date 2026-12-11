@@ -81,12 +81,7 @@ import WebKit
             if let value, value.utf8.count > VisualWidget.LiveSource.maxStreamValueBytes { return }
             input = value
         case .image:
-            if let value {
-                // The producer validates raster bytes; never pass WebKit a URL to resolve.
-                let base64Limit = (2 * 1024 * 1024 + 2) / 3 * 4
-                guard let header = ["data:image/png;base64,", "data:image/jpeg;base64,"].first(where: value.hasPrefix),
-                      (1...base64Limit).contains(value.utf8.count - header.utf8.count) else { return }
-            }
+            if let value, !VisualWidget.LiveSource.acceptsImageURL(value) { return }
             input = value
         }
         if declared.kind == .stream, phase != .dormant {

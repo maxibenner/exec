@@ -443,6 +443,7 @@ import Foundation
             ("Live Auto reconciles failed writes without retry", { try await LiveAutoModeTests().failedModeWritesReconcileWithoutRetry() }),
             ("Queued images retain their operation and never replay", { try await ImageQueueTests().queuesImagesWithoutReplayingOrChangingOperation() }),
             ("Uncertain submissions never retry", { try await AgentIntegrationTests().uncertainSendIsNotRetried() }),
+            ("Live image transport and renderer size boundary", { try await HTTPConsumerTests().liveImageResponseBoundary() }),
             ("HTTP redirects and interrupted mutations never replay", { try await HTTPConsumerTests().redirectsAndInterruptedMutationsAreNotReplayed() }),
             ("HTTPS rejects an untrusted certificate without fallback", { try await HTTPConsumerTests().tlsRejectsUntrustedCertificate() }),
             ("Bundle configuration preserves defaults and accepts isolated overrides", { try AgentBundleConfigurationTests().defaultsAndOverrides() }),

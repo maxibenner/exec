@@ -67,9 +67,10 @@ import WebKit
 
         init(holding held: String, state: TranscriptState, live: LiveIllustration? = nil) throws {
             guard let broker = state.readIllustrationSource else { throw CheckFailure(description: "Missing session broker") }
-            state.readIllustrationSource = { [self] publication, name in
+            state.readIllustrationSource = { [self] publication, source in
+                let name = source.name
                 calls[name, default: 0] += 1
-                let value = try await broker(publication, name)
+                let value = try await broker(publication, source)
                 guard name == held else { return value }
                 guard !closed, pending == nil else { throw CheckFailure(description: "Unexpected overlapping read") }
                 let fail = await withCheckedContinuation { pending = $0 }

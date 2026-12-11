@@ -708,7 +708,7 @@ Write an offline fallback in `create_illustration`. To opt in to external inputs
 
 | `kind` | What the viewer delivers | When it reads |
 |---|---|---|
-| `text`, `image` | UTF-8 plain text/CSV/JSON (128 KiB), or a PNG/JPEG data URL (2 MiB of image bytes) | `refresh:false` loads a static asset once per mount. `refresh:true` reads initially and about every 30 seconds while eligible. |
+| `text`, `image` | UTF-8 plain text/CSV/JSON (128 KiB), or a PNG/JPEG data URL (64 MiB of image bytes) | `refresh:false` loads a static asset once per mount. `refresh:true` reads initially and about every 30 seconds while eligible. |
 | `script` | A classic UMD/IIFE library (up to 1 MiB); workspace `.js` or HTTPS `application/javascript` / `text/javascript` | `refresh:false` only. Libraries normally load once per mount and are inserted in declaration order. |
 | `stream` | A string for each complete SSE `data` message | `refresh:false` only: one open feed, not polling. At most one stream per publication; it must be public HTTPS `text/event-stream`. Omit `sha256`. |
 

@@ -2,7 +2,7 @@ import Foundation
 
 /// The native mount owns eligibility; only a new guest forgets installed sources.
 @MainActor final class LiveIllustration {
-    typealias Reader = @MainActor (_ publicationID: UUID, _ name: String) async throws -> String
+    typealias Reader = @MainActor (_ publicationID: UUID, _ source: Source) async throws -> String
     typealias StreamReader = @MainActor (_ publicationID: UUID, _ name: String, _ stillEligible: @escaping @MainActor () -> Bool, _ yield: @escaping @MainActor (String) -> Void) async throws -> Void
     typealias Source = VisualWidget.LiveSource
     static let defaultInterval: Duration = .seconds(30)
@@ -139,7 +139,7 @@ import Foundation
                 // turn a slow periodic read into a burst of network requests.
                 self?.states[source.name] = .due(.now + interval)
             }
-            let value = try? await reader(publicationID, source.name)
+            let value = try? await reader(publicationID, source)
             guard !Task.isCancelled, let self, updateEligibility() else { return }
             if value == nil { states[source.name] = .failed(retryAfter: .now + interval) }
             else if !source.refreshes { states[source.name] = .installed }

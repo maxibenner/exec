@@ -26,15 +26,20 @@ fn failure() -> Error {
 pub(crate) fn validate_image(bytes: &[u8]) -> Result<(&'static str, u32, u32)> {
     inspect(bytes, ImageUse::Tool)
 }
+pub(crate) fn validate_source_image(bytes: &[u8]) -> Result<(&'static str, u32, u32)> {
+    inspect(bytes, ImageUse::PublishedSource)
+}
 #[derive(Clone, Copy)]
 enum ImageUse {
     Message,
     Tool,
+    PublishedSource,
 }
 fn inspect(bytes: &[u8], usage: ImageUse) -> Result<(&'static str, u32, u32)> {
     let byte_limit = match usage {
         ImageUse::Message => MAX_MESSAGE_IMAGE_BYTES,
         ImageUse::Tool => MAX_IMAGE_BYTES,
+        ImageUse::PublishedSource => crate::content_fetch::SOURCE_IMAGE_LIMIT,
     };
     if bytes.is_empty() || bytes.len() > byte_limit {
         return Err(failure());
@@ -64,7 +69,7 @@ fn inspect(bytes: &[u8], usage: ImageUse) -> Result<(&'static str, u32, u32)> {
         .map_err(|_| failure())?;
     if width > MAX_MESSAGE_IMAGE_SIDE
         || height > MAX_MESSAGE_IMAGE_SIDE
-        || (matches!(usage, ImageUse::Tool)
+        || (!matches!(usage, ImageUse::Message)
             && u64::from(width) * u64::from(height) > MAX_TOOL_IMAGE_PIXELS)
     {
         return Err(failure());

@@ -100,7 +100,8 @@ use crate::core::IllustrationSourceKind;
 pub(crate) const STREAM_BYTE_LIMIT: usize = 2 * 1024 * 1024;
 pub(crate) const STREAM_DEADLINE: Duration = Duration::from_secs(300);
 pub(crate) const SOURCE_TEXT_LIMIT: usize = 128 * 1024;
-pub(crate) const SOURCE_IMAGE_LIMIT: usize = 2 * 1024 * 1024;
+pub(crate) const SOURCE_IMAGE_LIMIT: usize = 64 * 1024 * 1024;
+pub(crate) const SOURCE_IMAGE_DEADLINE: Duration = Duration::from_secs(120);
 pub(crate) const SOURCE_SCRIPT_LIMIT: usize = 1024 * 1024;
 #[async_trait]
 pub trait Resolver: Send + Sync {
@@ -237,10 +238,10 @@ impl PageTransport for PublicPageTransport {
             .referer(false)
             .no_proxy()
             .pool_max_idle_per_host(0)
-            .timeout(if matches!(kind, FetchKind::DeclaredStream) {
-                STREAM_DEADLINE
-            } else {
-                Duration::from_secs(20)
+            .timeout(match kind {
+                FetchKind::DeclaredStream => STREAM_DEADLINE,
+                FetchKind::DeclaredImage => SOURCE_IMAGE_DEADLINE,
+                _ => Duration::from_secs(20),
             })
             .resolve_to_addrs(url.host_str().ok_or_else(failure)?, addresses)
             .build()

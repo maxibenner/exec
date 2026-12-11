@@ -535,3 +535,39 @@ async fn stalled_read_cancels_times_out_and_shares_markdown_capacity() {
 
 mod live_stream;
 mod paired_image;
+
+#[tokio::test]
+async fn full_size_published_images_pass_local_and_https_reads_only() {
+    const SIZE: usize = 64 * 1024 * 1024;
+    let f = Fixture::new(
+        json!([
+            entry("local", "image", "chart.jpg"),
+            entry("web", "image", URL)
+        ]),
+        true,
+        true,
+    )
+    .await;
+    let mut jpeg = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(1, 1)
+        .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+        .unwrap();
+    // Padding after EOI exercises the byte boundary without a large pixel allocation.
+    let mut bytes = jpeg.into_inner();
+    bytes.resize(SIZE, 0);
+    assert!(crate::images::validate_image(&bytes).is_err());
+    fs::write(f.temp.path().join("chart.jpg"), &bytes).unwrap();
+    f.queue(response(200, "image/jpeg", None, bytes));
+    for key in ["web", "local"] {
+        let r = f.get(key).await;
+        assert_eq!(r.status(), 200);
+        assert_eq!(
+            r.headers()["content-length"]
+                .to_str()
+                .unwrap()
+                .parse::<usize>()
+                .unwrap(),
+            SIZE.div_ceil(3) * 4 + br#"{"value":"data:image/jpeg;base64,"}"#.len()
+        );
+    }
+}

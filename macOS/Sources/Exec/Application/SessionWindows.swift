@@ -119,9 +119,9 @@ import Observation
             if library.detachedSessionIDs.contains(id) { return controllers[id]?.window === window }
             return !switchingMainSession && mainWindow === window && library.current === conversation
         }
-        state.readIllustrationSource = { [weak conversation] publication, name in
+        state.readIllustrationSource = { [weak conversation] publication, source in
             guard let conversation else { throw CancellationError() }
-            return try await conversation.readIllustrationSource(publication, name: name)
+            return try await conversation.readIllustrationSource(publication, source: source)
         }
         state.streamIllustrationSource = { [weak conversation] publication, name, eligible, yield in
             guard let conversation else { throw CancellationError() }

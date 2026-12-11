@@ -31,6 +31,12 @@ fn upload_byte_limit(path: &str) -> usize {
     }
 }
 
+fn published_image_reply(method: &str, path: &str) -> bool {
+    method == "POST"
+        && matches!(path.split('/').collect::<Vec<_>>().as_slice(),
+        ["", "v1", "conversations", cid, "illustration-image"] if valid_id(cid))
+}
+
 fn reply_byte_limit(method: &str, path: &str) -> usize {
     if method == "GET"
         && matches!(path.split('/').collect::<Vec<_>>().as_slice(),
@@ -38,6 +44,9 @@ fn reply_byte_limit(method: &str, path: &str) -> usize {
     {
         // JSON contains the base64 data plus a small image descriptor.
         crate::core::MAX_MESSAGE_IMAGE_BYTES.div_ceil(3) * 4 + 4096
+    } else if published_image_reply(method, path) {
+        crate::content_fetch::SOURCE_IMAGE_LIMIT.div_ceil(3) * 4
+            + br#"{"value":"data:image/jpeg;base64,"}"#.len()
     } else {
         32 * 1024 * 1024
     }
@@ -749,6 +758,7 @@ impl RemoteAccess {
                 } else {
                     None
                 };
+                let published_image = published_image_reply(&method, &path);
                 let reply_limit = reply_byte_limit(&method, &path);
                 let request = Request::builder()
                     .method(method.as_str())
@@ -764,6 +774,24 @@ impl RemoteAccess {
                     crate::service::remote_request(host, request).await
                 };
                 let status = response.status().as_u16();
+                if published_image && status == 200 {
+                    // Forward the admitted response incrementally: collecting here would
+                    // copy a large JSON body and release its read slot before delivery.
+                    if transport.relay_closed(&incoming) || !self.device_exists(&device).await {
+                        break;
+                    }
+                    let mut stream = response.into_body().into_data_stream();
+                    let mut remaining = reply_limit;
+                    while let Some(frame) = stream.next().await {
+                        let frame = frame.map_err(|_| Error::Internal)?;
+                        remaining = remaining.checked_sub(frame.len()).ok_or(Error::Internal)?;
+                        for chunk in frame.chunks(48 * 1024) {
+                            reply(&transport, &mut sender, &id, status, chunk, false).await?;
+                        }
+                    }
+                    reply(&transport, &mut sender, &id, status, &[], true).await?;
+                    continue;
+                }
                 let bytes = to_bytes(response.into_body(), reply_limit)
                     .await
                     .map_err(|_| Error::Internal)?;
@@ -916,8 +944,10 @@ mod tests {
         assert!(Upload::new(start("images", size + 4)).is_err());
         assert!(Upload::new(start("files", size)).is_err());
         assert!(reply_byte_limit("GET", &format!("{base}/images/{id}")) > size);
+        let source_size = (64usize * 1024 * 1024).div_ceil(3) * 4;
+        assert!(reply_byte_limit("POST", &format!("{base}/illustration-image")) > source_size);
         assert_eq!(
-            reply_byte_limit("POST", &format!("{base}/illustration-image")),
+            reply_byte_limit("GET", &format!("{base}/illustration-image")),
             32 * 1024 * 1024
         );
     }

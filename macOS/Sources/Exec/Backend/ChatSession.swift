@@ -286,13 +286,13 @@ import CryptoKit
 
     /// Local desktop broker only. The client sends an immutable publication ID and a
     /// declared name, not a URL, a filesystem path, or any data supplied by the page.
-    func readIllustrationSource(_ publicationID: UUID, name: String) async throws -> String {
+    func readIllustrationSource(_ publicationID: UUID, source: VisualWidget.LiveSource) async throws -> String {
         guard let id = currentSessionID else { throw CancellationError() }
         try checkIllustrationSession(id)
-        let input = IllustrationInput(publicationID: publicationID.uuidString.lowercased(), name: name)
-        let data = try await api.transport.request("POST", AgentAPI.path(id, "/illustration-source"), body: JSONEncoder().encode(input))
+        let input = IllustrationInput(publicationID: publicationID.uuidString.lowercased(), name: source.name)
+        let data = try await api.transport.request("POST", AgentAPI.path(id, "/illustration-source"),
+                                                   body: JSONEncoder().encode(input), responseLimit: source.responseByteLimit)
         try checkIllustrationSession(id)
-        guard data.count <= 3 * 1024 * 1024 else { throw ExecError("Illustration source response is too large.") }
         return try JSONDecoder().decode(IllustrationRecord.self, from: data).value
     }
 

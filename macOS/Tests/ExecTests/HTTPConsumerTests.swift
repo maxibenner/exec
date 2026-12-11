@@ -2,6 +2,36 @@ import AppKit
 import Network
 
 @MainActor struct HTTPConsumerTests {
+    func liveImageResponseBoundary() async throws {
+        typealias Source = VisualWidget.LiveSource
+        let image = Source(name: "map", kind: .image, source: "map.jpg")
+        let jpeg = "data:image/jpeg;base64,", png = "data:image/png;base64,"
+        let encodedCount = 89_478_488 // Padded base64 of exactly 64 MiB.
+        let length = #"{"value":""}"#.utf8.count + jpeg.utf8.count + encodedCount
+        var response = Data("HTTP/1.1 200 OK\r\nContent-Length: \(length)\r\n\r\n".utf8)
+        response.append(contentsOf: (#"{"value":""# + jpeg).utf8)
+        response.append(Data(repeating: 65, count: encodedCount - 2))
+        response.append(contentsOf: #"=="}"#.utf8)
+        let peer = try HTTPTestPeer(redirect: false, response: response)
+        defer { peer.close() }
+        let port = try await peer.port()
+        let transport: any AgentTransport = HTTPAgentTransport(port: port)
+        let path = AgentAPI.path(UUID(), "/illustration-source")
+        let data = try await transport.request("POST", path, body: Data("{}".utf8), responseLimit: image.responseByteLimit)
+        let record = try JSONDecoder().decode([String: String].self, from: data)
+        guard var value = record["value"] else { throw CheckFailure(description: "Missing image") }
+        try expect(Source.acceptsImageURL(value))
+        value.removeLast(2)
+        value.append("A=") // One raw byte over, but still the same base64 length.
+        try expect(!Source.acceptsImageURL(value))
+        try expect(Source.acceptsImageURL(png + "AA=="))
+        try expect(!Source.acceptsImageURL("data:image/svg+xml;base64,AA=="))
+        for kind in [Source.Kind.text, .script] {
+            let source = Source(name: "other", kind: kind, source: "other")
+            try expect(source.responseByteLimit == 3 * 1024 * 1024)
+        }
+    }
+
     func redirectsAndInterruptedMutationsAreNotReplayed() async throws {
         for redirect in [false, true] {
             let peer = try HTTPTestPeer(redirect: redirect)
@@ -85,7 +115,9 @@ import Network
     private var failed = false
     private var cancelled = false
     private let redirect: Bool
-    init(redirect: Bool) throws {
+    private let response: Data?
+    init(redirect: Bool, response: Data? = nil) throws {
+        self.response = response
         self.redirect = redirect
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
@@ -124,7 +156,9 @@ import Network
                 guard data.count <= 8192 else { connection.cancel(); return }
                 if let boundary = data.range(of: Data("\r\n\r\n".utf8)), data.count >= boundary.upperBound + 2 {
                     self.requests.append(String(decoding: data, as: UTF8.self))
-                    if self.redirect, let port = self.listener.port?.rawValue {
+                    if let response = self.response {
+                        connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
+                    } else if self.redirect, let port = self.listener.port?.rawValue {
                         let response = Data("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:\(port)/v1/stolen\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
                         connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
                     } else { connection.cancel() }

@@ -30,7 +30,7 @@ import os
         live.deliver = { source, value in if value != nil { loaded.insert(source.name) } }
         live.isVisible = { visible }
         live.resetSurface = { resets += 1 }
-        let read: LiveIllustration.Reader = { _, name in calls[name, default: []].append(.now); return "ok" }
+        let read: LiveIllustration.Reader = { _, source in calls[source.name, default: []].append(.now); return "ok" }
         live.attach(read)
         defer { live.detach() }
         try await Task.sleep(for: interval)
@@ -73,7 +73,7 @@ import os
             if source.kind == .stream { values.append(value) } else { assets.append(value ?? "nil") }
         }
         defer { live.detach(); first?.resume(); second?.resume() }
-        live.attach({ _, name in name }, stream: { _, name, eligible, yield in
+        live.attach({ _, source in source.name }, stream: { _, name, eligible, yield in
             try expect(eligible())
             try expect(name == "feed")
             pushes.append(yield)
@@ -127,7 +127,8 @@ import os
         live.isVisible = { probes += 1; return visible }
         live.deliver = { source, value in delivered.append("\(source.name):\(value ?? "nil")") }
         defer { live.detach(); pending?.resume(returning: "cleanup") }
-        live.attach { _, name in
+        live.attach { _, source in
+            let name = source.name
             if name == "remote" {
                 remote.append(.now)
                 if remote.count <= 2 { throw CheckFailure(description: "Synthetic denial") }

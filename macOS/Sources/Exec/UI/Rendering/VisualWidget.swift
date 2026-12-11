@@ -8,6 +8,25 @@ struct VisualWidget: Codable, Equatable, Sendable {
             case text, image, script, stream
             var supportsRefresh: Bool { self == .text || self == .image }
         }
+        static let maxImageBytes = 64 * 1024 * 1024
+        private static let maxImageBase64Bytes = (maxImageBytes + 2) / 3 * 4
+        private static let pngHeader = "data:image/png;base64,", jpegHeader = "data:image/jpeg;base64,"
+
+        var responseByteLimit: Int {
+            // The broker writes compact JSON; standard base64 needs no JSON escaping.
+            kind == .image ? Self.maxImageBase64Bytes + Self.jpegHeader.utf8.count + #"{"value":""}"#.utf8.count : 3 * 1024 * 1024
+        }
+
+        // The producer validates raster bytes. Check the URL type and decoded size
+        // without allocating another copy of a potentially 64 MiB image.
+        static func acceptsImageURL(_ value: String) -> Bool {
+            guard let header = [pngHeader, jpegHeader].first(where: value.hasPrefix) else { return false }
+            let count = value.utf8.count - header.utf8.count
+            guard (4...maxImageBase64Bytes).contains(count), count.isMultiple(of: 4) else { return false }
+            let padding = value.hasSuffix("==") ? 2 : (value.hasSuffix("=") ? 1 : 0)
+            return count / 4 * 3 - padding <= maxImageBytes
+        }
+
         static let maxStreamValueBytes = 128 * 1024
         let name: String
         let kind: Kind

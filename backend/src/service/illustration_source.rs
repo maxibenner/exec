@@ -6,12 +6,15 @@ use super::{
 };
 use crate::{
     Error, Result, check_cancel,
-    content_fetch::{FETCH_DEADLINE, SOURCE_IMAGE_LIMIT, SOURCE_SCRIPT_LIMIT, SOURCE_TEXT_LIMIT},
+    content_fetch::{
+        FETCH_DEADLINE, SOURCE_IMAGE_DEADLINE, SOURCE_IMAGE_LIMIT, SOURCE_SCRIPT_LIMIT,
+        SOURCE_TEXT_LIMIT,
+    },
     core::{
         IllustrationSource, IllustrationSourceKind, MAX_HTML_BYTES, Message, MessageStatus,
         ToolDetails, ToolOutcome, illustration_sources, valid_html_name,
     },
-    images::validate_image,
+    images::validate_source_image,
 };
 use axum::{
     body::Body,
@@ -171,6 +174,11 @@ pub(super) async fn read_response(
 
     let token = cancel.child_token();
     let _stop_worker = token.clone().drop_guard();
+    let deadline = if source.kind == IllustrationSourceKind::Image {
+        SOURCE_IMAGE_DEADLINE
+    } else {
+        FETCH_DEADLINE
+    };
     let run = async {
         check_cancel(&token)?;
         let kind = source.kind;
@@ -198,15 +206,15 @@ pub(super) async fn read_response(
                 }
             };
             check_cancel(&worker)?;
-            let value = source_value(&source, &mime, bytes)?;
+            let json = source_json(&source, &mime, bytes)?;
             check_cancel(&worker)?;
-            Ok(serde_json::to_vec(&Payload { value })?)
+            Ok(json)
         })
         .await
     };
     let (json, permit) = tokio::select! { biased;
         _ = token.cancelled() => Err(Error::Cancelled),
-        result = tokio::time::timeout(FETCH_DEADLINE, run) => {
+        result = tokio::time::timeout(deadline, run) => {
             result.map_err(|_| ApiError::uncertain(408, "Request timed out."))?
         }
     }
@@ -220,8 +228,8 @@ pub(super) async fn read_response(
 
 // Network types are allowlisted from the response Content-Type; workspace files
 // use the separate suffix allowlist below. Both paths verify the same raw bytes.
-fn source_value(source: &IllustrationSource, mime: &str, bytes: Vec<u8>) -> Result<String> {
-    Ok(match source.kind {
+fn source_json(source: &IllustrationSource, mime: &str, bytes: Vec<u8>) -> Result<Vec<u8>> {
+    let value = match source.kind {
         IllustrationSourceKind::Stream => return Err(unavailable()),
         IllustrationSourceKind::Script => {
             if source
@@ -251,13 +259,21 @@ fn source_value(source: &IllustrationSource, mime: &str, bytes: Vec<u8>) -> Resu
             text
         }
         IllustrationSourceKind::Image => {
-            let (media, _, _) = validate_image(&bytes)?;
+            let (media, _, _) = validate_source_image(&bytes)?;
             if mime != media {
                 return Err(unavailable());
             }
-            format!("data:{media};base64,{}", STANDARD.encode(bytes))
+            // The verified MIME and standard base64 alphabet need no JSON escaping.
+            // Write directly to the response allocation, not via a second data URL.
+            let prefix = format!(r#"{{"value":"data:{media};base64,"#);
+            let mut json = String::with_capacity(prefix.len() + bytes.len().div_ceil(3) * 4 + 2);
+            json.push_str(&prefix);
+            STANDARD.encode_string(bytes, &mut json);
+            json.push_str(r#""}"#);
+            return Ok(json.into_bytes());
         }
-    })
+    };
+    Ok(serde_json::to_vec(&Payload { value })?)
 }
 
 fn local_type(path: &Path, kind: IllustrationSourceKind) -> Option<(&'static str, usize)> {

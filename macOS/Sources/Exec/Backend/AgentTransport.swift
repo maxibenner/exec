@@ -5,7 +5,16 @@ import Network
 /// Mutations are sent exactly once; neither transport failures nor HTTP errors retry.
 protocol AgentTransport: Sendable {
     func request(_ method: String, _ path: String, body: Data?) async throws -> Data
+    func request(_ method: String, _ path: String, body: Data?, responseLimit: Int) async throws -> Data
     func events(_ method: String, _ path: String, body: Data?) -> AsyncThrowingStream<Data, Error>
+}
+
+extension AgentTransport {
+    func request(_ method: String, _ path: String, body: Data?, responseLimit: Int) async throws -> Data {
+        let data = try await request(method, path, body: body)
+        guard data.count <= responseLimit else { throw ExecError("The backend response exceeded its size limit.") }
+        return data
+    }
 }
 
 struct AgentHTTPError: LocalizedError, Sendable {
@@ -23,6 +32,13 @@ struct HTTPAgentTransport: AgentTransport {
     var token: String?
     var nativeToken: String?
     func request(_ method: String, _ path: String, body: Data?) async throws -> Data {
+        let imageDownload = method == "GET" && path.hasPrefix("/v1/images/") && UUID(uuidString: String(path.dropFirst("/v1/images/".count))) != nil
+        // Image downloads carry base64 plus a small JSON metadata envelope.
+        let limit = imageDownload ? (ImageAttachment.maximumTotalBytes + 2) / 3 * 4 + 4096 : HTTPBodyReader.limit
+        return try await request(method, path, body: body, responseLimit: limit)
+    }
+
+    func request(_ method: String, _ path: String, body: Data?, responseLimit: Int) async throws -> Data {
         let connection = AgentHTTPConnection(host: host, port: port, usesTLS: usesTLS, token: token, nativeToken: nativeToken)
         return try await withTaskCancellationHandler {
             let timeout = Task {
@@ -30,7 +46,7 @@ struct HTTPAgentTransport: AgentTransport {
                 connection.cancel()
             }
             defer { timeout.cancel(); connection.cancel() }
-            var reader = try await connection.open(method, path, body: body)
+            var reader = try await connection.open(method, path, body: body, limit: responseLimit)
             var result = Data()
             while let bytes = try await reader.next() {
                 guard result.count + bytes.count <= reader.bodyLimit else { throw ExecError("The backend response exceeded its size limit.") }
@@ -133,7 +149,7 @@ private final class AgentHTTPConnection: @unchecked Sendable {
     }
     deinit { connection.cancel() }
     func cancel() { connection.cancel() }
-    func open(_ method: String, _ path: String, body: Data?) async throws -> HTTPBodyReader {
+    func open(_ method: String, _ path: String, body: Data?, limit: Int = HTTPBodyReader.limit) async throws -> HTTPBodyReader {
         guard path.hasPrefix("/v1/"), !path.contains("\r"), !path.contains("\n"),
               !authority.contains("\r"), !authority.contains("\n") else { throw ExecError("Invalid backend request.") }
         var authorization = ""
@@ -152,9 +168,6 @@ private final class AgentHTTPConnection: @unchecked Sendable {
                 else { continuation.resume() }
             })
         }
-        let imageDownload = method == "GET" && path.hasPrefix("/v1/images/") && UUID(uuidString: String(path.dropFirst("/v1/images/".count))) != nil
-        // Image downloads carry base64 plus a small JSON metadata envelope.
-        let limit = imageDownload ? (ImageAttachment.maximumTotalBytes + 2) / 3 * 4 + 4096 : HTTPBodyReader.limit
         var reader = HTTPBodyReader(socket: self, bodyLimit: limit)
         try await reader.headers()
         return reader
