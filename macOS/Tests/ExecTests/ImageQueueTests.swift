@@ -24,7 +24,7 @@ private actor ImageQueueTransport: AgentTransport {
             let requests = transport.requests
             let id = AgentIntegrationTests.conversationID
             let imageID = UUID()
-            let image = ImageAttachment(id: imageID, name: "queued.png", mediaType: "image/png", data: Data([1]))
+            let image = ImageAttachment(id: imageID, name: "queued.png", mediaType: "image/png", data: Data([255]))
             try await requests.reply("/v1/providers", .array([.object([
                 "id": .string("deepseek"), "name": .string("Test"), "connected": .bool(true)])]))
             try await requests.reply(AgentAPI.path(id, "/images"), .object([
@@ -56,6 +56,8 @@ private actor ImageQueueTransport: AgentTransport {
             await store.waitUntilIdle()
             let writes = await requests.requests.filter { $0.method == "POST" }
             try expect(writes.map(\.path) == [AgentAPI.path(id, "/images"), AgentAPI.path(id, "/steer")])
+            try expect(String(decoding: writes[0].body!, as: UTF8.self).contains("/w=="))
+            try expect(!String(decoding: writes[0].body!, as: UTF8.self).contains(#"\/"#))
             let body = try JSONDecoder().decode(AgentJSON.self, from: writes.last!.body!)
             try expect(body["operationID"].string == AgentIntegrationTests.operationID.uuidString.lowercased())
             try expect(body["text"].string == "" && body["images"].array.count == 1)

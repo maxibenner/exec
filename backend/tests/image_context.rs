@@ -94,13 +94,13 @@ impl ImageReader for Reader {
 }
 fn images() -> [ImageRef; 4] {
     // Descriptor sizes exercise accounting without allocating multi-MiB fake payloads.
-    std::array::from_fn(|_| ImageRef {
+    std::array::from_fn(|index| ImageRef {
         id: new_id(),
         name: "test.png".into(),
         media_type: "image/png".into(),
         width: 1,
         height: 1,
-        byte_count: 6 * 1024 * 1024,
+        byte_count: if index == 1 { 6 } else { 14 } * 1024 * 1024,
         sha256: "a".repeat(64),
     })
 }
@@ -247,7 +247,7 @@ async fn opaque_compaction_excludes_covered_uploads_and_tool_images_from_turns_a
         .unwrap()
         .extend([images[0].id.clone(), images[1].id.clone()]);
 
-    // Historical images now total 18, then 24 MiB. Only the live suffix counts.
+    // Historical images now total 34, then 48 MiB. Only the live suffix counts.
     for image in &images[2..] {
         assert_eq!(
             complete(

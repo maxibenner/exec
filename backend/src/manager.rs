@@ -166,6 +166,7 @@ impl Catalog {
 }
 #[derive(Clone)]
 pub struct AgentManager {
+    pub(crate) image_upload_slots: Arc<tokio::sync::Semaphore>,
     changes: Arc<ChangeHub>,
     catalog: Arc<Mutex<Catalog>>,
     store: Option<Arc<dyn ConversationStore>>,
@@ -179,6 +180,7 @@ impl Default for AgentManager {
             changes,
             catalog: Arc::new(Mutex::new(catalog)),
             store: None,
+            image_upload_slots: Arc::new(tokio::sync::Semaphore::new(2)),
         }
     }
 }

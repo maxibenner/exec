@@ -53,7 +53,7 @@ private struct AttachmentThumbnail: View {
             .accessibilityLabel(Text(verbatim: title))
         }
         .help(attachment.name)
-        .task(id: attachment.id) { image = NSImage(data: attachment.data) }
+        .task(id: attachment) { image = NSImage(data: attachment.data) }
     }
 
     private var width: CGFloat {

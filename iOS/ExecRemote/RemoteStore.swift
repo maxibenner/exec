@@ -115,7 +115,7 @@ struct PairingUpdate {
     struct DraftAttachment: Identifiable, Sendable {
         enum Kind: Sendable { case file, photo }
         static let maxBytes = 8 * 1024 * 1024
-        fileprivate static let maxPhotoBytes = 16 * 1024 * 1024
+
         let id = UUID()
         let kind: Kind
         let name: String
@@ -161,12 +161,23 @@ struct PairingUpdate {
         var problem = importError
         for item in items {
             let sameKind = attachments.filter { $0.kind == item.kind }
-            guard item.data.count <= DraftAttachment.maxBytes else { problem = "Attachments must be 8 MiB or smaller."; continue }
+            if item.kind == .file, item.data.count > DraftAttachment.maxBytes { problem = "Files must be 8 MiB or smaller."; continue }
             if item.kind == .file, sameKind.count >= 4 {
                 problem = "You can attach up to four files per message."; continue
             }
-            if item.kind == .photo, sameKind.count >= 8 || sameKind.reduce(item.data.count, { $0 + $1.data.count }) > DraftAttachment.maxPhotoBytes {
-                problem = "You can attach up to eight photos totaling 16 MiB per message."; continue
+            if item.kind == .photo {
+                let count = sameKind.count + 1
+                guard count <= MessageImageLimits.count,
+                      sameKind.reduce(item.data.count, { $0 + $1.data.count }) <= MessageImageLimits.bytes else {
+                    problem = "You can attach up to 600 photos totaling 32 MiB per message."; continue
+                }
+                let side = MessageImageLimits.maxSide(for: count)
+                guard (sameKind + [item]).allSatisfy({ attachment in
+                    guard let photo = attachment.photo else { return false }
+                    return max(photo.width, photo.height) <= side
+                }) else {
+                    problem = "Each photo must be a valid image with sides of at most \(side) pixels for this group."; continue
+                }
             }
             attachments.append(item)
         }
@@ -627,7 +638,7 @@ struct PairingUpdate {
             imageCache.seedUpload(item.data, namespace, cid, asset: asset, mediaType: photo.mediaType)
         }
         while recentUploadedPhotos.count > 32
-            || recentUploadedPhotos.reduce(0, { $0 + $1.attachment.data.count }) > DraftAttachment.maxPhotoBytes {
+            || recentUploadedPhotos.reduce(0, { $0 + $1.attachment.data.count }) > MessageImageLimits.bytes {
             recentUploadedPhotos.removeFirst()
         }
     }

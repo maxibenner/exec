@@ -22,7 +22,26 @@ use tokio_util::sync::CancellationToken;
 const MAX_FRAME: usize = 1024 * 1024;
 const MAX_COMMAND: usize = 192 * 1024;
 const UPLOAD_CHUNK: usize = 128 * 1024;
-const MAX_UPLOAD_BASE64: usize = crate::core::MAX_FILE_BYTES.div_ceil(3) * 4;
+
+fn upload_byte_limit(path: &str) -> usize {
+    if path.ends_with("/images") {
+        crate::core::MAX_MESSAGE_IMAGE_BYTES
+    } else {
+        crate::core::MAX_FILE_BYTES
+    }
+}
+
+fn reply_byte_limit(method: &str, path: &str) -> usize {
+    if method == "GET"
+        && matches!(path.split('/').collect::<Vec<_>>().as_slice(),
+        ["", "v1", "conversations", cid, "images", id] if valid_id(cid) && valid_id(id))
+    {
+        // JSON contains the base64 data plus a small image descriptor.
+        crate::core::MAX_MESSAGE_IMAGE_BYTES.div_ceil(3) * 4 + 4096
+    } else {
+        32 * 1024 * 1024
+    }
+}
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Serialize, Deserialize)]
@@ -164,14 +183,14 @@ impl Upload {
         if !valid_id(&start.id)
             || !upload_route("POST", &start.upload_path)
             || start.name.len() > 1024
-            || start.size > MAX_UPLOAD_BASE64
+            || start.size > upload_byte_limit(&start.upload_path).div_ceil(3) * 4
             || !start.size.is_multiple_of(4)
         {
             return Err(Error::Internal);
         }
         let name = serde_json::to_string(&start.name).map_err(|_| Error::Internal)?;
         let prefix = format!(r#"{{"name":{name},"base64":""#);
-        let mut body = Vec::with_capacity(prefix.len() + start.size + 2);
+        let mut body = Vec::new();
         body.extend_from_slice(prefix.as_bytes());
         Ok(Self {
             start,
@@ -202,6 +221,12 @@ impl Upload {
         if !unpadded
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+        {
+            return Err(Error::Internal);
+        }
+        if done
+            && self.start.size / 4 * 3 - (data.len() - unpadded.len())
+                > upload_byte_limit(&self.start.upload_path)
         {
             return Err(Error::Internal);
         }
@@ -724,6 +749,7 @@ impl RemoteAccess {
                 } else {
                     None
                 };
+                let reply_limit = reply_byte_limit(&method, &path);
                 let request = Request::builder()
                     .method(method.as_str())
                     .uri(path)
@@ -738,7 +764,7 @@ impl RemoteAccess {
                     crate::service::remote_request(host, request).await
                 };
                 let status = response.status().as_u16();
-                let bytes = to_bytes(response.into_body(), 32 * 1024 * 1024)
+                let bytes = to_bytes(response.into_body(), reply_limit)
                     .await
                     .map_err(|_| Error::Internal)?;
                 (status, bytes)
@@ -784,9 +810,6 @@ async fn reply_body(
     status: u16,
     bytes: &[u8],
 ) -> Result<()> {
-    if bytes.len() > 32 * 1024 * 1024 {
-        return Err(Error::Internal);
-    }
     if bytes.is_empty() {
         return reply(out, sender, id, status, &[], true).await;
     }
@@ -855,7 +878,7 @@ mod tests {
             name: "quote\".txt".into(),
             size,
         };
-        assert!(Upload::new(start(MAX_UPLOAD_BASE64 + 4)).is_err());
+        assert!(Upload::new(start(crate::core::MAX_FILE_BYTES.div_ceil(3) * 4 + 4)).is_err());
         assert!(Upload::new(start(3)).is_err());
         let mut upload = Upload::new(start(UPLOAD_CHUNK + 4)).unwrap();
         let append = |upload: &mut Upload, id: &str, offset, data: String| {
@@ -879,11 +902,32 @@ mod tests {
     }
 
     #[test]
+    fn image_transport_budgets_are_route_specific() {
+        let id = crate::core::new_id();
+        let base = format!("/v1/conversations/{id}");
+        let size = crate::core::MAX_MESSAGE_IMAGE_BYTES.div_ceil(3) * 4;
+        let start = |route, size| UploadStart {
+            id: id.clone(),
+            upload_path: format!("{base}/{route}"),
+            name: "item".into(),
+            size,
+        };
+        assert!(Upload::new(start("images", size)).is_ok());
+        assert!(Upload::new(start("images", size + 4)).is_err());
+        assert!(Upload::new(start("files", size)).is_err());
+        assert!(reply_byte_limit("GET", &format!("{base}/images/{id}")) > size);
+        assert_eq!(
+            reply_byte_limit("POST", &format!("{base}/illustration-image")),
+            32 * 1024 * 1024
+        );
+    }
+
+    #[test]
     fn full_size_upload_reconstructs_existing_request_body() {
         let id = crate::core::new_id();
         let bytes = vec![255; crate::core::MAX_FILE_BYTES];
         let encoded = crypto::encode(&bytes);
-        assert_eq!(encoded.len(), MAX_UPLOAD_BASE64);
+        assert_eq!(encoded.len(), crate::core::MAX_FILE_BYTES.div_ceil(3) * 4);
         let mut upload = Upload::new(UploadStart {
             id: id.clone(),
             upload_path: format!("/v1/conversations/{id}/files"),

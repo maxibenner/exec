@@ -404,7 +404,12 @@ pub fn request_body(request: &ProviderRequest) -> Result<String> {
         value["tools"]=json!(request.tools.iter().map(|t|json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.parameters}})).collect::<Vec<_>>());
     }
     let body = serde_json::to_string(&value).map_err(|_| error(Failure::Request))?;
-    if body.len() > 16 * 1024 * 1024 {
+    let limit = if request.images.is_empty() {
+        16 * 1024 * 1024
+    } else {
+        MAX_INLINE_REQUEST_BYTES
+    };
+    if body.len() > limit {
         return Err(error(Failure::Request));
     }
     Ok(body)

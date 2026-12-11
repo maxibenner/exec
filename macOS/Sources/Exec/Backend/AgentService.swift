@@ -130,7 +130,9 @@ import Darwin
     }
     func get(_ path: String) async throws -> AgentJSON { try await request("GET", path) }
     func request(_ method: String, _ path: String, _ body: AgentJSON? = nil) async throws -> AgentJSON {
-        let data = try await transport.request(method, path, body: try body.map { try JSONEncoder().encode($0) })
+        let encoder = JSONEncoder()
+        if method == "POST", path.hasSuffix("/images") { encoder.outputFormatting = .withoutEscapingSlashes }
+        let data = try await transport.request(method, path, body: try body.map { try encoder.encode($0) })
         do { return try JSONDecoder().decode(AgentJSON.self, from: data) }
         catch { throw ExecError("The backend returned an invalid response.") }
     }

@@ -335,6 +335,19 @@ final class RelayChangesTests: XCTestCase, @unchecked Sendable {
         await client.disconnect()
     }
 
+    func testImageUploadAccepts32MiBButNotAnExtraDecodedByte() async throws {
+        let (client, host) = try await connected(readyFields: ["attachmentUploads": .bool(true)])
+        let path = Self.uploadPath.replacingOccurrences(of: "/files", with: "/images")
+        let size = (32 * 1024 * 1024 + 2) / 3 * 4
+        // The extra byte fits the same encoded length but lacks the final padding.
+        await assertFailure(Task { try await client.request("POST", path, body: Self.uploadBody(String(repeating: "A", count: size))) }, kind: .notDispatched)
+        let upload = Task { try await client.request("POST", path, body: Self.uploadBody(String(repeating: "A", count: size - 1) + "=")) }
+        let start = await host.nextCommand()
+        XCTAssertEqual(start["size"].number, Double(size))
+        host.pipe.close()
+        await assertFailure(upload, kind: .notDispatched)
+    }
+
     func testUploadDeliveryChangesOnlyAtFinalHandoff() async throws {
         for final in [false, true] {
             let (client, host) = try await connected(readyFields: ["attachmentUploads": .bool(true)])

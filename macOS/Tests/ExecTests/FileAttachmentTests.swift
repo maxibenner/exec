@@ -1,4 +1,6 @@
-import Foundation
+import AppKit
+import ImageIO
+import UniformTypeIdentifiers
 import CryptoKit
 
 private actor FileQueueTransport: AgentTransport {
@@ -27,6 +29,17 @@ private actor FileQueueTransport: AgentTransport {
         let bytes = Data("%PDF-1.7\nopaque data\0".utf8)
         try bytes.write(to: url)
         let batch = try AttachmentDrop.loadFile(url)
+        // Thirteen draft images plus a PNG and an ordinary file is still a 14-image group.
+        let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 5000, pixelsHigh: 8,
+                                      bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                      colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        let png = NSItemProvider(item: bitmap.representation(using: .png, properties: [:])! as NSData,
+                                 typeIdentifier: UTType.png.identifier)
+        let pdf = NSItemProvider(item: url.dataRepresentation as NSData, typeIdentifier: UTType.fileURL.identifier)
+        let mixed = try await AttachmentDrop.load([png, pdf], existingImages: 13)
+        let source = CGImageSourceCreateWithData(mixed.images[0].data as CFData, nil)!
+        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        try expect(props?[kCGImagePropertyPixelWidth] as? Int == 5000 && mixed.files.count == 1)
         try FileManager.default.removeItem(at: url)
         try expect(batch.images.isEmpty && batch.files.count == 1)
         try expect(batch.files[0].data == bytes && batch.files[0].name == "report.pdf")
@@ -42,7 +55,7 @@ private actor FileQueueTransport: AgentTransport {
         let image = ImageAttachment(name: "image.png", mediaType: "image/png", data: Data([1]))
         await store.importAttachments { AttachmentDrop.Batch(images: [image], files: batch.files) }?.value
         try expect(store.draftImages == [image] && store.draftFiles == batch.files && store.hasUnsentDraft)
-        await store.importAttachments { AttachmentDrop.Batch(files: Array(repeating: batch.files[0], count: 3)) }?.value
+        await store.importAttachments { AttachmentDrop.Batch(files: Array(repeating: batch.files[0], count: 4)) }?.value
         try expect(store.error != nil && store.draftImages == [image] && store.draftFiles == batch.files)
         store.draftImages = []; store.draftFiles = []
         try expect(!store.hasUnsentDraft)

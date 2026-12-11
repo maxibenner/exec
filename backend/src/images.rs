@@ -24,7 +24,19 @@ fn failure() -> Error {
     Error::Invalid("Image storage is unavailable or image data is invalid.")
 }
 pub(crate) fn validate_image(bytes: &[u8]) -> Result<(&'static str, u32, u32)> {
-    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+    inspect(bytes, ImageUse::Tool)
+}
+#[derive(Clone, Copy)]
+enum ImageUse {
+    Message,
+    Tool,
+}
+fn inspect(bytes: &[u8], usage: ImageUse) -> Result<(&'static str, u32, u32)> {
+    let byte_limit = match usage {
+        ImageUse::Message => MAX_MESSAGE_IMAGE_BYTES,
+        ImageUse::Tool => MAX_IMAGE_BYTES,
+    };
+    if bytes.is_empty() || bytes.len() > byte_limit {
         return Err(failure());
     }
     let format = image::guess_format(bytes).map_err(|_| failure())?;
@@ -43,14 +55,18 @@ pub(crate) fn validate_image(bytes: &[u8]) -> Result<(&'static str, u32, u32)> {
     };
     let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
+    limits.max_image_width = Some(MAX_MESSAGE_IMAGE_SIDE);
+    limits.max_image_height = Some(MAX_MESSAGE_IMAGE_SIDE);
     limits.max_alloc = Some(256 * 1024 * 1024);
     reader.limits(limits);
     let (width, height) = image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
         .into_dimensions()
         .map_err(|_| failure())?;
-    if u64::from(width) * u64::from(height) > 32_000_000 {
+    if width > MAX_MESSAGE_IMAGE_SIDE
+        || height > MAX_MESSAGE_IMAGE_SIDE
+        || (matches!(usage, ImageUse::Tool)
+            && u64::from(width) * u64::from(height) > MAX_TOOL_IMAGE_PIXELS)
+    {
         return Err(failure());
     }
     let decoded = reader.decode().map_err(|_| failure())?;
@@ -59,8 +75,8 @@ pub(crate) fn validate_image(bytes: &[u8]) -> Result<(&'static str, u32, u32)> {
     }
     Ok((media, width, height))
 }
-fn describe(id: String, name: String, bytes: &[u8]) -> Result<ImageRef> {
-    let (media, width, height) = validate_image(bytes)?;
+fn describe(id: String, name: String, bytes: &[u8], usage: ImageUse) -> Result<ImageRef> {
+    let (media, width, height) = inspect(bytes, usage)?;
     let image = ImageRef {
         id,
         name,
@@ -119,6 +135,15 @@ impl ImageStore {
         name: String,
         bytes: Vec<u8>,
     ) -> Result<PreparedImage> {
+        self.prepare_for(id, name, bytes, ImageUse::Message).await
+    }
+    async fn prepare_for(
+        &self,
+        id: String,
+        name: String,
+        bytes: Vec<u8>,
+        usage: ImageUse,
+    ) -> Result<PreparedImage> {
         // Do not queue unbounded decoder work, or reserve ownership while decoding.
         // The worker retains capacity even if its caller goes away.
         let permit = self
@@ -128,14 +153,14 @@ impl ImageStore {
             .map_err(|_| Error::Busy)?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let image = describe(id, name, &bytes)?;
+            let image = describe(id, name, &bytes, usage)?;
             Ok(PreparedImage { image, bytes })
         })
         .await
         .map_err(|_| Error::Internal)?
     }
     pub async fn put(&self, id: String, name: String, bytes: Vec<u8>) -> Result<ImageRef> {
-        self.put_prepared(self.prepare(id, name, bytes).await?)
+        self.put_prepared(self.prepare_for(id, name, bytes, ImageUse::Tool).await?)
             .await
     }
     pub(crate) async fn put_prepared(&self, prepared: PreparedImage) -> Result<ImageRef> {
@@ -188,18 +213,18 @@ impl ImageStore {
             if !before.is_file()
                 || before.mode() & 0o077 != 0
                 || before.uid() != unsafe { libc::getuid() }
-                || before.len() > MAX_IMAGE_BYTES as u64
+                || before.len() > MAX_MESSAGE_IMAGE_BYTES as u64
             {
                 return Err(failure());
             }
             let mut bytes = Vec::new();
             (&file)
-                .take(MAX_IMAGE_BYTES as u64 + 1)
+                .take(MAX_MESSAGE_IMAGE_BYTES as u64 + 1)
                 .read_to_end(&mut bytes)?;
             if !crate::storage::unchanged(&before, &file.metadata()?) {
                 return Err(failure());
             }
-            let image = describe(id, "Image".into(), &bytes)?;
+            let image = describe(id, "Image".into(), &bytes, ImageUse::Message)?;
             Ok(ImageData {
                 image,
                 base64: B64.encode(bytes),
@@ -249,11 +274,14 @@ impl ImageReader for ImageStore {
     }
 }
 pub fn decode_base64(value: &str) -> Result<Vec<u8>> {
-    if value.len() > 12 * 1024 * 1024 {
+    decode_base64_with_limit(value, MAX_IMAGE_BYTES)
+}
+pub(crate) fn decode_base64_with_limit(value: &str, limit: usize) -> Result<Vec<u8>> {
+    if value.len() > limit.div_ceil(3) * 4 {
         return Err(failure());
     }
     let bytes = B64.decode(value).map_err(|_| failure())?;
-    if bytes.len() > MAX_IMAGE_BYTES {
+    if bytes.len() > limit {
         return Err(failure());
     }
     Ok(bytes)

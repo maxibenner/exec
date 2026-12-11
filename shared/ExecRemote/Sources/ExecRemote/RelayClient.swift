@@ -163,7 +163,7 @@ public actor RelayClient {
     private var supportsChanges = false
     private var supportsUploads = false
     private static let uploadChunk = 128 * 1024
-    private static let uploadBase64Limit = (8 * 1024 * 1024 + 2) / 3 * 4
+
 
     private struct Upload {
         let base64: Data
@@ -181,6 +181,7 @@ public actor RelayClient {
         var upload: Upload?
         // Upload staging cannot have effects; only the final handoff can dispatch.
         var dispatched = false
+        let replyLimit: Int
         var bytes = Data()
         var status: Int?
     }
@@ -442,6 +443,15 @@ public actor RelayClient {
             && (parts[4] == "files" || parts[4] == "images")
     }
 
+    private static func replyLimit(_ method: String, _ path: String) -> Int {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        if method == "GET", parts.count == 6, parts[0].isEmpty, parts[1] == "v1", parts[2] == "conversations",
+           UUID(uuidString: String(parts[3])) != nil, parts[4] == "images", UUID(uuidString: String(parts[5])) != nil {
+            return (MessageImageLimits.bytes + 2) / 3 * 4 + 4096
+        }
+        return 32 * 1024 * 1024
+    }
+
     private func perform(_ method: String, _ path: String, body: RemoteJSON? = nil, observationID: UUID? = nil) async throws -> RemoteJSON {
         try Task.checkCancellation()
         guard isConnected else { throw RemoteFailure("Connect to the agent first.", kind: .notDispatched) }
@@ -463,15 +473,16 @@ public actor RelayClient {
                 throw RemoteFailure("Invalid attachment upload.", kind: .notDispatched)
             }
             let utf8 = base64.utf8, size = utf8.count
-            guard size <= Self.uploadBase64Limit else {
-                throw RemoteFailure("The attachment exceeds 8 MiB.", kind: .notDispatched)
+            let byteLimit = path.hasSuffix("/images") ? MessageImageLimits.bytes : 8 * 1024 * 1024
+            guard size <= (byteLimit + 2) / 3 * 4 else {
+                throw RemoteFailure("The attachment exceeds \(byteLimit >> 20) MiB.", kind: .notDispatched)
             }
             let padding = utf8.suffix(2).reversed().prefix(while: { $0 == 61 }).count
-            guard size.isMultiple(of: 4), size / 4 * 3 - padding <= 8 * 1024 * 1024,
+            guard size.isMultiple(of: 4), size / 4 * 3 - padding <= byteLimit,
                   utf8.dropLast(padding).allSatisfy({
                       (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 43 || $0 == 47
                   }) else {
-                throw RemoteFailure("Invalid attachment data or size (8 MiB maximum).", kind: .notDispatched)
+                throw RemoteFailure("Invalid attachment data or size (\(byteLimit >> 20) MiB maximum).", kind: .notDispatched)
             }
             upload = Upload(base64: Data(utf8))
             value = .object(["id": .string(id), "uploadPath": .string(path), "name": .string(name), "size": .number(Double(size))])
@@ -487,7 +498,7 @@ public actor RelayClient {
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
-                queue.append(Pending(id: id, value: value, continuation: continuation, observationID: observationID, cancellation: cancellation, upload: upload))
+                queue.append(Pending(id: id, value: value, continuation: continuation, observationID: observationID, cancellation: cancellation, upload: upload, replyLimit: Self.replyLimit(method, path)))
                 startNext()
             }
         } onCancel: {
@@ -605,7 +616,7 @@ public actor RelayClient {
         guard UUID(uuidString: reply.id) != nil, reply.id == active!.id,
               (100...599).contains(reply.status), active!.status == nil || active!.status == reply.status,
               let chunk = Data(base64Encoded: reply.body), chunk.count <= 48 * 1024,
-              reply.done || !chunk.isEmpty, active!.bytes.count + chunk.count <= 32 * 1024 * 1024 else { throw Self.interrupted }
+              reply.done || !chunk.isEmpty, active!.bytes.count + chunk.count <= active!.replyLimit else { throw Self.interrupted }
         active!.bytes.append(chunk); active!.status = reply.status
         guard reply.done else { return true }
         let completed = active!
@@ -645,4 +656,11 @@ public actor RelayClient {
         guard text.utf8.count <= 1024 * 1024 else { throw RemoteFailure("Invalid relay frame.") }
         return try JSONDecoder().decode(RemoteJSON.self, from: Data(text.utf8))
     }
+}
+
+/// Limits apply to normalized message images, not ordinary file uploads.
+public enum MessageImageLimits {
+    public static let bytes = 32 * 1024 * 1024
+    public static let count = 600
+    public static func maxSide(for count: Int) -> Int { count >= 15 ? 4096 : 8192 }
 }

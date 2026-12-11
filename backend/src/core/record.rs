@@ -332,9 +332,7 @@ impl ConversationRecord {
                     {
                         return Err(bad);
                     }
-                    if images.len() > 8
-                        || images.iter().any(|i| i.validate().is_err())
-                        || images.iter().map(|i| i.byte_count).sum::<usize>() > 16 * 1024 * 1024
+                    if validate_message_images(images).is_err()
                         || images.iter().any(|i| {
                             !sources.images.contains_key(i.id.as_str())
                                 && !self.resources.iter().any(|r| {

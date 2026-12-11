@@ -740,10 +740,14 @@ import CryptoKit
             defer { imageTask = nil }
             while !Task.isCancelled, let ref = nextImageToLoad() {
                 do {
+                    guard (1...ImageAttachment.maximumTotalBytes).contains(ref.byteCount) else {
+                        throw ExecError("The backend returned an invalid image size.")
+                    }
                     let value = try await api.get("/v1/images/\(ref.id.uuidString.lowercased())")
                     try Task.checkCancellation()
                     guard conversationImages.references[ref.id] == ref else { continue }
-                    guard let base64 = value["base64"].string, let data = Data(base64Encoded: base64), data.count == ref.byteCount,
+                    guard let base64 = value["base64"].string, base64.utf8.count == (ref.byteCount + 2) / 3 * 4,
+                          let data = Data(base64Encoded: base64), data.count == ref.byteCount,
                           SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == ref.sha256 else {
                         throw ExecError("The backend returned an invalid image.")
                     }
@@ -770,12 +774,21 @@ import CryptoKit
             defer { isImportingAttachments = false }
             do {
                 let batch = try await load()
-                guard draftImages.count + draftFiles.count + batch.images.count + batch.files.count <= 4 else {
-                    throw ExecError("Attach up to four images or files per message.")
+                let original = draftImages
+                var combined = original + batch.images
+                guard combined.count <= ImageAttachment.maximumCount else { throw ExecError("Attach up to 600 images.") }
+                if ImageAttachment.maximumSide(count: combined.count) < ImageAttachment.maximumSide(count: original.count),
+                   !original.isEmpty {
+                    let side = ImageAttachment.maximumSide(count: combined.count)
+                    let resized = try await Task.detached(priority: .userInitiated) {
+                        try original.map { try ImageDrop.fit($0, maximumSide: side) }
+                    }.value
+                    guard draftImages == original else { throw ExecError("The draft changed during import. Drop the images again.") }
+                    combined = resized + batch.images
                 }
-                try ImageAttachment.validate(draftImages + batch.images)
+                try ImageAttachment.validate(combined)
                 try FileAttachment.validate(draftFiles + batch.files)
-                draftImages += batch.images
+                draftImages = combined
                 draftFiles += batch.files
             } catch { self.error = error.localizedDescription }
         }

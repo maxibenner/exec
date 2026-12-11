@@ -40,9 +40,9 @@ Remote `DELETE /v1/conversations/:id` uses the existing durable deletion handler
 
 ### Attachment uploads
 
-Paired clients can upload up to 8 MiB per asset with `POST /v1/conversations/:id/files` or `/images`, using `{name, base64}`. The authenticated `ready` frame advertises `attachmentUploads`; without it, the shared client asks the user to update the agent before sending anything.
+Paired clients can upload ordinary files up to 8 MiB with `POST /v1/conversations/:id/files` and message images up to 32 MiB with `POST /v1/conversations/:id/images`, using `{name, base64}`. The authenticated `ready` frame advertises `attachmentUploads`; without it, the shared client asks the user to update the agent before sending anything.
 
-The ordered channel stages one upload at a time. An `{id, uploadPath, name, size}` frame declares the base64 byte count. The host acknowledges offset zero, then acknowledges each non-final `{id, offset, uploadData}` frame with `{id, uploadAck}` (the next byte offset). Chunks are 128 KiB except for the final remainder. Only the final chunk can dispatch the existing API handler; it gets the ordinary API reply. Staging expires after two minutes or ends on disconnect or revocation. Neither the ordinary 192 KiB request cap nor the 1 MiB frame limit is raised.
+The ordered channel stages one upload at a time. An `{id, uploadPath, name, size}` frame declares the base64 byte count. The host acknowledges offset zero, then acknowledges each non-final `{id, offset, uploadData}` frame with `{id, uploadAck}` (the next byte offset). Chunks are 128 KiB except for the final remainder. Only the final chunk can dispatch the existing API handler; it gets the ordinary API reply. Staging expires after two minutes or ends on disconnect or revocation. Only the conversation-scoped image download admits a larger assembled reply (base64 for 32 MiB plus 4 KiB for metadata). The ordinary 192 KiB command cap still applies to turns and steering, including their text and image references; the 1 MiB frame limit is unchanged.
 
 ## Request delivery outcomes
 

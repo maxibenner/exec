@@ -4,35 +4,15 @@ import UniformTypeIdentifiers
 
 /// Copies drop data immediately; saved messages never depend on the original file or a remote URL.
 enum ImageDrop {
-    static let maximumSourceBytes = 20 * 1024 * 1024
-
-    @MainActor static func load(_ providers: [NSItemProvider]) async throws -> [ImageAttachment] {
-        guard !providers.isEmpty, providers.count <= ImageAttachment.maximumCount else {
-            throw ExecError("Drop up to four images at a time.")
-        }
-        var images: [ImageAttachment] = []
-        for provider in providers {
-            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                let data = try await data(from: provider, type: UTType.fileURL.identifier)
-                guard let url = URL(dataRepresentation: data, relativeTo: nil), url.isFileURL else {
-                    throw ExecError("Drop an image file, not a web link.")
-                }
-                images.append(try await Task.detached(priority: .userInitiated) {
-                    try loadFile(url)
-                }.value)
-            } else {
-                guard let type = provider.registeredTypeIdentifiers.first(where: {
-                    UTType($0)?.conforms(to: .image) == true
-                }) else { throw ExecError("This drop does not contain an image.") }
-                let data = try await data(from: provider, type: type)
-                let name = provider.suggestedName ?? "Image"
-                images.append(try await Task.detached(priority: .userInitiated) {
-                    try normalize(data, name: name)
-                }.value)
-            }
-        }
-        try ImageAttachment.validate(images)
-        return images
+    @MainActor static func loadImage(_ provider: NSItemProvider, maximumSide: Int) async throws -> ImageAttachment {
+        guard let type = provider.registeredTypeIdentifiers.first(where: {
+            UTType($0)?.conforms(to: .image) == true
+        }) else { throw ExecError("This drop does not contain an image.") }
+        let bytes = try await data(from: provider, type: type)
+        let name = provider.suggestedName ?? "Image"
+        return try await Task.detached(priority: .userInitiated) {
+            try normalize(bytes, name: name, maximumSide: maximumSide)
+        }.value
     }
 
     @MainActor static func data(from provider: NSItemProvider, type: String) async throws -> Data {
@@ -44,20 +24,34 @@ enum ImageDrop {
         }
     }
 
-    static func loadFile(_ url: URL) throws -> ImageAttachment {
+    static func loadFile(_ url: URL, maximumSide: Int) throws -> ImageAttachment {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-        guard values.isRegularFile == true, (values.fileSize ?? Int.max) <= maximumSourceBytes else {
-            throw ExecError("Drop an image file smaller than 20 MB.")
+        guard values.isRegularFile == true, (values.fileSize ?? Int.max) <= ImageAttachment.maximumTotalBytes else {
+            throw ExecError("Drop an image file no larger than 32 MiB.")
         }
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
-        let data = try file.read(upToCount: maximumSourceBytes + 1) ?? Data()
-        return try normalize(data, name: url.lastPathComponent)
+        let data = try file.read(upToCount: ImageAttachment.maximumTotalBytes + 1) ?? Data()
+        return try normalize(data, name: url.lastPathComponent, maximumSide: maximumSide)
     }
 
-    static func normalize(_ data: Data, name: String) throws -> ImageAttachment {
+    /// Only re-encode previously prepared images if the larger selection requires it.
+    static func fit(_ attachment: ImageAttachment, maximumSide: Int) throws -> ImageAttachment {
+        guard let source = CGImageSourceCreateWithData(attachment.data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int else {
+            throw ExecError("Could not read the draft image.")
+        }
+        guard max(w, h) > maximumSide else { return attachment }
+        let resized = try normalize(attachment.data, name: attachment.name, maximumSide: maximumSide)
+        return ImageAttachment(id: attachment.id, name: resized.name, mediaType: resized.mediaType, data: resized.data)
+    }
+
+    static func normalize(_ data: Data, name: String, maximumSide: Int,
+                          maximumSourceBytes: Int = ImageAttachment.maximumTotalBytes,
+                          maximumOutputBytes: Int = ImageAttachment.maximumTotalBytes) throws -> ImageAttachment {
         guard !data.isEmpty, data.count <= maximumSourceBytes,
               let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               CGImageSourceGetCount(source) == 1,
@@ -69,9 +63,9 @@ enum ImageDrop {
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: 2_048
+                kCGImageSourceThumbnailMaxPixelSize: maximumSide
               ] as CFDictionary) else {
-            throw ExecError("Use a valid, non-animated image under 20 MB and 100 megapixels.")
+            throw ExecError("Use a valid, non-animated image within the size limit and at most 100 megapixels.")
         }
         let hasAlpha = ![CGImageAlphaInfo.none, .noneSkipFirst, .noneSkipLast].contains(image.alphaInfo)
         let type: UTType = hasAlpha ? .png : .jpeg
@@ -80,7 +74,7 @@ enum ImageDrop {
             throw ExecError("Could not prepare the dropped image.")
         }
         CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary)
-        guard CGImageDestinationFinalize(destination), output.length <= 4 * 1024 * 1024 else {
+        guard CGImageDestinationFinalize(destination), output.length <= maximumOutputBytes else {
             throw ExecError("The image is too large after resizing. Try a smaller image.")
         }
         return ImageAttachment(name: name, mediaType: hasAlpha ? "image/png" : "image/jpeg", data: output as Data)

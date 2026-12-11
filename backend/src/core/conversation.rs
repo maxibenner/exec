@@ -2217,7 +2217,7 @@ impl Conversation {
         compaction: bool,
     ) -> Result<Vec<usize>> {
         let reader = self.images.lock().unwrap().clone();
-        let mut total_bytes = 0usize;
+        let mut budget = ImageBudget::default();
         let indices = if compaction {
             self.provider.compaction_image_context_indices(request)?
         } else {
@@ -2243,16 +2243,15 @@ impl Conversation {
                     "The selected model does not accept image input.",
                 ));
             }
-            let bytes = refs.iter().map(|image| image.byte_count).sum::<usize>();
-            if total_bytes.saturating_add(bytes) > 16 * 1024 * 1024 {
+            let Some(next) = budget.including(refs) else {
                 if let Some(ContextMessage::User { text } | ContextMessage::Tool { text, .. }) =
                     request.messages.get_mut(index)
                 {
                     text.push_str("\n[Older image contents omitted from this request. Do not claim to have inspected them.]");
                 }
                 continue;
-            }
-            total_bytes += bytes;
+            };
+            budget = next;
             selected.push((index, refs));
         }
         for (index, refs) in selected.into_iter().rev() {

@@ -339,7 +339,7 @@ struct FilePublication {
               !image.name.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }),
               ["image/png", "image/jpeg"].contains(image.mediaType),
               (1...ImageAttachment.maximumTotalBytes).contains(image.byteCount),
-              (1...8192).contains(image.width), (1...8192).contains(image.height), image.width * image.height <= 32_000_000
+              (1...8192).contains(image.width), (1...8192).contains(image.height)
         else { return nil }
         return image
     }

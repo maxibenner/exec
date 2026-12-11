@@ -237,14 +237,14 @@ private actor TranscriptThumbnailDecoder {
     struct Thumbnail { let image: CGImage; let ratio: CGFloat }
     func decode(_ payload: (Data, String)) -> Thumbnail? {
         let (data, mime) = payload
-        guard !Task.isCancelled, !data.isEmpty, data.count <= 8 * 1024 * 1024,
+        guard !Task.isCancelled, !data.isEmpty, data.count <= 32 * 1024 * 1024,
               let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               let type = CGImageSourceGetType(source) as String?,
               (mime == "image/png" && type == UTType.png.identifier) || (mime == "image/jpeg" && type == UTType.jpeg.identifier),
               CGImageSourceGetCount(source) == 1,
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int,
-              (1...8192).contains(w), (1...8192).contains(h), w * h <= 32_000_000,
+              (1...8192).contains(w), (1...8192).contains(h),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: 1024, kCGImageSourceShouldCacheImmediately: true

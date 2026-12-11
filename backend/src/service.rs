@@ -1550,9 +1550,18 @@ async fn handle(
             Ok(json_response(201, file))
         }
         ("POST", Some("images")) => {
-            let input: UploadAsset = body(request, &request_cancel).await?;
-            let bytes = crate::images::decode_base64(&input.base64)
-                .map_err(|_| ApiError::rejected(400, "Invalid image data."))?;
+            // Admit before buffering large JSON bodies, not just before image decoding.
+            let _slot = options
+                .manager
+                .image_upload_slots
+                .try_acquire()
+                .map_err(|_| ApiError::rejected(503, "Image upload capacity is full."))?;
+            let input: UploadAsset =
+                body_with_limit(request, &request_cancel, MAX_INLINE_REQUEST_BYTES).await?;
+            let bytes =
+                crate::images::decode_base64_with_limit(&input.base64, MAX_MESSAGE_IMAGE_BYTES)
+                    .map_err(|_| ApiError::rejected(400, "Invalid image data."))?;
+            drop(input.base64);
             let image = options
                 .manager
                 .upload_image(parts[0], input.name, bytes)

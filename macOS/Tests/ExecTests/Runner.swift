@@ -273,6 +273,7 @@ import Foundation
             ("Sidebar height interpolation moves neighbors without compressing natural content", { try SidebarRowAnimationTests().interpolatedHeightAllocatesLayoutWithoutCompressingContent() }),
             ("Sub-agent changes preserve native row identity, child insets and parent alignment", { try await SessionPresentationTests().subagentsResizeTheirNativeParentRowWithoutReplacingIt() }),
             ("Delegation cards preserve tasks and failures", { try DelegationTests().delegationPresentationPreservesTaskAndFailure() }),
+            ("Message image count, bytes and dense-selection dimensions", { try MessageImageLimitTests.check() }),
             ("File drops copy bytes and preserve atomic mixed imports", { try await FileAttachmentTests().copiesFilesAndKeepsMixedImportsAtomic() }),
             ("Queued files retain their operation, restore cards and never replay", { try await FileAttachmentTests().queuesFilesWithoutReplayingOrChangingOperation() }),
             ("Queued input projects attachments outside the transcript and promotes by ID", { try await QueuedInputTests().projectsQueuedAttachmentsAndPromotesByStableID() }),

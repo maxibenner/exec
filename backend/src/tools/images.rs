@@ -99,6 +99,13 @@ impl Tool for GenerateImage {
                 .find(|image| image.id == id)
                 .ok_or_else(|| failure("An input image is not available in this conversation."))?;
             image.validate()?;
+            if image.byte_count > MAX_IMAGE_BYTES
+                || u64::from(image.width) * u64::from(image.height) > MAX_TOOL_IMAGE_PIXELS
+            {
+                return Err(failure(
+                    "Each image generation input must be at most 8 MiB and 32 megapixels.",
+                ));
+            }
             total_bytes = total_bytes.saturating_add(image.byte_count);
             if total_bytes > MAX_IMAGE_GENERATION_INPUT_BYTES {
                 return Err(failure("Input images exceed 16 MiB combined."));

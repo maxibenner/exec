@@ -274,7 +274,7 @@ on that host or explicitly tunnel that callback to the browser machine. Changing
 transport does not turn provider OAuth into a remote callback service. Native capture belongs
 to an explicitly authorized frontend's machine, not automatically the backend host.
 
-Bodies require `Content-Type: application/json` and reject unknown fields. Request bodies are bounded to 12 MiB (for encoded images), text to 128 Ki UTF-16 code units with an additional 128 KiB UTF-8 turn bound, model IDs to 128 code units, and workspace paths to 4,096 code units. Workspaces must be existing absolute directories and are canonicalized. Approval/cancellation IDs are UUIDs. Errors are an HTTP status plus `{"error":"safe message"}`, never raw provider exceptions. Exact diagnostic wording is not a machine-readable error code; oversized/interrupted bodies can also reset the connection.
+Bodies require `Content-Type: application/json` and reject unknown fields. Request bodies are bounded to 12 MiB by default (48 MiB for image-upload JSON), text to 128 Ki UTF-16 code units with an additional 128 KiB UTF-8 turn bound, model IDs to 128 code units, and workspace paths to 4,096 code units. Workspaces must be existing absolute directories and are canonicalized. Approval/cancellation IDs are UUIDs. Errors are an HTTP status plus `{"error":"safe message"}`, never raw provider exceptions. Exact diagnostic wording is not a machine-readable error code; oversized/interrupted bodies can also reset the connection.
 
 Proven pre-effect service gates (authorization/allowlist, admission, routing and request-body/field validation) may add `"delivery":"rejected"` to that same error object. This optional field proves only that **this request** had no effects; it does not imply an earlier request settled. Runtime errors omit it, even when their status is 400, 409 or 503: cancellation or durable/provider work may already have happened. In particular, 500 and storage-recovery 409 responses are not definite rejection evidence. Missing, malformed, unknown or legacy delivery metadata is an **uncertain outcome**, not permission to resubmit. Safe diagnostic messages remain actionable but must not be parsed for delivery evidence.
 
@@ -351,7 +351,7 @@ size. Clients must honor `reset`, preserve the overlap, and stop requesting olde
 when `offset` is zero. The iOS client fetches older pages only on an explicit pull down
 at the top, not merely when scrolling near it.
 
-Images may be uploaded while a turn is active, then queued through `/steer` as conversation-owned image references. Steering accepts text, images, or both, with the same eight-image/16 MiB limits as a new turn. Input is incorporated at the next safe runner boundary, not retroactively added to an in-flight provider request. The operation ID remains fixed across uploads: if that operation finishes or is cancelled, a rejected steering request must not be retried as a new turn. Accepted pending images survive cancellation/restart without automatically resuming inference.
+Images may be uploaded while a turn is active, then queued through `/steer` as conversation-owned image references. Steering accepts text, images, or both, with the same image count, byte and dimension limits as a new turn (see [Image assets, inputs and generation](#image-assets-inputs-and-generation)). Input is incorporated at the next safe runner boundary, not retroactively added to an in-flight provider request. The operation ID remains fixed across uploads: if that operation finishes or is cancelled, a rejected steering request must not be retried as a new turn. Accepted pending images survive cancellation/restart without automatically resuming inference.
 
 `/cancel-input` is available to local and paired clients. It accepts exactly two UUID
 strings, `operationID` and `messageID` (malformed bodies or IDs return 400). It removes
@@ -361,7 +361,7 @@ promoted into the transcript returns 409. The removal is checkpointed and publis
 snapshot before success is acknowledged. It does not stop the operation, resolve approvals,
 change the transcript, or release conversation-owned attachments.
 
-Image uploads are fully decoded and validated (PNG/JPEG, nonempty, at most 8 MiB, bounded dimensions/allocation) before reserving or checkpointing a resource. Invalid data or names return 400 without changing the conversation or creating assets. Image preparation admits at most two validation workers and returns 409 instead of queueing excess work. File upload names, size and complete references are also validated before ownership is checkpointed. Once a prepared upload crosses the write boundary, a storage failure returns 500 and retains its reserved reference: a failed response does not prove that publication did not occur. Inspect state rather than automatically resubmitting the upload.
+Image uploads are fully decoded and validated (PNG/JPEG, nonempty, at most 32 MiB, bounded dimensions/allocation) before reserving or checkpointing a resource. Invalid data or names return 400 without changing the conversation or creating assets. Upload admission is limited to two concurrent image requests before buffering their bodies (503 when full). Image preparation admits at most two validation workers and returns 409 instead of queueing excess work. File upload names, size and complete references are also validated before ownership is checkpointed. Once a prepared upload crosses the write boundary, a storage failure returns 500 and retains its reserved reference: a failed response does not prove that publication did not occur. Inspect state rather than automatically resubmitting the upload.
 
 Missing conversations return 404; catalog reservations (including pending deletion), busy/storage-blocked submissions and stale approvals/cancellations return 409, not 404. Read-only snapshots, sync and events remain available during reservations until actual removal. A closed/stopping service returns 503; unexpected internal/storage failures return 500 unless a route explicitly reports a storage-recovery conflict. Invalid requests return 400. Approval decisions are single use, including races. Cancellation acceptance is not cleanup completion; the acknowledgement echoes the exact operation accepted for cancellation.
 
@@ -1274,7 +1274,7 @@ against completed transcript text/calls. The runner does not interpret Responses
 Redirects, cookies, ambient proxies and retries are disabled. JSON account/auth requests
 have a 30-second deadline; image responses and complete Responses streams have a 600-second
 bound (Responses headers: 120 seconds). SSE output is bounded to 16 MiB total, 5 MiB per
-frame, and 4 MiB retained output/text. OpenAI chat requests are capped at 32 MiB.
+frame, and 4 MiB retained output/text. OpenAI chat requests are capped at 32 MiB without inline images and 48 MiB with them.
 
 ## Account observations and metadata caches
 
@@ -1367,8 +1367,7 @@ is presented as the replacement context's size.
 `{id,name,path,byteCount,sha256}`. Files are opaque bytes, up to 8 MiB each (including empty
 files); unsafe filenames, directories and symlinks are not accepted by the native importer.
 No PDF parser, OCR, provider upload or software installation runs during attachment import.
-The composer accepts up to four mixed image/file attachments; images retain their existing
-normalization and byte limits.
+The four-file limit is independent of the message image limits below.
 
 New turns and steering accept optional `files:[assetID]`, at most four file IDs. IDs must
 belong to that conversation; clients cannot submit arbitrary local paths or forged file
@@ -1408,8 +1407,12 @@ versions 1–7 remain readable.
 
 `ImageRef` is `{id,name,mediaType,width,height,byteCount,sha256}`. Snapshots/checkpoints carry
 references, never encoded image bodies. PNG/JPEG data is fully decoded with allocation and
-dimension bounds: 8 MiB per image, dimensions 1–8192, at most 32 million pixels, no APNG,
-and eight images / 16 MiB per input. At most two asset validations run concurrently. Each provider request budgets up to 16 MiB of image bytes, preferring newer message images and marking omitted images without deleting them from the transcript. Provider encoded-request bounds can be stricter. The persistent session budget is 500 MB (500,000,000 bytes), combining the JSON record with unique managed image bytes referenced by the transcript or pending inputs. References are validated against immutable
+dimension bounds; animated PNG is not accepted. A message accepts up to 600 images totaling
+at most 32 MiB before base64 encoding. Each side must be 1–8192 pixels for 1–14 images,
+or 1–4096 pixels for every image when there are 15 or more. At most two asset validations
+run concurrently. Each provider request uses the same count, byte and dimension budget
+across history, preferring newer message groups and marking omitted groups without deleting
+them from the transcript. Provider encoded-request bounds can be stricter. The persistent session budget is 500 MB (500,000,000 bytes), combining the JSON record with unique managed image bytes referenced by the transcript or pending inputs. References are validated against immutable
 asset bytes before delivery. Unsupported user image input fails without sending inference.
 Generated images and screenshots are delivered only to image-capable chat models; other
 models receive metadata, not a claim of visual inspection. Importing an asset for display
@@ -1475,7 +1478,7 @@ The `generate_image` tool accepts `{prompt,transparent_background,input_image_id
   uploads, pending input and cleanup-only reservations do not make an image available.
 - The selected image adapter determines the input-count limit: Exec's OpenAI adapter allows at most
   **5 input images**; other providers default to no image-input support. Inputs retain the PNG/JPEG,
-  8 MiB per-image and dimension limits above, with **16 MiB combined** checked from reference
+  8 MiB per-image, 8192-pixel side and 32-million-pixel tool limits, with **16 MiB combined** checked from reference
   metadata before loading any source. Loaded bytes must match the source's integrity metadata.
 - Malformed, duplicate, unavailable, unsupported, over-limit or unreadable inputs fail before
   provider generation; they are never silently discarded or converted to text-only generation.

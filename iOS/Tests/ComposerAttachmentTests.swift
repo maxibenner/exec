@@ -1,4 +1,5 @@
 import XCTest
+import ImageIO
 import CryptoKit
 import ExecRemote
 @testable import ExecRemoteStore
@@ -55,6 +56,34 @@ private struct AttachmentTransport: RemoteTransport {
         await store.connect()
         await store.open(try XCTUnwrap(transport.sessions.first)).value
         return store
+    }
+
+    func testNormalizedPhotoBytesAreBudgetedSeparatelyFromFiles() async throws {
+        let store = try await makeStore(AttachmentTransport()), target = try XCTUnwrap(store.attachmentTarget)
+        var bytes = photo.data
+        bytes.append(Data(repeating: 0, count: MessageImageLimits.bytes - bytes.count))
+        let large = RemoteStore.DraftAttachment(kind: .photo, name: "Large.png", data: bytes)
+        store.addAttachments([large, photo, .init(kind: .file, name: "Too large.bin", data: bytes), file], to: target)
+        XCTAssertEqual(store.draftAttachments.map(\.id), [large.id, file.id])
+    }
+
+    func testPhotoCountAndSideLimitsIncludeEarlierPicks() async throws {
+        let store = try await makeStore(AttachmentTransport()), target = try XCTUnwrap(store.attachmentTarget)
+        let context = try XCTUnwrap(CGContext(data: nil, width: 4097, height: 1, bitsPerComponent: 8,
+                                              bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0))
+        let bytes = NSMutableData()
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(bytes, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, try XCTUnwrap(context.makeImage()), nil)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        let wide = RemoteStore.DraftAttachment(kind: .photo, name: "Wide.png", data: bytes as Data)
+        store.addAttachments([wide] + Array(repeating: photo, count: 13), to: target)
+        store.addAttachments([photo], to: target)
+        XCTAssertEqual(store.draftAttachments.count, 14)
+        store.removeAttachment(wide.id)
+        store.addAttachments(Array(repeating: photo, count: 600), to: target)
+        XCTAssertEqual(store.draftAttachments.count, 600)
+        store.addAttachments([file], to: target)
+        XCTAssertEqual(store.draftAttachments.count, 601)
     }
 
     func testAttachmentOnlySendUploadsBothKindsThenSendsReferences() async throws {

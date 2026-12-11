@@ -173,7 +173,7 @@ async fn active_image_uploads_queue_once_and_survive_cancellation() {
         let operation = receipt.as_str();
         for (operation, images) in [
             (operation.to_owned(), vec![foreign]),
-            (operation.to_owned(), vec![image.clone(); 9]),
+            (operation.to_owned(), vec![image.clone(); 601]),
             (new_id(), vec![image.clone()]),
         ] {
             assert!(
@@ -656,10 +656,29 @@ async fn releasing_unused_uploads_is_durable_and_preserves_other_fork_references
         .create("test", workspace.path().to_str().unwrap())
         .await
         .unwrap();
+    // Exceed both the old 8 MiB asset cap and the default 12 MiB JSON cap.
+    use image::{
+        ImageEncoder,
+        codecs::png::{CompressionType, FilterType, PngEncoder},
+    };
+    let mut large = Vec::new();
+    PngEncoder::new_with_quality(
+        &mut large,
+        CompressionType::Uncompressed,
+        FilterType::NoFilter,
+    )
+    .write_image(
+        &vec![0; 2048 * 2048 * 3],
+        2048,
+        2048,
+        image::ExtendedColorType::Rgb8,
+    )
+    .unwrap();
     let image = client
-        .upload_image(&c.id, "draft.png", &png())
+        .upload_image(&c.id, "draft.png", &large)
         .await
         .unwrap();
+    assert_eq!(image.byte_count, large.len());
     let fork = client.fork(&c.id).await.unwrap();
     client.release_image(&c.id, &image.id).await.unwrap();
     assert!(client.get(&c.id).await.unwrap().resources.is_empty());

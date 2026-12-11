@@ -1,4 +1,5 @@
 import AVFoundation
+import ExecRemote
 import ImageIO
 import PhotosUI
 import SwiftUI
@@ -43,14 +44,15 @@ struct ComposerAttachments: View {
                 store.addAttachments([], to: target, error: error.localizedDescription)
             }
         }
-        .photosPicker(isPresented: $showingPhotos, selection: $photoItems, maxSelectionCount: 8, matching: .images)
+        .photosPicker(isPresented: $showingPhotos, selection: $photoItems, maxSelectionCount: MessageImageLimits.count, matching: .images)
         .onChange(of: photoItems) { _, items in
             guard !items.isEmpty, let target else { return }
             photoItems = []
-            importItems(items, for: target, limit: 8) { item in
+            let side = photoSide(adding: items.count)
+            importItems(items, for: target, limit: MessageImageLimits.count) { item in
                 guard let data = try await item.loadTransferable(type: Data.self) else { throw AttachmentImport.unreadable }
                 return try await Task.detached(priority: .userInitiated) {
-                    try AttachmentImport.photo(data, name: "Photo.jpg")
+                    try AttachmentImport.photo(data, name: "Photo.jpg", side: side)
                 }.value
             }
         }
@@ -58,16 +60,21 @@ struct ComposerAttachments: View {
             AttachmentCamera { image in
                 showingCamera = false
                 guard let image, let target else { return }
+                let side = photoSide(adding: 1)
                 importItems([image], for: target, limit: 1) { image in
                     // UIImagePickerController applies capture orientation when encoding.
                     guard let data = image.jpegData(compressionQuality: 0.9) else { throw AttachmentImport.unreadable }
                     return try await Task.detached(priority: .userInitiated) {
-                        try AttachmentImport.photo(data, name: "Camera Photo.jpg")
+                        try AttachmentImport.photo(data, name: "Camera Photo.jpg", side: side)
                     }.value
                 }
             }
             .ignoresSafeArea()
         }
+    }
+
+    private func photoSide(adding count: Int) -> Int {
+        MessageImageLimits.maxSide(for: store.draftAttachments.filter { $0.kind == .photo }.count + count)
     }
 
     private func open(_ action: () -> Void) {
@@ -99,13 +106,12 @@ struct ComposerAttachments: View {
         Task { @MainActor in
             defer { working = false }
             var failure: String? = items.count > limit ? "You can attach up to \(limit) items of this type per message." : nil
-            var imported: [RemoteStore.DraftAttachment] = []
             for item in items.prefix(limit) {
                 guard target == store.attachmentTarget, store.canAttach else { return }
-                do { imported.append(try await load(item)) }
+                do { store.addAttachments([try await load(item)], to: target) }
                 catch { failure = error.localizedDescription }
             }
-            store.addAttachments(imported, to: target, error: failure)
+            store.addAttachments([], to: target, error: failure)
         }
     }
 }
@@ -143,11 +149,12 @@ struct ComposerAttachmentStrip: View {
 }
 
 private enum AttachmentImport: LocalizedError {
-    case tooLarge, unreadable
+    case tooLarge, photoTooLarge, unreadable
 
     var errorDescription: String? {
         switch self {
-        case .tooLarge: "Attachments must be 8 MiB or smaller."
+        case .photoTooLarge: "Photos must be 32 MiB or smaller."
+        case .tooLarge: "Files must be 8 MiB or smaller."
         case .unreadable: "This attachment could not be opened."
         }
     }
@@ -176,7 +183,7 @@ private enum AttachmentImport: LocalizedError {
         return .init(kind: .file, name: url.lastPathComponent, data: try result.get())
     }
 
-    static func photo(_ data: Data, name: String) throws -> RemoteStore.DraftAttachment {
+    static func photo(_ data: Data, name: String, side: Int) throws -> RemoteStore.DraftAttachment {
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { throw unreadable }
         func jpeg(pixels: Int, quality: Double) -> Data? {
             let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -189,8 +196,8 @@ private enum AttachmentImport: LocalizedError {
             CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
             return CGImageDestinationFinalize(destination) ? output as Data : nil
         }
-        guard let normalized = jpeg(pixels: 2048, quality: 0.86) else { throw unreadable }
-        guard normalized.count <= RemoteStore.DraftAttachment.maxBytes else { throw tooLarge }
+        guard let normalized = jpeg(pixels: side, quality: 0.86) else { throw unreadable }
+        guard normalized.count <= MessageImageLimits.bytes else { throw photoTooLarge }
         return .init(kind: .photo, name: name, data: normalized, preview: jpeg(pixels: 96, quality: 0.8))
     }
 }

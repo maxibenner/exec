@@ -11,7 +11,7 @@ struct RemoteImageCache: Sendable {
     static let standard = Self(root: URL.cachesDirectory.appending(path: "ExecRemote/Images-v1"))
     let root: URL
     var byteLimit = 64 * 1024 * 1024
-    static let imageLimit = 8 * 1024 * 1024 // Matches the host's MAX_IMAGE_BYTES.
+    static let imageLimit = MessageImageLimits.bytes
     private static let io = DispatchQueue(label: "ExecRemote.image-cache", qos: .utility)
 
     struct Namespace: Equatable, Sendable {
@@ -24,14 +24,16 @@ struct RemoteImageCache: Sendable {
     struct Key: Hashable, Sendable {
         fileprivate let filename: String
         fileprivate let illustration: Bool
-        fileprivate var limit: Int { illustration ? 2 * 1024 * 1024 : RemoteImageCache.imageLimit }
+        fileprivate let limit: Int
 
         init(publication: RemoteTranscriptRow.IllustrationImages, name: String) {
             illustration = true
+            limit = 2 * 1024 * 1024
             filename = "illustration-" + RemoteImageCache.digest([publication.publicationID.uuidString, publication.revision, name])
         }
         init(messageID: String, source: MarkdownImageSource) {
             illustration = false
+            if case .asset = source { limit = RemoteImageCache.imageLimit } else { limit = 8 * 1024 * 1024 }
             switch source {
             case let .asset(id): filename = id.uuidString // Preserve existing downloads.
             case let .workspace(path): filename = "message-" + RemoteImageCache.digest([messageID, "workspace", path])
@@ -79,19 +81,19 @@ struct RemoteImageCache: Sendable {
 
     private static func mime(_ type: UTType) -> String { type == .png ? "image/png" : "image/jpeg" }
 
-    private static func dimensions(_ data: Data, type: UTType) -> (Int, Int)? {
+    private static func dimensions(_ data: Data, type: UTType, illustration: Bool = false) -> (Int, Int)? {
         guard let image = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               CGImageSourceGetType(image) as String? == type.identifier,
               CGImageSourceGetStatus(image) == .statusComplete, CGImageSourceGetCount(image) == 1,
               let properties = CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [CFString: Any],
               let w = properties[kCGImagePropertyPixelWidth] as? Int, (1...8192).contains(w),
-              let h = properties[kCGImagePropertyPixelHeight] as? Int, (1...8192).contains(h), w * h <= 32_000_000
+              let h = properties[kCGImagePropertyPixelHeight] as? Int, (1...8192).contains(h), (!illustration || w * h <= 32_000_000)
         else { return nil }
         return (w, h)
     }
 
     private static func mediaType(_ data: Data, for key: Key) -> String? {
-        guard let type = imageType(data), !key.illustration || dimensions(data, type: type) != nil else { return nil }
+        guard let type = imageType(data), !key.illustration || dimensions(data, type: type, illustration: true) != nil else { return nil }
         return mime(type)
     }
 

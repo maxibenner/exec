@@ -3,6 +3,49 @@ use crate::{Error, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+// Separate chat attachment limits from tool input/output limits.
+pub(crate) const MAX_MESSAGE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_INLINE_REQUEST_BYTES: usize = 48 * 1024 * 1024;
+const MAX_MESSAGE_IMAGES: usize = 600;
+pub(crate) const MAX_MESSAGE_IMAGE_SIDE: u32 = 8192;
+
+// Track the largest side across groups: adding an older group can lower the
+// dimension limit for images already selected. Never evict a newer group.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct ImageBudget {
+    count: usize,
+    bytes: usize,
+    side: u32,
+}
+impl ImageBudget {
+    pub(crate) fn including(mut self, images: &[ImageRef]) -> Option<Self> {
+        self.count = self.count.checked_add(images.len())?;
+        if self.count > MAX_MESSAGE_IMAGES {
+            return None;
+        }
+        for image in images {
+            self.bytes = self.bytes.checked_add(image.byte_count)?;
+            self.side = self.side.max(image.width).max(image.height);
+        }
+        let side_limit = if self.count >= 15 {
+            4096
+        } else {
+            MAX_MESSAGE_IMAGE_SIDE
+        };
+        (self.bytes <= MAX_MESSAGE_IMAGE_BYTES && self.side <= side_limit).then_some(self)
+    }
+}
+
+pub(crate) fn validate_message_images(images: &[ImageRef]) -> Result<()> {
+    if ImageBudget::default().including(images).is_none() {
+        return Err(Error::Invalid(
+            "Attach up to 600 images totaling at most 32 MiB; maximum side is 8192 pixels, or 4096 for 15 or more images.",
+        ));
+    }
+    images.iter().try_for_each(ImageRef::validate)
+}
+
+pub(crate) const MAX_TOOL_IMAGE_PIXELS: u64 = 32_000_000;
 pub(crate) const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const IMPORTED_IMAGE_ORIGIN: &str = "imported";
 pub(crate) const GENERATED_IMAGE_DISPLAY_GUIDANCE: &str = "A successful generate_image result already displays the image to the user. Do not embed it again in Markdown unless the user explicitly asks for a Markdown reference or to see the image again.";
@@ -32,11 +75,10 @@ impl ImageRef {
             || !["image/png", "image/jpeg"].contains(&self.media_type.as_str())
             || self.width == 0
             || self.height == 0
-            || self.width > 8192
-            || self.height > 8192
-            || u64::from(self.width) * u64::from(self.height) > 32_000_000
+            || self.width > MAX_MESSAGE_IMAGE_SIDE
+            || self.height > MAX_MESSAGE_IMAGE_SIDE
             || self.byte_count == 0
-            || self.byte_count > MAX_IMAGE_BYTES
+            || self.byte_count > MAX_MESSAGE_IMAGE_BYTES
             || self.sha256.len() != 64
             || !self.sha256.bytes().all(|b| b.is_ascii_hexdigit())
         {
@@ -118,4 +160,34 @@ pub(crate) fn image_context(text: &str, images: &[ImageRef]) -> String {
 pub struct WindowInfo {
     pub id: u32,
     pub title: String,
+}
+
+#[cfg(test)]
+mod message_limits {
+    use super::*;
+
+    #[test]
+    fn batch_boundaries_and_cross_message_dimension_limit() {
+        let mut image = ImageRef {
+            id: crate::core::new_id(),
+            name: "input.png".into(),
+            media_type: "image/png".into(),
+            width: 8192,
+            height: 8192,
+            byte_count: 32 * 1024 * 1024,
+            sha256: "a".repeat(64),
+        };
+        assert!(validate_message_images(std::slice::from_ref(&image)).is_ok());
+        image.byte_count += 1;
+        assert!(validate_message_images(std::slice::from_ref(&image)).is_err());
+        image.byte_count = 1;
+        let fourteen = ImageBudget::default()
+            .including(&vec![image.clone(); 14])
+            .unwrap();
+        image.width = 4096;
+        image.height = 4096;
+        assert!(fourteen.including(std::slice::from_ref(&image)).is_none());
+        assert!(validate_message_images(&vec![image.clone(); 600]).is_ok());
+        assert!(validate_message_images(&vec![image; 601]).is_err());
+    }
 }

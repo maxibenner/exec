@@ -33,7 +33,7 @@ struct HTTPAgentTransport: AgentTransport {
             var reader = try await connection.open(method, path, body: body)
             var result = Data()
             while let bytes = try await reader.next() {
-                guard result.count + bytes.count <= HTTPBodyReader.limit else { throw ExecError("The backend response exceeded 32 MiB.") }
+                guard result.count + bytes.count <= reader.bodyLimit else { throw ExecError("The backend response exceeded its size limit.") }
                 result.append(bytes)
             }
             try Self.validate(reader.status, data: result)
@@ -152,7 +152,10 @@ private final class AgentHTTPConnection: @unchecked Sendable {
                 else { continuation.resume() }
             })
         }
-        var reader = HTTPBodyReader(socket: self)
+        let imageDownload = method == "GET" && path.hasPrefix("/v1/images/") && UUID(uuidString: String(path.dropFirst("/v1/images/".count))) != nil
+        // Image downloads carry base64 plus a small JSON metadata envelope.
+        let limit = imageDownload ? (ImageAttachment.maximumTotalBytes + 2) / 3 * 4 + 4096 : HTTPBodyReader.limit
+        var reader = HTTPBodyReader(socket: self, bodyLimit: limit)
         try await reader.headers()
         return reader
     }
@@ -171,6 +174,7 @@ private final class AgentHTTPConnection: @unchecked Sendable {
 private struct HTTPBodyReader {
     static let limit = 32 * 1024 * 1024
     let socket: AgentHTTPConnection
+    let bodyLimit: Int
     var buffer = Data()
     var status = 0
     var chunked = false
@@ -209,7 +213,7 @@ private struct HTTPBodyReader {
             let value = parts[1].trimmingCharacters(in: .whitespaces).lowercased()
             switch parts[0].lowercased() {
             case "content-length":
-                guard remaining == nil, let length = Int(value), (0...Self.limit).contains(length) else { throw ExecError("Invalid backend response length.") }
+                guard remaining == nil, let length = Int(value), (0...bodyLimit).contains(length) else { throw ExecError("Invalid backend response length.") }
                 remaining = length
             case "transfer-encoding":
                 guard value == "chunked", !chunked else { throw ExecError("Unsupported backend HTTP framing.") }
@@ -224,7 +228,7 @@ private struct HTTPBodyReader {
         if chunked {
             if chunkRemaining == 0 {
                 let size = try await line().split(separator: ";", maxSplits: 1).first
-                guard let size, let count = Int(size, radix: 16), (0...Self.limit).contains(count) else { throw ExecError("Invalid backend HTTP chunk.") }
+                guard let size, let count = Int(size, radix: 16), (0...bodyLimit).contains(count) else { throw ExecError("Invalid backend HTTP chunk.") }
                 if count == 0 {
                     // No application trailers are defined by this API.
                     guard try await line() == "" else { throw ExecError("Unexpected backend HTTP trailer.") }

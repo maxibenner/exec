@@ -196,7 +196,7 @@ struct ChatComposer: View {
                 .onDrop(of: [UTType.fileURL.identifier, UTType.image.identifier], isTargeted: $attachmentDropTargeted) { providers in
                     guard store.canNavigate else { return false }
                     let destination = store.current
-                    return destination.importAttachments { try await AttachmentDrop.load(providers) } != nil
+                    return destination.importAttachments { try await AttachmentDrop.load(providers, existingImages: destination.draftImages.count) } != nil
                 }
                 .accessibilityHidden(true)
         }
