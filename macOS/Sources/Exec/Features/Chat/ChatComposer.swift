@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 struct ChatComposer: View {
     @Bindable var store: ChatPanel
     @Environment(SessionWindows.self) private var windows: SessionWindows?
+    @Environment(\.openSettings) private var openSettings
     @Environment(\.isEnabled) private var isEnabled
     @Binding var focused: Bool
     var focusRequest: Int? = nil
@@ -242,8 +243,16 @@ struct ChatComposer: View {
     private var footerControls: some View {
         HStack(spacing: 6) {
             let prompt = store.modelPickerPrompt
-            footerButton(modelName, label: prompt ?? "Model: \(modelName)", enabled: canSelectModel) { open(.model) }
-                .foregroundStyle(prompt == nil ? Color.secondary : AppColors.unavailableRed)
+            let needsProvider = !store.library.hasConnectedProvider
+            footerButton(modelName, label: prompt ?? "Model: \(modelName)", enabled: needsProvider ? store.canNavigate : canSelectModel) {
+                if needsProvider {
+                    store.library.settingsTab = .accounts
+                    openSettings()
+                } else {
+                    open(.model)
+                }
+            }
+            .foregroundStyle(prompt == nil ? Color.secondary : AppColors.unavailableRed)
             if prompt == nil && !efforts.isEmpty {
                 let name = activeEffort?.name
                 footerButton(name ?? "Reasoning", label: name.map { "Reasoning: \($0)" } ?? "Reasoning", enabled: canSelectEffort) {

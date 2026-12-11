@@ -396,6 +396,7 @@ struct ComposerEventTests {
         try await h.settle()
         try h.check(panel.modelPickerPrompt == "Connect a provider in settings", "Missing provider should show setup guidance")
         try await h.clickFooter("Connect a provider in settings")
+        try h.check(panel.library.settingsTab == .accounts && panel.draft == draft, "Provider shortcut should select Providers without changing the draft")
         try h.check(h.paletteFrame == nil, "Do not open the picker for cached models without a connected provider")
 
         try await h.transport.reply("/v1/providers", .array([.object([
