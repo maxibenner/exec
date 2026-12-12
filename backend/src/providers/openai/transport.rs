@@ -65,7 +65,7 @@ impl Transport for Http {
             Endpoint::Revoke => ("https://auth.openai.com/api/accounts/oauth/revoke", true),
             // Codex filters model visibility by this client compatibility version.
             Endpoint::Models => (
-                "https://chatgpt.com/backend-api/codex/models?client_version=0.172.0",
+                "https://chatgpt.com/backend-api/codex/models?client_version=0.177.3",
                 false,
             ),
             Endpoint::Responses => ("https://chatgpt.com/backend-api/codex/responses", false),

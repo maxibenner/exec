@@ -570,6 +570,12 @@ fn calls(output: &[Value]) -> Result<Vec<ToolCall>> {
     }
     Ok(calls)
 }
+// These Codex modes need client orchestration; neither is a literal Responses effort.
+fn catalog_request_effort(level: &Value) -> Option<&str> {
+    level
+        .as_str()
+        .filter(|id| !matches!(*id, "ultra" | "persistent"))
+}
 #[derive(Default)]
 struct ModelCatalog {
     identity: Option<String>,
@@ -869,20 +875,14 @@ impl ChatProvider for OpenAIProvider {
                 .as_u64()
                 .filter(|n| *n > 0 && *n <= 10_000_000 && (1..=100).contains(&percent))
                 .map(|n| n * percent / 100);
-            // Ultra is a Codex orchestration preset, not a request effort.
-            let default_effort = item["default_reasoning_level"]
-                .as_str()
-                .filter(|id| *id != "ultra")
-                .map(str::to_owned);
+            let default_effort =
+                catalog_request_effort(&item["default_reasoning_level"]).map(str::to_owned);
             let mut efforts = Vec::new();
             let mut seen = HashSet::new();
             if let Some(levels) = item["supported_reasoning_levels"].as_array() {
                 for level in levels.iter().take(32) {
-                    if let Some(id) = level["effort"].as_str().filter(|id| {
-                        *id != "ultra"
-                            && !id.is_empty()
-                            && id.len() <= 64
-                            && seen.insert(id.to_string())
+                    if let Some(id) = catalog_request_effort(&level["effort"]).filter(|id| {
+                        !id.is_empty() && id.len() <= 64 && seen.insert(id.to_string())
                     }) {
                         efforts.push(ChatEffort {
                             id: id.into(),

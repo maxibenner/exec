@@ -138,14 +138,35 @@ async fn current_catalog_models_preserve_metadata_routing_and_reasoning_efforts(
     let path = root.path().join("credentials.json");
     save(&path, &session(false));
     let entries = [
-        ("gpt-6.2-astra", "GPT-6.2 Astra", 272_000, "low"),
-        ("gpt-6.2-sol", "GPT-6.2 Sol", 500_000, "ultra"),
+        (
+            "gpt-6.3-astra",
+            "GPT-6.3-Astra",
+            272_000,
+            "low",
+            Some("low"),
+        ),
+        (
+            "gpt-6.2-astra",
+            "GPT-6.2 Astra",
+            272_000,
+            "persistent",
+            None,
+        ),
+        ("gpt-6.2-sol", "GPT-6.2 Sol", 500_000, "ultra", None),
     ];
-    let efforts = ["low", "medium", "high", "xhigh", "max", "ultra"];
+    let efforts = [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra",
+        "persistent",
+    ];
     // Synthetic public metadata only; no recorded account responses or credentials.
     let mut catalog: Vec<Value> = entries
         .iter()
-        .map(|(slug, name, limit, default)| {
+        .map(|(slug, name, limit, default, _)| {
             json!({
                 "slug": slug, "display_name": name, "visibility": "list",
                 "context_window": limit, "input_modalities": ["text", "image"],
@@ -179,15 +200,12 @@ async fn current_catalog_models_preserve_metadata_routing_and_reasoning_efforts(
             .unwrap();
     let models = registry.models(CancellationToken::new()).await.unwrap();
     assert_eq!(models.len(), entries.len());
-    for (model, (slug, name, limit, default)) in models.iter().zip(entries) {
+    for (model, (slug, name, limit, _, expected_default)) in models.iter().zip(entries) {
         assert_eq!(model.id, format!("openai/{slug}"));
         assert_eq!(model.provider.as_deref(), Some("openai"));
         assert_eq!(model.name, name);
         assert_eq!(model.context_window, Some(limit));
-        assert_eq!(
-            model.default_effort.as_deref(),
-            Some(default).filter(|id| *id != "ultra")
-        );
+        assert_eq!(model.default_effort.as_deref(), expected_default);
         assert_eq!(model.accepts_images, Some(true));
         assert_eq!(
             model
