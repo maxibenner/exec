@@ -30,6 +30,10 @@ cd macOS
 
 The optional [relay](relay/README.md) and [minimal iOS client](iOS/README.md) let a paired phone control the same headless agent while the Mac app remains open. Configure **Settings → Remote Access** and scan the QR-code. The relay has a Dockerfile for deployment behind your own TLS reverse proxy.
 
+## Deploy to a server
+
+Exec uses a headless rust backend that [can be run in a docker container](backend/README.md). Once running, you can connect to it e.g. through the iOS client.
+
 ## Keyboard controls
 
 | Action                          | Shortcut            |
