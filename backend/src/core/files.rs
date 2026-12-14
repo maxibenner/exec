@@ -3,7 +3,7 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const MAX_MESSAGE_FILES: usize = 4;
-pub const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_FILE_BYTES: usize = super::MAX_MESSAGE_IMAGE_BYTES;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -39,9 +39,13 @@ pub fn valid_file_name(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 pub(crate) fn validate_message_files(files: &[FileRef]) -> Result<()> {
-    if files.len() > MAX_MESSAGE_FILES || files.iter().any(|f| f.validate().is_err()) {
+    if files.len() > MAX_MESSAGE_FILES {
+        return Err(Error::Invalid("Attach up to four files."));
+    }
+    files.iter().try_for_each(FileRef::validate)?;
+    if files.iter().map(|f| f.byte_count).sum::<usize>() > MAX_FILE_BYTES {
         return Err(Error::Invalid(
-            "Attach up to four files, each no larger than 8 MiB.",
+            "Attached files must fit together within 32 MiB.",
         ));
     }
     let ids: std::collections::HashSet<_> = files.iter().map(|f| &f.id).collect();
@@ -165,6 +169,27 @@ pub(crate) fn validate_message_input(
     audio: &[String],
     paste_ranges: &[super::PasteRange],
 ) -> Result<()> {
+    validate_message_fields(text, images, files, audio, paste_ranges)?;
+    // Selected audio refers to these same files; do not charge it twice.
+    let total = files.iter().map(|f| f.byte_count).sum::<usize>()
+        + images.iter().map(|i| i.byte_count).sum::<usize>();
+    if total > MAX_FILE_BYTES {
+        return Err(Error::Invalid(
+            "Attached files and images must fit together within 32 MiB.",
+        ));
+    }
+    Ok(())
+}
+
+/// Also used to restore pending input. Older versions allowed ordinary files
+/// alongside a full image budget; do not invalidate those durable messages.
+pub(crate) fn validate_message_fields(
+    text: &str,
+    images: &[super::ImageRef],
+    files: &[FileRef],
+    audio: &[String],
+    paste_ranges: &[super::PasteRange],
+) -> Result<()> {
     super::validate_paste_ranges(text, paste_ranges)?;
     validate_message_files(files)?;
     super::validate_message_images(images)?;
@@ -180,4 +205,34 @@ pub(crate) fn validate_message_input(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{ImageRef, new_id};
+
+    #[test]
+    fn new_turns_charge_file_only_bytes_alongside_images() {
+        let files = [FileRef {
+            id: new_id(),
+            name: "notes.txt".into(),
+            path: "/notes.txt".into(),
+            byte_count: 1,
+            sha256: "1".repeat(64),
+        }];
+        let mut images = [ImageRef {
+            id: new_id(),
+            name: "image.png".into(),
+            media_type: "image/png".into(),
+            width: 1,
+            height: 1,
+            byte_count: MAX_FILE_BYTES - 1,
+            sha256: "2".repeat(64),
+        }];
+        assert!(validate_message_input("", &images, &files, &[], &[]).is_ok());
+        images[0].byte_count += 1;
+        assert!(validate_message_input("", &images, &files, &[], &[]).is_err());
+        assert!(validate_message_fields("", &images, &files, &[], &[]).is_ok()); // legacy pending input
+    }
 }

@@ -58,13 +58,23 @@ private struct AttachmentTransport: RemoteTransport {
         return store
     }
 
-    func testNormalizedPhotoBytesAreBudgetedSeparatelyFromFiles() async throws {
+    func testFullSizePhotoLeavesNoRoomForFiles() async throws {
         let store = try await makeStore(AttachmentTransport()), target = try XCTUnwrap(store.attachmentTarget)
         var bytes = photo.data
         bytes.append(Data(repeating: 0, count: MessageImageLimits.bytes - bytes.count))
         let large = RemoteStore.DraftAttachment(kind: .photo, name: "Large.png", data: bytes)
         store.addAttachments([large, photo, .init(kind: .file, name: "Too large.bin", data: bytes), file], to: target)
-        XCTAssertEqual(store.draftAttachments.map(\.id), [large.id, file.id])
+        XCTAssertEqual(store.draftAttachments.map(\.id), [large.id])
+    }
+
+    func testFilesShare32MiBBudgetRegardlessOfExtension() async throws {
+        let store = try await makeStore(AttachmentTransport()), target = try XCTUnwrap(store.attachmentTarget)
+        let half = Data(repeating: 0, count: 16 * 1024 * 1024)
+        let audio = RemoteStore.DraftAttachment(kind: .file, name: "clip.M4A", data: half)
+        let ordinary = RemoteStore.DraftAttachment(kind: .file, name: "archive.bin", data: half)
+        store.addAttachments([audio], to: target)
+        store.addAttachments([ordinary, file, photo], to: target)
+        XCTAssertEqual(store.draftAttachments.map(\.id), [audio.id, ordinary.id])
     }
 
     func testPhotoCountAndSideLimitsIncludeEarlierPicks() async throws {

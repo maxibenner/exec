@@ -37,7 +37,7 @@ enum AttachmentDrop {
                 batch.images.append(try await ImageDrop.loadImage(provider, maximumSide: maximumSide))
             }
             try ImageAttachment.validate(batch.images)
-            try FileAttachment.validate(batch.files)
+            try FileAttachment.validate(batch.files, images: batch.images)
         }
         return batch
     }
@@ -51,13 +51,13 @@ enum AttachmentDrop {
         if values.contentType?.conforms(to: .image) == true {
             return Batch(images: [try ImageDrop.loadFile(url, maximumSide: maximumSide)])
         }
-        guard (values.fileSize ?? Int.max) <= FileAttachment.maximumBytes else {
-            throw ExecError("Attach files no larger than 8 MB.")
-        }
+        let name = url.lastPathComponent
+        let limit = ImageAttachment.maximumTotalBytes
+        guard (values.fileSize ?? Int.max) <= limit else { throw ExecError(FileAttachment.sizeLimitMessage) }
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
-        let data = try file.read(upToCount: FileAttachment.maximumBytes + 1) ?? Data()
-        let attachment = FileAttachment(name: url.lastPathComponent, data: data)
+        let data = try file.read(upToCount: limit + 1) ?? Data()
+        let attachment = FileAttachment(name: name, data: data)
         try FileAttachment.validate([attachment])
         return Batch(files: [attachment])
     }

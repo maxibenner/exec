@@ -114,7 +114,6 @@ struct PairingUpdate {
 
     struct DraftAttachment: Identifiable, Sendable {
         enum Kind: Sendable { case file, photo }
-        static let maxBytes = 8 * 1024 * 1024
 
         let id = UUID()
         let kind: Kind
@@ -158,18 +157,20 @@ struct PairingUpdate {
     func addAttachments(_ items: [DraftAttachment], to target: AttachmentTarget, error importError: String? = nil) {
         guard target == attachmentTarget, canAttach else { return }
         var attachments = draftAttachments
+        var totalBytes = attachments.reduce(0) { $0 + $1.data.count }
         var problem = importError
         for item in items {
             let sameKind = attachments.filter { $0.kind == item.kind }
-            if item.kind == .file, item.data.count > DraftAttachment.maxBytes { problem = "Files must be 8 MiB or smaller."; continue }
+            guard item.data.count <= MessageAttachmentLimits.bytes - totalBytes else {
+                problem = "Attached files and photos must fit together within 32 MiB."; continue
+            }
             if item.kind == .file, sameKind.count >= 4 {
                 problem = "You can attach up to four files per message."; continue
             }
             if item.kind == .photo {
                 let count = sameKind.count + 1
-                guard count <= MessageImageLimits.count,
-                      sameKind.reduce(item.data.count, { $0 + $1.data.count }) <= MessageImageLimits.bytes else {
-                    problem = "You can attach up to 600 photos totaling 32 MiB per message."; continue
+                guard count <= MessageImageLimits.count else {
+                    problem = "You can attach up to 600 photos per message."; continue
                 }
                 let side = MessageImageLimits.maxSide(for: count)
                 guard (sameKind + [item]).allSatisfy({ attachment in
@@ -179,6 +180,7 @@ struct PairingUpdate {
                     problem = "Each photo must be a valid image with sides of at most \(side) pixels for this group."; continue
                 }
             }
+            totalBytes += item.data.count
             attachments.append(item)
         }
         attachmentDrafts[target.conversation] = attachments

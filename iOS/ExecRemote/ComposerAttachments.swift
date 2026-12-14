@@ -154,7 +154,7 @@ private enum AttachmentImport: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .photoTooLarge: "Photos must be 32 MiB or smaller."
-        case .tooLarge: "Files must be 8 MiB or smaller."
+        case .tooLarge: "Files must be 32 MiB or smaller."
         case .unreadable: "This attachment could not be opened."
         }
     }
@@ -162,6 +162,8 @@ private enum AttachmentImport: LocalizedError {
     static func file(_ url: URL) throws -> RemoteStore.DraftAttachment {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let name = url.lastPathComponent
+        let max = MessageAttachmentLimits.bytes
         var coordinationError: NSError?
         var result: Result<Data, Error> = .failure(AttachmentImport.unreadable)
         NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { readable in
@@ -169,7 +171,6 @@ private enum AttachmentImport: LocalizedError {
                 guard try readable.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { throw unreadable }
                 let handle = try FileHandle(forReadingFrom: readable)
                 defer { try? handle.close() }
-                let max = RemoteStore.DraftAttachment.maxBytes
                 var bytes = Data()
                 while bytes.count <= max {
                     guard let chunk = try handle.read(upToCount: min(64 * 1024, max + 1 - bytes.count)), !chunk.isEmpty else { break }
@@ -180,7 +181,7 @@ private enum AttachmentImport: LocalizedError {
             }
         }
         if let coordinationError { throw coordinationError }
-        return .init(kind: .file, name: url.lastPathComponent, data: try result.get())
+        return .init(kind: .file, name: name, data: try result.get())
     }
 
     static func photo(_ data: Data, name: String, side: Int) throws -> RemoteStore.DraftAttachment {

@@ -274,7 +274,7 @@ on that host or explicitly tunnel that callback to the browser machine. Changing
 transport does not turn provider OAuth into a remote callback service. Native capture belongs
 to an explicitly authorized frontend's machine, not automatically the backend host.
 
-Bodies require `Content-Type: application/json` and reject unknown fields. Request bodies are bounded to 12 MiB by default (48 MiB for image-upload JSON), text to 128 Ki UTF-16 code units with an additional 128 KiB UTF-8 turn bound, model IDs to 128 code units, and workspace paths to 4,096 code units. Workspaces must be existing absolute directories and are canonicalized. Approval/cancellation IDs are UUIDs. Errors are an HTTP status plus `{"error":"safe message"}`, never raw provider exceptions. Exact diagnostic wording is not a machine-readable error code; oversized/interrupted bodies can also reset the connection.
+Bodies require `Content-Type: application/json` and reject unknown fields. Request bodies are bounded to 12 MiB by default (48 MiB for file- and image-upload JSON), text to 128 Ki UTF-16 code units with an additional 128 KiB UTF-8 turn bound, model IDs to 128 code units, and workspace paths to 4,096 code units. Workspaces must be existing absolute directories and are canonicalized. Approval/cancellation IDs are UUIDs. Errors are an HTTP status plus `{"error":"safe message"}`, never raw provider exceptions. Exact diagnostic wording is not a machine-readable error code; oversized/interrupted bodies can also reset the connection.
 
 Proven pre-effect service gates (authorization/allowlist, admission, routing and request-body/field validation) may add `"delivery":"rejected"` to that same error object. This optional field proves only that **this request** had no effects; it does not imply an earlier request settled. Runtime errors omit it, even when their status is 400, 409 or 503: cancellation or durable/provider work may already have happened. In particular, 500 and storage-recovery 409 responses are not definite rejection evidence. Missing, malformed, unknown or legacy delivery metadata is an **uncertain outcome**, not permission to resubmit. Safe diagnostic messages remain actionable but must not be parsed for delivery evidence.
 
@@ -1372,8 +1372,8 @@ is presented as the replacement context's size.
 ## Local file attachments
 
 `POST /v1/conversations/:id/files` accepts `{name,base64}` and returns `201 FileRef`:
-`{id,name,path,byteCount,sha256}`. Files are opaque bytes, up to 8 MiB each (including empty
-files); unsafe filenames, directories and symlinks are not accepted by the native importer.
+`{id,name,path,byteCount,sha256}`. Files are opaque bytes (including empty files). Any one attachment can use the entire
+32 MiB shared by files and images in a message; unsafe filenames, directories and symlinks are not accepted by the native importer.
 No PDF parser, OCR, provider upload or software installation runs during attachment import.
 
 New turns and steering accept optional `files:[assetID]`, at most four file IDs. IDs must
@@ -1414,9 +1414,9 @@ retain the file references and ordered IDs in snapshots and checkpoints, never b
 
 The backend checks the model's capability and binds each native selection to the provider
 account that accepted it. Before delivery it verifies the managed file's size and SHA-256.
-Clips must be nonempty and at most 8 MiB. The contents must match the extension
+Clips must be nonempty. There is no separate per-clip byte limit within the shared budget. The contents must match the extension
 (case-insensitive): WAV, complete MP3 frames or audio-only M4A. Video is not accepted.
-The ten-minute input check uses the WAV sample data, MP3 frames, or the movie and audio
+The 20-minute input check uses the WAV sample data, MP3 frames, or the movie and audio
 track durations declared in M4A headers; M4A playback length is not independently verified.
 If a newly selected clip fails validation or the model loses support, the turn fails rather
 than silently sending text only. The uploaded file is retained.

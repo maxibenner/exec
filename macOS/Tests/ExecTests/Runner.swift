@@ -275,6 +275,7 @@ import Foundation
             ("Delegation cards preserve tasks and failures", { try DelegationTests().delegationPresentationPreservesTaskAndFailure() }),
             ("Message image count, bytes and dense-selection dimensions", { try MessageImageLimitTests.check() }),
             ("File drops copy bytes and preserve atomic mixed imports", { try await FileAttachmentTests().copiesFilesAndKeepsMixedImportsAtomic() }),
+            ("Model-aware audio: import and send a 30 MiB clip within the shared media and JSON limits", { try await ModelAwareAudioTests().largeClipUsesSharedBudgetAndBoundedUpload() }),
             ("Model-aware audio: Sol and models with unknown capability send ordinary files", { try await ModelAwareAudioTests().solAndUnknownSendOrdinaryFiles() }),
             ("Model-aware audio: selecting Astra after a drop sends the audio subset by managed ID", { try await ModelAwareAudioTests().selectingAstraAfterDropUsesManagedIDs() }),
             ("Model-aware audio: steering requires the confirmed operation model", { try await ModelAwareAudioTests().steerRequiresTheConfirmedOperationModel() }),

@@ -34,7 +34,7 @@ impl OwnedRead<'_> {
                     && reference.sha256 == text.revision
                     && reference.byte_count <= MAX_SESSION_FILE_BYTES
             }
-            // FileRef validation already enforces MAX_FILE_BYTES.
+            // FileRef validation already enforces the attachment byte limit.
             Self::Audio(audio) => reference == *audio,
         }
     }
@@ -250,14 +250,11 @@ impl FileStore {
         name: String,
         bytes: Vec<u8>,
     ) -> Result<PreparedFile> {
-        if !valid_id(&session)
-            || !valid_id(&id)
-            || !valid_file_name(&name)
-            || bytes.len() > MAX_FILE_BYTES
-        {
-            return Err(Error::Invalid(
-                "Use a valid filename and a file no larger than 8 MiB.",
-            ));
+        if !valid_id(&session) || !valid_id(&id) || !valid_file_name(&name) {
+            return Err(Error::Invalid("Invalid file attachment."));
+        }
+        if bytes.len() > MAX_FILE_BYTES {
+            return Err(Error::Invalid("File exceeds its attachment byte limit."));
         }
         let path = self.root.join(&session).join(&id).join(&name);
         tokio::task::spawn_blocking(move || {

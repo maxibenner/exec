@@ -519,7 +519,7 @@ impl ConversationRecord {
         }
         for message in &self.pending_input {
             if !matches!(message, Message::User { text, images, files, audio, paste_ranges, .. }
-                if validate_message_input(text, images, files, audio, paste_ranges).is_ok()
+                if validate_message_fields(text, images, files, audio, paste_ranges).is_ok()
                     && (self.version >= 13 || audio.is_empty())
                     && (self.version >= 8 || files.is_empty())
                     && files.iter().all(|f| self.resources.iter().any(|r| r.id == f.id && r.kind == ResourceKind::File && r.call_id.is_empty()))

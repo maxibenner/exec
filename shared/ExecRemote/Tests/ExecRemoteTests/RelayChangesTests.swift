@@ -280,8 +280,8 @@ final class RelayChangesTests: XCTestCase, @unchecked Sendable {
     }
 
     private static let uploadPath = "/v1/conversations/12345678-1234-1234-1234-123456789abc/files"
-    private static func uploadBody(_ base64: String) -> RemoteJSON {
-        .object(["name": .string("asset.bin"), "base64": .string(base64)])
+    private static func uploadBody(_ base64: String, name: String = "asset.bin") -> RemoteJSON {
+        .object(["name": .string(name), "base64": .string(base64)])
     }
 
     func testLegacyHostDoesNotReceiveUploadsAndCanStillServeRequests() async throws {
@@ -330,22 +330,25 @@ final class RelayChangesTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(health["path"].string, "/v1/health")
         try await host.reply(health)
         _ = try await next.value
-        let oversized = String(repeating: "A", count: limit + 4)
-        await assertFailure(Task { try await client.request("POST", Self.uploadPath, body: Self.uploadBody(oversized)) }, kind: .notDispatched)
         await client.disconnect()
     }
 
-    func testImageUploadAccepts32MiBButNotAnExtraDecodedByte() async throws {
-        let (client, host) = try await connected(readyFields: ["attachmentUploads": .bool(true)])
-        let path = Self.uploadPath.replacingOccurrences(of: "/files", with: "/images")
+    func testImageAndFileUploadsAccept32MiBButNotAnExtraDecodedByte() async throws {
+        let imagePath = Self.uploadPath.replacingOccurrences(of: "/files", with: "/images")
         let size = (32 * 1024 * 1024 + 2) / 3 * 4
-        // The extra byte fits the same encoded length but lacks the final padding.
-        await assertFailure(Task { try await client.request("POST", path, body: Self.uploadBody(String(repeating: "A", count: size))) }, kind: .notDispatched)
-        let upload = Task { try await client.request("POST", path, body: Self.uploadBody(String(repeating: "A", count: size - 1) + "=")) }
-        let start = await host.nextCommand()
-        XCTAssertEqual(start["size"].number, Double(size))
-        host.pipe.close()
-        await assertFailure(upload, kind: .notDispatched)
+        for (path, name) in [(imagePath, "asset.png"), (Self.uploadPath, "archive.bin")] {
+            let (client, host) = try await connected(readyFields: ["attachmentUploads": .bool(true)])
+            // The extra byte fits the same encoded length but lacks the final padding.
+            let oversized = Self.uploadBody(String(repeating: "A", count: size), name: name)
+            await assertFailure(Task { try await client.request("POST", path, body: oversized) }, kind: .notDispatched)
+            let body = Self.uploadBody(String(repeating: "A", count: size - 1) + "=", name: name)
+            let upload = Task { try await client.request("POST", path, body: body) }
+            let start = await host.nextCommand()
+            XCTAssertEqual(start["size"].number, Double(size))
+            XCTAssertEqual(start["name"].string, name)
+            host.pipe.close()
+            await assertFailure(upload, kind: .notDispatched)
+        }
     }
 
     func testUploadDeliveryChangesOnlyAtFinalHandoff() async throws {

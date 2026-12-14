@@ -11,12 +11,22 @@ struct FileAttachment: Identifiable, Codable, Sendable, Equatable {
         self.id = id; self.name = name; self.data = data; self.path = path
     }
     static let maximumCount = 4
-    static let maximumBytes = 8 * 1024 * 1024
-    static func validate(_ files: [Self]) throws {
+    static let sizeLimitMessage = "Attached files and images must fit together within 32 MiB."
+
+    static func isAudio(_ name: String) -> Bool {
+        ["wav", "mp3", "m4a"].contains((name as NSString).pathExtension.lowercased())
+    }
+
+    static func validate(_ files: [Self], images: [ImageAttachment] = []) throws {
         guard files.count <= maximumCount, files.allSatisfy({
-            $0.data.count <= maximumBytes && !$0.name.isEmpty && $0.name.utf8.count <= 255 &&
+            !$0.name.isEmpty && $0.name.utf8.count <= 255 &&
             ![".", ".."].contains($0.name) && !$0.name.contains("/") && !$0.name.contains("\\") &&
             $0.name.rangeOfCharacter(from: .controlCharacters) == nil
-        }) else { throw ExecError("Attach up to four files, each no larger than 8 MB, with valid filenames.") }
+        }) else { throw ExecError("Attach up to four files with valid filenames.") }
+        // Native audio IDs refer to these files; count their bytes only once.
+        let fileBytes = files.reduce(0) { $0 + $1.data.count }
+        guard fileBytes + images.reduce(0, { $0 + $1.data.count }) <= ImageAttachment.maximumTotalBytes else {
+            throw ExecError(sizeLimitMessage)
+        }
     }
 }

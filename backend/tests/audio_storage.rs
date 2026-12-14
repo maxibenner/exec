@@ -94,9 +94,9 @@ async fn extensions_signatures_or_a_single_sound_track_are_not_enough() {
 #[tokio::test]
 async fn duration_and_binary_byte_bounds_are_independent() {
     let (_temp, store) = setup().await;
-    // Exactly ten minutes of low-rate PCM, then one additional sample. Set both
+    // Exactly twenty minutes of low-rate PCM, then one additional sample. Set both
     // rates and chunk sizes consistently so only the duration check distinguishes them.
-    for samples in [6000u32, 6001] {
+    for samples in [12000u32, 12001] {
         let mut bytes = WAV[..44].to_vec();
         bytes[4..8].copy_from_slice(&(36 + samples * 2).to_le_bytes());
         bytes[24..28].copy_from_slice(&10u32.to_le_bytes());
@@ -104,20 +104,22 @@ async fn duration_and_binary_byte_bounds_are_independent() {
         bytes[40..44].copy_from_slice(&(samples * 2).to_le_bytes());
         bytes.resize(44 + samples as usize * 2, 0);
         let file = put(&store, "timed.wav", &bytes).await;
-        assert_eq!(store.load_audio(&file).await.is_ok(), samples == 6000);
+        assert_eq!(store.load_audio(&file).await.is_ok(), samples == 12000);
     }
-    // Three 576-sample frames per fixture at 8 kHz: 2778 copies exceed ten minutes.
-    let long_mp3 = put(&store, "long.mp3", &MP3.repeat(2778)).await;
-    assert!(store.load_audio(&long_mp3).await.is_err());
+    // Three 576-sample frames per fixture at 8 kHz: 5555 copies fit; 5556 exceed twenty minutes.
+    for copies in [5555, 5556] {
+        let mp3 = put(&store, "timed.mp3", &MP3.repeat(copies)).await;
+        assert_eq!(store.load_audio(&mp3).await.is_ok(), copies == 5555);
+    }
     for kind in [b"mvhd", b"mdhd"] {
         let mut bytes = M4A.to_vec();
         let header = bytes.windows(4).position(|s| s == kind).unwrap() + 4;
         let scale = u32::from_be_bytes(bytes[header + 12..header + 16].try_into().unwrap());
-        bytes[header + 16..header + 20].copy_from_slice(&(scale * 600 + 1).to_be_bytes());
+        bytes[header + 16..header + 20].copy_from_slice(&(scale * 1200 + 1).to_be_bytes());
         let file = put(&store, "long.m4a", &bytes).await;
         assert!(store.load_audio(&file).await.is_err());
     }
-    // A legal padding chunk makes the file exactly 8 MiB without extending playback.
+    // A legal padding chunk makes the file fill the shared byte budget without extending playback.
     let mut padded = WAV.to_vec();
     padded[4..8].copy_from_slice(&((MAX_FILE_BYTES - 8) as u32).to_le_bytes());
     let pad = (MAX_FILE_BYTES - padded.len() - 8) as u32;

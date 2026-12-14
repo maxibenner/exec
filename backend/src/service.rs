@@ -1536,39 +1536,26 @@ async fn handle(
                 options.manager.set_desktop_permission(parts[0], input)?,
             ))
         }
-        ("POST", Some("files")) => {
-            let input: UploadAsset = body(request, &request_cancel).await?;
-            use base64::Engine;
-            if input.base64.len() > MAX_FILE_BYTES.div_ceil(3) * 4 {
-                return Err(ApiError::rejected(400, "File exceeds 8 MiB."));
-            }
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(&input.base64)
-                .map_err(|_| ApiError::rejected(400, "Invalid file data."))?;
-            let file = options
-                .manager
-                .upload_file(parts[0], input.name, bytes)
-                .await?;
-            Ok(json_response(201, file))
-        }
-        ("POST", Some("images")) => {
-            // Admit before buffering large JSON bodies, not just before image decoding.
+        ("POST", Some(kind @ ("files" | "images"))) => {
+            // Admit before buffering large JSON bodies. Only uploads use this envelope;
+            // base64 expands the decoded data by roughly one third.
             let _slot = options
                 .manager
-                .image_upload_slots
+                .media_upload_slots
                 .try_acquire()
-                .map_err(|_| ApiError::rejected(503, "Image upload capacity is full."))?;
-            let input: UploadAsset =
+                .map_err(|_| ApiError::rejected(503, "Media upload capacity is full."))?;
+            let UploadAsset { name, base64 } =
                 body_with_limit(request, &request_cancel, MAX_INLINE_REQUEST_BYTES).await?;
-            let bytes =
-                crate::images::decode_base64_with_limit(&input.base64, MAX_MESSAGE_IMAGE_BYTES)
-                    .map_err(|_| ApiError::rejected(400, "Invalid image data."))?;
-            drop(input.base64);
-            let image = options
-                .manager
-                .upload_image(parts[0], input.name, bytes)
-                .await?;
-            Ok(json_response(201, image))
+            let bytes = crate::images::decode_base64_with_limit(&base64, MAX_MESSAGE_IMAGE_BYTES)
+                .map_err(|_| ApiError::rejected(400, "Invalid or oversized attachment data."))?;
+            drop(base64);
+            if kind == "files" {
+                let file = options.manager.upload_file(parts[0], name, bytes).await?;
+                Ok(json_response(201, file))
+            } else {
+                let image = options.manager.upload_image(parts[0], name, bytes).await?;
+                Ok(json_response(201, image))
+            }
         }
         ("POST", Some("steer")) => {
             let input: Steer = body(request, &request_cancel).await?;

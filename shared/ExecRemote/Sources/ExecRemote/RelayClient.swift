@@ -473,7 +473,7 @@ public actor RelayClient {
                 throw RemoteFailure("Invalid attachment upload.", kind: .notDispatched)
             }
             let utf8 = base64.utf8, size = utf8.count
-            let byteLimit = path.hasSuffix("/images") ? MessageImageLimits.bytes : 8 * 1024 * 1024
+            let byteLimit = MessageAttachmentLimits.bytes
             guard size <= (byteLimit + 2) / 3 * 4 else {
                 throw RemoteFailure("The attachment exceeds \(byteLimit >> 20) MiB.", kind: .notDispatched)
             }
@@ -658,9 +658,13 @@ public actor RelayClient {
     }
 }
 
-/// Limits apply to normalized message images, not ordinary file uploads.
-public enum MessageImageLimits {
+/// Shared decoded-byte budget for all files and normalized photos in a message.
+public enum MessageAttachmentLimits {
     public static let bytes = 32 * 1024 * 1024
+}
+
+public enum MessageImageLimits {
+    public static let bytes = MessageAttachmentLimits.bytes
     public static let count = 600
     public static func maxSide(for count: Int) -> Int { count >= 15 ? 4096 : 8192 }
 }

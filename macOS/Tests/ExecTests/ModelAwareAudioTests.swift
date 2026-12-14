@@ -13,6 +13,7 @@ private actor AudioFilesTransport: AgentTransport {
 
     func request(_ method: String, _ path: String, body: Data?) async throws -> Data {
         if method == "POST", path.hasSuffix("/files"), let body {
+            guard body.count <= 48 * 1024 * 1024 else { throw ExecError("File upload JSON exceeded 48 MiB.") }
             struct Upload: Decodable { let name: String; let base64: Data }
             let upload = try JSONDecoder().decode(Upload.self, from: body)
             let ref = AgentFile(id: UUID(), name: upload.name, path: "files/\(upload.name)", byteCount: upload.base64.count,
@@ -76,6 +77,38 @@ private actor AudioFilesTransport: AgentTransport {
         if !audioAt.isEmpty { expected["audio"] = .array(audioAt.map { ids[$0] }) }
         if steer { expected["operationID"] = .string(AgentIntegrationTests.operationID.uuidString.lowercased()) }
         try expect(try JSONDecoder().decode(AgentJSON.self, from: body) == .object(expected))
+    }
+
+    func largeClipUsesSharedBudgetAndBoundedUpload() async throws {
+        let mib = 1024 * 1024
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("clip.WAV")
+        // Opaque importer fixture: 30 MiB of 0xff becomes 40 MiB of '/' in base64.
+        try Data(repeating: 0xff, count: 30 * mib).write(to: url)
+        let transport = AudioFilesTransport(), store = try await store(transport, model: astra)
+        defer { store.closePresentation() }
+        await store.importAttachments { try AttachmentDrop.loadFile(url) }?.value
+        let files = store.draftFiles
+        try expect(files.count == 1 && files[0].data.count == 30 * mib && store.error == nil)
+
+        let image = ImageAttachment(name: "image.png", mediaType: "image/png", data: Data(repeating: 0, count: 2 * mib + 1))
+        await store.importAttachments { AttachmentDrop.Batch(images: [image]) }?.value
+        try expect(store.error != nil && store.draftFiles == files && store.draftImages.isEmpty)
+        // Submit independently rechecks a draft even when it didn't go through the importer.
+        store.draftImages = [image]
+        store.send(); await store.waitUntilIdle()
+        let writes = await transport.wire.requests.filter { $0.method == "POST" }
+        try expect(store.error != nil && writes.isEmpty && store.draftFiles == files && store.draftImages == [image])
+
+        store.draftImages = []
+        store.send(); await store.waitUntilIdle()
+        try expect(store.error == nil && store.draftFiles.isEmpty)
+        try await expectInput(transport, files: files, audioAt: [0])
+        let upload = await transport.wire.requests.first { $0.path == path + "/files" }?.body
+        let envelope = #"{"name":"clip.WAV","base64":""}"#.utf8.count
+        try expect(upload?.count == 40 * mib + envelope)
     }
 
     func solAndUnknownSendOrdinaryFiles() async throws {

@@ -70,6 +70,86 @@ fn assert_native(request: &ProviderRequest, message: &str, required: bool) {
     assert_eq!(inputs[1].base64, B64.encode(WAV));
 }
 
+fn pcm_wave(size: usize) -> Vec<u8> {
+    // Mono signed 16-bit PCM at 48 kHz: the 30 MiB clip is under six minutes.
+    let mut wav = WAV[..44].to_vec();
+    wav[4..8].copy_from_slice(&((size - 8) as u32).to_le_bytes());
+    wav[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+    wav[28..32].copy_from_slice(&96_000u32.to_le_bytes());
+    wav[40..44].copy_from_slice(&((size - 44) as u32).to_le_bytes());
+    wav.resize(size, 0xff); // Slash-heavy base64, as in unescaped client uploads.
+    wav
+}
+
+#[tokio::test]
+async fn http_upload_and_turn_share_the_full_attachment_budget() {
+    const MIB: usize = 1024 * 1024;
+    let root = tempfile::tempdir().unwrap();
+    let chat = FakeProvider::new(vec![support::answer()]);
+    let model = Arc::new(Model {
+        chat: chat.clone(),
+        checks: Default::default(),
+        hold_check: None,
+    });
+    let (service, client) = start(&root.path().join("profile"), model).await;
+    let id = client
+        .create("listen/model", root.path().to_str().unwrap())
+        .await
+        .unwrap()
+        .id;
+    let route = format!("/v1/conversations/{id}/turns");
+    let pcm = pcm_wave(30 * MIB);
+    let large = upload(&client, &id, "large.WAV", &pcm).await;
+    let rest = upload(&client, &id, "rest.wav", &pcm_wave(2 * MIB)).await;
+    let extra = upload(&client, &id, "extra.mp3", MP3).await;
+    let ordinary = upload(&client, &id, "data.bin", &pcm[..9 * MIB]).await;
+    for (files, audio) in [
+        (
+            json!([large.id, rest.id, extra.id]),
+            json!([large.id, rest.id, extra.id]),
+        ),
+        (json!([large.id, ordinary.id]), json!([])),
+    ] {
+        assert_eq!(
+            client
+                .call(
+                    "POST",
+                    &route,
+                    Some(json!({"text":"", "files":files, "audio":audio}))
+                )
+                .await
+                .unwrap_err(),
+            Error::Api(400)
+        );
+    }
+    assert!(client.get(&id).await.unwrap().operation.is_none());
+    assert_eq!(chat.count(), 0);
+
+    let both = json!([large.id, rest.id]);
+    client
+        .call(
+            "POST",
+            &route,
+            Some(json!({"text":"", "files":both, "audio":both})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        terminal(&client, &id).await.operation.unwrap().state,
+        OperationState::Completed
+    );
+    {
+        let requests = chat.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let inputs = &requests[0].audio[&0];
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(inputs[0].media_type, "audio/wav");
+        assert!(B64.decode(&inputs[0].base64).unwrap() == pcm);
+        assert!(B64.decode(&inputs[1].base64).unwrap() == pcm_wave(2 * MIB));
+    }
+    service.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn consent_binds_exact_files_and_survives_queue_fork_and_restart() {
     let root = tempfile::tempdir().unwrap();

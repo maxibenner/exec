@@ -788,7 +788,7 @@ import CryptoKit
                     combined = resized + batch.images
                 }
                 try ImageAttachment.validate(combined)
-                try FileAttachment.validate(draftFiles + batch.files)
+                try FileAttachment.validate(draftFiles + batch.files, images: combined)
                 draftImages = combined
                 draftFiles += batch.files
             } catch { self.error = error.localizedDescription }
@@ -857,6 +857,7 @@ import CryptoKit
                     try await api.desktop.setEnabled(true, for: id)
                     guard canPrepareSubmission else { return }
                 }
+                try FileAttachment.validate(inputFiles, images: inputImages)
                 var images: [AgentImage] = []
                 for image in inputImages {
                     let value = try await api.request("POST", AgentAPI.path(id, "/images"), .object([
@@ -885,9 +886,7 @@ import CryptoKit
                     }
                     let managedID = ref.id.uuidString.lowercased()
                     files.append(managedID)
-                    if ["wav", "mp3", "m4a"].contains((ref.name as NSString).pathExtension.lowercased()) {
-                        audio.append(managedID)
-                    }
+                    if FileAttachment.isAudio(ref.name) { audio.append(managedID) }
                 }
                 guard canPrepareSubmission else { return }
                 let includeAudio = !audio.isEmpty && confirmsAudioTarget(modelAtSend, sessionID: id, operationID: steeringOperationID)

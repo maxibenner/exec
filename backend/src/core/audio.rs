@@ -1,5 +1,5 @@
 //! Transient, provider-neutral audio input. Encoded contents must not be logged or persisted.
-use super::{FileRef, MAX_FILE_BYTES};
+use super::FileRef;
 use crate::{Error, Result};
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -29,15 +29,13 @@ pub fn audio_media_type(name: &str) -> Option<&'static str> {
     .find_map(|(ext, mime)| extension.eq_ignore_ascii_case(ext).then_some(mime))
 }
 
-const MAX_AUDIO_SECONDS: u64 = 10 * 60;
+const MAX_AUDIO_SECONDS: u64 = 20 * 60;
 
 impl AudioInput {
     /// Container preflight, not a decoder. Only encode after all checks succeed.
     pub(crate) fn from_verified_bytes(media_type: &'static str, bytes: &[u8]) -> Result<Self> {
-        if bytes.is_empty() || bytes.len() > MAX_FILE_BYTES {
-            return Err(Error::Invalid(
-                "Audio must be nonempty and no larger than 8 MiB.",
-            ));
+        if bytes.is_empty() {
+            return Err(Error::Invalid("Audio must be nonempty."));
         }
         match media_type {
             "audio/wav" => wave(bytes),
@@ -46,7 +44,7 @@ impl AudioInput {
             _ => None,
         }
         .ok_or(Error::Invalid(
-            "Invalid or unsupported audio, or duration exceeds 10 minutes.",
+            "Invalid or unsupported audio, or duration exceeds 20 minutes.",
         ))?;
         Ok(Self {
             media_type: media_type.into(),

@@ -23,14 +23,6 @@ const MAX_FRAME: usize = 1024 * 1024;
 const MAX_COMMAND: usize = 192 * 1024;
 const UPLOAD_CHUNK: usize = 128 * 1024;
 
-fn upload_byte_limit(path: &str) -> usize {
-    if path.ends_with("/images") {
-        crate::core::MAX_MESSAGE_IMAGE_BYTES
-    } else {
-        crate::core::MAX_FILE_BYTES
-    }
-}
-
 fn published_image_reply(method: &str, path: &str) -> bool {
     method == "POST"
         && matches!(path.split('/').collect::<Vec<_>>().as_slice(),
@@ -192,7 +184,7 @@ impl Upload {
         if !valid_id(&start.id)
             || !upload_route("POST", &start.upload_path)
             || start.name.len() > 1024
-            || start.size > upload_byte_limit(&start.upload_path).div_ceil(3) * 4
+            || start.size > crate::core::MAX_FILE_BYTES.div_ceil(3) * 4
             || !start.size.is_multiple_of(4)
         {
             return Err(Error::Internal);
@@ -234,8 +226,7 @@ impl Upload {
             return Err(Error::Internal);
         }
         if done
-            && self.start.size / 4 * 3 - (data.len() - unpadded.len())
-                > upload_byte_limit(&self.start.upload_path)
+            && self.start.size / 4 * 3 - (data.len() - unpadded.len()) > crate::core::MAX_FILE_BYTES
         {
             return Err(Error::Internal);
         }
@@ -942,7 +933,8 @@ mod tests {
         };
         assert!(Upload::new(start("images", size)).is_ok());
         assert!(Upload::new(start("images", size + 4)).is_err());
-        assert!(Upload::new(start("files", size)).is_err());
+        assert!(Upload::new(start("files", size)).is_ok());
+        assert!(Upload::new(start("files/extra", size)).is_err());
         assert!(reply_byte_limit("GET", &format!("{base}/images/{id}")) > size);
         let source_size = (64usize * 1024 * 1024).div_ceil(3) * 4;
         assert!(reply_byte_limit("POST", &format!("{base}/illustration-image")) > source_size);
@@ -967,6 +959,19 @@ mod tests {
         .unwrap();
         for (index, chunk) in encoded.as_bytes().chunks(UPLOAD_CHUNK).enumerate() {
             let offset = index * UPLOAD_CHUNK;
+            if offset + chunk.len() == encoded.len() {
+                // One extra decoded byte would fit in the same encoded length.
+                let too_large = String::from_utf8(chunk.to_vec()).unwrap().replace('=', "A");
+                assert!(
+                    upload
+                        .append(UploadChunk {
+                            id: id.clone(),
+                            offset,
+                            upload_data: too_large,
+                        })
+                        .is_err()
+                );
+            }
             assert_eq!(
                 upload
                     .append(UploadChunk {

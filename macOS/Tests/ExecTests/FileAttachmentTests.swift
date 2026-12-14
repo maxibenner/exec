@@ -45,7 +45,7 @@ private actor FileQueueTransport: AgentTransport {
         try expect(batch.files[0].data == bytes && batch.files[0].name == "report.pdf")
         try expectFailure { _ = try AttachmentDrop.loadFile(root) }
         let large = root.appendingPathComponent("large.txt")
-        try Data(repeating: 0, count: FileAttachment.maximumBytes + 1).write(to: large)
+        try Data(repeating: 0, count: ImageAttachment.maximumTotalBytes + 1).write(to: large)
         try expectFailure { _ = try AttachmentDrop.loadFile(large) }
         let link = root.appendingPathComponent("link.txt")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: large)
