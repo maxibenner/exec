@@ -1,0 +1,153 @@
+import CryptoKit
+import Foundation
+
+/// Like /files, assign a new managed ID for each upload, even for equal filenames.
+private actor AudioFilesTransport: AgentTransport {
+    nonisolated let wire = FakeAgentTransport()
+    private(set) var uploads: [AgentFile] = []
+    private var holdUpload: Bool
+    private var held: CheckedContinuation<Void, Never>?
+    var waiting: Bool { held != nil }
+    init(holdUpload: Bool = false) { self.holdUpload = holdUpload }
+    func release() { holdUpload = false; held?.resume(); held = nil }
+
+    func request(_ method: String, _ path: String, body: Data?) async throws -> Data {
+        if method == "POST", path.hasSuffix("/files"), let body {
+            struct Upload: Decodable { let name: String; let base64: Data }
+            let upload = try JSONDecoder().decode(Upload.self, from: body)
+            let ref = AgentFile(id: UUID(), name: upload.name, path: "files/\(upload.name)", byteCount: upload.base64.count,
+                                sha256: SHA256.hash(data: upload.base64).map { String(format: "%02x", $0) }.joined())
+            uploads.append(ref)
+            if holdUpload { await withCheckedContinuation { held = $0 } }
+            try await wire.reply(path, JSONDecoder().decode(AgentJSON.self, from: JSONEncoder().encode(ref)))
+        }
+        return try await wire.request(method, path, body: body)
+    }
+    nonisolated func events(_ method: String, _ path: String, body: Data?) -> AsyncThrowingStream<Data, Error> {
+        wire.events(method, path, body: body)
+    }
+}
+
+@MainActor struct ModelAwareAudioTests {
+    private let sol = "test/sol", astra = "test/astra", unknown = "test/legacy", other = "test/other"
+    private var path: String { AgentAPI.path(AgentIntegrationTests.conversationID) }
+    private var mixedFiles: [FileAttachment] {
+        ["one.WAV", "not-audio.mp4", "two.mp3", "three.M4a"].map { FileAttachment(name: $0, data: Data($0.utf8)) }
+    }
+
+    private func snapshot(_ model: String, running: Bool = false, operationID: UUID = AgentIntegrationTests.operationID) throws -> AgentJSON {
+        let state = running ? "running" : "completed"
+        guard case .object(var fields) = try AgentIntegrationTests.fixture(state: state, result: true) else {
+            throw CheckFailure(description: "Invalid audio fixture")
+        }
+        fields["model"] = .string(model)
+        fields["operation"] = .object(["id": .string(operationID.uuidString), "state": .string(state)])
+        return .object(fields)
+    }
+
+    private func store(_ transport: AudioFilesTransport, model: String, running: Bool = false) async throws -> ChatStore {
+        let wire = transport.wire
+        try await wire.reply("/v1/providers", .array([.object(["id": .string("test"), "name": .string("Test"), "connected": .bool(true)])]))
+        try await wire.reply("/v1/models", .array([
+            .object(["id": .string(sol), "name": .string("Sol"), "acceptsAudio": .bool(false)]),
+            .object(["id": .string(unknown), "name": .string("Legacy")]),
+            .object(["id": .string(astra), "name": .string("Astra"), "acceptsAudio": .bool(true)]),
+            .object(["id": .string(other), "name": .string("Other"), "acceptsAudio": .bool(true)])]))
+        let provider = AgentAccounts(api: AgentAPI(transport: transport))
+        try await provider.refreshConnections()
+        let store = ChatStore(provider: provider)
+        store.installModels(try await provider.models())
+        let value = try snapshot(model, running: running)
+        try await wire.reply(path, value)
+        try store.apply(value.decoded(AgentSnapshot.self))
+        return store
+    }
+
+    private func expectInput(_ transport: AudioFilesTransport, files: [FileAttachment], audioAt: [Int] = [],
+                             steer: Bool = false, afterModelChange: Bool = false) async throws {
+        let uploads = await transport.uploads
+        try expect(uploads.map(\.name) == files.map(\.name))
+        let ids = uploads.map { AgentJSON.string($0.id.uuidString.lowercased()) }
+        let writes = await transport.wire.requests.filter { $0.method != "GET" }
+        let paths = (afterModelChange ? [path + "/model"] : []) + Array(repeating: path + "/files", count: files.count)
+        try expect(writes.map(\.path) == paths + [path + (steer ? "/steer" : "/turns")])
+        guard let body = writes.last?.body else { throw CheckFailure(description: "Missing input body") }
+        var expected: [String: AgentJSON] = ["text": .string(""), "files": .array(ids), "images": .array([])]
+        if !audioAt.isEmpty { expected["audio"] = .array(audioAt.map { ids[$0] }) }
+        if steer { expected["operationID"] = .string(AgentIntegrationTests.operationID.uuidString.lowercased()) }
+        try expect(try JSONDecoder().decode(AgentJSON.self, from: body) == .object(expected))
+    }
+
+    func solAndUnknownSendOrdinaryFiles() async throws {
+        for model in [sol, unknown] {
+            let transport = AudioFilesTransport(), files = mixedFiles
+            let store = try await store(transport, model: model)
+            defer { store.closePresentation() }
+            store.draftFiles = files
+            store.send(); await store.waitUntilIdle()
+            try expect(store.error == nil && store.draftFiles.isEmpty && store.selectedModel == model)
+            try await expectInput(transport, files: files)
+        }
+    }
+
+    func selectingAstraAfterDropUsesManagedIDs() async throws {
+        let transport = AudioFilesTransport(), files = mixedFiles
+        let store = try await store(transport, model: sol)
+        defer { store.closePresentation() }
+        await store.importAttachments { AttachmentDrop.Batch(files: files) }?.value
+        let selected = try snapshot(astra)
+        try await transport.wire.reply(path + "/model", selected)
+        try await transport.wire.reply(path, selected)
+        store.selectedModel = astra
+        store.scheduleSave(); await store.waitForPendingSave()
+        store.send(); await store.waitUntilIdle()
+        try expect(store.error == nil && store.draftFiles.isEmpty && store.selectedModel == astra)
+        try await expectInput(transport, files: files, audioAt: [0, 2, 3], afterModelChange: true)
+    }
+
+    func steerRequiresTheConfirmedOperationModel() async throws {
+        for active in [astra, sol, other] {
+            let transport = AudioFilesTransport(), files = mixedFiles
+            let store = try await store(transport, model: active, running: true)
+            defer { store.closePresentation() }
+            if active != astra {
+                store.selectedModel = astra
+                store.scheduleSave() // Queued for later; cannot change this operation's model.
+            }
+            store.draftFiles = files
+            store.send(); await store.waitUntilIdle()
+            try expect(store.error == nil && store.draftFiles.isEmpty)
+            try await expectInput(transport, files: files, audioAt: active == astra ? [0, 2, 3] : [], steer: true)
+        }
+    }
+
+    func uploadRechecksTheBoundTarget() async throws {
+        enum Change: CaseIterable { case queuedSelection, sessionModel, capability, operation }
+        for change in Change.allCases {
+            let steer = change == .queuedSelection || change == .operation
+            let transport = AudioFilesTransport(holdUpload: true), files = [FileAttachment(name: "clip.mp3", data: Data([1]))]
+            let store = try await store(transport, model: astra, running: steer)
+            defer { store.closePresentation(); Task { await transport.release() } }
+            store.draftFiles = files
+            store.send()
+            try await SessionLifecycleTests.wait("held audio upload") { await transport.waiting }
+            switch change {
+            case .queuedSelection:
+                store.selectedModel = other
+                store.scheduleSave()
+            case .capability:
+                store.installModels([ChatModel(id: astra, name: "Astra")])
+            case .sessionModel, .operation:
+                // Even a confirmed replacement with audio support isn't the original target.
+                let replacement = try steer ? snapshot(astra, running: true, operationID: UUID()) : snapshot(other)
+                try await transport.wire.reply(path, replacement)
+                try await store.loadSession(AgentIntegrationTests.conversationID)
+                if steer { await transport.wire.fail(path + "/steer") }
+            }
+            await transport.release(); await store.waitUntilIdle()
+            let rejected = change == .operation
+            try expect((store.error != nil) == rejected && store.draftFiles == (rejected ? files : []))
+            try await expectInput(transport, files: files, steer: steer)
+        }
+    }
+}

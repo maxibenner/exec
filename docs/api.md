@@ -314,7 +314,7 @@ The server bounds TCP connections to 64 and separately admits at most 64 non-GET
 | DELETE | `/v1/providers/:id` | Optional `{stopRunning:false}`; confirmed `{stopRunning:true}` cancels affected sessions before disconnect → statuses |
 | GET | `/v1/library` | Shared defaults and ordering |
 | PUT | `/v1/library` | `{defaultModel,settings,order}` → saved configuration |
-| GET | `/v1/models` | Neutral model array: `id`, `name`, optional `contextWindow`, `maxOutputTokens` |
+| GET | `/v1/models` | Neutral model array: `id`, `name`, optional `contextWindow`, `maxOutputTokens`, `acceptsImages`, `acceptsAudio` and [effort metadata](#effort-provider-context-and-token-usage) |
 | POST | `/v1/tools/availability` | `{names:[string],conversationID?:string,captureFrontendID?:string|null,model:string,searchModel?:string|null}` → object keyed by requested names, each `{available:boolean,reason?:string}` |
 | GET | `/v1/conversations` | Summary array, omitting `messages`, `approval`, `responseGap`, `generatingToolArguments`, and `generatingIllustration` |
 | POST | `/v1/conversations` | `{model,workspace,settings?,disabledTools?:[string]}` → `201 ConversationSnapshot`, after durable creation |
@@ -330,9 +330,9 @@ The server bounds TCP connections to 64 and separately admits at most 64 non-GET
 | POST | `/v1/conversations/:id/fork` | `{model?,systemPrompt?,effort?,searchModel?,disabledTools?,investigation?:{quote,query,answer}}` → `201` independent saved snapshot, including during an active turn |
 | DELETE | `/v1/conversations/:id` | No body → `200 {deleted:true}` after cancelling and settling active work, then durably deleting the session and descendants; conflicting mutations return 409 |
 | GET | `/v1/conversations/:id/events` | Live NDJSON |
-| POST | `/v1/conversations/:id/turns` | `{text,images?,files?:[assetID],pasteRanges?}` → `202 {operationID,messageID}` for the newly submitted user message |
+| POST | `/v1/conversations/:id/turns` | `{text,images?,files?:[assetID],audio?:[assetID],pasteRanges?}` → `202 {operationID,messageID}` for the newly submitted user message |
 | POST | `/v1/conversations/:id/investigate` | `{quote,query}` → `200 {answer,referencedResults?:[resultMessageID]}`; [authenticated local, read-only research](../backend/INVESTIGATE.md), without a transcript or queue entry |
-| POST | `/v1/conversations/:id/steer` | `{operationID,text,images?,files?:[assetID],pasteRanges?}` → `202 {operationID,messageID}` |
+| POST | `/v1/conversations/:id/steer` | `{operationID,text,images?,files?:[assetID],audio?:[assetID],pasteRanges?}` → `202 {operationID,messageID}` |
 | POST | `/v1/conversations/:id/cancel-input` | `{operationID,messageID}` → `200 {messageID}` after checkpointing the removal |
 | POST | `/v1/conversations/:id/cancel` | `{operationID}` → `202 {accepted:true,operationID}` |
 | POST | `/v1/conversations/:id/approvals` | `{operationID,approvalID,approved:boolean}` → `{resolved:true}` |
@@ -351,7 +351,7 @@ size. Clients must honor `reset`, preserve the overlap, and stop requesting olde
 when `offset` is zero. The iOS client fetches older pages only on an explicit pull down
 at the top, not merely when scrolling near it.
 
-Images may be uploaded while a turn is active, then queued through `/steer` as conversation-owned image references. Steering accepts text, images, or both, with the same image count, byte and dimension limits as a new turn (see [Image assets, inputs and generation](#image-assets-inputs-and-generation)). Input is incorporated at the next safe runner boundary, not retroactively added to an in-flight provider request. The operation ID remains fixed across uploads: if that operation finishes or is cancelled, a rejected steering request must not be retried as a new turn. Accepted pending images survive cancellation/restart without automatically resuming inference.
+[Images](#image-assets-inputs-and-generation) and [files](#local-file-attachments) can be uploaded during an active turn. `/steer` accepts the same attachments and limits as `/turns`, with the original `operationID`. Input is incorporated at the next safe runner boundary, not added to an in-flight provider request. If the operation finishes or is cancelled during upload, a rejected steer must not be retried as a new turn. Checkpointed pending attachments survive cancellation/restart without resuming inference.
 
 `/cancel-input` is available to local and paired clients. It accepts exactly two UUID
 strings, `operationID` and `messageID` (malformed bodies or IDs return 400). It removes
@@ -1111,8 +1111,14 @@ Session settings accept optional `effort`: null means the provider/model default
 supports explicit `none` (thinking disabled), `low`, `high`, `max` (thinking enabled).
 Unknown DeepSeek effort IDs fail before transport; actual model availability is still
 provider-dependent. `effort ID LEVEL` or `effort ID default` updates an idle session.
-Models may return `efforts:[{id,name}]`, `defaultEffort` and `acceptsImages` metadata. Image
-metadata gates image upload delivery to the selected provider; unsupported user image input fails without sending inference.
+Models may advertise `efforts:[{id,name}]` and `defaultEffort`. OpenAI reads them from
+that account's visible Codex catalog (`client_version=0.177.3`), excluding `ultra` and
+`persistent` from both: these are Codex modes, not Responses request efforts.
+
+`acceptsImages` and `acceptsAudio` are independent, optional input capabilities for the
+selected model and account. OpenAI derives them from `input_modalities`, not the model
+name or its output formats. Unsupported user image input fails before inference; see
+[native audio input](#native-audio-input) for file delivery.
 
 Successful responses may publish `usage:{inputTokens,outputTokens,totalTokens}` in snapshots.
 Counts are optional provider measurements, not estimates or attributable account cost.
@@ -1123,8 +1129,9 @@ Opaque per-conversation provider state is stored in version-4 checkpoints, never
 snapshots or user/model transcript text. DeepSeek retains reasoning only as needed to echo
 completed assistant tool calls in later requests. Reasoning streams are bounded at 4 MiB;
 combined opaque state is bounded at 8 MiB. Partial/failed streams cannot commit staged
-provider state or measurements. Versions 1–11 remain readable; new records start at
-version 9 and upgrade for delegation progress (10) or runtime tool availability (11).
+provider state or measurements. Versions 1–13 remain readable. New records start at version 9
+and upgrade as needed for delegation progress (10), runtime tool availability (11), cleanup
+after clearing a session (12), or native audio selections (13).
 Thinking and non-thinking responses still require supported completion and `[DONE]`. The
 chat runner retries an invalid or incomplete response once using the same request, without
 committing partial output or rerunning prior tools. Separately, the OpenAI Responses and
@@ -1274,7 +1281,8 @@ against completed transcript text/calls. The runner does not interpret Responses
 Redirects, cookies, ambient proxies and retries are disabled. JSON account/auth requests
 have a 30-second deadline; image responses and complete Responses streams have a 600-second
 bound (Responses headers: 120 seconds). SSE output is bounded to 16 MiB total, 5 MiB per
-frame, and 4 MiB retained output/text. OpenAI chat requests are capped at 32 MiB without inline images and 48 MiB with them.
+frame, and 4 MiB retained output/text. The encoded OpenAI chat request is capped at
+32 MiB without inline media, or 48 MiB with inline images or audio.
 
 ## Account observations and metadata caches
 
@@ -1337,8 +1345,8 @@ are serialized as untrusted fragments and summarized sequentially, with at most 
 and no retries or silent truncation. An intermediate failure commits no partial summary.
 Oversized image-bearing prefixes, unbudgetable instructions/state, and histories exceeding
 these bounds fail closed. These budgets are not exact provider tokenization guarantees.
-Only images in the selected prefix are loaded for compaction; previously summarized images
-and retained suffix images are excluded.
+Compaction loads media only from the selected prefix, not from already summarized history
+or the retained suffix. Text-summary compaction does not accept native audio input.
 
 Text summaries are nonempty and at most 32 KiB. A complete terminal response is required;
 tool calls, continuation requests, incomplete streams, and invalid output fail compaction.
@@ -1367,13 +1375,12 @@ is presented as the replacement context's size.
 `{id,name,path,byteCount,sha256}`. Files are opaque bytes, up to 8 MiB each (including empty
 files); unsafe filenames, directories and symlinks are not accepted by the native importer.
 No PDF parser, OCR, provider upload or software installation runs during attachment import.
-The four-file limit is independent of the message image limits below.
 
 New turns and steering accept optional `files:[assetID]`, at most four file IDs. IDs must
 belong to that conversation; clients cannot submit arbitrary local paths or forged file
-metadata. File-only messages are valid. Snapshots persist `files:[FileRef]` on user messages;
-the displayed message text remains unchanged. The provider-neutral context adds a JSON
-manifest of file IDs and shell usage instructions, not the file contents. On macOS,
+metadata. File-only messages are valid. User messages store `files:[FileRef]` separately
+from `text` (record v8 and later). For ordinary files the model receives a JSON manifest
+and shell usage instructions, not the contents. On macOS,
 Shell accepts up to four `file_ids` from consumed conversation messages and copies their
 verified bytes into `$TMPDIR/attachments/<id>/<name>` for that invocation. The manifest
 lists scratch-relative paths, not the originals. On Linux, the manifest still supplies
@@ -1391,10 +1398,34 @@ unreadable sessions conservatively prevent cleanup. Upload ownership is checkpoi
 storage. Failed/uncertain uploads are never automatically repeated; unused uploaded files
 remain owned until conversation deletion. Incomplete crash artifacts are not promoted.
 
-Uploads are allowed during an active turn. Steering keeps the original operation ID across
-upload; a rejected/uncertain queue request never becomes a fresh turn. Accepted queued file
-references survive cancellation/restart without replay. Version 8 adds file references;
-versions 1–7 remain readable.
+### Native audio input
+
+On macOS, attach a local `.wav`, `.mp3` or `.m4a` as usual. If the selected model
+(for example, Astra 6.3) advertises `acceptsAudio:true` at send time, the app
+automatically includes that file's ID in `audio` so the model receives the clip itself.
+A false or missing flag leaves it an ordinary file. There is no separate composer
+control, model switch or transcription step.
+
+For API clients, native delivery is explicit: `/turns` and `/steer` accept an optional
+`audio` array of distinct IDs from that message's `files` array, in delivery order.
+Omitting `audio` or sending `[]` keeps all files ordinary even on an audio-capable
+model, so existing clients need no changes. User messages, including `pendingInput`,
+retain the file references and ordered IDs in snapshots and checkpoints, never base64 audio.
+
+The backend checks the model's capability and binds each native selection to the provider
+account that accepted it. Before delivery it verifies the managed file's size and SHA-256.
+Clips must be nonempty and at most 8 MiB. The contents must match the extension
+(case-insensitive): WAV, complete MP3 frames or audio-only M4A. Video is not accepted.
+The ten-minute input check uses the WAV sample data, MP3 frames, or the movie and audio
+track durations declared in M4A headers; M4A playback length is not independently verified.
+If a newly selected clip fails validation or the model loses support, the turn fails rather
+than silently sending text only. The uploaded file is retained.
+
+Each provider request allows at most four native audio files. Audio and images share
+one 32 MiB budget before base64 encoding, including queued input and replayed history.
+New selections must fit together. Older audio that no longer fits, cannot be read, or is
+no longer supported by the model is marked unavailable in that request without changing
+the transcript. Native audio is not forwarded to a replacement provider account.
 
 ## Image assets, inputs and generation
 
@@ -1407,10 +1438,11 @@ versions 1–7 remain readable.
 
 `ImageRef` is `{id,name,mediaType,width,height,byteCount,sha256}`. Snapshots/checkpoints carry
 references, never encoded image bodies. PNG/JPEG data is fully decoded with allocation and
-dimension bounds; animated PNG is not accepted. A message accepts up to 600 images totaling
-at most 32 MiB before base64 encoding. Each side must be 1–8192 pixels for 1–14 images,
-or 1–4096 pixels for every image when there are 15 or more. At most two asset validations
-run concurrently. Each provider request uses the same count, byte and dimension budget
+dimension bounds; animated PNG is not accepted. A message accepts up to 600 images within
+the 32 MiB pre-base64 budget shared with [native audio](#native-audio-input). Each side
+must be 1–8192 pixels for 1–14 images, or 1–4096 pixels for every image when there are
+15 or more. At most two asset validations run concurrently. Each provider request uses the
+same count, byte and dimension budget
 across history, preferring newer message groups and marking omitted groups without deleting
 them from the transcript. Provider encoded-request bounds can be stricter. The persistent session budget is 500 MB (500,000,000 bytes), combining the JSON record with unique managed image bytes referenced by the transcript or pending inputs. References are validated against immutable
 asset bytes before delivery. Unsupported user image input fails without sending inference.

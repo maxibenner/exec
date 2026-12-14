@@ -92,6 +92,7 @@ struct ChatModel: Identifiable, Codable, Equatable, Sendable {
     var efforts: [ChatEffort] = []
     var defaultEffort: String? = nil
     var acceptsImages: Bool? = nil
+    var acceptsAudio: Bool? = nil
 }
 
 struct ContextUsage: Codable, Equatable, Sendable {

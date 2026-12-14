@@ -521,9 +521,9 @@ import Observation
         }
     }
     private func applyModels(to conversation: ChatStore) {
-        guard !conversation.busy else { return }
         let needsDefault = conversation.selectedModel.isEmpty
         conversation.installModels(models)
+        guard !conversation.busy else { return }
         if conversation.currentSessionID == nil { conversation.systemPrompt = systemPrompt }
         if needsDefault { conversation.selectedModel = newConversationModel; conversation.selectedEffort = effectiveDefaultEffort }
         if conversation.currentSessionID == nil, conversation.workspace != nil { conversation.scheduleSave() }

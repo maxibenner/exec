@@ -26,6 +26,8 @@ cd macOS
 ./scripts/build-app.sh
 ```
 
+On macOS, attach a WAV, MP3 or M4A as usual: Exec [sends the clip as audio](docs/api.md#native-audio-input) when the selected model advertises support and otherwise treats it as an ordinary file.
+
 ## Remote access
 
 The optional [relay](relay/README.md) and [minimal iOS client](iOS/README.md) let a paired phone control the same headless agent while the Mac app remains open. Configure **Settings → Remote Access** and scan the QR-code. The relay has a Dockerfile for deployment behind your own TLS reverse proxy.

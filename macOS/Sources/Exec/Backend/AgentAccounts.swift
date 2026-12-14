@@ -45,9 +45,11 @@ import Observation
     func models() async throws -> [ChatModel] {
         try await api.get("/v1/models").array.map { value in
             guard let id = value["id"].string, let name = value["name"].string else { throw ExecError("The backend returned an invalid model.") }
+            let acceptsAudio: Bool? = if case .bool(let flag) = value["acceptsAudio"] { flag } else { nil }
             return ChatModel(id: id, name: name, contextWindow: value["contextWindow"].number.map(Int.init),
                 efforts: try value["efforts"].array.map { try $0.decoded(ChatEffort.self) },
-                defaultEffort: value["defaultEffort"].string, acceptsImages: value["acceptsImages"] == .null ? nil : value["acceptsImages"].bool)
+                defaultEffort: value["defaultEffort"].string, acceptsImages: value["acceptsImages"] == .null ? nil : value["acceptsImages"].bool,
+                acceptsAudio: acceptsAudio)
         }
     }
     func connect(id: String, credential: String?, displayName: String?) async throws {

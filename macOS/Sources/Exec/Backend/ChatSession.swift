@@ -368,9 +368,10 @@ import CryptoKit
     }
 
     func installModels(_ models: [ChatModel], cached: Bool = false) {
-        guard !busy else { return }
+        // Catalog capabilities can change during an upload or a running turn. Refresh them
+        // without changing the model/configuration of a busy conversation.
         self.models = models
-        if selectedModel.isEmpty { selectedModel = models.first?.id ?? "" }
+        if !busy, selectedModel.isEmpty { selectedModel = models.first?.id ?? "" }
     }
     func requestInitialWorkspaceSelection() { needsInitialWorkspaceSelection = workspace == nil }
     func consumeInitialWorkspaceSelection() { needsInitialWorkspaceSelection = false }
@@ -794,6 +795,14 @@ import CryptoKit
         }
     }
 
+    // Uploads can suspend. A queued model choice or a replacement operation must not
+    // authorize native audio for a different target; the ordinary file IDs still go through.
+    private func confirmsAudioTarget(_ modelID: String, sessionID: UUID, operationID: UUID?) -> Bool {
+        guard let snapshot, snapshot.id == sessionID, snapshot.model == modelID, selectedModel == modelID,
+              model?.acceptsAudio == true, provider.isModelAvailable(modelID) else { return false }
+        return (snapshot.operation?.active == true ? snapshot.operation?.id : nil) == operationID
+    }
+
     private var canPrepareSubmission: Bool { !isStopping && !commandsClosed && !providerRemovalPending && !hasUnsavedChanges && !Task.isCancelled }
 
     func send() {
@@ -807,6 +816,7 @@ import CryptoKit
         let steeringOperationID = operationActive ? snapshot?.operation?.id : nil
         let inputImages = draftImages
         let inputFiles = draftFiles
+        let modelAtSend = selectedModel
         submitting = true
         if pendingCompaction == nil { acceptedOperationID = nil }
         error = nil
@@ -857,6 +867,7 @@ import CryptoKit
                     images.append(ref)
                 }
                 var files: [String] = []
+                var audio: [String] = []
                 for file in inputFiles {
                     let ref: AgentFile
                     if let uploaded = uploadedFiles[file.id], uploaded.session == id {
@@ -872,19 +883,26 @@ import CryptoKit
                         }
                         uploadedFiles[file.id] = (session: id, file: ref)
                     }
-                    files.append(ref.id.uuidString.lowercased())
+                    let managedID = ref.id.uuidString.lowercased()
+                    files.append(managedID)
+                    if ["wav", "mp3", "m4a"].contains((ref.name as NSString).pathExtension.lowercased()) {
+                        audio.append(managedID)
+                    }
                 }
                 guard canPrepareSubmission else { return }
+                let includeAudio = !audio.isEmpty && confirmsAudioTarget(modelAtSend, sessionID: id, operationID: steeringOperationID)
                 struct Input: Encodable {
                     let operationID: String?
                     let text: String
                     let images: [AgentImage]
                     let files: [String]
+                    let audio: [String]?
                     let pasteRanges: [MessagePasteRange]?
                 }
                 let ranges = originalDraft.pasteRanges
                 let input = Input(operationID: steeringOperationID?.uuidString.lowercased(), text: text,
-                                  images: images, files: files, pasteRanges: ranges.isEmpty ? nil : ranges)
+                                  images: images, files: files, audio: includeAudio ? audio : nil,
+                                  pasteRanges: ranges.isEmpty ? nil : ranges)
                 requestDispatched = true
                 if steeringOperationID != nil {
                     // Keep the original operation target even if it finishes during upload.
