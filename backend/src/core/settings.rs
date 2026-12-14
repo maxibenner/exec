@@ -103,7 +103,11 @@ impl ConversationConfiguration {
     pub fn instructions(&self, workspace: &str, has_tools: bool) -> String {
         let mut parts = vec![
             self.settings.system_prompt.clone(),
-            format!("Selected workspace: {workspace}"),
+            if workspace.is_empty() {
+                "No workspace selected. Use only private conversation files with scope 'session' for file operations. Local rendering sources are unavailable.".into()
+            } else {
+                format!("Selected workspace: {workspace}")
+            },
             super::GENERATED_IMAGE_DISPLAY_GUIDANCE.into(),
             super::MARKDOWN_IMAGE_GUIDANCE.into(),
         ];

@@ -457,7 +457,9 @@ impl Conversation {
         let enabled = |name| {
             record.metadata.tool_enabled(name)
                 && self.tools.get(name).is_some_and(|tool| {
-                    tool.available(&context) && (name != "read_file" || tool.supports_workspace())
+                    tool.available(&context)
+                        && (name != "read_file"
+                            || (!record.workspace.is_empty() && tool.supports_workspace()))
                 })
         };
         tools.iter().all(|tool| enabled(tool))
@@ -817,6 +819,18 @@ impl Conversation {
                 .get(name)
                 .is_some_and(|tool| tool.available(context))
     }
+    fn tool_definition(
+        &self,
+        definition: &ToolDefinition,
+        context: &ToolContext,
+    ) -> ToolDefinition {
+        if context.workspace.is_empty()
+            && let Some(scoped) = self.tools[&definition.name].session_only_definition()
+        {
+            return scoped;
+        }
+        definition.clone()
+    }
     fn turn_request(
         &self,
         record: &mut ConversationRecord,
@@ -850,7 +864,7 @@ impl Conversation {
                 .definitions
                 .iter()
                 .filter(|d| self.tool_enabled(record, &d.name, &context))
-                .cloned()
+                .map(|d| self.tool_definition(d, &context))
                 .collect();
             let enabled = tools.iter().map(|d| d.name.clone()).collect();
             record.update_tool_availability(end, enabled);

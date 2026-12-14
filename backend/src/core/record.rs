@@ -33,6 +33,7 @@ pub struct ConversationRecord {
     pub configuration: Option<ConversationConfiguration>,
     pub id: String,
     pub model: String,
+    #[serde(with = "nullable_workspace")]
     pub workspace: String,
     pub max_steps: usize,
     pub messages: Vec<Message>,
@@ -45,9 +46,28 @@ pub struct ConversationRecord {
     #[serde(rename = "executingToolID", deserialize_with = "required_option")]
     pub executing_tool_id: Option<String>,
 }
+// Keep the existing Rust string API. Only JSON null maps to the empty, non-path
+// value; an empty path supplied as a string remains invalid.
+pub(super) mod nullable_workspace {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(root: &str, serializer: S) -> Result<S::Ok, S::Error> {
+        (!root.is_empty()).then_some(root).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        match Option::<String>::deserialize(d)? {
+            Some(path) if path.trim().is_empty() => {
+                Err(serde::de::Error::custom("Invalid workspace"))
+            }
+            path => Ok(path.unwrap_or_default()),
+        }
+    }
+}
+
 // Nullable is not optional in the versioned disk schema. Missing fields indicate
 // an incomplete record and must not silently become valid recovered state.
-pub(super) fn required_option<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+pub(crate) fn required_option<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<T>, D::Error> {
     Option::deserialize(deserializer)
@@ -287,7 +307,7 @@ impl ConversationRecord {
             || (self.version == 1 && self.configuration.is_some())
             || !valid_id(&self.id)
             || self.model.trim().is_empty()
-            || self.workspace.trim().is_empty()
+            || (!self.workspace.is_empty() && self.workspace.trim().is_empty())
             || self.max_steps == 0
             || self.max_steps > 9_007_199_254_740_991
         {
@@ -295,7 +315,9 @@ impl ConversationRecord {
         }
         if let Some(configuration) = &self.configuration {
             configuration.validate()?;
-            if !self.messages.is_empty() && !configuration.instructions_frozen {
+            if (self.workspace.is_empty() && configuration.workspace_instructions.is_some())
+                || (!self.messages.is_empty() && !configuration.instructions_frozen)
+            {
                 return Err(bad);
             }
         }

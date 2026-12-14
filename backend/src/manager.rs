@@ -1039,6 +1039,26 @@ impl AgentManager {
         model: Option<String>,
         workspace: String,
         settings: Option<SessionSettings>,
+        disabled_tools: Option<Vec<String>>,
+    ) -> Result<Arc<Conversation>> {
+        self.create_session_with_workspace(
+            provider,
+            tools,
+            model,
+            Some(workspace),
+            settings,
+            disabled_tools,
+        )
+        .await
+    }
+
+    pub(crate) async fn create_session_with_workspace(
+        self: &Arc<Self>,
+        provider: Arc<dyn ChatProvider>,
+        tools: Vec<Arc<dyn Tool>>,
+        model: Option<String>,
+        workspace: Option<String>,
+        settings: Option<SessionSettings>,
         mut disabled_tools: Option<Vec<String>>,
     ) -> Result<Arc<Conversation>> {
         let defaults = self.library_configuration()?;
@@ -1050,7 +1070,10 @@ impl AgentManager {
         }
         let settings = settings.unwrap_or(defaults.settings);
         settings.validate()?;
-        let workspace = canonical_workspace(workspace).await?;
+        let workspace = match workspace {
+            Some(path) => canonical_workspace(path).await?,
+            None => String::new(),
+        };
         let mut options = ConversationOptions::new(provider, model, workspace);
         options.tools = self.delegation_tools(options.provider.clone(), tools);
         options.settings = settings;

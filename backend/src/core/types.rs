@@ -858,12 +858,25 @@ pub trait Tool: Send + Sync {
             "list_files" | "read_file" | "search_text" | "edit_file" | "shell"
         )
     }
+    /// Scoped tools can still offer private files without a workspace.
+    fn session_only_definition(&self) -> Option<ToolDefinition> {
+        None
+    }
     fn execution_policy(&self) -> ToolExecutionPolicy {
         ToolExecutionPolicy::Standard
     }
     /// Local, side-effect-free runtime authority, shared by previews and execution.
-    fn availability(&self, _context: &ToolContext) -> RuntimeToolAvailability {
-        RuntimeToolAvailability::available()
+    fn availability(&self, context: &ToolContext) -> RuntimeToolAvailability {
+        // Library previews have no conversation and describe installed capabilities.
+        if context.workspace.is_empty()
+            && !context.conversation_id.is_empty()
+            && self.supports_workspace()
+            && self.session_only_definition().is_none()
+        {
+            RuntimeToolAvailability::unavailable("Select a workspace.")
+        } else {
+            RuntimeToolAvailability::available()
+        }
     }
     fn available(&self, context: &ToolContext) -> bool {
         self.availability(context).available
@@ -922,6 +935,7 @@ pub struct Approval {
     pub call: ToolCall,
     pub description: String,
     pub details: Option<ToolDetails>,
+    #[serde(with = "super::record::nullable_workspace")]
     pub workspace: String,
 }
 /// Catalog projection: never clones or serializes transcript messages or approvals.
@@ -937,6 +951,7 @@ pub struct ConversationSummary {
     pub context_usage: Option<super::ContextUsage>,
     pub resources: Vec<ResourceRef>,
     pub model: String,
+    #[serde(with = "super::record::nullable_workspace")]
     pub workspace: String,
     pub can_change_workspace: bool,
     pub operation: Option<Operation>,
@@ -995,6 +1010,7 @@ pub struct ConversationSnapshot {
     pub context_usage: Option<super::ContextUsage>,
     pub resources: Vec<ResourceRef>,
     pub model: String,
+    #[serde(with = "super::record::nullable_workspace")]
     pub workspace: String,
     /// Advisory eligibility; the mutation rechecks under the conversation lock.
     pub can_change_workspace: bool,

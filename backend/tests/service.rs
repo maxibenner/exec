@@ -664,6 +664,187 @@ async fn file_service(
     (service, client)
 }
 #[tokio::test]
+async fn null_workspace_can_be_replaced_before_first_turn() {
+    let f = setup(
+        FakeProvider::new(vec![]),
+        exec_agent::tools::create_workspace_tools(),
+    )
+    .await;
+    for invalid in [json!(""), json!(" "), json!(false)] {
+        assert_eq!(
+            f.client
+                .call(
+                    "POST",
+                    "/v1/conversations",
+                    Some(json!({"model":"fake","workspace":invalid}))
+                )
+                .await
+                .unwrap_err(),
+            Error::Api(400)
+        );
+    }
+    let s = f
+        .client
+        .call(
+            "POST",
+            "/v1/conversations",
+            Some(json!({"model":"fake","workspace":null})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(s.get("workspace"), Some(&Value::Null));
+    assert_eq!(s["canChangeWorkspace"], true);
+    let path = format!("/v1/conversations/{}/workspace", s["id"].as_str().unwrap());
+    let preview = json!({"conversationID":s["id"],"model":"fake","names":["shell","read_file","edit_file","list_files","search_text"]});
+    for available in [false, true] {
+        let tools = f
+            .client
+            .call("POST", "/v1/tools/availability", Some(preview.clone()))
+            .await
+            .unwrap();
+        for name in preview["names"].as_array().unwrap() {
+            assert_eq!(
+                tools[name.as_str().unwrap()]["available"],
+                available,
+                "{name}"
+            );
+        }
+        if !available {
+            assert_eq!(
+                f.client
+                    .call("PUT", &path, Some(json!({"workspace":null})))
+                    .await
+                    .unwrap_err(),
+                Error::Api(400)
+            );
+            f.client
+                .call("PUT", &path, Some(json!({"workspace":f.root.path()})))
+                .await
+                .unwrap();
+        }
+    }
+    f.service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn null_workspace_preserves_only_private_files_across_fork_and_restart() {
+    use ToolOutcome::{Completed, Failed, NotExecuted};
+    let profile = directory();
+    let provider = FakeProvider::new(vec![
+        response(vec![
+            file_call("list", "list_files", None, json!({"path":"."})),
+            read("implicit", None, "notes.txt"),
+            edit("local", Some("workspace"), "notes.txt", "new", "", "local"),
+            edit("private", SESSION, "notes.txt", "new", "", "private"),
+            file_call(
+                "child",
+                "delegate",
+                None,
+                json!({"task":"Review the request", "title":"Request review"}),
+            ),
+            ProviderEvent::Done,
+        ]),
+        answer(),
+        answer(),
+        response(vec![
+            read("read", SESSION, "notes.txt"),
+            ProviderEvent::Done,
+        ]),
+        answer(),
+    ]);
+    let (service, client) = file_service(profile.path(), provider.clone(), true).await;
+    let settings = SessionSettings {
+        auto_approve: false,
+        ..Default::default()
+    };
+    let s = client
+        .call(
+            "POST",
+            "/v1/conversations",
+            Some(json!({"model":"fake","workspace":null,"settings":settings,"disabledTools":[]})),
+        )
+        .await
+        .unwrap();
+    let id = s["id"].as_str().unwrap();
+    assert_eq!(
+        client.list().await.unwrap()[0].get("workspace"),
+        Some(&Value::Null)
+    );
+    client.submit(id, "save").await.unwrap();
+    let pending = until_api(&client, id, |s| s.approval.is_some()).await;
+    let a = pending.approval.unwrap();
+    assert_eq!(a.call.id, "private");
+    assert_eq!(
+        serde_json::to_value(&a).unwrap().get("workspace"),
+        Some(&Value::Null)
+    );
+    client
+        .approve(id, &a.operation_id, &a.id, true)
+        .await
+        .unwrap();
+    let done = terminal(&client, id).await;
+    assert!(done.configuration.instructions_frozen);
+    assert_eq!(done.configuration.workspace_instructions, None);
+    tool_result(&done, "list", NotExecuted);
+    tool_result(&done, "implicit", Failed);
+    tool_result(&done, "local", Failed);
+    tool_result(&done, "private", Completed);
+    tool_result(&done, "child", Completed);
+    for request in provider.requests.lock().unwrap().iter() {
+        assert!(request.instructions.contains("No workspace selected"));
+        assert!(
+            !request
+                .tools
+                .iter()
+                .any(|d| matches!(d.name.as_str(), "list_files" | "shell" | "search_text"))
+        );
+        for name in ["read_file", "edit_file"] {
+            let file = request.tools.iter().find(|d| d.name == name).unwrap();
+            assert_eq!(
+                file.parameters["properties"]["scope"]["enum"],
+                json!(["session"])
+            );
+        }
+    }
+    let fork = client.fork(id).await.unwrap();
+    service.close().await.unwrap();
+    let (service, client) = file_service(profile.path(), provider, true).await;
+    let path = format!("/v1/conversations/{}", fork.id);
+    let restored = client.call("GET", &path, None).await.unwrap();
+    assert_eq!(restored.get("workspace"), Some(&Value::Null));
+    assert_eq!(
+        client
+            .call(
+                "PUT",
+                &format!("{path}/workspace"),
+                Some(json!({"workspace":profile.path()}))
+            )
+            .await
+            .unwrap_err(),
+        Error::Api(409)
+    );
+    assert_eq!(
+        client
+            .call(
+                "POST",
+                &format!("{path}/markdown-image"),
+                Some(json!({"source":"plot.png"}))
+            )
+            .await
+            .unwrap_err(),
+        Error::Api(400)
+    );
+    client.submit(&fork.id, "read").await.unwrap();
+    let result = terminal(&client, &fork.id).await;
+    assert!(
+        tool_result(&result, "read", Completed)
+            .0
+            .contains("private")
+    );
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn inherited_and_session_writer_opt_outs_filter_bundled_schemas_and_execution() {
     use ToolOutcome::{Completed, NotExecuted};
     let profile = directory();

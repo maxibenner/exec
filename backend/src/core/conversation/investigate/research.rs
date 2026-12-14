@@ -19,7 +19,7 @@ impl Conversation {
         self.definitions
             .iter()
             .filter(|d| research_tool(&d.name) && self.tool_enabled(record, &d.name, context))
-            .cloned()
+            .map(|d| self.tool_definition(d, context))
             .collect()
     }
 

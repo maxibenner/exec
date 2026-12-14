@@ -54,6 +54,19 @@ impl Tool for FileTool {
     fn supports_workspace(&self) -> bool {
         self.workspace_enabled
     }
+    fn session_only_definition(&self) -> Option<ToolDefinition> {
+        if !matches!(self.kind, Kind::Read | Kind::Edit) {
+            return None;
+        }
+        Some(
+            Self {
+                kind: self.kind,
+                workspace_enabled: false,
+                session: Some(self.session.clone()?),
+            }
+            .definition(),
+        )
+    }
     fn definition(&self) -> ToolDefinition {
         let (name, description, mut properties, required) = match self.kind {
             Kind::List => (
@@ -134,7 +147,7 @@ impl Tool for FileTool {
             }
             _ => return Err(failure("scope must be 'workspace', 'session', or null.")),
         }
-        if !self.workspace_enabled {
+        if !self.workspace_enabled || context.workspace.is_empty() {
             return Err(failure(
                 "Workspace file access is disabled. Use scope 'session' for private conversation files.",
             ));

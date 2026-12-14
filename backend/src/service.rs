@@ -432,7 +432,8 @@ fn text(value: &str, max: usize) -> ApiResult<()> {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Create {
     model: Option<String>,
-    workspace: String,
+    #[serde(deserialize_with = "required_option")]
+    workspace: Option<String>,
     settings: Option<SessionSettings>,
     #[serde(default, deserialize_with = "deserialize_disabled_tools")]
     disabled_tools: Option<Vec<String>>,
@@ -1165,10 +1166,12 @@ async fn handle(
             if let Some(model) = &create.model {
                 text(model, 128)?;
             }
-            text(&create.workspace, 4096)?;
+            if let Some(root) = &create.workspace {
+                text(root, 4096)?;
+            }
             let created = options
                 .manager
-                .create_session(
+                .create_session_with_workspace(
                     options.provider.clone(),
                     options.tools.clone(),
                     create.model,

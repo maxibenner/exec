@@ -14,6 +14,9 @@ use std::{
 };
 
 pub(crate) async fn load(root: String) -> Result<Option<String>> {
+    if root.is_empty() {
+        return Ok(None);
+    }
     tokio::task::spawn_blocking(move || read(&root))
         .await.map_err(|_| Error::Internal)?
         .map_err(|_| Error::Invalid("Could not read workspace AGENTS.md. It must be a regular UTF-8 file without NUL bytes, at most 64 KiB; symlinks are not followed."))

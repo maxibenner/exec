@@ -464,6 +464,13 @@ caller disconnects. If saving fails, the endpoint returns `500`, keeps the previ
 in memory, and reports `storageError` in snapshots, blocking further work until storage
 recovery. Inspect state rather than automatically retrying an uncertain write.
 
+`POST /v1/conversations` requires the `workspace` key. Send an absolute directory path
+or explicit `null` for a session without a host folder. An empty string is invalid.
+Snapshots, summaries and approvals report `workspace: null` for these sessions.
+Private files remain available with `scope: "session"` when permitted. Shell, workspace
+file access, local rendering sources and project `AGENTS.md` loading are unavailable.
+
+`PUT /v1/conversations/:id/workspace` can attach or replace a folder, not clear it.
 Workspace replacement uses the same absolute, existing-directory validation and
 canonicalization as creation. It is checkpointed before publication and remains available
 after reloading an unused session. The first accepted turn locks the workspace, even if

@@ -124,7 +124,7 @@ impl MarkdownImages {
         output: ImageResponse,
     ) -> Result<(Vec<u8>, OwnedSemaphorePermit)> {
         check_cancel(cancel)?;
-        let source = Source::parse(source, self.workspace_tools)?;
+        let source = Source::parse(source, self.workspace_tools && !workspace.is_empty())?;
         if matches!(
             (&source, output),
             (Source::Https(_), ImageResponse::Dimensions)
