@@ -7,7 +7,7 @@ struct SidebarNewSessionButton: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var glass
     @State private var expanded = false
-    @State private var pendingPicker: UUID?
+    @State private var pendingChoice: UUID?
     @State private var selection: Choice?
     @AccessibilityFocusState private var focusedChoice: Choice?
 
@@ -45,7 +45,7 @@ struct SidebarNewSessionButton: View {
             // Keep the footer's scroll inset fixed as the glass grows up and left.
             .frame(width: 36, height: 36, alignment: .bottomTrailing)
             .onChange(of: isEnabled) { _, enabled in if !enabled { dismiss() } }
-            .onDisappear { pendingPicker = nil; expanded = false }
+            .onDisappear { pendingChoice = nil; expanded = false }
         } else {
             Menu {
                 ForEach(Choice.allCases, id: \.self) { choice in
@@ -108,7 +108,7 @@ struct SidebarNewSessionButton: View {
     private var menuAnimation: Animation? { reduceMotion ? nil : .snappy(duration: 0.28) }
 
     private func setExpanded(_ open: Bool) {
-        pendingPicker = nil
+        pendingChoice = nil
         selection = nil
         withAnimation(menuAnimation) { expanded = open }
     }
@@ -117,23 +117,23 @@ struct SidebarNewSessionButton: View {
 
     private func choose(_ choice: Choice) {
         guard expanded, isEnabled else { return }
-        guard choice == .choose, let menuAnimation else {
+        guard let menuAnimation else {
             dismiss()
             action(choice == .without)
             return
         }
 
-        // Start NSOpenPanel after the visible collapse, without waiting for the spring's settling tail.
+        // Run either choice after the visible collapse, without waiting for the spring's settling tail.
         let request = UUID()
-        pendingPicker = request
+        pendingChoice = request
         selection = nil
         withAnimation(menuAnimation, completionCriteria: .logicallyComplete) {
             expanded = false
         } completion: {
             // SwiftUI also completes interrupted animations, e.g. when the menu reopens.
-            guard pendingPicker == request else { return }
-            pendingPicker = nil
-            action(false)
+            guard pendingChoice == request else { return }
+            pendingChoice = nil
+            action(choice == .without)
         }
     }
 
