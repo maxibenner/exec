@@ -7,6 +7,11 @@ import Observation
     private(set) var models: [ChatModel] = []
     enum SettingsTab: CaseIterable { case modelsAndTools, tools, systemPrompt, accounts, remoteAccess, usage, updates }
     var settingsTab = SettingsTab.modelsAndTools
+    // Local to this Mac, not part of the shared model and tool defaults.
+    private static let onboardingKey = "showOnboardingOnLaunch"
+    var showOnboardingOnLaunch: Bool {
+        didSet { preferences.set(showOnboardingOnLaunch, forKey: Self.onboardingKey) }
+    }
     private var accountError: String?
     private var synchronizationError: String?
     var connectionError: String? {
@@ -104,6 +109,7 @@ import Observation
         self.synchronizationSleep = synchronizationSleep
         self.provider = provider
         self.preferences = preferences
+        showOnboardingOnLaunch = preferences.bool(forKey: Self.onboardingKey)
         self.residentLimit = max(1, residentLimit)
         sessions = SessionCatalog(api: provider.api, preferences: preferences)
         let remoteToggleCache = remoteAccessProfileName.map {

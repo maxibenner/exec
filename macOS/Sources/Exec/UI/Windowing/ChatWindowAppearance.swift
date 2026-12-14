@@ -3,9 +3,11 @@ import SwiftUI
 
 /// Keep native title controls and let the system manage the toolbar boundary.
 @MainActor enum ChatWindowAppearance {
-    static func configure(_ window: NSWindow?) {
+    static func configure(_ window: NSWindow?, onboarding: Bool = false) {
         guard let window else { return }
-        if window.titleVisibility != .visible { window.titleVisibility = .visible }
+        let visibility: NSWindow.TitleVisibility = onboarding ? .hidden : .visible
+        if window.titleVisibility != visibility { window.titleVisibility = visibility }
+        if window.titlebarAppearsTransparent != onboarding { window.titlebarAppearsTransparent = onboarding }
         if !window.styleMask.contains(.fullSizeContentView) {
             window.styleMask.insert(.fullSizeContentView)
         }

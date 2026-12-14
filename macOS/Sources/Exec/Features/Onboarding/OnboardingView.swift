@@ -40,37 +40,47 @@ struct OnboardingView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if page == .hint {
-                pageContent.frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                GeometryReader { area in
-                    ScrollView {
-                        pageContent.frame(maxWidth: .infinity, minHeight: area.size.height)
-                    }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .id(page)
+        GeometryReader { area in
+            ScrollView {
+                VStack(spacing: 28) {
+                    pageContent
+                    navigation
                 }
+                .frame(maxWidth: 484)
+                .padding(.horizontal, 28).padding(.vertical, 32)
+                .frame(maxWidth: .infinity, minHeight: area.size.height)
             }
-
-            Divider()
-            HStack {
-                Text("Page \(page.rawValue + 1) of \(Page.allCases.count)")
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("Previous") {
-                    if let previous = Page(rawValue: page.rawValue - 1) { page = previous }
-                }
-                .disabled(page == .provider)
-                Button(page == Page.allCases.last ? "Done" : "Next") {
-                    if let next = Page(rawValue: page.rawValue + 1) { page = next } else { finish() }
-                }
-                .disabled(page == .provider && !store.hasConnectedProvider)
-                .keyboardShortcut(.defaultAction)
-            }
-            .padding(.horizontal, 24).padding(.vertical, 16)
+            .scrollBounceBehavior(.basedOnSize)
+            .id(page)
         }
-        .frame(width: 540, height: 480)
+        .ignoresSafeArea(.container, edges: .top)
+        .frame(minWidth: 720, minHeight: 480)
+    }
+
+    private var navigation: some View {
+        HStack(spacing: 18) {
+            Button {
+                if let previous = Page(rawValue: page.rawValue - 1) { page = previous }
+            } label: {
+                Text("Previous").frame(minWidth: 64)
+            }
+            .disabled(page == .provider)
+            .accessibilityIdentifier("welcome-previous")
+
+            Text("Page \(page.rawValue + 1) of \(Page.allCases.count)")
+                .monospacedDigit()
+                .accessibilityIdentifier("welcome-progress")
+                .foregroundStyle(.secondary)
+
+            Button {
+                if let next = Page(rawValue: page.rawValue + 1) { page = next } else { finish() }
+            } label: {
+                Text(page == Page.allCases.last ? "Done" : "Next").frame(minWidth: 64)
+            }
+            .disabled(page == .provider && !store.hasConnectedProvider)
+            .keyboardShortcut(.defaultAction)
+            .accessibilityIdentifier("welcome-next")
+        }
     }
 
     private static let hintArtwork = Bundle.main.url(forResource: "InvestigateHint", withExtension: "png")
@@ -115,34 +125,12 @@ struct OnboardingView: View {
                 }
             }
         }
-        .padding(.horizontal, 28).padding(.vertical, 24)
     }
 }
 
 extension View {
-    /// Allow the standard app Quit action while this sheet is attached, without making it dismissible.
+    /// Allow Quit while the provider credential sheet is attached.
     func allowsQuitDuringOnboarding() -> some View {
         background(WindowReference { $0?.preventsApplicationTerminationWhenModal = false })
-    }
-
-    func onboardingSheet(store: ChatLibrary?, isPresented: Binding<Bool>) -> some View {
-        sheet(isPresented: isPresented) {
-            if let store {
-                OnboardingView(store: store) { isPresented.wrappedValue = false }
-                    .interactiveDismissDisabled()
-                    .allowsQuitDuringOnboarding()
-            }
-        }
-    }
-}
-
-/// Check once per app launch, after restoration has loaded provider connections.
-struct WelcomeOnLaunch {
-    private var checked = false
-
-    @MainActor mutating func shouldPresent(for store: ChatLibrary?) -> Bool {
-        guard !checked, let store else { return false }
-        checked = true
-        return !store.hasConnectedProvider
     }
 }

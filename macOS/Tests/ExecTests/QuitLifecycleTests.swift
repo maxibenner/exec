@@ -50,21 +50,17 @@ import SwiftUI
             let provider = AgentAccounts(api: AgentAPI(transport: FakeAgentTransport()))
             let store = ChatLibrary(provider: provider, preferences: UserDefaults(suiteName: suite)!)
             delegate.tested.store = store
-            var quitRequested = false
-            let host = WelcomeTestHost(store: store) {
-                // AppKit may tear down the sheet during termination, but it must still be attached at Quit.
-                if !quitRequested { exit(2) }
-            }
+            let startup = ChatStartup()
+            startup.presentRestoredLibrary(store)
+            let host = MainWindowContent(startup: startup) { Color.clear.onAppear { exit(2) } }
             let window = NSWindow(contentViewController: NSHostingController(rootView: host))
             window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
             window.orderFront(nil)
             window.contentView?.layoutSubtreeIfNeeded()
             welcome = window
             Task { @MainActor in
-                try await SessionLifecycleTests.wait("welcome sheet before Command-Q") { window.attachedSheet != nil }
-                guard window.isVisible, let sheet = window.attachedSheet, sheet.sheetParent === window,
-                      !sheet.preventsApplicationTerminationWhenModal else { exit(3) }
-                quitRequested = true
+                try await SessionLifecycleTests.wait("welcome before Command-Q") { window.titleVisibility == .hidden }
+                guard window.isVisible, window.attachedSheet == nil, startup.showsWelcome else { exit(3) }
                 requestQuit()
             }
         } else if CommandLine.arguments.contains("--run-loop") {

@@ -8,8 +8,6 @@ import SwiftUI
     @StateObject private var updater = SparkleUpdater()
     @State private var windowGeometry = MainWindowGeometry()
     @State private var hasPresentedMainWindow = false
-    @State private var welcomeOnLaunch = WelcomeOnLaunch()
-    @State private var showsWelcome = false
     @State private var hasStarted = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openWindow) private var openWindow
@@ -21,6 +19,9 @@ import SwiftUI
             if let store = startup.store {
                 SettingsView(store: store, canCheckForUpdates: updater.canCheckForUpdates,
                              checkForUpdates: updater.checkForUpdates)
+                    .onChange(of: store.showOnboardingOnLaunch) { _, enabled in
+                        if enabled { showWelcome() }
+                    }
             }
         }
         // Hide the native title on open and reopen, before the detail pane attaches.
@@ -64,13 +65,7 @@ import SwiftUI
 
     private var chatWindow: some Scene {
         Window("", id: "chat") {
-            chatContent
-                .onboardingSheet(store: startup.store, isPresented: $showsWelcome)
-                .onChange(of: startup.store != nil, initial: true) { _, _ in
-                    if let store = startup.store, welcomeOnLaunch.shouldPresent(for: store) {
-                        showsWelcome = true
-                    }
-                }
+            MainWindowContent(startup: startup) { chatContent }
                 .background(WindowReference { windowGeometry.observe($0) })
                 .task {
                     // macOS 14 lacks suppressed scene launch; retain its existing path.
@@ -85,14 +80,11 @@ import SwiftUI
         }
         .defaultSize(width: 980, height: 700)
         .commands {
-            if !showsWelcome { SessionCommands(store: startup.store, windows: startup.windows) }
+            if !startup.showsWelcome { SessionCommands(store: startup.store, windows: startup.windows) }
             TranscriptCommands()
             CommandGroup(after: .help) {
-                Button("Welcome to Exec…") {
-                    openWindow(id: "chat")
-                    showsWelcome = true
-                }
-                .disabled(startup.store == nil || showsWelcome)
+                Button("Welcome to Exec…", action: showWelcome)
+                    .disabled(startup.store == nil || startup.showsWelcome)
             }
         }
     }
@@ -148,6 +140,11 @@ import SwiftUI
             UpdateBadge(canCheckForUpdates: updater.canCheckForUpdates,
                         update: updater.checkForUpdates, dismiss: updater.notice.dismiss)
         })
+    }
+
+    private func showWelcome() {
+        startup.showsWelcome = true
+        openWindow(id: "chat")
     }
 
     private func start() {

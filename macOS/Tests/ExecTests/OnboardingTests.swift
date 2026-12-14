@@ -9,20 +9,29 @@ import SwiftUI
         let provider = AgentAccounts(api: AgentAPI(transport: transport))
         let store = ChatLibrary(provider: provider, preferences: prefs)
         defer { store.closePresentations(); prefs.removePersistentDomain(forName: suite) }
-        var firstLaunch = WelcomeOnLaunch()
-        try expect(!firstLaunch.shouldPresent(for: nil))
-        try expect(firstLaunch.shouldPresent(for: store))
-        try expect(!firstLaunch.shouldPresent(for: store))
+        let firstLaunch = ChatStartup()
+        try expect(!firstLaunch.isReadyForPresentation)
+        firstLaunch.presentRestoredLibrary(store)
+        try expect(firstLaunch.isReadyForPresentation && firstLaunch.showsWelcome)
 
         try await transport.reply("/v1/providers", .array([.object([
             "id": .string("openai"), "name": .string("OpenAI"), "connected": .bool(true)
         ])]))
         try await provider.refreshConnections()
-        var returningLaunch = WelcomeOnLaunch()
-        try expect(!returningLaunch.shouldPresent(for: store))
+        try expect(firstLaunch.showsWelcome) // Connecting must not skip the remaining steps.
+        let returningLaunch = ChatStartup()
+        returningLaunch.presentRestoredLibrary(store)
+        try expect(!returningLaunch.showsWelcome)
+
+        store.showOnboardingOnLaunch = true
+        let restored = ChatLibrary(provider: provider, preferences: prefs)
+        defer { restored.closePresentations() }
+        let replay = ChatStartup()
+        replay.presentRestoredLibrary(restored)
+        try expect(restored.hasConnectedProvider && replay.showsWelcome)
         try await transport.reply("/v1/providers", .array([]))
         try await provider.refreshConnections()
-        try expect(!returningLaunch.shouldPresent(for: store))
+        try expect(!returningLaunch.showsWelcome)
     }
 
     func requiresConnectionAndCompletion() async throws {
@@ -32,56 +41,78 @@ import SwiftUI
         let transport = FakeAgentTransport()
         let provider = AgentAccounts(api: AgentAPI(transport: transport))
         let store = ChatLibrary(provider: provider, preferences: prefs)
-        var finished = false
-        let host = WelcomeTestHost(store: store) { finished = true }
-        let window = NSWindow(contentViewController: NSHostingController(rootView: host))
+        store.showOnboardingOnLaunch = true
+        let startup = ChatStartup()
+        startup.presentRestoredLibrary(store)
+        var chatVisible = false
+        let root = MainWindowContent(startup: startup) {
+            ChatWindowLayout(initiallyShowsSidebar: true) { Text("Sidebar") } detail: { Text("Chat") }
+                .onAppear { chatVisible = true }
+        }
+        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = NSApp.accessibilityAttributeValue(enhanced)
+        NSApp.accessibilitySetValue(true, forAttribute: enhanced)
+        let host = NSHostingView(rootView: root)
+        let window = NSWindow(contentRect: CGRect(x: -10_000, y: -10_000, width: 980, height: 700),
+                              styleMask: [.titled, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
+        window.contentView = host
         window.orderFront(nil)
         defer {
+            NSApp.accessibilitySetValue(previous, forAttribute: enhanced)
             window.close(); store.closePresentations()
             prefs.removePersistentDomain(forName: suite)
         }
-        try await SessionLifecycleTests.wait("welcome attaches to main window") { window.attachedSheet != nil }
-        guard let sheet = window.attachedSheet else { throw CheckFailure(description: "Missing welcome sheet") }
-        try expect(window.isVisible && sheet.sheetParent === window)
-        sheet.cancelOperation(nil)
-        try await Task.sleep(for: .milliseconds(100))
-        try expect(window.attachedSheet === sheet && !finished)
-        func click(_ x: CGFloat) async throws {
+        func frame(_ id: String, in node: AnyObject) -> CGRect? {
+            if node.accessibilityIdentifier?() == id, let rect = node.accessibilityFrame?() {
+                return window.convertFromScreen(rect)
+            }
+            for child in node.accessibilityChildren?() ?? [] {
+                if let rect = frame(id, in: child as AnyObject) { return rect }
+            }
+            return nil
+        }
+        func click(_ id: String = "welcome-next") async throws {
+            guard let target = frame(id, in: host) else { throw CheckFailure(description: "Missing \(id)") }
             for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-                let event = NSEvent.mouseEvent(with: type, location: NSPoint(x: x, y: 27), modifierFlags: [],
-                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: sheet.windowNumber,
+                let event = NSEvent.mouseEvent(with: type, location: CGPoint(x: target.midX, y: target.midY), modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
                     context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)!
-                sheet.sendEvent(event)
+                window.sendEvent(event)
             }
             try await Task.sleep(for: .milliseconds(100))
         }
-        let next = sheet.frame.width - 48, previous = next - 72
-        for _ in 0..<4 { try await click(next) }
-        try expect(!finished) // Without a provider, Next must not reach Done.
+        try await SessionLifecycleTests.wait("welcome in the main window") {
+            window.titleVisibility == .hidden && window.titlebarAppearsTransparent && frame("welcome-next", in: host) != nil
+        }
+        try expect(window.attachedSheet == nil && !chatVisible)
+        for size in [CGSize(width: 720, height: 480), CGSize(width: 980, height: 700)] {
+            window.setContentSize(size)
+            try await Task.sleep(for: .milliseconds(100))
+            guard let progress = frame("welcome-progress", in: host),
+                  let back = frame("welcome-previous", in: host), let next = frame("welcome-next", in: host) else {
+                throw CheckFailure(description: "Missing welcome controls")
+            }
+            try expect(abs(progress.midX - size.width / 2) < 2 && abs(back.midX + next.midX - size.width) < 4)
+            try expect(progress.midY > 50 && abs(back.midY - next.midY) < 2)
+        }
+        for _ in 0..<4 { try await click() }
+        try expect(startup.showsWelcome && !chatVisible)
         try await transport.reply("/v1/providers", .array([.object([
             "id": .string("openai"), "name": .string("OpenAI"), "connected": .bool(true)
         ])]))
         try await provider.refreshConnections()
         try await Task.sleep(for: .milliseconds(100))
-        for x in [next, previous, next, next, next] {
-            try await click(x)
-            try expect(!finished)
+        for id in ["welcome-next", "welcome-previous", "welcome-next", "welcome-next", "welcome-next"] {
+            try await click(id)
+            try expect(startup.showsWelcome && !chatVisible && store.showOnboardingOnLaunch)
         }
-        try await click(next)
-        try await SessionLifecycleTests.wait("Done finishes welcome") { finished && window.attachedSheet == nil }
-    }
-}
-
-struct WelcomeTestHost: View {
-    let store: ChatLibrary
-    let finished: () -> Void
-    @State private var presented = true
-
-    var body: some View {
-        Color.clear.frame(width: 720, height: 600)
-            .onboardingSheet(store: store, isPresented: $presented)
-            .onChange(of: presented) { _, value in if !value { finished() } }
+        let originalFrame = window.frame
+        try await click()
+        try await SessionLifecycleTests.wait("Done reveals chat") { !startup.showsWelcome && chatVisible }
+        try expect(window.frame == originalFrame && window.attachedSheet == nil && window.titleVisibility == .visible)
+        let reopened = ChatLibrary(provider: provider, preferences: prefs)
+        defer { reopened.closePresentations() }
+        try expect(!store.showOnboardingOnLaunch && !reopened.showOnboardingOnLaunch)
     }
 }
