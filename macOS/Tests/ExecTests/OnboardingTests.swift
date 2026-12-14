@@ -19,19 +19,22 @@ import SwiftUI
         ])]))
         try await provider.refreshConnections()
         try expect(firstLaunch.showsWelcome) // Connecting must not skip the remaining steps.
+        // A provider on its own, including one set up before onboarding existed, isn't completion.
+        let restored = ChatLibrary(provider: provider, preferences: prefs)
+        defer { restored.closePresentations() }
+        let interrupted = ChatStartup()
+        interrupted.presentRestoredLibrary(restored)
+        try expect(restored.hasConnectedProvider && interrupted.showsWelcome)
+        try expect(restored.completeOnboarding())
         let returningLaunch = ChatStartup()
         returningLaunch.presentRestoredLibrary(store)
         try expect(!returningLaunch.showsWelcome)
-
-        store.showOnboardingOnLaunch = true
-        let restored = ChatLibrary(provider: provider, preferences: prefs)
-        defer { restored.closePresentations() }
-        let replay = ChatStartup()
-        replay.presentRestoredLibrary(restored)
-        try expect(restored.hasConnectedProvider && replay.showsWelcome)
         try await transport.reply("/v1/providers", .array([]))
         try await provider.refreshConnections()
-        try expect(!returningLaunch.showsWelcome)
+        try expect(!returningLaunch.showsWelcome) // Don't interrupt an already open chat.
+        let disconnected = ChatStartup()
+        disconnected.presentRestoredLibrary(store)
+        try expect(disconnected.showsWelcome && !store.isOnboarded)
     }
 
     func requiresConnectionAndCompletion() async throws {
@@ -41,7 +44,7 @@ import SwiftUI
         let transport = FakeAgentTransport()
         let provider = AgentAccounts(api: AgentAPI(transport: transport))
         let store = ChatLibrary(provider: provider, preferences: prefs)
-        store.showOnboardingOnLaunch = true
+        try expect(!store.completeOnboarding())
         let startup = ChatStartup()
         startup.presentRestoredLibrary(store)
         var chatVisible = false
@@ -93,7 +96,8 @@ import SwiftUI
                   let back = frame("welcome-previous", in: host), let next = frame("welcome-next", in: host) else {
                 throw CheckFailure(description: "Missing welcome controls")
             }
-            try expect(abs(progress.midX - size.width / 2) < 2 && abs(back.midX + next.midX - size.width) < 4)
+            try expect(progress.maxX < back.minX && back.maxX < next.minX)
+            try expect(abs(progress.minX + next.maxX - size.width) < 4)
             try expect(progress.midY > 50 && abs(back.midY - next.midY) < 2)
         }
         for _ in 0..<4 { try await click() }
@@ -105,7 +109,7 @@ import SwiftUI
         try await Task.sleep(for: .milliseconds(100))
         for id in ["welcome-next", "welcome-previous", "welcome-next", "welcome-next", "welcome-next"] {
             try await click(id)
-            try expect(startup.showsWelcome && !chatVisible && store.showOnboardingOnLaunch)
+            try expect(startup.showsWelcome && !chatVisible && !store.isOnboarded)
         }
         let originalFrame = window.frame
         try await click()
@@ -113,6 +117,6 @@ import SwiftUI
         try expect(window.frame == originalFrame && window.attachedSheet == nil && window.titleVisibility == .visible)
         let reopened = ChatLibrary(provider: provider, preferences: prefs)
         defer { reopened.closePresentations() }
-        try expect(!store.showOnboardingOnLaunch && !reopened.showOnboardingOnLaunch)
+        try expect(store.isOnboarded && reopened.isOnboarded)
     }
 }

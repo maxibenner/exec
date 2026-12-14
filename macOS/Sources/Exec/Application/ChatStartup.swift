@@ -34,7 +34,7 @@ import Observation
 
     /// Decide before opening the window. Connecting the provider must not skip the remaining steps.
     func presentRestoredLibrary(_ library: ChatLibrary) {
-        showsWelcome = !library.hasConnectedProvider || library.showOnboardingOnLaunch
+        showsWelcome = !library.isOnboarded
         store = library
         windows = SessionWindows(library: library)
         isReadyForPresentation = true

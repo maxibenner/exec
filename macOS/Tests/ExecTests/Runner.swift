@@ -111,7 +111,7 @@ import Foundation
             ("Syntax highlighting metadata excludes prose and labels", { try CodeSyntaxTests().metadataKeepsCodeSeparateFromProseAndLabels() }),
             ("Syntax highlighting changes display colors without storage or geometry edits", { try await CodeSyntaxTests().highlightingChangesOnlyDisplayColors() }),
             ("Syntax highlighting preserves streamed selection and rejects reused-view results", { try await CodeSyntaxTests().streamedCodeAndReuseRejectOldColors() }),
-            ("Welcome onboarding respects provider state and the replay preference", { try await OnboardingTests().launchWaitsForProviderStateAndChecksOnlyOnce() }),
+            ("Welcome onboarding requires both a connected provider and saved completion", { try await OnboardingTests().launchWaitsForProviderStateAndChecksOnlyOnce() }),
             ("Welcome onboarding fills the window and reveals chat only on Done", { try await OnboardingTests().requiresConnectionAndCompletion() }),
             ("Browser Connect retry replaces a slow challenge and reports only the current error", { try await BrowserConnectRetryTests().replacesSlowChallengeAndReportsCurrentError() }),
             ("Browser Connect retry switches provider or keeps an account that already completed", { try await BrowserConnectRetryTests().switchesProviderOrKeepsCompletedAccount() }),

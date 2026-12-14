@@ -19,9 +19,6 @@ import SwiftUI
             if let store = startup.store {
                 SettingsView(store: store, canCheckForUpdates: updater.canCheckForUpdates,
                              checkForUpdates: updater.checkForUpdates)
-                    .onChange(of: store.showOnboardingOnLaunch) { _, enabled in
-                        if enabled { showWelcome() }
-                    }
             }
         }
         // Hide the native title on open and reopen, before the detail pane attaches.

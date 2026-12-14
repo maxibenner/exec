@@ -13,10 +13,6 @@ struct ModelsAndToolsSettingsView: View {
                     .tint(AppColors.systemAccent).accentColor(AppColors.systemAccent)
             }
             providerSettings
-            Section("Welcome") {
-                Toggle("Show onboarding", isOn: $settings.showOnboardingOnLaunch)
-                    .tint(AppColors.systemAccent).accentColor(AppColors.systemAccent)
-            }
         }
         .formStyle(.grouped)
     }

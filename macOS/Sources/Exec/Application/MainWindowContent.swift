@@ -8,8 +8,7 @@ struct MainWindowContent<Chat: View>: View {
     var body: some View {
         if startup.showsWelcome, let store = startup.store {
             OnboardingView(store: store) {
-                store.showOnboardingOnLaunch = false
-                startup.showsWelcome = false
+                if store.completeOnboarding() { startup.showsWelcome = false }
             }
             .toolbar(.hidden, for: .windowToolbar)
             .background(WindowReference { ChatWindowAppearance.configure($0, onboarding: true) })

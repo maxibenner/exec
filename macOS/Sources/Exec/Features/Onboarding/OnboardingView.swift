@@ -55,10 +55,18 @@ struct OnboardingView: View {
         }
         .ignoresSafeArea(.container, edges: .top)
         .frame(minWidth: 720, minHeight: 480)
+        .onChange(of: store.hasConnectedProvider) { _, connected in
+            if !connected { page = .provider }
+        }
     }
 
     private var navigation: some View {
         HStack(spacing: 18) {
+            Text("Page \(page.rawValue + 1) of \(Page.allCases.count)")
+                .monospacedDigit()
+                .accessibilityIdentifier("welcome-progress")
+                .foregroundStyle(.secondary)
+
             Button {
                 if let previous = Page(rawValue: page.rawValue - 1) { page = previous }
             } label: {
@@ -66,11 +74,6 @@ struct OnboardingView: View {
             }
             .disabled(page == .provider)
             .accessibilityIdentifier("welcome-previous")
-
-            Text("Page \(page.rawValue + 1) of \(Page.allCases.count)")
-                .monospacedDigit()
-                .accessibilityIdentifier("welcome-progress")
-                .foregroundStyle(.secondary)
 
             Button {
                 if let next = Page(rawValue: page.rawValue + 1) { page = next } else { finish() }
