@@ -5,6 +5,7 @@ struct OnboardingShortcutsPage: View {
         GroupBox {
             VStack(spacing: 10) {
                 shortcut("New session", ["⌘", "T"], spoken: "Command T")
+                shortcut("New session without workspace", ["⌘", "⇧", "T"], spoken: "Command Shift T")
                 shortcut("Jump to session", ["⌘", "1–9"], spoken: "Command and a number from 1 to 9")
                 shortcut("Stop response", ["esc"], spoken: "Escape")
                 shortcut("Jump between sent messages", ["⌘", "↑ / ↓"], spoken: "Command Up Arrow or Command Down Arrow")
