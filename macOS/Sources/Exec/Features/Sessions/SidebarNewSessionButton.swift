@@ -117,20 +117,16 @@ struct SidebarNewSessionButton: View {
 
     private func choose(_ choice: Choice) {
         guard expanded, isEnabled else { return }
-        guard choice == .choose, let menuAnimation else {
-            dismiss()
+        dismiss()
+        guard choice == .choose, !reduceMotion else {
             action(choice == .without)
             return
         }
 
-        // Start NSOpenPanel after the visible collapse, without waiting for the spring's settling tail.
+        // Overlap panel setup with the last 80 ms of the 280 ms glass animation.
         let request = UUID()
         pendingPicker = request
-        selection = nil
-        withAnimation(menuAnimation, completionCriteria: .logicallyComplete) {
-            expanded = false
-        } completion: {
-            // SwiftUI also completes interrupted animations, e.g. when the menu reopens.
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(200)) {
             guard pendingPicker == request else { return }
             pendingPicker = nil
             action(false)
