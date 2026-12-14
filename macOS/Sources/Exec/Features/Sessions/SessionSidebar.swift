@@ -147,41 +147,6 @@ private struct SidebarPressFeedback: ViewModifier {
     }
 }
 
-struct SidebarNewSessionButton: View {
-    let action: (_ withoutWorkspace: Bool) -> Void
-
-    var body: some View {
-        Group {
-            if #available(macOS 26.0, *) {
-                button.buttonStyle(.glass)
-            } else {
-                button.buttonStyle(.bordered)
-            }
-        }
-        .buttonBorderShape(.circle)
-        .controlSize(.large)
-        .tint(nil)
-        .accentColor(nil)
-        .menuStyle(.button)
-        .menuIndicator(.hidden)
-        .help("New Session")
-    }
-
-    private var button: some View {
-        Menu {
-            Button("Choose workspace", systemImage: "folder") { action(false) }
-            Button("Without workspace", systemImage: "bubble.left") { action(true) }
-        } label: {
-            Label("New Session", systemImage: "plus")
-                .labelStyle(.iconOnly)
-                .foregroundStyle(.primary)
-                .font(.system(size: 14.5))
-                // With the glass style’s padding, match the 36 pt sidebar toggle.
-                .frame(width: 24, height: 24)
-        }
-    }
-}
-
 /// Inside a retained native row, child transitions still need their own update.
 private struct SidebarChildRows<Row: View>: View {
     let children: [SessionSummary]
