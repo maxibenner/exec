@@ -123,11 +123,11 @@ struct SidebarNewSessionButton: View {
             return
         }
 
-        // NSOpenPanel setup can block the main thread. Let the glass finish shrinking first.
+        // Start NSOpenPanel after the visible collapse, without waiting for the spring's settling tail.
         let request = UUID()
         pendingPicker = request
         selection = nil
-        withAnimation(menuAnimation, completionCriteria: .removed) {
+        withAnimation(menuAnimation, completionCriteria: .logicallyComplete) {
             expanded = false
         } completion: {
             // SwiftUI also completes interrupted animations, e.g. when the menu reopens.
