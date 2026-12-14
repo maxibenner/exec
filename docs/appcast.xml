@@ -6,6 +6,20 @@
         <description>Stable updates for Exec on macOS.</description>
         <language>en</language>
         <item>
+            <title>0.2.2</title>
+            <pubDate>Mon, 14 Dec 2026 20:36:10 +0100</pubDate>
+            <link>https://github.com/maxibenner/exec</link>
+            <sparkle:version>39</sparkle:version>
+            <sparkle:shortVersionString>0.2.2</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[## Updates
+
+- Added an option to create sessions without a workspace.
+]]></description>
+            <enclosure url="https://github.com/maxibenner/exec/releases/download/v0.2.2/Exec-0.2.2-macOS-arm64.zip" length="32781369" type="application/octet-stream" sparkle:edSignature="SieP1dUD4lr158c9Dzqhr6PWw94imZacnoAdg5KWE5zc2rnRV9a44IWa/6NxbwIhRSBtUbB+BU+nLFo3+RFzCQ=="/>
+        </item>
+        <item>
             <title>0.2.1</title>
             <pubDate>Mon, 14 Dec 2026 11:35:01 +0100</pubDate>
             <link>https://github.com/maxibenner/exec</link>
