@@ -7,6 +7,7 @@ struct SidebarNewSessionButton: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var glass
     @State private var expanded = false
+    @State private var pendingPicker: UUID?
     @State private var selection: Choice?
     @AccessibilityFocusState private var focusedChoice: Choice?
 
@@ -44,7 +45,7 @@ struct SidebarNewSessionButton: View {
             // Keep the footer's scroll inset fixed as the glass grows up and left.
             .frame(width: 36, height: 36, alignment: .bottomTrailing)
             .onChange(of: isEnabled) { _, enabled in if !enabled { dismiss() } }
-            .onDisappear { expanded = false }
+            .onDisappear { pendingPicker = nil; expanded = false }
         } else {
             Menu {
                 ForEach(Choice.allCases, id: \.self) { choice in
@@ -104,17 +105,36 @@ struct SidebarNewSessionButton: View {
         .onAppear { focusedChoice = .choose }
     }
 
+    private var menuAnimation: Animation? { reduceMotion ? nil : .snappy(duration: 0.28) }
+
     private func setExpanded(_ open: Bool) {
+        pendingPicker = nil
         selection = nil
-        withAnimation(reduceMotion ? nil : .snappy(duration: 0.28)) { expanded = open }
+        withAnimation(menuAnimation) { expanded = open }
     }
 
     private func dismiss() { setExpanded(false) }
 
     private func choose(_ choice: Choice) {
         guard expanded, isEnabled else { return }
-        dismiss()
-        action(choice == .without)
+        guard choice == .choose, let menuAnimation else {
+            dismiss()
+            action(choice == .without)
+            return
+        }
+
+        // NSOpenPanel setup can block the main thread. Let the glass finish shrinking first.
+        let request = UUID()
+        pendingPicker = request
+        selection = nil
+        withAnimation(menuAnimation, completionCriteria: .removed) {
+            expanded = false
+        } completion: {
+            // SwiftUI also completes interrupted animations, e.g. when the menu reopens.
+            guard pendingPicker == request else { return }
+            pendingPicker = nil
+            action(false)
+        }
     }
 
     // Don't move the first responder out of the composer just to navigate the menu.
