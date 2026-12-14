@@ -6,6 +6,21 @@
         <description>Stable updates for Exec on macOS.</description>
         <language>en</language>
         <item>
+            <title>0.2.1</title>
+            <pubDate>Mon, 14 Dec 2026 11:35:01 +0100</pubDate>
+            <link>https://github.com/maxibenner/exec</link>
+            <sparkle:version>38</sparkle:version>
+            <sparkle:shortVersionString>0.2.1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[## Updates
+
+- Updated OpenAI model catalog
+- Added native audio capability for supported models (Astra 6.3)
+]]></description>
+            <enclosure url="https://github.com/maxibenner/exec/releases/download/v0.2.1/Exec-0.2.1-macOS-arm64.zip" length="32726973" type="application/octet-stream" sparkle:edSignature="AhrTerccCPRgWaY9D9r32N9AWY1HY+XuzLb+wJjHLNzXXmcPh2Z7N5BFMucElXbnA/xqpg6YCBzdQgkB/W25BA=="/>
+        </item>
+        <item>
             <title>0.2.0</title>
             <pubDate>Fri, 11 Dec 2026 13:58:50 +0100</pubDate>
             <link>https://github.com/maxibenner/exec</link>
