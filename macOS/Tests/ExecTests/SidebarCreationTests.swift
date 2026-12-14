@@ -23,6 +23,7 @@ actor SidebarCreationTransport: AgentTransport {
     private var pending: CheckedContinuation<Data, Error>?
     private(set) var creationRequests = 0
     private(set) var requestedCreationModel: String?
+    private(set) var requestedWorkspace: AgentJSON?
     var creationPending: Bool { pending != nil }
 
     func setCatalog(_ snapshots: [AgentJSON]) async throws {
@@ -35,7 +36,9 @@ actor SidebarCreationTransport: AgentTransport {
     func request(_ method: String, _ path: String, body: Data?) async throws -> Data {
         if method == "POST", path == "/v1/conversations" || path.hasSuffix("/fork") {
             if path == "/v1/conversations", let body {
-                requestedCreationModel = try JSONDecoder().decode(AgentJSON.self, from: body)["model"].string
+                let request = try JSONDecoder().decode([String: AgentJSON].self, from: body)
+                requestedCreationModel = request["model"]?.string
+                requestedWorkspace = request["workspace"]
             }
             creationRequests += 1
             return try await withCheckedThrowingContinuation { pending = $0 }
@@ -109,13 +112,13 @@ actor SidebarCreationTransport: AgentTransport {
         }
         try await library.refreshSharedState()
     }
-    static func snapshot(workspace: URL, model: String = "deepseek/test", parent: AgentJSON = .null, messages: [AgentJSON] = []) -> AgentJSON {
+    static func snapshot(workspace: URL?, model: String = "deepseek/test", parent: AgentJSON = .null, messages: [AgentJSON] = []) -> AgentJSON {
         var metadata: [String: AgentJSON] = ["title": .string("Test session"), "manuallyNamed": .bool(false), "activityAt": .number(1000)]
         if parent.string != nil {
             metadata["parent"] = .object(["sessionId": parent, "operationId": .string(UUID().uuidString), "toolCallId": .string("delegate")])
         }
         return .object([
-            "id": .string(UUID().uuidString), "model": .string(model), "workspace": .string(workspace.path),
+            "id": .string(UUID().uuidString), "model": .string(model), "workspace": workspace.map { .string($0.path) } ?? .null,
             "configuration": .object(["settings": .object(["systemPrompt": .string(""), "autoApprove": .bool(true)]),
                 "instructionsFrozen": .bool(true), "workspaceInstructions": .null]),
             "metadata": .object(metadata), "messages": .array(messages), "pendingInput": .array([]),
@@ -140,7 +143,7 @@ actor SidebarCreationTransport: AgentTransport {
 }
 
 @MainActor struct SidebarCreationTests {
-    func providerlessCreationAndModelRecovery() async throws {
+    func providerlessCreationAndModelRecovery(withoutWorkspace: Bool = false) async throws {
         let fixture = try await SidebarCreationFixture(topLevelCount: 0, selected: false, cacheModels: false)
         defer { fixture.close() }
         let library = fixture.library, transport = fixture.transport
@@ -152,27 +155,41 @@ actor SidebarCreationTransport: AgentTransport {
         let panel = ChatPanel(library: library, conversation: original) { _, _, callback in completion = callback }
         panel.window = window
 
-        fixture.windows.newConversation()
-        panel.chooseInitialWorkspaceIfNeeded()
-        completion?(nil)
-        let cancelledRequests = await transport.creationRequests
-        try expect(library.pendingNewConversation == nil && library.current === original && cancelledRequests == 0)
+        try expect(!panel.hasConversation && panel.canChooseWorkspace)
+        var created = 0
+        if withoutWorkspace {
+            library.newConversation(withoutWorkspace: true) { created += 1 }
+            try expect(library.pendingNewConversation?.needsInitialWorkspaceSelection == false)
+        } else {
+            fixture.windows.newConversation()
+            panel.chooseInitialWorkspaceIfNeeded()
+            completion?(nil)
+            let cancelledRequests = await transport.creationRequests
+            try expect(library.pendingNewConversation == nil && library.current === original && cancelledRequests == 0)
 
-        fixture.windows.newConversation()
-        panel.chooseInitialWorkspaceIfNeeded()
-        completion?(fixture.workspace)
+            fixture.windows.newConversation()
+            panel.chooseInitialWorkspaceIfNeeded()
+            completion?(fixture.workspace)
+        }
         try await fixture.waitForCreation()
         try expect(library.current === original && library.sidebarSessions.isEmpty)
         guard let model = await transport.requestedCreationModel else { throw CheckFailure(description: "Missing creation model ID") }
         try expect(model == "exec-unconfigured/")
-        try await transport.finishCreation(SidebarCreationFixture.snapshot(workspace: fixture.workspace, model: model))
+        let workspace = withoutWorkspace ? nil : fixture.workspace
+        let requestedWorkspace = await transport.requestedWorkspace
+        try expect(requestedWorkspace == (workspace.map { AgentJSON.string($0.path) } ?? .null))
+        try expect(created == 0)
+        try await transport.finishCreation(SidebarCreationFixture.snapshot(workspace: workspace, model: model))
         await library.waitForNavigation()
+        if withoutWorkspace { try expect(created == 1) }
 
         let saved = library.current
         guard let id = saved.currentSessionID else { throw CheckFailure(description: "Providerless session was not saved") }
         try expect(library.error == nil && library.sidebarSessions.map(\.id) == [id])
         try expect(library.models.isEmpty && library.defaultModel.isEmpty)
         let savedPanel = ChatPanel(library: library, conversation: saved)
+        try expect(savedPanel.hasConversation && !savedPanel.canChooseWorkspace)
+        try expect(savedPanel.workspace?.root.path == workspace?.path && saved.summary?.workspace == workspace?.path)
         try expect(savedPanel.canEditDraft && savedPanel.selectedModel.isEmpty && !savedPanel.canSend)
         savedPanel.draft = "Keep this unsent draft"
         savedPanel.send()
@@ -195,6 +212,13 @@ actor SidebarCreationTransport: AgentTransport {
         let changes = await transport.responses.requests.filter { $0.method == "PUT" && $0.path == AgentAPI.path(id, "/model") }
         try expect(changes.count == 1 && savedPanel.canSend && saved.currentSessionID == id)
         try expect(savedPanel.draft == "Keep this unsent draft" && saved.error == nil)
+        if withoutWorkspace {
+            savedPanel.send()
+            await saved.waitUntilIdle()
+            let turns = await transport.responses.requests.filter { $0.path == AgentAPI.path(id, "/turns") }
+            let creations = await transport.creationRequests
+            try expect(turns.count == 1 && creations == 1 && savedPanel.draft.isEmpty)
+        }
     }
 
     func providerlessCreationReusesDisconnectedDefault() async throws {

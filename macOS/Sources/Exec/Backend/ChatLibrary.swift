@@ -200,7 +200,7 @@ import Observation
         guard let id else { return [] }
         return sessionList.filter { $0.parent?.sessionId == id }
     }
-    func hasConversation(_ conversation: ChatStore) -> Bool { conversation.workspace != nil || !conversation.messages.isEmpty || conversation.currentSessionID != nil }
+    func hasConversation(_ conversation: ChatStore) -> Bool { conversation.hasWorkspaceSelection || !conversation.messages.isEmpty }
     var sessionList: [SessionSummary] {
         var summaries = Dictionary(uniqueKeysWithValues: savedSummaries.map { ($0.id, $0) })
         for item in openConversations { if let summary = item.summary { summaries[summary.id] = summary } }
@@ -526,7 +526,7 @@ import Observation
         guard !conversation.busy else { return }
         if conversation.currentSessionID == nil { conversation.systemPrompt = systemPrompt }
         if needsDefault { conversation.selectedModel = newConversationModel; conversation.selectedEffort = effectiveDefaultEffort }
-        if conversation.currentSessionID == nil, conversation.workspace != nil { conversation.scheduleSave() }
+        if conversation.currentSessionID == nil, conversation.hasWorkspaceSelection { conversation.scheduleSave() }
     }
     private func matchesUsageAccount(_ providerID: String) -> Bool {
         guard let account = connectedProviders.first(where: { $0.id == providerID })?.account else { return false }
@@ -671,7 +671,7 @@ import Observation
         }
     }
 
-    func newConversation(onCreated: @escaping @MainActor () -> Void = {}) {
+    func newConversation(withoutWorkspace: Bool = false, onCreated: @escaping @MainActor () -> Void = {}) {
         guard canNavigate else { return }
         if let pendingNewConversation,
            !pendingNewConversation.needsInitialWorkspaceSelection, pendingNewConversation.error == nil { return }
@@ -694,9 +694,10 @@ import Observation
                 }
                 try await checkpoint?()
             }
-            next.requestInitialWorkspaceSelection()
+            if !withoutWorkspace { next.requestInitialWorkspaceSelection() }
             pendingNewConversation = next
             remember(next)
+            if withoutWorkspace { configureWorkspace(nil, in: next) }
         } catch { navigationError = error.localizedDescription }
     }
 
@@ -704,7 +705,7 @@ import Observation
         guard pendingNewConversation === conversation else { return }
         pendingNewConversation = nil
         // Never discard a request in flight or an uncertain save.
-        if conversation.currentSessionID == nil, conversation.workspace == nil,
+        if !conversation.hasWorkspaceSelection,
            !conversation.isSaving, !conversation.hasUnsentDraft {
             conversation.closePresentation()
             openConversations.removeAll { $0 === conversation }
@@ -729,14 +730,20 @@ import Observation
     private static let unconfiguredModelID = "exec-unconfigured/"
 
     func selectWorkspace(_ url: URL, in destination: ChatStore? = nil) {
-        let destination = destination ?? pendingNewConversation ?? current
+        configureWorkspace(url, in: destination ?? pendingNewConversation ?? current)
+    }
+
+    private func configureWorkspace(_ url: URL?, in destination: ChatStore) {
         guard canModify, destination.canSelectWorkspace,
               openConversations.contains(where: { $0 === destination }) else { return }
         navigate(reportingTo: destination) {
-            let loading = Task.detached(priority: .userInitiated) { try Workspace.load(url) }
-            let workspace = try await withTaskCancellationHandler {
-                try await loading.value
-            } onCancel: { loading.cancel() }
+            var workspace: Workspace?
+            if let url {
+                let loading = Task.detached(priority: .userInitiated) { try Workspace.load(url) }
+                workspace = try await withTaskCancellationHandler {
+                    try await loading.value
+                } onCancel: { loading.cancel() }
+            }
             await destination.waitForPendingSave()
             try Task.checkCancellation()
             try destination.setInitialWorkspace(workspace)

@@ -38,9 +38,12 @@ Exec uses a headless rust backend that [can be run in a docker container](backen
 
 ## Keyboard controls
 
+Click **+** in the Mac sidebar to choose **Choose workspace** or **Without workspace**. Both options support private session files.
+
 | Action                          | Shortcut            |
 | ------------------------------- | ------------------- |
-| New conversation                | ⌘T                  |
+| Choose workspace                | ⌘T                  |
+| New session without workspace   | ⌘⇧T                 |
 | Switch conversations            | ⌘1 - ⌘9             |
 | Detach conversation             | ⌘D                  |
 | Move detached conversation back | ⌘W                  |

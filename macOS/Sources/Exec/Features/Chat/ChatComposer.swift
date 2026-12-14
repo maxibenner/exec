@@ -56,7 +56,7 @@ struct ChatComposer: View {
         store.canNavigate && store.current.canRequestCommands && !efforts.isEmpty
     }
     private var canApprove: Bool {
-        store.canNavigate && store.workspace != nil && store.account != nil && store.current.canSetAutoApproveTools
+        store.canNavigate && store.current.hasWorkspaceSelection && store.account != nil && store.current.canSetAutoApproveTools
     }
     private var choices: [Choice] {
         let items: [Choice]

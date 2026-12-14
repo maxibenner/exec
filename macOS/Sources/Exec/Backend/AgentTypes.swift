@@ -388,7 +388,7 @@ struct AgentApproval: Decodable, Sendable, Equatable {
     let call: AgentCall
     let description: String
     let details: AgentJSON?
-    let workspace: String
+    let workspace: String?
 }
 struct AgentConfiguration: Decodable, Sendable, Equatable {
     let settings: AgentSettings
@@ -420,7 +420,7 @@ struct AgentSnapshot: Decodable, Sendable, Equatable {
     let id: UUID
     let model: String
     let supportsCompaction: Bool?
-    let workspace: String
+    let workspace: String?
     let configuration: AgentConfiguration
     let metadata: AgentMetadata
     var messages: [AgentMessage]

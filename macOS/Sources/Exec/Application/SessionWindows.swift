@@ -43,9 +43,9 @@ import Observation
         }
     }
 
-    func newConversation() {
+    func newConversation(withoutWorkspace: Bool = false) {
         let previousIDs = topLevelSessionIDs
-        library.newConversation { [weak self] in
+        library.newConversation(withoutWorkspace: withoutWorkspace) { [weak self] in
             self?.revealSidebarAfterCreation(previousIDs: previousIDs)
         }
         showMainWindow()

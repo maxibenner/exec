@@ -114,6 +114,23 @@ actor FakeAgentTransport: AgentTransport {
         try expect(configuration.transport.token == configuration.token && !configuration.transport.usesTLS)
     }
 
+    func restoreWithoutWorkspace() async throws {
+        guard case .object(var snapshot) = try Self.fixture(),
+              case .object(var approval) = snapshot["approval"] else {
+            throw CheckFailure(description: "Missing approval fixture")
+        }
+        snapshot["workspace"] = .null
+        approval["workspace"] = .null
+        snapshot["approval"] = .object(approval)
+        let transport = FakeAgentTransport()
+        try await transport.reply(AgentAPI.path(Self.conversationID), .object(snapshot))
+        let store = ChatStore(provider: AgentAccounts(api: AgentAPI(transport: transport)))
+        defer { store.closePresentation() }
+        try await store.loadSession(Self.conversationID)
+        try expect(store.hasWorkspaceSelection && store.workspace == nil && !store.canSelectWorkspace)
+        try expect(store.tools.pendingApproval?.id == Self.approvalID && store.tools.pendingApproval?.directory == nil)
+    }
+
     func snapshotAndApproval() async throws {
         let transport = FakeAgentTransport()
         let provider = AgentAccounts(api: AgentAPI(transport: transport))

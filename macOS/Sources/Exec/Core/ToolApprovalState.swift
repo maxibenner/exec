@@ -8,7 +8,7 @@ import Observation
         enum Kind { case shell, edit, screenshot, other }
         let kind: Kind
         let content: String
-        let directory: URL
+        let directory: URL?
         let filePath: String?
         var timeoutSeconds: Int?
     }
@@ -42,7 +42,7 @@ import Observation
             content = approval.description
         }
         pendingApproval = Approval(id: approval.id, kind: kind, content: content,
-                                   directory: URL(fileURLWithPath: approval.workspace),
+                                   directory: approval.workspace.map { URL(fileURLWithPath: $0) },
                                    filePath: filePath, timeoutSeconds: timeout)
     }
     func resolveApproval(id: UUID, approved: Bool) {

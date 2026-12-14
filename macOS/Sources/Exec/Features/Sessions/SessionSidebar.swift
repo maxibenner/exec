@@ -148,7 +148,7 @@ private struct SidebarPressFeedback: ViewModifier {
 }
 
 struct SidebarNewSessionButton: View {
-    let action: () -> Void
+    let action: (_ withoutWorkspace: Bool) -> Void
 
     var body: some View {
         Group {
@@ -162,11 +162,16 @@ struct SidebarNewSessionButton: View {
         .controlSize(.large)
         .tint(nil)
         .accentColor(nil)
+        .menuStyle(.button)
+        .menuIndicator(.hidden)
         .help("New Session")
     }
 
     private var button: some View {
-        Button(action: action) {
+        Menu {
+            Button("Choose workspace", systemImage: "folder") { action(false) }
+            Button("Without workspace", systemImage: "bubble.left") { action(true) }
+        } label: {
             Label("New Session", systemImage: "plus")
                 .labelStyle(.iconOnly)
                 .foregroundStyle(.primary)

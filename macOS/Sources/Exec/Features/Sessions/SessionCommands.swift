@@ -58,6 +58,12 @@ struct SessionCommands: Commands {
             .keyboardShortcut("t", modifiers: .command)
             .disabled(store?.canNavigate != true)
 
+            Button("New Session Without Workspace") {
+                windows?.newConversation(withoutWorkspace: true)
+            }
+            .keyboardShortcut("t", modifiers: [.command, .shift])
+            .disabled(store?.canNavigate != true)
+
             Button("Delete Session", role: .destructive) {
                 actions?.delete?()
             }

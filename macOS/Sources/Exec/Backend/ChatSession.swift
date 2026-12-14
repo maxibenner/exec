@@ -43,6 +43,8 @@ import CryptoKit
     private(set) var currentSessionID: UUID?
     private(set) var workspace: Workspace?
     private var workspaceChosen = false
+    // A nil folder is a valid selection. Only a fresh, unconfigured draft needs a picker.
+    var hasWorkspaceSelection: Bool { workspaceChosen || currentSessionID != nil || workspace != nil }
     private var commitInheritedWorkspace = false
     private var restoringGeneration: UUID? { didSet { updateThinkingIndicator() } }
     var isRestoringSession: Bool { restoringGeneration != nil }
@@ -373,9 +375,9 @@ import CryptoKit
         self.models = models
         if !busy, selectedModel.isEmpty { selectedModel = models.first?.id ?? "" }
     }
-    func requestInitialWorkspaceSelection() { needsInitialWorkspaceSelection = workspace == nil }
+    func requestInitialWorkspaceSelection() { needsInitialWorkspaceSelection = !hasWorkspaceSelection }
     func consumeInitialWorkspaceSelection() { needsInitialWorkspaceSelection = false }
-    func setInitialWorkspace(_ workspace: Workspace) throws {
+    func setInitialWorkspace(_ workspace: Workspace?) throws {
         guard canSelectWorkspace else { throw ExecError("Choose a workspace in a new conversation.") }
         self.workspace = workspace
         workspaceChosen = true
@@ -480,7 +482,7 @@ import CryptoKit
     private func persistConfiguration(allowInheritedWorkspace: Bool = false) async throws {
         guard !deletedRemotely else { throw ExecError("This conversation was deleted.") }
         guard !configurationUncertain else { throw ExecError("The previous configuration request could not be confirmed. Reopen the conversation before making further changes.") }
-        guard let workspace, !selectedModel.isEmpty else { return }
+        guard hasWorkspaceSelection, !selectedModel.isEmpty else { return }
         // An inherited workspace can be saved before sending; the backend keeps it
         // editable until the first accepted input.
         guard currentSessionID != nil || workspaceChosen || commitInheritedWorkspace || allowInheritedWorkspace else { return }
@@ -510,12 +512,12 @@ import CryptoKit
             } else {
                 struct Create: Encodable {
                     let model: String
-                    let workspace: String
+                    let workspace: AgentJSON // Encode an explicit null, never omit the key.
                     let settings: AgentSettings
                     let disabledTools: [String]
                 }
                 let value = try await api.send("POST", "/v1/conversations", body: Create(
-                    model: desiredModel, workspace: workspace.root.path, settings: desiredSettings,
+                    model: desiredModel, workspace: workspace.map { .string($0.root.path) } ?? .null, settings: desiredSettings,
                     disabledTools: desiredDisabledTools.sorted()))
                 try apply(value.decoded(AgentSnapshot.self), preserveSettings: true)
             }
@@ -675,7 +677,7 @@ import CryptoKit
         received = source
         currentSessionID = value.id
         if !commandsClosed { conversationImages.direct.connect(value.id, transport: api.transport) }
-        workspace = Workspace(root: URL(fileURLWithPath: value.workspace))
+        workspace = value.workspace.map { Workspace(root: URL(fileURLWithPath: $0)) }
         if !preserveSettings && !settingsDirty {
             selectedModel = value.model
             selectedEffort = value.configuration.settings.effort
