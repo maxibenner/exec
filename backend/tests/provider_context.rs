@@ -181,6 +181,8 @@ async fn long_thinking_continuation_remains_restorable_after_crossing_256_tool_s
         error: None,
     });
     record.messages.push(Message::User {
+        audio_account: None,
+        audio: vec![],
         paste_ranges: vec![],
         id: new_id(),
         text: "Long synthetic conversation".into(),

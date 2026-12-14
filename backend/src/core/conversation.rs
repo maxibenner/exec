@@ -1,9 +1,12 @@
 mod investigate;
+mod media;
 use super::*;
 use crate::{Error, ProviderFailure, Result, check_cancel};
 use async_trait::async_trait;
 use futures_util::{FutureExt, StreamExt};
 pub(crate) use investigate::{InvestigationAnswer, InvestigationExchange};
+use media::ReplayMedia;
+pub(crate) use media::{AudioTarget, UNSUPPORTED_AUDIO};
 use std::{
     collections::{HashMap, HashSet},
     panic::AssertUnwindSafe,
@@ -32,6 +35,7 @@ pub struct ConversationOptions {
     pub settings: SessionSettings,
     pub checkpoint: Option<Arc<dyn Checkpoint>>,
     pub images: Option<Arc<dyn ImageReader>>,
+    pub audio: Option<Arc<dyn AudioReader>>,
 }
 impl ConversationOptions {
     pub fn new(
@@ -49,12 +53,15 @@ impl ConversationOptions {
             settings: SessionSettings::default(),
             checkpoint: None,
             images: None,
+            audio: None,
         }
     }
 }
 struct Active {
     // Reply text from this turn may be finalized in memory before its checkpoint.
     prior_history_len: usize,
+    // First transcript row not yet assigned to a normal model decision.
+    unrequested_from: usize,
     cancel: CancellationToken,
     finishing: bool,
     compact_only: bool,
@@ -205,6 +212,7 @@ pub struct Conversation {
     persist: Option<Arc<dyn Checkpoint>>,
     checkpoint_lock: tokio::sync::Mutex<()>,
     images: Mutex<Option<Arc<dyn ImageReader>>>,
+    audio: Mutex<Option<Arc<dyn AudioReader>>>,
     events: EventHub,
     input_arrived: Notify,
 }
@@ -327,6 +335,7 @@ impl Conversation {
             persist: options.checkpoint,
             checkpoint_lock: tokio::sync::Mutex::new(()),
             images: Mutex::new(options.images),
+            audio: Mutex::new(options.audio),
             events,
             input_arrived: Notify::new(),
         });
@@ -507,6 +516,9 @@ impl Conversation {
     }
     pub(crate) fn attach_images(&self, images: Arc<dyn ImageReader>) {
         *self.images.lock().unwrap() = Some(images);
+    }
+    pub(crate) fn attach_audio(&self, audio: Arc<dyn AudioReader>) {
+        *self.audio.lock().unwrap() = Some(audio);
     }
     pub fn parent(&self) -> Option<SessionParent> {
         self.state().record.metadata.parent.clone()
@@ -1224,6 +1236,7 @@ impl Conversation {
             instructions,
             false,
             None,
+            None,
         )
     }
     pub(crate) fn submit_attachments_with_naming(
@@ -1232,14 +1245,16 @@ impl Conversation {
         instructions: Option<String>,
         automatic_titles: bool,
         expected_workspace: Option<&str>,
+        audio_target: Option<&AudioTarget>,
     ) -> Result<Submission> {
         let UserInput {
             text,
             images,
             files,
+            audio,
             paste_ranges,
         } = input;
-        validate_message_input(&text, &images, &files, &paste_ranges)?;
+        validate_message_input(&text, &images, &files, &audio, &paste_ranges)?;
         let mut s = self.state();
         if s.disposed {
             return Err(Error::Invalid("Conversation is closed."));
@@ -1255,6 +1270,7 @@ impl Conversation {
         if expected_workspace.is_some_and(|workspace| workspace != s.record.workspace) {
             return Err(Error::Busy);
         }
+        Self::validate_audio_admission(&s, &images, &files, &audio, audio_target)?;
         if let Some(value) = &instructions {
             validate_instructions(value)?;
         }
@@ -1299,6 +1315,7 @@ impl Conversation {
         let cancel = CancellationToken::new();
         s.active = Some(Active {
             prior_history_len: s.record.messages.len(),
+            unrequested_from: s.record.messages.len(),
             cancel: cancel.clone(),
             finishing: false,
             compact_only: false,
@@ -1314,7 +1331,14 @@ impl Conversation {
         let pending = std::mem::take(&mut s.record.pending_input);
         s.record.messages.extend(pending);
         let message_id = new_id();
+        if !audio.is_empty() {
+            s.record.version = s.record.version.max(13);
+        }
         s.record.messages.push(Message::User {
+            audio_account: audio_target
+                .filter(|_| !audio.is_empty())
+                .and_then(|t| t.account.clone()),
+            audio,
             paste_ranges,
             id: message_id.clone(),
             text,
@@ -1349,6 +1373,7 @@ impl Conversation {
         let cancel = CancellationToken::new();
         s.active = Some(Active {
             prior_history_len: s.record.messages.len(),
+            unrequested_from: s.record.messages.len(),
             cancel: cancel.clone(),
             finishing: false,
             compact_only: true,
@@ -1375,7 +1400,7 @@ impl Conversation {
     }
     async fn compact_history(&self, cancel: &CancellationToken, automatic: bool) -> Result<()> {
         check_cancel(cancel)?;
-        let mut request = {
+        let (mut request, media) = {
             let mut s = self.state();
             if !self.provider.supports_compaction(&s.record.model) {
                 return if automatic {
@@ -1431,7 +1456,7 @@ impl Conversation {
             }
             let mut request = self.turn_request(&mut s.record, end, cancel);
             request.effort = None;
-            request
+            (request, ReplayMedia::snapshot(&s.record, end, end)?)
         };
         let call_id = format!("compaction:{}", new_id());
         let index = {
@@ -1462,8 +1487,7 @@ impl Conversation {
             // Persist the activity before starting effectful provider work.
             self.checkpoint(None).await?;
             self.diagnostic(DiagnosticEvent::CompactionStarted, Some(index), None).await;
-            let history = self.state().record.provider_images();
-            self.resolve_images(&mut request, &history, true).await?;
+            self.resolve_media(&mut request, &media, true).await?;
             let mut compaction = Box::pin(self.provider.compact(request));
             let state = loop {
                 tokio::select! {biased;
@@ -1536,20 +1560,22 @@ impl Conversation {
         text: String,
         images: Vec<ImageRef>,
     ) -> Result<String> {
-        self.steer_attachments(operation_id, UserInput::new(text, images, vec![]))
+        self.steer_attachments(operation_id, UserInput::new(text, images, vec![]), None)
     }
     pub(crate) fn steer_attachments(
         &self,
         operation_id: &str,
         input: UserInput<FileRef>,
+        audio_target: Option<&AudioTarget>,
     ) -> Result<String> {
         let UserInput {
             text,
             images,
             files,
+            audio,
             paste_ranges,
         } = input;
-        validate_message_input(&text, &images, &files, &paste_ranges)?;
+        validate_message_input(&text, &images, &files, &audio, &paste_ranges)?;
         let mut s = self.state();
         if s.storage_error.is_some() {
             return Err(Error::Storage);
@@ -1579,12 +1605,20 @@ impl Conversation {
         {
             return Err(Error::Invalid("Image is not owned by this conversation."));
         }
+        Self::validate_audio_admission(&s, &images, &files, &audio, audio_target)?;
         if s.record.pending_input.len() >= 32 {
             return Err(Error::Busy);
         }
         let id = new_id();
         s.record.metadata.activity_at = SessionMetadata::activity();
+        if !audio.is_empty() {
+            s.record.version = s.record.version.max(13);
+        }
         s.record.pending_input.push(Message::User {
+            audio_account: audio_target
+                .filter(|_| !audio.is_empty())
+                .and_then(|t| t.account.clone()),
+            audio,
             paste_ranges,
             files,
             images,
@@ -1870,9 +1904,11 @@ impl Conversation {
                     Error::Provider(_)
                     | Error::ProviderDetailed { .. }
                     | Error::Storage
-                    | Error::Invalid("Agent step limit reached. No further request was sent.") => {
-                        error.to_string()
-                    }
+                    | Error::Invalid(
+                        media::UNSUPPORTED_AUDIO
+                        | NATIVE_MEDIA_LIMIT
+                        | "Agent step limit reached. No further request was sent.",
+                    ) => error.to_string(),
                     _ => "Provider operation failed or returned an incomplete response.".into(),
                 });
             }
@@ -1994,13 +2030,16 @@ impl Conversation {
         ))
     }
     async fn respond(&self, cancel: &CancellationToken) -> Result<(Vec<ToolCall>, bool)> {
-        let (mut request, index, known) = {
+        let (request, media, index, known) = {
             let mut s = self.state();
             // Include input accepted during compaction too. This lock establishes
             // which instructions belong to the response that is about to start.
             self.inject_pending_input(&mut s);
             let end = s.record.messages.len();
             let request = self.turn_request(&mut s.record, end, cancel);
+            let from = s.active.as_ref().unwrap().unrequested_from;
+            let media = ReplayMedia::snapshot(&s.record, end, from)?;
+            s.active.as_mut().unwrap().unrequested_from = end;
             let known: HashSet<String> = s
                 .record
                 .messages
@@ -2020,7 +2059,7 @@ impl Conversation {
                 status: MessageStatus::Streaming,
             });
             self.changed(&s, index);
-            (request, index, known)
+            (request, media, index, known)
         };
         let mut metadata = None;
         let response: Result<(Vec<ToolCall>, bool)> = async {
@@ -2028,15 +2067,17 @@ impl Conversation {
             check_cancel(cancel)?;
             self.diagnostic(DiagnosticEvent::ResponseStarted, Some(index), None)
                 .await;
-            let history = self.state().record.provider_images();
-            self.resolve_images(&mut request, &history, false).await?;
-            check_cancel(cancel)?;
             let illustration_offered = request.tools.iter().any(|tool| tool.name == ILLUSTRATION_TOOL_NAME);
             let mut retry_request = Some(request.clone());
             let mut attempt_request = request;
             loop {
+                self.resolve_media(&mut attempt_request, &media, false).await?;
+                if let Some(retry) = &mut retry_request {
+                    retry.images = attempt_request.images.clone();
+                }
                 let mut known = known.clone();
                 let result = async {
+                    check_cancel(cancel)?;
                     let mut stream = self.provider.stream(attempt_request);
                     let mut calls = vec![];
                     let mut last_save: Option<Instant> = None;
@@ -2209,63 +2250,6 @@ impl Conversation {
         )
         .await;
         response
-    }
-    async fn resolve_images(
-        &self,
-        request: &mut ProviderRequest,
-        history: &HashMap<String, Vec<ImageRef>>,
-        compaction: bool,
-    ) -> Result<Vec<usize>> {
-        let reader = self.images.lock().unwrap().clone();
-        let mut budget = ImageBudget::default();
-        let indices = if compaction {
-            self.provider.compaction_image_context_indices(request)?
-        } else {
-            self.provider.image_context_indices(request)?
-        };
-        let mut selected = Vec::new();
-        // Fit recent images into each provider request without limiting stored history.
-        for &index in indices.iter().rev() {
-            let id = request.message_ids.get(index).ok_or(Error::Internal)?;
-            let Some(refs) = history.get(id) else {
-                continue;
-            };
-            if !self
-                .provider
-                .accepts_images(&request.model, request.cancel.clone())
-                .await?
-            {
-                if let Some(ContextMessage::Tool { text, .. }) = request.messages.get_mut(index) {
-                    text.push_str("\n[Image contents are unavailable to this model. Do not claim to have inspected them.]");
-                    continue;
-                }
-                return Err(Error::Invalid(
-                    "The selected model does not accept image input.",
-                ));
-            }
-            let Some(next) = budget.including(refs) else {
-                if let Some(ContextMessage::User { text } | ContextMessage::Tool { text, .. }) =
-                    request.messages.get_mut(index)
-                {
-                    text.push_str("\n[Older image contents omitted from this request. Do not claim to have inspected them.]");
-                }
-                continue;
-            };
-            budget = next;
-            selected.push((index, refs));
-        }
-        for (index, refs) in selected.into_iter().rev() {
-            let reader = reader
-                .as_ref()
-                .ok_or(Error::Invalid("Image storage is unavailable."))?;
-            let mut inputs = Vec::new();
-            for image in refs {
-                check_cancel(&request.cancel)?;
-                inputs.push(reader.load(image).await?);
-            }
-            request.images.insert(index, inputs);
-        }
-        Ok(indices)
     }
     async fn ask(
         &self,
@@ -2748,6 +2732,8 @@ mod tests {
             s.record.configuration.as_mut().unwrap().instructions_frozen = true;
             s.record.messages = (0..200)
                 .map(|n| Message::User {
+                    audio_account: None,
+                    audio: vec![],
                     paste_ranges: vec![],
                     id: new_id(),
                     text: format!("message {n}"),
@@ -2846,6 +2832,8 @@ mod tests {
                 let mut s = c.state();
                 s.record.messages = (0..200)
                     .map(|n| Message::User {
+                        audio_account: None,
+                        audio: vec![],
                         paste_ranges: vec![],
                         id: new_id(),
                         text: format!("message {n}"),
@@ -2860,6 +2848,8 @@ mod tests {
             {
                 let mut s = c.state();
                 s.record.messages.extend((0..growth).map(|n| Message::User {
+                    audio_account: None,
+                    audio: vec![],
                     paste_ranges: vec![],
                     id: new_id(),
                     text: format!("late message {n}"),
@@ -2923,6 +2913,64 @@ mod tests {
         assert!(!rx.has_changed().unwrap());
     }
 
+    #[tokio::test]
+    async fn file_only_submit_cannot_promote_audio_queued_after_preflight() {
+        let c = Conversation::new(
+            ConversationOptions::new(Arc::new(NoInference), "openai/gpt-6.2-sol", "/test"),
+            None,
+        )
+        .unwrap();
+        let file = FileRef {
+            id: new_id(),
+            name: "ordinary.wav".into(),
+            path: "/synthetic/ordinary.wav".into(),
+            byte_count: 1,
+            sha256: "0".repeat(64),
+        };
+        let input = UserInput::new(String::new(), vec![], vec![file.clone()]);
+        let cancel = CancellationToken::new();
+        let target = c.audio_target(None, &input.audio, &cancel).unwrap();
+        assert!(target.is_none()); // The extension alone needs neither a reader nor a capability.
+        {
+            // Interleaving: another operation was interrupted with a native selection
+            // in the queue while this ordinary file's manifest was being resolved.
+            let mut s = c.state();
+            s.record.version = 13;
+            s.record.operation = Some(Operation {
+                id: new_id(),
+                kind: Some(OperationKind::Turn),
+                state: OperationState::Interrupted,
+                error: None,
+            });
+            s.record.resources.push(ResourceRef {
+                id: file.id.clone(),
+                kind: ResourceKind::File,
+                call_id: String::new(),
+            });
+            s.record.pending_input.push(Message::User {
+                id: new_id(),
+                text: String::new(),
+                audio_account: None,
+                audio: vec![file.id.clone()],
+                files: vec![file],
+                images: vec![],
+                paste_ranges: vec![],
+            });
+        }
+        let before = c.record();
+        before.validate().unwrap();
+        assert!(matches!(
+            c.submit_attachments_with_naming(input, None, false, None, target.as_ref()),
+            Err(Error::Busy)
+        ));
+        let target = c.audio_target(None, &[], &cancel).unwrap().unwrap();
+        assert!(matches!(
+            c.check_audio_target(&target).await,
+            Err(Error::Invalid(UNSUPPORTED_AUDIO))
+        ));
+        assert_eq!(c.record(), before);
+    }
+
     #[test]
     fn stale_workspace_instructions_are_rejected_before_acceptance() {
         let c = Conversation::new(
@@ -2936,6 +2984,7 @@ mod tests {
                 Some("old instructions".into()),
                 false,
                 Some("/old"),
+                None,
             ),
             Err(Error::Busy)
         ));

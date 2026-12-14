@@ -129,6 +129,8 @@ fn history(images: &[ImageRef; 4]) -> ConversationRecord {
         .collect();
     record.messages = vec![
         Message::User {
+            audio_account: None,
+            audio: vec![],
             paste_ranges: vec![],
             id: new_id(),
             text: "old upload".into(),
@@ -423,4 +425,77 @@ async fn investigate_replays_compacted_openai_state_and_only_the_uncovered_image
     assert!(!body["input"].to_string().contains("old upload"));
     assert!(!body.to_string().contains("Exec-Result-Refs:"));
     assert_eq!(sent_images(body), [image_url(&images[2])]);
+}
+
+#[tokio::test]
+async fn retry_and_investigation_reuse_only_still_visible_images() {
+    struct Projected(Arc<FakeProvider>);
+    #[async_trait]
+    impl ChatProvider for Projected {
+        async fn accepts_images(&self, _: &str, _: CancellationToken) -> Result<bool> {
+            Ok(true)
+        }
+        fn image_context_indices(&self, r: &ProviderRequest) -> Result<Vec<usize>> {
+            let start = usize::from(r.provider_state.is_some()); // Continuation covers the upload.
+            Ok((start..r.messages.len()).collect())
+        }
+        fn stream(&self, r: ProviderRequest) -> stream::BoxStream<'static, Result<ProviderEvent>> {
+            self.0.stream(r)
+        }
+    }
+    let chat = FakeProvider::new(vec![
+        response(vec![]), // Early EOF: retry the same decision.
+        answer(),
+        response(vec![
+            ProviderEvent::ToolCall(ToolCall {
+                id: new_id(),
+                name: "list_files".into(),
+                arguments: json!({"path":"."}).as_object().unwrap().clone(),
+            }),
+            ProviderEvent::Metadata {
+                state: Some(json!({"covered":1})),
+                usage: None,
+            },
+            ProviderEvent::Continue,
+        ]),
+        answer(),
+    ]);
+    let reader = Arc::new(Reader::default());
+    let mut options = config(Arc::new(Projected(chat.clone())), reader.clone());
+    options.tools = exec_agent::tools::create_file_tools();
+    let images = images();
+    let mut record = history(&images);
+    let workspace = directory();
+    record.workspace = workspace.path().to_str().unwrap().into();
+    options.workspace.clone_from(&record.workspace);
+    let c = Conversation::new(options, Some(record)).unwrap();
+    assert_eq!(
+        complete(c.submit("continue".into()).unwrap()).await.state,
+        OperationState::Completed
+    );
+    c.investigate("quote", "question?", CancellationToken::new())
+        .await
+        .unwrap();
+
+    let requests = chat.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    for (i, request) in requests.iter().enumerate() {
+        let expected = if i == 3 { &images[1..2] } else { &images[..2] };
+        let sent: Vec<_> = request
+            .images
+            .values()
+            .flatten()
+            .map(|input| input.base64.clone())
+            .collect();
+        assert_eq!(
+            sent,
+            expected
+                .iter()
+                .map(|image| STANDARD.encode(&image.id))
+                .collect::<Vec<_>>()
+        );
+    }
+    // One read per visible image in the parent and one in the independent side request.
+    let expected = [&images[0].id, &images[1].id, &images[0].id, &images[1].id];
+    assert!(reader.loaded.lock().unwrap().iter().eq(expected));
 }

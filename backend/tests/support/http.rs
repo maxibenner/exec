@@ -80,6 +80,8 @@ pub fn request() -> ProviderRequest {
         message_ids: vec![],
         incomplete_message_ids: Default::default(),
         images: Default::default(),
+        audio: Default::default(),
+        audio_admissions: Default::default(),
         instructions: String::new(),
         effort: Some("none".into()),
         provider_state: None,

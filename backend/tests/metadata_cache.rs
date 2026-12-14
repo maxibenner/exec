@@ -45,6 +45,7 @@ impl ChatProvider for Provider {
             efforts: vec![],
             default_effort: None,
             provider: None,
+            accepts_audio: None,
             accepts_images: Some(true),
         }])
     }

@@ -126,6 +126,13 @@ fn project_through(
     summary: Option<&SummaryState>,
     end: usize,
 ) -> Result<Projection> {
+    if request
+        .audio
+        .keys()
+        .any(|&i| !matches!(request.messages.get(i), Some(ContextMessage::User { .. })))
+    {
+        return Err(Error::Invalid("Audio input requires a user message."));
+    }
     if summary.is_none() && end == request.messages.len() {
         let original_indices = (0..end).map(Some).collect();
         return Ok(Projection {
@@ -179,13 +186,17 @@ fn project_through(
         original_indices.push(Some(index));
     }
     let mut images = std::collections::BTreeMap::new();
+    let mut audio = std::collections::BTreeMap::new();
     for (index, original) in original_indices.iter().enumerate() {
-        if let Some(original) = original
-            && let Some(inputs) = request.images.remove(original)
-        {
+        let Some(original) = original else { continue };
+        if let Some(inputs) = request.images.remove(original) {
             images.insert(index, inputs);
         }
+        if let Some(inputs) = request.audio.remove(original) {
+            audio.insert(index, inputs);
+        }
     }
+    request.audio = audio;
     request.messages = messages;
     request.message_ids = ids;
     request
@@ -379,6 +390,13 @@ pub(super) async fn compact(
     let plan = plan(&request, previous, window)?;
     let boundary_id = request.message_ids[plan.end - 1].clone();
     let mut request = project_through(request, previous, plan.end)?.request;
+    if !request.audio.is_empty() {
+        // A text-summary adapter cannot budget or chunk native audio. Never attach
+        // it to a synthetic summary prompt or silently discard it from the prefix.
+        return Err(Error::Invalid(
+            "Text summary compaction does not support audio input.",
+        ));
+    }
     // The previous summary has its own reserved room, rather than consuming the
     // new-history budget. It seeds the rolling summary on the chunk path.
     let history_start = usize::from(previous.is_some());

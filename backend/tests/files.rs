@@ -1,3 +1,7 @@
+#[path = "files/consent.rs"]
+mod consent;
+#[path = "files/replay.rs"]
+mod replay;
 mod support;
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use exec_agent::{core::*, files::FileStore, service::*};

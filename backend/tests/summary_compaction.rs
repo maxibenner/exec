@@ -96,6 +96,8 @@ fn request(turns: usize) -> ProviderRequest {
         message_ids: vec![],
         incomplete_message_ids: Default::default(),
         images: Default::default(),
+        audio: Default::default(),
+        audio_admissions: Default::default(),
         model: "first/model".into(),
         messages: vec![],
         instructions: "Trusted application policy".into(),
@@ -1296,6 +1298,8 @@ async fn chunk_failure_keeps_durable_conversation_summary_usage_and_transcript_u
     let boundary = new_id();
     record.messages = vec![
         Message::User {
+            audio_account: None,
+            audio: vec![],
             paste_ranges: vec![],
             id: new_id(),
             text: "earlier goal".into(),
@@ -1309,6 +1313,8 @@ async fn chunk_failure_keeps_durable_conversation_summary_usage_and_transcript_u
             status: MessageStatus::Completed,
         },
         Message::User {
+            audio_account: None,
+            audio: vec![],
             paste_ranges: vec![],
             id: new_id(),
             text: "inspect output".into(),
@@ -1397,6 +1403,8 @@ async fn compaction_does_not_resolve_unavailable_images_in_retained_turns() {
     });
     for turn in 0..3 {
         record.messages.push(Message::User {
+            audio_account: None,
+            audio: vec![],
             paste_ranges: vec![],
             id: new_id(),
             text: format!("turn {turn}"),

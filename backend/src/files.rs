@@ -16,6 +16,33 @@ pub struct FileStore {
     root: PathBuf,
     identity: Arc<Metadata>,
 }
+enum OwnedRead<'a> {
+    Text(&'a SessionFileRef),
+    Audio(&'a FileRef),
+}
+impl OwnedRead<'_> {
+    fn id(&self) -> &str {
+        match self {
+            Self::Text(text) => &text.file_id,
+            Self::Audio(audio) => &audio.id,
+        }
+    }
+    fn matches_manifest(&self, reference: &FileRef) -> bool {
+        match self {
+            Self::Text(text) => {
+                reference.name == text.name
+                    && reference.sha256 == text.revision
+                    && reference.byte_count <= MAX_SESSION_FILE_BYTES
+            }
+            // FileRef validation already enforces MAX_FILE_BYTES.
+            Self::Audio(audio) => reference == *audio,
+        }
+    }
+    fn allows_links(&self, m: &Metadata) -> bool {
+        matches!(self, Self::Text(_)) || m.nlink() == 1
+    }
+}
+
 /// Input and reference validation must finish before durable ownership is reserved.
 pub(crate) struct PreparedFile {
     session: String,
@@ -69,7 +96,7 @@ impl FileStore {
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(self.index(id)?)?;
-        let reference = self.read_manifest(file, id)?;
+        let reference = self.read_manifest(&file, id)?;
         let path = Path::new(&reference.path);
         let asset = path.parent().ok_or_else(invalid)?;
         let session = asset.parent().ok_or_else(invalid)?;
@@ -94,7 +121,7 @@ impl FileStore {
         }
         Ok(reference)
     }
-    fn read_manifest(&self, file: File, id: &str) -> Result<FileRef> {
+    fn read_manifest(&self, file: &File, id: &str) -> Result<FileRef> {
         let m = file.metadata()?;
         if !m.is_file()
             || m.len() > 8192
@@ -104,7 +131,7 @@ impl FileStore {
             return Err(invalid());
         }
         let mut bytes = Vec::new();
-        (&file).take(8193).read_to_end(&mut bytes)?;
+        file.take(8193).read_to_end(&mut bytes)?;
         if bytes.len() != m.len() as usize || !crate::storage::unchanged(&m, &file.metadata()?) {
             return Err(invalid());
         }
@@ -126,55 +153,69 @@ impl FileStore {
         }
         Ok(reference)
     }
+    /// Blocking read shared by text and audio. Compare the caller's ownership record
+    /// to the private manifest before opening the payload or allocating for its bytes.
+    fn read_owned_bytes(&self, owned: OwnedRead<'_>) -> Result<Vec<u8>> {
+        let id = owned.id();
+        if !valid_id(id) {
+            return Err(invalid());
+        }
+        let root = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&self.root)?;
+        let root_info = root.metadata()?;
+        if root_info.mode() & 0o077 != 0
+            || root_info.uid() != unsafe { libc::getuid() }
+            || !crate::storage::same_file(&root_info, &self.identity)
+        {
+            return Err(invalid());
+        }
+        let (index, before) = open_private_at(&root, &format!("{id}.json"), false)?;
+        if !owned.allows_links(&before) {
+            return Err(invalid());
+        }
+        let reference = self.read_manifest(&index, id)?;
+        if !owned.allows_links(&index.metadata()?) || !owned.matches_manifest(&reference) {
+            return Err(invalid());
+        }
+        // read_manifest validated root/session/id/name. Pin each directory; never
+        // reopen the absolute payload path or follow links during a replacement race.
+        let session_id = Path::new(&reference.path)
+            .strip_prefix(&self.root)
+            .ok()
+            .and_then(|p| p.iter().next())
+            .and_then(|s| s.to_str())
+            .filter(|s| valid_id(s))
+            .ok_or_else(invalid)?;
+        let (session, _) = open_private_at(&root, session_id, true)?;
+        let (asset, _) = open_private_at(&session, id, true)?;
+        let (file, before) = open_private_at(&asset, &reference.name, false)?;
+        if !owned.allows_links(&before) || before.len() != reference.byte_count as u64 {
+            return Err(invalid());
+        }
+        let mut bytes = Vec::with_capacity(reference.byte_count);
+        (&file).take(before.len() + 1).read_to_end(&mut bytes)?;
+        let after = file.metadata()?;
+        if !owned.allows_links(&after)
+            || bytes.len() != reference.byte_count
+            || !crate::storage::unchanged(&before, &after)
+            || format!("{:x}", Sha256::digest(&bytes)) != reference.sha256
+        {
+            return Err(invalid());
+        }
+        Ok(bytes)
+    }
+
     /// Internal only. The caller must select this version from the conversation's SessionFiles.
     pub(crate) async fn load_session_file(&self, owned: SessionFileRef) -> Result<String> {
-        if !valid_session_file_name(&owned.name) || !valid_id(&owned.file_id) {
+        if !valid_session_file_name(&owned.name) {
             return Err(invalid());
         }
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
-            let root = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .open(&store.root)?;
-            let root_info = root.metadata()?;
-            if root_info.mode() & 0o077 != 0
-                || root_info.uid() != unsafe { libc::getuid() }
-                || !crate::storage::same_file(&root_info, &store.identity)
-            {
-                return Err(invalid());
-            }
-            let index = open_private_at(&root, &format!("{}.json", owned.file_id), false)?;
-            let reference = store.read_manifest(index, &owned.file_id)?;
-            if reference.name != owned.name
-                || reference.sha256 != owned.revision
-                || reference.byte_count > MAX_SESSION_FILE_BYTES
-            {
-                return Err(invalid());
-            }
-            // read_manifest has validated root/session/id/name. Pin each directory; never
-            // reopen the absolute payload path or follow links during a replacement race.
-            let session_id = Path::new(&reference.path)
-                .strip_prefix(&store.root)
-                .ok()
-                .and_then(|p| p.iter().next())
-                .and_then(|s| s.to_str())
-                .filter(|s| valid_id(s))
-                .ok_or_else(invalid)?;
-            let session = open_private_at(&root, session_id, true)?;
-            let asset = open_private_at(&session, &owned.file_id, true)?;
-            let file = open_private_at(&asset, &owned.name, false)?;
-            let before = file.metadata()?;
-            if before.len() != reference.byte_count as u64 {
-                return Err(invalid());
-            }
-            let mut bytes = Vec::with_capacity(reference.byte_count);
-            (&file).take(before.len() + 1).read_to_end(&mut bytes)?;
-            if bytes.len() != reference.byte_count
-                || !crate::storage::unchanged(&before, &file.metadata()?)
-                || format!("{:x}", Sha256::digest(&bytes)) != owned.revision
-                || bytes.contains(&0)
-            {
+            let bytes = store.read_owned_bytes(OwnedRead::Text(&owned))?;
+            if bytes.contains(&0) {
                 return Err(invalid());
             }
             let text = String::from_utf8(bytes).map_err(|_| invalid())?;
@@ -282,14 +323,13 @@ impl FileStore {
                 index.write_all(&serde_json::to_vec(&reference).map_err(|_| invalid())?)?;
                 index.sync_all()?;
                 store.check()?;
-                // A complete manifest is published once, without overwriting another asset.
-                fs::hard_link(&staging, store.index(&reference.id)?)?;
+                publish_manifest(&staging, &store.index(&reference.id)?)?;
                 published = true;
                 File::open(&store.root)?.sync_all()?;
                 Ok(reference)
             })();
-            let _ = fs::remove_file(staging);
-            if result.is_err() && !published {
+            if !published {
+                let _ = fs::remove_file(staging);
                 let _ = fs::remove_file(path);
                 let _ = fs::remove_dir(directory);
                 let _ = fs::remove_dir(session);
@@ -357,8 +397,50 @@ impl FileStore {
     }
 }
 
+#[async_trait::async_trait]
+impl AudioReader for FileStore {
+    async fn load_audio(&self, file: &FileRef) -> Result<AudioInput> {
+        file.validate()?;
+        let media_type = audio_media_type(&file.name).ok_or(Error::Invalid(
+            "Unsupported audio attachment. Use WAV, MP3 or M4A.",
+        ))?;
+        let store = self.clone();
+        let owned = file.clone();
+        tokio::task::spawn_blocking(move || {
+            let bytes = store.read_owned_bytes(OwnedRead::Audio(&owned))?;
+            AudioInput::from_verified_bytes(media_type, &bytes)
+        })
+        .await
+        .map_err(|_| Error::Internal)?
+    }
+}
+
+/// Move the complete index into place without replacing an earlier upload. Linking
+/// then unlinking leaves a visible (and, after a crash, persistent) staging alias.
+fn publish_manifest(staged: &Path, index: &Path) -> Result<()> {
+    let staged = CString::new(staged.as_os_str().as_encoded_bytes()).map_err(|_| invalid())?;
+    let index = CString::new(index.as_os_str().as_encoded_bytes()).map_err(|_| invalid())?;
+    // SAFETY: both paths are live, NUL-terminated strings for the duration of the call.
+    #[cfg(target_os = "macos")]
+    let result = unsafe { libc::renamex_np(staged.as_ptr(), index.as_ptr(), libc::RENAME_EXCL) };
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            staged.as_ptr(),
+            libc::AT_FDCWD,
+            index.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
 /// All names are validated single components from a manifest or an owned reference.
-fn open_private_at(parent: &File, name: &str, directory: bool) -> Result<File> {
+fn open_private_at(parent: &File, name: &str, directory: bool) -> Result<(File, Metadata)> {
     let name = CString::new(name).map_err(|_| invalid())?;
     let flags = libc::O_RDONLY
         | libc::O_CLOEXEC
@@ -373,13 +455,11 @@ fn open_private_at(parent: &File, name: &str, directory: bool) -> Result<File> {
     }
     let file = unsafe { File::from_raw_fd(fd) };
     let m = file.metadata()?;
-    if (if directory { !m.is_dir() } else { !m.is_file() })
-        || m.uid() != unsafe { libc::getuid() }
-        || m.mode() & 0o077 != 0
-    {
+    let expected_kind = if directory { m.is_dir() } else { m.is_file() };
+    if !expected_kind || m.uid() != unsafe { libc::getuid() } || m.mode() & 0o077 != 0 {
         return Err(invalid());
     }
-    Ok(file)
+    Ok((file, m))
 }
 
 #[cfg(test)]
@@ -457,6 +537,10 @@ mod session_file_tests {
             fs::remove_file(entry).unwrap();
             fs::rename(&moved, entry).unwrap();
         }
+        // Older writers could leave a staging hard link after publication. Text
+        // still checks the pinned manifest and payload, not their link counts.
+        fs::hard_link(&index, store.root.join(format!(".{}.tmp", new_id()))).unwrap();
+        fs::hard_link(path, &moved).unwrap();
         assert_eq!(
             store.load_session_file(owned.clone()).await.unwrap(),
             "<p>OK</p>"

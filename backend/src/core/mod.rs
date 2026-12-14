@@ -31,6 +31,8 @@ pub(crate) use html::{
     IllustrationSource, IllustrationSourceKind, illustration_sources, parse_illustration_sources,
     valid_html_name, valid_session_file_revision,
 };
+mod audio;
+pub use audio::{AudioInput, AudioReader, audio_media_type};
 mod files;
 pub use files::*;
 mod images;

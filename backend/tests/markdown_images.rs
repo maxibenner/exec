@@ -329,6 +329,8 @@ async fn legacy_imported_assets_still_load_and_fork_but_new_attach_calls_fail() 
     });
     record.messages = vec![
         Message::User {
+            audio_account: None,
+            audio: vec![],
             paste_ranges: vec![],
             id: new_id(),
             text: "Show an image".into(),

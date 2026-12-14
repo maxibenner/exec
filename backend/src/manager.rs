@@ -9,6 +9,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     sync::{Arc, Mutex},
 };
+use tokio_util::sync::CancellationToken;
 
 // An untagged struct variant requires an object (not positional fields).
 #[derive(serde::Deserialize)]
@@ -328,6 +329,11 @@ impl AgentManager {
             // closed to work until explicit deletion or a profile reopen.
             conversation.dispose()?;
             c.uncertain_creations.insert(conversation.id.clone());
+        }
+        // Attach under the same lock as insertion so even a concurrent attach_files
+        // covers new sessions and forks finishing their first checkpoint.
+        if let Some(files) = &c.files {
+            conversation.attach_audio(files.clone());
         }
         conversation.attach_changes(&self.changes);
         c.conversations
@@ -1241,15 +1247,19 @@ impl AgentManager {
         images: Vec<ImageRef>,
         file_ids: Vec<String>,
     ) -> Result<Submission> {
-        self.submit_input(id, UserInput::new(text, images, file_ids))
-            .await
+        self.submit_input(
+            id,
+            UserInput::new(text, images, file_ids),
+            &CancellationToken::new(),
+        )
+        .await
     }
     pub(crate) async fn submit_input(
         &self,
         id: &str,
         input: UserInput<String>,
+        cancel: &CancellationToken,
     ) -> Result<Submission> {
-        let input = self.resolve_input(id, input).await?;
         if self.catalog.lock().unwrap().blocks_sessions() {
             return Err(Error::Busy);
         }
@@ -1258,6 +1268,9 @@ impl AgentManager {
             return Err(Error::Busy);
         }
         self.check_delegation_owner(&conversation)?;
+        let (input, target) = self
+            .resolve_input(&conversation, input, None, cancel)
+            .await?;
         let snapshot = conversation.snapshot();
         let instructions = if snapshot.configuration.instructions_frozen {
             None
@@ -1268,11 +1281,13 @@ impl AgentManager {
         if catalog.closed || catalog.blocks_sessions() {
             return Err(Error::Busy);
         }
+        crate::check_cancel(cancel)?;
         conversation.submit_attachments_with_naming(
             input,
             instructions,
             !catalog.library_error && catalog.library.automatic_titles,
             Some(&snapshot.workspace),
+            target.as_ref(),
         )
     }
     fn check_delegation_owner(&self, conversation: &Conversation) -> Result<()> {
@@ -1350,17 +1365,28 @@ impl AgentManager {
         images: Vec<ImageRef>,
         file_ids: Vec<String>,
     ) -> Result<String> {
-        self.steer_input(id, operation_id, UserInput::new(text, images, file_ids))
-            .await
+        self.steer_input(
+            id,
+            operation_id,
+            UserInput::new(text, images, file_ids),
+            &CancellationToken::new(),
+        )
+        .await
     }
     pub(crate) async fn steer_input(
         &self,
         id: &str,
         operation_id: &str,
         input: UserInput<String>,
+        cancel: &CancellationToken,
     ) -> Result<String> {
-        let input = self.resolve_input(id, input).await?;
-        self.get(id)?.steer_attachments(operation_id, input)
+        let conversation = self.get(id)?;
+        let (input, target) = self
+            .resolve_input(&conversation, input, Some(operation_id), cancel)
+            .await?;
+        crate::check_cancel(cancel)?;
+        self.get(id)?
+            .steer_attachments(operation_id, input, target.as_ref())
     }
     pub async fn cancel_pending_input(
         &self,
@@ -1374,23 +1400,43 @@ impl AgentManager {
     }
     async fn resolve_input(
         &self,
-        id: &str,
+        conversation: &Conversation,
         input: UserInput<String>,
-    ) -> Result<UserInput<FileRef>> {
-        let files = self.resolve_files(id, input.files).await?;
-        Ok(UserInput {
-            text: input.text,
-            images: input.images,
-            files,
-            paste_ranges: input.paste_ranges,
-        })
+        operation: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<(UserInput<FileRef>, Option<AudioTarget>)> {
+        let target = conversation.audio_target(operation, &input.audio, cancel)?;
+        let files = tokio::select! { biased;
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            files = self.resolve_files(&conversation.id, input.files) => files?,
+        };
+        if let Some(target) = &target {
+            validate_message_input(
+                &input.text,
+                &input.images,
+                &files,
+                &input.audio,
+                &input.paste_ranges,
+            )?;
+            conversation.check_audio_target(target).await?;
+        }
+        Ok((
+            UserInput {
+                text: input.text,
+                images: input.images,
+                files,
+                audio: input.audio,
+                paste_ranges: input.paste_ranges,
+            },
+            target,
+        ))
     }
     async fn resolve_files(&self, id: &str, ids: Vec<String>) -> Result<Vec<FileRef>> {
         if ids.is_empty() {
             return Ok(vec![]);
         }
         let resources = self.get(id)?.resources();
-        if ids.len() > 4
+        if ids.len() > MAX_MESSAGE_FILES
             || ids.iter().any(|id| {
                 !resources
                     .iter()
@@ -1409,7 +1455,11 @@ impl AgentManager {
         store.resolve(ids).await
     }
     pub(crate) fn attach_files(&self, files: Arc<crate::files::FileStore>) {
-        self.catalog.lock().unwrap().files = Some(files);
+        let mut catalog = self.catalog.lock().unwrap();
+        for conversation in catalog.conversations.values() {
+            conversation.attach_audio(files.clone());
+        }
+        catalog.files = Some(files);
     }
     pub async fn upload_file(
         self: &Arc<Self>,

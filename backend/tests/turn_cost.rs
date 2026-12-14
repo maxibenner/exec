@@ -101,6 +101,8 @@ async fn measure_turn_checkpoints() {
                             text,
                             images: vec![],
                             files: vec![],
+                            audio_account: None,
+                            audio: vec![],
                             paste_ranges: vec![],
                         }
                     } else {

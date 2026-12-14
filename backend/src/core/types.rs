@@ -96,6 +96,8 @@ pub(crate) struct UserInput<F> {
     pub files: Vec<F>,
     #[serde(default)]
     pub paste_ranges: Vec<PasteRange>,
+    #[serde(default)]
+    pub audio: Vec<String>,
 }
 
 impl<F> UserInput<F> {
@@ -105,6 +107,7 @@ impl<F> UserInput<F> {
             images,
             files,
             paste_ranges: vec![],
+            audio: vec![],
         }
     }
 }
@@ -117,6 +120,16 @@ pub enum Message {
         images: Vec<super::ImageRef>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         files: Vec<super::FileRef>,
+        /// Ordered subset of files explicitly selected for native audio input.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        audio: Vec<String>,
+        /// Opaque provider/account stamp captured for this selection, never credentials.
+        #[serde(
+            rename = "audioAccount",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        audio_account: Option<String>,
         #[serde(rename = "pasteRanges", default, skip_serializing_if = "Vec::is_empty")]
         paste_ranges: Vec<PasteRange>,
         id: String,
@@ -138,6 +151,9 @@ pub enum Message {
     },
 }
 impl Message {
+    pub(crate) fn has_audio(&self) -> bool {
+        matches!(self, Self::User { audio, .. } if !audio.is_empty())
+    }
     /// Runtime-owned call IDs reserve this namespace for transcript-only activity.
     /// Both halves use ordinary wire roles so existing clients can render them.
     pub fn is_compaction(&self) -> bool {
@@ -234,8 +250,8 @@ pub fn context(messages: &[Message]) -> Vec<ContextMessage> {
         .iter()
         .filter(|m| m.in_context())
         .filter_map(|m| match m {
-            Message::User { text, files, images, .. } => Some(ContextMessage::User {
-                text: super::image_context(&super::file_context(text, files), images),
+            Message::User { text, files, audio, images, .. } => Some(ContextMessage::User {
+                text: super::image_context(&super::file_context(text, files, audio), images),
             }),
             Message::Assistant {
                 text,
@@ -286,6 +302,16 @@ pub fn context(messages: &[Message]) -> Vec<ContextMessage> {
         })
         .collect()
 }
+pub(crate) const AUDIO_ACCOUNT_MISMATCH: &str = "Audio selection does not belong to this account.";
+pub(crate) const AUDIO_UNAVAILABLE: &str =
+    "\n[Audio contents are unavailable to this model. Do not claim to have heard them.]";
+
+/// Admission metadata follows stable user message IDs through request projections.
+#[derive(Clone)]
+pub struct AudioAdmission {
+    pub account: String,
+    pub required: bool,
+}
 #[derive(Clone)]
 pub struct ProviderRequest {
     /// Stable IDs parallel to provider-visible context messages; never provider wire identifiers.
@@ -293,6 +319,9 @@ pub struct ProviderRequest {
     /// Terminal incomplete replies have no finalized opaque provider output.
     pub incomplete_message_ids: std::collections::HashSet<String>,
     pub images: std::collections::BTreeMap<usize, Vec<super::ImageInput>>,
+    /// Explicit native audio inputs keyed by provider-visible user message index.
+    pub audio: std::collections::BTreeMap<usize, Vec<super::AudioInput>>,
+    pub audio_admissions: HashMap<String, AudioAdmission>,
     pub model: String,
     pub messages: Vec<ContextMessage>,
     pub instructions: String,
@@ -381,6 +410,8 @@ pub struct ChatModel {
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepts_images: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepts_audio: Option<bool>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -433,6 +464,21 @@ pub trait ChatProvider: Send + Sync {
     }
     async fn accepts_images(&self, _model: &str, _cancel: CancellationToken) -> Result<bool> {
         Ok(false)
+    }
+    /// Local stamp for the intended upload recipient. Never return credentials or personal IDs.
+    fn audio_account(&self, _model: &str) -> Option<String> {
+        None
+    }
+    /// A positive capability attests to the account that supplied the catalog.
+    async fn audio_grant(
+        &self,
+        _model: &str,
+        _cancel: CancellationToken,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+    async fn accepts_audio(&self, model: &str, cancel: CancellationToken) -> Result<bool> {
+        Ok(self.audio_grant(model, cancel).await?.is_some())
     }
     fn supports_image_generation(&self) -> bool {
         false

@@ -64,11 +64,12 @@ impl Conversation {
 /// outside this exact request's schemas (including a mixed valid/invalid batch).
 pub(super) async fn decision(
     provider: &dyn ChatProvider,
+    send: ProviderRequest,
     request: &mut ProviderRequest,
     known: &mut HashSet<String>,
     remaining: usize,
 ) -> Result<(String, Vec<ToolCall>)> {
-    let mut stream = provider.stream(request.clone());
+    let mut stream = provider.stream(send);
     let mut text = String::new();
     let mut calls = Vec::new();
     let mut metadata = None;

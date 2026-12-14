@@ -36,6 +36,8 @@ async fn sessions_larger_than_the_old_limit_reopen_but_oversized_files_are_skipp
             text: "a".repeat(120 * 1024),
             images: vec![],
             files: vec![],
+            audio_account: None,
+            audio: vec![],
             paste_ranges: vec![],
         });
     }
@@ -87,6 +89,8 @@ async fn session_budget_combines_record_and_unique_image_bytes() {
             text: "image".into(),
             images: vec![image.clone()],
             files: vec![],
+            audio_account: None,
+            audio: vec![],
             paste_ranges: vec![],
         });
         if i == 0 {
@@ -95,6 +99,8 @@ async fn session_budget_combines_record_and_unique_image_bytes() {
                 text: "same asset".into(),
                 images: vec![image],
                 files: vec![],
+                audio_account: None,
+                audio: vec![],
                 paste_ranges: vec![],
             });
         }
@@ -593,6 +599,8 @@ fn validation_rejects_orphan_duplicate_and_unpaired_terminal_results() {
     });
     record.messages = vec![
         Message::User {
+            audio_account: None,
+            audio: vec![],
             paste_ranges: vec![],
             files: vec![],
             images: vec![],

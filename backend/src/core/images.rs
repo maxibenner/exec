@@ -9,25 +9,38 @@ pub(crate) const MAX_INLINE_REQUEST_BYTES: usize = 48 * 1024 * 1024;
 const MAX_MESSAGE_IMAGES: usize = 600;
 pub(crate) const MAX_MESSAGE_IMAGE_SIDE: u32 = 8192;
 
-// Track the largest side across groups: adding an older group can lower the
+// Audio and images share one decoded-byte budget. Track the largest image side
+// across groups as well: adding an older group can lower the
 // dimension limit for images already selected. Never evict a newer group.
 #[derive(Default, Clone, Copy)]
-pub(crate) struct ImageBudget {
-    count: usize,
+pub(crate) struct MediaBudget {
+    image_count: usize,
+    audio_count: usize,
     bytes: usize,
     side: u32,
 }
-impl ImageBudget {
-    pub(crate) fn including(mut self, images: &[ImageRef]) -> Option<Self> {
-        self.count = self.count.checked_add(images.len())?;
-        if self.count > MAX_MESSAGE_IMAGES {
+impl MediaBudget {
+    pub(crate) fn including_audio<'a>(
+        mut self,
+        files: impl IntoIterator<Item = &'a super::FileRef>,
+    ) -> Option<Self> {
+        for file in files {
+            self.audio_count = self.audio_count.checked_add(1)?;
+            self.bytes = self.bytes.checked_add(file.byte_count)?;
+        }
+        (self.audio_count <= super::MAX_MESSAGE_FILES && self.bytes <= MAX_MESSAGE_IMAGE_BYTES)
+            .then_some(self)
+    }
+    pub(crate) fn including_images(mut self, images: &[ImageRef]) -> Option<Self> {
+        self.image_count = self.image_count.checked_add(images.len())?;
+        if self.image_count > MAX_MESSAGE_IMAGES {
             return None;
         }
         for image in images {
             self.bytes = self.bytes.checked_add(image.byte_count)?;
             self.side = self.side.max(image.width).max(image.height);
         }
-        let side_limit = if self.count >= 15 {
+        let side_limit = if self.image_count >= 15 {
             4096
         } else {
             MAX_MESSAGE_IMAGE_SIDE
@@ -37,7 +50,7 @@ impl ImageBudget {
 }
 
 pub(crate) fn validate_message_images(images: &[ImageRef]) -> Result<()> {
-    if ImageBudget::default().including(images).is_none() {
+    if MediaBudget::default().including_images(images).is_none() {
         return Err(Error::Invalid(
             "Attach up to 600 images totaling at most 32 MiB; maximum side is 8192 pixels, or 4096 for 15 or more images.",
         ));
@@ -195,12 +208,16 @@ mod message_limits {
         image.byte_count += 1;
         assert!(validate_message_images(std::slice::from_ref(&image)).is_err());
         image.byte_count = 1;
-        let fourteen = ImageBudget::default()
-            .including(&vec![image.clone(); 14])
+        let fourteen = MediaBudget::default()
+            .including_images(&vec![image.clone(); 14])
             .unwrap();
         image.width = 4096;
         image.height = 4096;
-        assert!(fourteen.including(std::slice::from_ref(&image)).is_none());
+        assert!(
+            fourteen
+                .including_images(std::slice::from_ref(&image))
+                .is_none()
+        );
         assert!(validate_message_images(&vec![image.clone(); 600]).is_ok());
         assert!(validate_message_images(&vec![image; 601]).is_err());
     }

@@ -1,4 +1,6 @@
 //! Isolated protocol/authentication regressions, not live-service verification.
+#[path = "openai/audio.rs"]
+mod audio;
 mod support;
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -235,6 +237,8 @@ async fn current_catalog_models_preserve_metadata_routing_and_reasoning_efforts(
                     text: "Hello".into(),
                 }],
                 images: Default::default(),
+                audio: Default::default(),
+                audio_admissions: Default::default(),
                 instructions: String::new(),
                 effort: effort.map(str::to_owned),
                 provider_state: None,
@@ -1245,6 +1249,8 @@ async fn assert_response_failure(
             text: "synthetic user content".into(),
         }],
         images: Default::default(),
+        audio: Default::default(),
+        audio_admissions: Default::default(),
         instructions: String::new(),
         effort: None,
         provider_state: None,
@@ -1641,6 +1647,8 @@ async fn openai_services_and_compaction_use_separate_context_and_keep_only_compa
             },
         ],
         images: Default::default(),
+        audio: Default::default(),
+        audio_admissions: Default::default(),
         instructions: String::new(),
         effort: None,
         provider_state: None,
@@ -2272,6 +2280,8 @@ async fn legacy_compaction_supplements_incomplete_replies_until_recompacted() {
             },
         ],
         images: Default::default(),
+        audio: Default::default(),
+        audio_admissions: Default::default(),
         instructions: String::new(),
         effort: None,
         provider_state: None,

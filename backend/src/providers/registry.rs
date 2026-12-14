@@ -459,6 +459,17 @@ impl ChatProvider for ProviderRegistry {
         }
         provider.accepts_images(&bare, cancel).await
     }
+    fn audio_account(&self, model: &str) -> Option<String> {
+        let (_, bare, provider) = self.route(model).ok()?;
+        provider.audio_account(&bare)
+    }
+    async fn audio_grant(&self, model: &str, cancel: CancellationToken) -> Result<Option<String>> {
+        check_cancel(&cancel)?;
+        let (id, bare, provider) = self.route(model)?;
+        let _access = self.read_access(&id)?;
+        // A stale catalog is useful for display but cannot authorize reading an attachment.
+        provider.audio_grant(&bare, cancel).await
+    }
     fn supports_image_generation(&self) -> bool {
         self.image_provider.is_some()
     }

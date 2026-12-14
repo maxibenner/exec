@@ -132,9 +132,9 @@ impl ConversationRecord {
 
     /// Snapshot eligible image references, not another copy of the transcript.
     /// Adapters select the effective indices after projecting compacted context.
-    pub(super) fn provider_images(&self) -> HashMap<String, Vec<ImageRef>> {
+    pub(super) fn provider_images(&self, end: usize) -> HashMap<String, Vec<ImageRef>> {
         let inspection_enabled = self.metadata.tool_enabled("inspect_file");
-        self.messages
+        self.messages[..end]
             .iter()
             .filter_map(|m| {
                 let refs = match m {
@@ -178,6 +178,8 @@ impl ConversationRecord {
                 .map(|m| m.id().to_owned())
                 .collect(),
             images: Default::default(),
+            audio: Default::default(),
+            audio_admissions: Default::default(),
             provider_state: self.provider_state.clone(),
             model: self.model.clone(),
             instructions: config.instructions(&self.workspace, has_catalog),
@@ -273,7 +275,7 @@ impl ConversationRecord {
             return Err(Error::Invalid("Invalid provider state."));
         }
         let bad = Error::Invalid("Invalid or unsupported conversation record.");
-        if !matches!(self.version, 1..=12)
+        if !matches!(self.version, 1..=13)
             || (self.version < 12 && !self.cleanup_resources.is_empty())
             || (self.version < 11 && !self.tool_availability.is_empty())
             || self
@@ -317,13 +319,18 @@ impl ConversationRecord {
                 Message::User {
                     images,
                     files,
+                    audio,
                     text,
                     paste_ranges,
                     ..
                 } => {
                     validate_paste_ranges(text, paste_ranges)?;
-                    if (self.version < 8 && !files.is_empty())
+                    if (self.version < 13 && !audio.is_empty())
+                        || (self.version < 8 && !files.is_empty())
                         || validate_message_files(files).is_err()
+                        || (!audio.is_empty()
+                            && input_media_budget(MediaBudget::default(), images, files, audio)
+                                .is_err())
                         || files.iter().any(|f| {
                             !self.resources.iter().any(|r| {
                                 r.id == f.id && r.kind == ResourceKind::File && r.call_id.is_empty()
@@ -511,8 +518,9 @@ impl ConversationRecord {
             return Err(bad);
         }
         for message in &self.pending_input {
-            if !matches!(message, Message::User { text, images, files, paste_ranges, .. }
-                if validate_message_input(text, images, files, paste_ranges).is_ok()
+            if !matches!(message, Message::User { text, images, files, audio, paste_ranges, .. }
+                if validate_message_input(text, images, files, audio, paste_ranges).is_ok()
+                    && (self.version >= 13 || audio.is_empty())
                     && (self.version >= 8 || files.is_empty())
                     && files.iter().all(|f| self.resources.iter().any(|r| r.id == f.id && r.kind == ResourceKind::File && r.call_id.is_empty()))
                     && images.iter().all(|image| self.has_public_image(&image.id)))
@@ -522,6 +530,7 @@ impl ConversationRecord {
                 return Err(bad);
             }
         }
+        validate_queued_media(self.pending_input.iter(), &[], &[], &[])?;
         let mut resources = HashSet::new();
         if self.resources.len() + self.cleanup_resources.len() > 4096
             || self

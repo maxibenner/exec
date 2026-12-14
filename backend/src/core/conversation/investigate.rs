@@ -60,6 +60,8 @@ impl InvestigationExchange {
                 text: format!("Selected text:\n{quote}\n\nQuestion:\n{query}"),
                 images: vec![],
                 files: vec![],
+                audio: vec![],
+                audio_account: None,
                 paste_ranges: vec![],
             },
             Message::Assistant {
@@ -140,7 +142,7 @@ impl Conversation {
         validate_question(quote, query)?;
         check_cancel(&caller)?;
         let cancel = caller.child_token();
-        let (mut request, cards, history, context, steps, session) = {
+        let (mut request, cards, media, context, steps, session) = {
             let state = self.state();
             if state.disposed {
                 return Err(Error::Closed);
@@ -174,7 +176,7 @@ impl Conversation {
             (
                 request,
                 references::candidates(&record.messages[..end]),
-                record.provider_images(),
+                ReplayMedia::snapshot(record, end, end)?,
                 context,
                 steps,
                 state.investigation_epoch.clone(),
@@ -201,10 +203,8 @@ impl Conversation {
                     text: serde_json::json!({"quote":quote,"query":query}).to_string(),
                 },
             );
-            let offered = {
-                let visible = self.resolve_images(&mut request, &history, false).await?;
-                references::offer(&mut request, &visible, cards)
-            };
+            let mut cards = Some(cards);
+            let mut offered = vec![];
             let mut known = request
                 .messages
                 .iter()
@@ -216,12 +216,31 @@ impl Conversation {
                 .map(|c| c.id.clone())
                 .collect();
             let mut remaining = MAX_CALLS;
+            let mut previous_images = Default::default();
             for step in 0..steps {
                 check_cancel(&session)?;
                 check_cancel(&cancel)?;
-                let (text, calls) =
-                    research::decision(self.provider.as_ref(), &mut request, &mut known, remaining)
-                        .await?;
+                // Continuations can change opaque state and therefore the effective prefix.
+                let mut send = request.clone();
+                send.images = std::mem::take(&mut previous_images);
+                let visible = self.resolve_media(&mut send, &media, false).await?;
+                if !send.tools.is_empty() {
+                    previous_images = send.images.clone();
+                }
+                if let Some(cards) = cards.take() {
+                    offered = references::offer(&mut send, &visible, cards);
+                    request.instructions.clone_from(&send.instructions);
+                }
+                check_cancel(&session)?;
+                check_cancel(&cancel)?;
+                let (text, calls) = research::decision(
+                    self.provider.as_ref(),
+                    send,
+                    &mut request,
+                    &mut known,
+                    remaining,
+                )
+                .await?;
                 if calls.is_empty() {
                     return references::finish(text, &offered);
                 }

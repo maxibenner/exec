@@ -759,6 +759,7 @@ impl ChatProvider for DeepSeekProvider {
                     efforts,
                     provider: None,
                     default_effort,
+                    accepts_audio: None,
                     accepts_images: model
                         .get("input_modalities")
                         .and_then(Value::as_array)

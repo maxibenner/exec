@@ -596,6 +596,8 @@ struct Steer {
     images: Vec<ImageRef>,
     #[serde(default)]
     files: Vec<String>,
+    #[serde(default)]
+    audio: Vec<String>,
 }
 // An untagged struct variant requires a JSON object, not positional fields.
 #[derive(Deserialize)]
@@ -1504,7 +1506,7 @@ async fn handle(
             }
             let run = options
                 .manager
-                .submit_input(parts[0], submit)
+                .submit_input(parts[0], submit, &request_cancel)
                 .await
                 .map_err(|error| match error {
                     Error::Invalid(message) => ApiError::uncertain(400, message),
@@ -1580,8 +1582,10 @@ async fn handle(
                         text: input.text,
                         images: input.images,
                         files: input.files,
+                        audio: input.audio,
                         paste_ranges: input.paste_ranges,
                     },
+                    &request_cancel,
                 )
                 .await?;
             Ok(json_response(
@@ -1955,6 +1959,8 @@ mod change_tests {
             error: None,
         });
         record.pending_input.push(Message::User {
+            audio_account: None,
+            audio: vec![],
             paste_ranges: vec![],
             id: message_id.clone(),
             text: "retained input".into(),
