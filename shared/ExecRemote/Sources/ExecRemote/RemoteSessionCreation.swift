@@ -114,14 +114,14 @@ public enum RemoteSessionCreation {
         return supported.contains(preferred) ? preferred : ""
     }
 
-    public static func body(workspace: String, model: RemoteJSON, effort: String, settings: RemoteJSON,
+    public static func body(workspace: String?, model: RemoteJSON, effort: String, settings: RemoteJSON,
                             tools: ToolSelection? = nil) -> RemoteJSON {
         var fields: [String: RemoteJSON]
         if case .object(let existing) = settings { fields = existing }
         else { fields = ["systemPrompt": .string(""), "autoApprove": .bool(false)] }
         let supported = model["efforts"].array.contains { $0["id"].string == effort }
         fields["effort"] = supported ? .string(effort) : .null
-        var body: [String: RemoteJSON] = ["workspace": .string(workspace), "model": model["id"], "settings": .object(fields)]
+        var body: [String: RemoteJSON] = ["workspace": workspace.map(RemoteJSON.string) ?? .null, "model": model["id"], "settings": .object(fields)]
         if let disabled = tools?.creationDisabledTools {
             body["disabledTools"] = .array(disabled.map(RemoteJSON.string))
         }

@@ -33,6 +33,13 @@ final class RemoteSessionCreationTests: XCTestCase {
         "effort": .string("high"), "searchModel": .string("fixture/search")
     ])
 
+    func testWorkspaceRequiresAnExplicitChoice() {
+        let request = RemoteSessionCreation.body(workspace: nil, model: model, effort: "high", settings: settings)
+        guard case .object(let fields) = request else { return XCTFail("Expected create object") }
+        XCTAssertEqual(fields["workspace"], .null)
+        XCTAssertEqual(body(.init(library: .null))["workspace"], .string("/Fixture/Workspace"))
+    }
+
     private func library(_ disabled: [String]) -> RemoteJSON {
         .object(["defaultDisabledTools": .array(disabled.map(RemoteJSON.string)), "settings": settings])
     }

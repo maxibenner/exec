@@ -279,8 +279,9 @@ import ExecRemote
                         "directories": .array(directories), "truncated": .bool(false)])
     }
     private func create(_ body: RemoteJSON) throws -> RemoteJSON {
-        guard case .object(let fields) = body, let workspace = body["workspace"].string,
-              folders[workspace] != nil, models.contains(where: { $0["id"] == body["model"] }) else {
+        guard case .object(let fields) = body, let workspace = fields["workspace"],
+              workspace == .null || workspace.string.flatMap({ folders[$0] }) != nil,
+              models.contains(where: { $0["id"] == body["model"] }) else {
             throw RemoteFailure("Invalid fixture session configuration.")
         }
         if ProcessInfo.processInfo.arguments.contains("--orchestration-defaults-fixture") {
@@ -303,7 +304,7 @@ import ExecRemote
         }
         let index = created.count + 1
         let value: RemoteJSON = .object([
-            "id": .string("fixture-new-\(index)"), "workspace": .string(workspace), "model": body["model"],
+            "id": .string("fixture-new-\(index)"), "workspace": workspace, "model": body["model"],
             "configuration": .object(["model": body["model"], "settings": fields["settings"] ?? library["settings"]]),
             "metadata": .object(["title": .string("New Session \(index)"), "disabledTools": .array(disabled),
                                   "activityAt": .number(Date().timeIntervalSince1970 * 1000)]),

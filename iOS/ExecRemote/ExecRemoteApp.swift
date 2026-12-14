@@ -686,7 +686,7 @@ struct NewChatScreen: View {
     let store: RemoteStore
     let created: (String) -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var workspace = ""
+    @State private var workspace: String?
     @State private var model = ""
     @State private var effort = ""
     @State private var tools = RemoteSessionCreation.ToolSelection(library: .null)
@@ -695,16 +695,17 @@ struct NewChatScreen: View {
     private var selectedModel: RemoteJSON { store.models.first { $0.id == model } ?? .null }
 
     var body: some View {
-        let workspaceName = workspace.isEmpty ? nil : folderName(workspace)
+        // Browsing can resume in a recent folder, but only Choose assigns it.
+        let browseFrom = workspace ?? store.conversations.first?["workspace"].string
         let availabilityRequest = store.toolAvailabilityRequest(model: selectedModel, settings: store.library["settings"])
         NavigationStack(path: $path) {
             Form {
                 Section {
-                    NavigationLink(value: SessionSetupPage.folder(name: workspaceName, path: workspace.isEmpty ? nil : workspace, enclosingPath: nil)) {
+                    NavigationLink(value: SessionSetupPage.folder(name: browseFrom.map(folderName), path: browseFrom, enclosingPath: nil)) {
                         Label {
                             VStack(alignment: .leading, spacing: 3) {
-                                Text(workspaceName ?? "Choose Folder").font(.headline)
-                                if !workspace.isEmpty, workspace != "/" {
+                                Text(workspace.map(folderName) ?? "Choose workspace").font(.headline)
+                                if let workspace, workspace != "/" {
                                     Text(workspace).font(.subheadline).foregroundStyle(.secondary)
                                         .lineLimit(2).truncationMode(.middle)
                                 }
@@ -755,7 +756,7 @@ struct NewChatScreen: View {
                     Button("Create", action: createSession)
                         .modifier(PrimaryActionButtonStyle())
                         .tint(AppColors.blue)
-                        .disabled(!workspace.hasPrefix("/") || !initialized || selectedModel.id.isEmpty
+                        .disabled(workspace?.hasPrefix("/") == false || !initialized || selectedModel.id.isEmpty
                                   || store.isCreatingSession || !store.canModifyHost)
                 }.prioritizeConfirmation
             }
@@ -809,7 +810,6 @@ struct NewChatScreen: View {
     private func initializeDefaults() {
         guard !initialized, store.hasLoadedLibrary || store.library != .null else { return }
         initialized = true
-        if workspace.isEmpty { workspace = store.conversations.first?["workspace"].string ?? "" }
         if model.isEmpty { model = store.library["defaultModel"].string ?? store.models.first?.id ?? "" }
         tools = RemoteSessionCreation.ToolSelection(library: store.library)
         resetEffort()

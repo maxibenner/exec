@@ -84,7 +84,7 @@ Tap the gear on the sessions page to open Settings. **General** contains automat
 
 ## Sessions and transcripts
 
-New Session shows the selected workspace and its path, model and reasoning pickers, and a Tools row. Workspace and Tools open in the same navigation stack. When the draft is ready and the host is connected, tap the blue **Create** button to start the session.
+New Session starts at **Choose workspace**. Tap **Create** without choosing a folder to use private session files only. The folder browser can start in a recent workspace, but browsing alone never assigns it. Workspace and Tools open in the same navigation stack. When the draft is ready and the host is connected, tap the blue **Create** button to start the session.
 
 Tapping the workspace or a subfolder immediately shows its name in the navigation bar and its full path in **Location**. If the starting folder is unknown, the title stays **Choose Folder** until the host identifies it. The **up one level** row returns to the enclosing page. Only the new listing fades in after the read succeeds (appearing immediately with Reduce Motion). Touch and hold **Location** to copy the full host path. After loading, **up one level** appears first among the navigation rows only when the host reports a valid parent. Back (including the edge swipe) retraces your steps without changing the draft.
 

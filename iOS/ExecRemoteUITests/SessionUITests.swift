@@ -506,7 +506,7 @@ import UIKit
         XCTAssertTrue(app.navigationBars["New Session"].waitForExistence(timeout: 5))
         try assertOfflineBanner(app, over: ["new-session-form": .any, "Create": .button, "Cancel": .button], fixedFrame: pill)
         let workspace = app.buttons["new-session-workspace"]
-        XCTAssertTrue(workspace.label.contains("/Fixture/Workspace"))
+        XCTAssertTrue(workspace.label.contains("Choose workspace"))
         XCTAssertFalse(workspace.isEnabled, "Host folder browsing must use the native disabled state while offline.")
         XCTAssertFalse(app.buttons["Create"].isEnabled, "A cached valid draft still requires a connected host.")
         workspace.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
@@ -963,7 +963,7 @@ import UIKit
         let app = launch(["--multi-host-fixture"])
         app.buttons["New Session"].tap()
         let workspace = app.buttons["new-session-workspace"]
-        XCTAssertTrue(workspace.label.contains("/Fixture/Projects/Horizon"))
+        XCTAssertTrue(workspace.label.contains("Choose workspace"))
         XCTAssertTrue(app.buttons["new-session-tools"].isHittable)
         XCTAssertFalse(app.switches["new-session-tool-shell"].exists)
         XCTAssertTrue(app.buttons["Create"].isEnabled)
@@ -1003,7 +1003,7 @@ import UIKit
         app.buttons["Copy Path"].tap()
         bar.buttons.firstMatch.tap()
         XCTAssertTrue(workspace.waitForExistence(timeout: 5), "Nested Up must pop, not stack another parent page.")
-        XCTAssertTrue(workspace.label.contains("/Fixture/Projects/Horizon"), "Back discards folder browsing.")
+        XCTAssertTrue(workspace.label.contains("Choose workspace"), "Back discards folder browsing.")
 
         workspace.tap()
         up.tap()
