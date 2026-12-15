@@ -52,6 +52,12 @@ import AppKit
         if shouldQuit { application.terminate(nil) }
     }
 
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        // Ordering out the only Quick Session triggers this even before close().
+        // This is a window transfer, not a quit request. Explicit Quit is separate.
+        finderService.windows?.quickWindows.values.contains { $0.isHandingOff } != true
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if readyToQuit { return .terminateNow }
         if waitingToQuit { return .terminateCancel }

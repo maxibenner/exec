@@ -46,7 +46,7 @@ import Observation
 
     func openQuickSession(workspace: URL, draft: String) throws {
         let session = try library.newQuickSession(workspace: workspace, draft: draft)
-        let controller = QuickSessionController(library: library, session: session, presentation: presentation(for: session))
+        let controller = QuickSessionController(windows: self, session: session, presentation: presentation(for: session))
         let id = session.id
         controller.didContinue = { [weak self] previousIDs in
             guard let self else { return }

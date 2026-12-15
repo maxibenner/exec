@@ -1,12 +1,29 @@
 import AppKit
 import SwiftUI
 
+private final class QuickSessionWindow: NSWindow {
+    weak var sessions: SessionWindows?
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if isKeyWindow, event.type == .keyDown,
+           event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock) == .command,
+           event.charactersIgnoringModifiers?.lowercased() == "q",
+           let main = sessions?.mainWindow, main.isVisible || main.isMiniaturized {
+            if !event.isARepeat { performClose(nil) }
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
 @MainActor final class QuickSessionController: NSWindowController, NSWindowDelegate {
     private let library: ChatLibrary
     private let session: ChatStore
     private let initialDraft: String
     private let continueButton = NSButton(title: "Continue in Exec", target: nil, action: nil)
-    private var closing = false
+    private enum CloseReason { case handoff, discard }
+    private var closing: CloseReason?
+    var isHandingOff: Bool { closing == .handoff }
     private var fitsDraft = true
     var didClose: (() -> Void)?
     var didContinue: ((Set<UUID>) -> Void)?
@@ -14,14 +31,15 @@ import SwiftUI
         await SessionDeletionConfirmation.present(alert, in: window) == .alertSecondButtonReturn
     }
 
-    init(library: ChatLibrary, session: ChatStore, presentation: TranscriptState) {
-        self.library = library
+    init(windows: SessionWindows, session: ChatStore, presentation: TranscriptState) {
+        self.library = windows.library
         self.session = session
         initialDraft = session.draft
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 180),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                              backing: .buffered, defer: false)
+        let window = QuickSessionWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 180),
+                                        styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                                        backing: .buffered, defer: false)
         super.init(window: window)
+        window.sessions = windows
         window.delegate = self
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
@@ -81,8 +99,8 @@ import SwiftUI
     }
 
     @objc private func continueInExec() {
-        guard !closing, let window else { return }
-        closing = true
+        guard closing == nil, let window else { return }
+        closing = .handoff
         // Unmount before changing session ownership. Otherwise SwiftUI can install
         // the main title, toolbar and minimum size in this window for one frame.
         let content = window.contentView
@@ -92,12 +110,12 @@ import SwiftUI
         let previousIDs = Set(library.sessionList.filter { $0.parent == nil }.map(\.id))
         library.continueQuickSession(session, onOpened: { [weak self] in
             guard let self else { return }
-            // Bypass the discard path: the main library now owns this same session.
-            self.close()
+            // Request the destination before retiring the handoff guard.
             self.didContinue?(previousIDs)
+            self.close()
         }, onFailure: { [weak self] message in
             guard let self, let window = self.window else { return }
-            self.closing = false
+            self.closing = nil
             window.contentView = content
             window.animationBehavior = .default
             self.session.error = message
@@ -106,10 +124,10 @@ import SwiftUI
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        guard !closing, sender.attachedSheet == nil else { return false }
-        closing = true
+        guard closing == nil, sender.attachedSheet == nil else { return false }
+        closing = .discard
         Task {
-            defer { closing = false }
+            defer { closing = nil }
             let edited = session.hasUnsentDraft && (session.draft != initialDraft || session.isImportingAttachments ||
                 !session.draftFiles.isEmpty || !session.draftImages.isEmpty)
             if session.busy || edited {

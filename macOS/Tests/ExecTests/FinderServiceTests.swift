@@ -95,7 +95,8 @@ import AppKit
         try expect(button.sendAction(button.action, to: button.target))
         await library.waitForNavigation()
         try expect(library.current === original && session.isTemporary && session.error != nil)
-        try expect(window.isVisible && window.contentView != nil && session.composerDraft == draft && opened == 0)
+        try expect(!controller.isHandingOff && window.isVisible && window.contentView != nil)
+        try expect(session.composerDraft == draft && opened == 0)
         session.error = nil
         try await SessionLifecycleTests.wait("Re-enable Continue in Exec") { button.isEnabled }
         try await fixture.transport.responses.reply(path, snapshot)
@@ -144,15 +145,22 @@ import AppKit
         let path = AgentAPI.path(id, "/promote")
         try await fixture.transport.responses.reply(path, snapshot)
         try await fixture.transport.setCatalog(fixture.roots + [snapshot])
+        let delegate = AppDelegate()
+        delegate.connect(to: windows)
+        let presentation = windows.presentation(for: session)
+        try expect(delegate.applicationShouldTerminateAfterLastWindowClosed(.shared))
         try expect(button.isEnabled && button.sendAction(button.action, to: button.target))
-        // Synchronous disappearance, before creation or promotion can return.
+        // Hiding the only window must not start Quit while promotion is pending.
         try expect(!window.isVisible && content.window == nil && opened == 0)
+        try expect(!delegate.applicationShouldTerminateAfterLastWindowClosed(.shared))
         if !running {
             try await fixture.waitForCreation()
             try await fixture.transport.finishCreation(snapshot)
         }
         await library.waitForNavigation()
         try expect(opened == 1 && library.current === session && session.currentSessionID == id)
+        try expect(windows.presentation(for: library.current) === presentation)
+        try expect(delegate.applicationShouldTerminateAfterLastWindowClosed(.shared))
         try expect(!session.isTemporary && session.busy == running && session.draft == "Draft to keep")
         try expect(windows.quickWindows.isEmpty && window.titleVisibility == .hidden && window.title.isEmpty)
         let requests = await fixture.transport.responses.requests
