@@ -93,6 +93,30 @@ extension PreviewDemo {
         guard store.currentSessionID == child.id else { throw ExecError("Unable to select child") }
         organizer.remove(target)
         guard organizer.membership[first] == nil, store.sessionList.count == 12 else { throw ExecError("Folder deletion lost sessions") }
+        try await checkFolderDeletion(child: child.id)
+    }
+
+    private func checkFolderDeletion(child: UUID) async throws {
+        let folder = organizer.folders[0].id
+        organizer.move(first, to: folder)
+        let before = Set(store.sessionList.map(\.id))
+        let members = Set(before.filter { organizer.membership[$0] == folder })
+        let confirm = windows.confirmSessionDeletion
+        defer { windows.confirmSessionDeletion = confirm }
+        var warning: NSAlert?
+        windows.confirmSessionDeletion = { alert, _ in warning = alert; return .alertSecondButtonReturn }
+        await organizer.deleteFolderAndSessions(folder, windows: windows)
+        guard let warning, warning.messageText == "Delete all sessions",
+              warning.informativeText == "This will permanently stop and delete all sessions inside of this folder.",
+              warning.buttons.map(\.title) == ["Delete", "Cancel"], warning.buttons[0].hasDestructiveAction,
+              warning.buttons[1].keyEquivalent == "\r", Set(store.sessionList.map(\.id)) == before,
+              organizer.membership[first] == folder else { throw ExecError("Invalid deletion warning or cancellation") }
+        windows.confirmSessionDeletion = { _, _ in .alertFirstButtonReturn }
+        await organizer.deleteFolderAndSessions(folder, windows: windows)
+        guard !organizer.folders.contains(where: { $0.id == folder }),
+              Set(store.sessionList.map(\.id)) == before.subtracting(members.union([child])) else {
+            throw ExecError("Folder deletion did not remove exactly its session families")
+        }
     }
 
     private func checkCrossFolderDrops() async throws {
@@ -132,8 +156,12 @@ extension PreviewDemo {
               drag.draggingPasteboard.writeObjects([writer]),
               data.outlineView(list, validateDrop: drag, proposedItem: empty.id, proposedChildIndex: drop) == .move,
               data.outlineView(list, acceptDrop: drag, item: empty.id, childIndex: drop),
-              tree().children[empty.id] == [source], tree().folders[empty.id]?.expanded == true else {
+              tree().children[empty.id] == [source], tree().folders[empty.id]?.expanded == false else {
             throw ExecError("Failed to file session in empty folder")
+        }
+        host.layoutSubtreeIfNeeded()
+        guard !list.isItemExpanded(empty.id), list.row(forItem: source) == -1 else {
+            throw ExecError("A drop opened a collapsed folder")
         }
         guard tree().move(source, into: nil, at: 1, organizer: organizer, store: store),
               tree().roots[1] == source, organizer.membership[source] == nil,

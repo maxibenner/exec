@@ -157,18 +157,18 @@ struct FolderSection: Identifiable {
         }
     }
 
-    func move(_ root: UUID, to folder: UUID?) {
+    func move(_ root: UUID, to folder: UUID?, revealDestination: Bool = true) {
         membership[root] = folder
         rootOrder.removeAll { $0 == root }
         if folder == nil { rootOrder.append(root) }
         moving = nil
-        reveal(root)
+        if revealDestination { reveal(root) }
     }
 
     func place(_ ids: [UUID], in target: FolderSection, at slot: Int, store: ChatLibrary) -> Bool {
         guard layout == .outline, folders.contains(where: { $0.id == target.id }),
               target.insert(ids, at: slot, store: store) else { return false }
-        for id in ids { move(id, to: target.id) }
+        for id in ids { move(id, to: target.id, revealDestination: false) }
         return true
     }
 
@@ -176,14 +176,6 @@ struct FolderSection: Identifiable {
         rootOrder = ids
         let byID = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0) })
         folders = ids.compactMap { byID[$0] }
-    }
-
-    func shift(_ id: UUID, to destination: Int) {
-        guard layout == .outline else { moveFolder(id, to: destination); return }
-        guard let source = rootOrder.firstIndex(of: id), rootOrder.indices.contains(destination) else { return }
-        var ids = rootOrder
-        ids.swapAt(source, destination)
-        setRootOrder(ids)
     }
 
     func newFolder(with session: UUID? = nil) {
@@ -239,6 +231,37 @@ struct FolderSection: Identifiable {
             if let session { move(session, to: folder.id) }
             if layout != .outline { focus = folder.id }
         }
+    }
+
+    private(set) var confirmingDeletion = false
+
+    func deleteFolderAndSessions(_ folder: UUID, windows: SessionWindows) async {
+        guard !confirmingDeletion, folders.contains(where: { $0.id == folder }) else { return }
+        confirmingDeletion = true
+        defer { confirmingDeletion = false }
+        let store = windows.library
+        let roots = store.sessionList.map(\.id).filter { membership[$0] == folder }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Delete all sessions"
+        alert.informativeText = "This will permanently stop and delete all sessions inside of this folder."
+        let delete = alert.addButton(withTitle: "Delete")
+        delete.hasDestructiveAction = true
+        delete.keyEquivalent = ""
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\r"
+        guard await windows.confirmSessionDeletion(alert, windows.mainWindow) == .alertFirstButtonReturn else { return }
+
+        // The library serializes navigation and deletes subagents with each root.
+        // Never delete a newly added member or remove the folder after a failed delete.
+        for id in roots where membership[id] == folder {
+            guard store.canDeleteSession(id) else { return }
+            store.deleteSession(id)
+            await store.waitForNavigation()
+            guard !store.sessionList.contains(where: { $0.id == id }) else { return }
+            membership[id] = nil
+        }
+        guard !store.sessionList.contains(where: { membership[$0.id] == folder }) else { return }
+        remove(folder)
     }
 
     func remove(_ id: UUID) {

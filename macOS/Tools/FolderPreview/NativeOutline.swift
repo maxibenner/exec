@@ -3,6 +3,7 @@ import SwiftUI
 /// One AppKit drag destination handles both insertion lines and drop-on-folder
 /// highlights. The cells still host the application's SwiftUI session families.
 struct NativeOutline: NSViewRepresentable {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let tree: OutlineTree
     let organizer: Organizer
     let store: ChatLibrary
@@ -25,6 +26,7 @@ struct NativeOutline: NSViewRepresentable {
         outline.rowHeight = 42
         outline.focusRingType = .none
         outline.verticalMotionCanBeginDrag = true
+        outline.draggingDestinationFeedbackStyle = reduceMotion ? .regular : .gap
         outline.allowsEmptySelection = true
         let column = NSTableColumn(identifier: .init("session"))
         column.resizingMask = .autoresizingMask
@@ -52,6 +54,7 @@ struct NativeOutline: NSViewRepresentable {
         private var objects: [UUID: NSUUID] = [:]
         private var syncing = false
         private var loaded = false
+        private var dragging = false
 
         init(_ owner: NativeOutline) { self.owner = owner }
 
@@ -63,19 +66,27 @@ struct NativeOutline: NSViewRepresentable {
         }
 
         func update(_ next: NativeOutline, in outline: NSOutlineView) {
-            let changed = !loaded || next.tree.roots != owner.tree.roots || next.tree.children != owner.tree.children
+            let previous = owner.tree
             let reveal = owner.selected != next.selected
             owner = next
             syncing = true
             defer { syncing = false }
-            if changed {
-                loaded = true
-                outline.reloadData()
-            }
-            for (id, folder) in next.tree.folders {
-                let item = object(id)
-                guard outline.isItemExpanded(item) != folder.expanded else { continue }
-                if folder.expanded { outline.expandItem(item) } else { outline.collapseItem(item) }
+            let animate = loaded && !next.reduceMotion
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = animate ? 0.25 : 0
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                if !loaded {
+                    outline.reloadData()
+                    loaded = true
+                } else if previous.roots != next.tree.roots || previous.children != next.tree.children {
+                    updateRows(in: outline, from: previous, to: next.tree)
+                }
+                for (id, folder) in next.tree.folders {
+                    let item = object(id)
+                    guard outline.isItemExpanded(item) != folder.expanded else { continue }
+                    let target = animate ? outline.animator() : outline
+                    if folder.expanded { target.expandItem(item) } else { target.collapseItem(item) }
+                }
             }
             outline.enumerateAvailableRowViews { _, row in
                 guard let id = outline.item(atRow: row) as? UUID,
@@ -86,6 +97,37 @@ struct NativeOutline: NSViewRepresentable {
                 let row = outline.row(forItem: object(id))
                 if row >= 0 { outline.scrollRowToVisible(row) }
             }
+        }
+
+        // A visible move keeps the native row alive. For collapsed parents only
+        // the visible end of the move is inserted/removed; hidden rows aren't loaded.
+        private func updateRows(in outline: NSOutlineView, from old: OutlineTree, to new: OutlineTree) {
+            typealias Change = (id: UUID, parent: NSUUID?, index: Int)
+            var removed: [Change] = [], inserted: [Change] = []
+            func diff(_ parent: UUID?) {
+                let item = parent.map(object)
+                for change in new.items(in: parent).difference(from: old.items(in: parent)) {
+                    switch change {
+                    case let .remove(index, id, _): removed.append((id, item, index))
+                    case let .insert(index, id, _): inserted.append((id, item, index))
+                    }
+                }
+            }
+            diff(nil)
+            for id in old.folders.keys where new.folders[id] != nil && outline.isItemExpanded(object(id)) {
+                diff(id)
+            }
+            guard !removed.isEmpty || !inserted.isEmpty else { return }
+            outline.beginUpdates()
+            if removed.count == 1, inserted.count == 1, removed[0].id == inserted[0].id {
+                let from = removed[0], to = inserted[0]
+                outline.moveItem(at: from.index, inParent: from.parent, to: to.index, inParent: to.parent)
+            } else {
+                // CollectionDifference supplies descending removals, then ascending insertions.
+                for entry in removed { outline.removeItems(at: [entry.index], inParent: entry.parent, withAnimation: .effectFade) }
+                for entry in inserted { outline.insertItems(at: [entry.index], inParent: entry.parent, withAnimation: .effectFade) }
+            }
+            outline.endUpdates()
         }
 
         func outlineView(_ view: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
@@ -107,6 +149,19 @@ struct NativeOutline: NSViewRepresentable {
         }
 
         func outlineView(_ view: NSOutlineView, selectionIndexesForProposedSelection proposedSelectionIndexes: IndexSet) -> IndexSet { [] }
+
+        func outlineView(_ view: NSOutlineView, draggingSession session: NSDraggingSession, willBeginAt screenPoint: NSPoint, forItems items: [Any]) {
+            dragging = true
+        }
+
+        func outlineView(_ view: NSOutlineView, draggingSession session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+            dragging = false
+        }
+
+        func outlineView(_ view: NSOutlineView, shouldExpandItem item: Any) -> Bool {
+            // Do not spring open a collapsed destination while hovering over it.
+            !dragging
+        }
 
         func outlineViewItemDidExpand(_ notification: Notification) { expanded(true, notification) }
         func outlineViewItemDidCollapse(_ notification: Notification) { expanded(false, notification) }
@@ -131,8 +186,11 @@ struct NativeOutline: NSViewRepresentable {
 
         func outlineView(_ view: NSOutlineView, validateDrop info: NSDraggingInfo, proposedItem item: Any?, proposedChildIndex index: Int) -> NSDragOperation {
             guard let source = source(info, in: view) else { return [] }
-            guard let target = item as? UUID else { return index >= 0 ? .move : [] }
             let tree = owner.tree
+            let onFolder = index == NSOutlineViewDropOnItemIndex && tree.sessions[source] != nil
+                && (item as? UUID).map { tree.folders[$0] != nil } == true
+            view.draggingDestinationFeedbackStyle = onFolder || owner.reduceMotion ? .regular : .gap
+            guard let target = item as? UUID else { return index >= 0 ? .move : [] }
             if tree.folders[target] != nil && tree.sessions[source] != nil { return .move }
 
             // A folder cannot nest and a session cannot own another session.

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct PreviewRows<Row: View>: View {
     @Environment(Organizer.self) private var organizer
+    @Environment(SessionWindows.self) private var windows
     let sections: [FolderSection]
     let store: ChatLibrary
     @ViewBuilder let session: (SidebarSessionGroup) -> Row
@@ -11,7 +12,7 @@ struct PreviewRows<Row: View>: View {
             let tree = OutlineTree(sections, order: organizer.rootOrder)
             NativeOutline(tree: tree, organizer: organizer, store: store, selected: store.sidebarSelectionID) { id in
                 if let folder = tree.folders[id] {
-                    return AnyView(FolderHeading(section: folder).environment(organizer))
+                    return AnyView(FolderHeading(section: folder).environment(organizer).environment(windows))
                 }
                 guard let group = tree.sessions[id] else { return AnyView(EmptyView()) }
                 return AnyView(session(group).environment(organizer)

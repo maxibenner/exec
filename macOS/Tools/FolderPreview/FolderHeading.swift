@@ -199,6 +199,7 @@ struct FolderDropTarget: ViewModifier {
 
 private struct FolderActions: View {
     @Environment(Organizer.self) var organizer
+    @Environment(SessionWindows.self) var windows
     let folder: Folder
     var body: some View {
         Button("Create Folder…") { organizer.newFolder() }
@@ -214,13 +215,11 @@ private struct FolderActions: View {
             ))
         }
         Divider()
-        let order = organizer.layout == .outline ? organizer.rootOrder : organizer.folders.map(\.id)
-        if let index = order.firstIndex(of: folder.id) {
-            Button("Move Up") { organizer.shift(folder.id, to: index - 1) }.disabled(index == 0)
-            Button("Move Down") { organizer.shift(folder.id, to: index + 1) }.disabled(index + 1 == order.count)
-        }
-        Divider()
         Button("Remove Folder and Keep Sessions", role: .destructive) { organizer.remove(folder.id) }
+        Button("Delete Folder and All Sessions…", role: .destructive) {
+            Task { await organizer.deleteFolderAndSessions(folder.id, windows: windows) }
+        }
+        .disabled(organizer.confirmingDeletion || !windows.library.canReorderSessions)
     }
 }
 
