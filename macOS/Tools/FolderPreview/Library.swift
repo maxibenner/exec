@@ -30,7 +30,7 @@ struct Samples {
         sessions = [
             Session(title: "Organize the session sidebar", folder: design.id, workspace: "exec", child: "Review spacing",
                     question: "How could folders fit into the existing sidebar?",
-                    reply: "Folders and standalone sessions share one list. Drag a session onto a folder to file it, or drop it between rows to choose its position. The sub-agent stays with its parent."),
+                    reply: "Folders and standalone sessions share one list. Drag a session onto a folder to put it first, or drop it between top-level rows to keep it outside a folder. The sub-agent stays with its parent."),
             Session(title: "Fix sync on wake", folder: platform.id, workspace: "runtime",
                     question: "When should sync resume?", reply: "Refresh once the connection is available. Keep the last snapshot visible during the refresh."),
             Session(title: "App icon studies", folder: design.id, workspace: "exec",
@@ -62,23 +62,6 @@ struct FolderSection: Identifiable {
     var expanded: Bool
     var id: UUID? { folder?.id }
     var visible: [SidebarSessionGroup] { expanded ? groups : [] }
-
-    // Resolve against the destination's roots, not the source section. A new
-    // member of an empty folder needs no change to the global session order.
-    @MainActor func insert(_ moving: [UUID], at slot: Int, store: ChatLibrary) -> Bool {
-        let ids = groups.map(\.id)
-        let roots = store.sidebarSessions.map(\.id)
-        let members = Set(ids)
-        let sources = IndexSet(roots.indices.filter { moving.contains(roots[$0]) })
-        guard store.canReorderSessions, !moving.isEmpty, sources.count == moving.count,
-              roots.filter(members.contains) == ids, (0...ids.count).contains(slot) else { return false }
-        let positions = roots.indices.filter { members.contains(roots[$0]) }
-        if let last = positions.last {
-            let target = slot == positions.count ? last + 1 : positions[slot]
-            store.moveSidebarSessions(from: sources, to: target)
-        }
-        return true
-    }
 }
 
 @MainActor @Observable final class Organizer {
@@ -140,10 +123,16 @@ struct FolderSection: Identifiable {
         if revealDestination { reveal(root) }
     }
 
-    func place(_ ids: [UUID], in target: FolderSection, at slot: Int, store: ChatLibrary) -> Bool {
-        guard folders.contains(where: { $0.id == target.id }),
-              target.insert(ids, at: slot, store: store) else { return false }
-        for id in ids { move(id, to: target.id, revealDestination: false) }
+    func placeFirst(_ id: UUID, in target: FolderSection, store: ChatLibrary) -> Bool {
+        let roots = store.sidebarSessions.map(\.id)
+        guard let folder = target.id, folders.contains(where: { $0.id == folder }),
+              let source = roots.firstIndex(of: id) else { return false }
+        // Folder contents follow catalog order. Empty folders need no reorder.
+        if let first = target.groups.first?.id, first != id {
+            guard let destination = roots.firstIndex(of: first) else { return false }
+            store.moveSidebarSessions(from: [source], to: destination)
+        }
+        move(id, to: folder, revealDestination: false)
         return true
     }
 

@@ -34,6 +34,18 @@ extension PreviewDemo {
               outline.numberOfRows == visible.count + original.count,
               tree.folders[tree.roots[1]] == nil else { throw ExecError("Missing mixed root rows") }
         for index in 0..<outline.numberOfRows { try checkDragWriter(outline, row: index) }
+        for (id, indent) in [(tree.roots[1], CGFloat.zero), (visible[0].id, CGFloat(6))] {
+            let row = outline.row(forItem: id)
+            guard let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: true) else {
+                throw ExecError("Missing session cell")
+            }
+            outline.layoutSubtreeIfNeeded()
+            let frame = cell.convert(cell.bounds, to: outline)
+            let edge = SidebarLayoutMetrics.edgeInset
+            guard frame.minX == edge + indent, frame.maxX == outline.bounds.maxX - edge else {
+                throw ExecError("Unexpected session inset: \(frame) in \(outline.bounds)")
+            }
+        }
         guard tree.move(original[0], into: nil, at: tree.roots.count, organizer: organizer, store: store),
               organizer.folders.last?.expanded == true else { throw ExecError("Lost expansion on move") }
         guard organizer.folders.map(\.id) == expected,
@@ -104,13 +116,16 @@ extension PreviewDemo {
         let source = before.roots.first { before.sessions[$0] != nil }!
         let folder = organizer.folders[0].id
         var expected = before.children[folder]!
-        expected.insert(source, at: 1)
-        guard before.move(source, into: folder, at: 1, organizer: organizer, store: store) else {
-            throw ExecError("Rejected insertion into folder")
+        let drop = NSOutlineViewDropOnItemIndex
+        expected.insert(source, at: 0)
+        guard !before.move(source, into: folder, at: 1, organizer: organizer, store: store),
+              tree().children == before.children,
+              before.move(source, into: folder, at: drop, organizer: organizer, store: store) else {
+            throw ExecError("Only drop-on should file a session")
         }
         await store.waitForNavigation()
         guard tree().children[folder] == expected, !tree().roots.contains(source) else {
-            throw ExecError("Session missed its insertion line")
+            throw ExecError("Session did not land first in the folder")
         }
         let empty = Folder(name: "Empty")
         organizer.save(empty)
@@ -123,23 +138,34 @@ extension PreviewDemo {
         window.contentView = host
         defer { window.contentView = nil }
         host.layoutSubtreeIfNeeded()
-        guard let list = find(NSOutlineView.self, in: host),
+        guard let list = find(FolderOutline.self, in: host),
               let data = list.dataSource as? NativeOutline.Coordinator else { throw ExecError("Missing native outline") }
         let drag = TestDrag(list)
         defer { drag.draggingPasteboard.releaseGlobally() }
-        let drop = NSOutlineViewDropOnItemIndex
         let prior = tree()
+        let header = list.row(forItem: folder)
+        let area = list.rect(ofRow: header).union(list.rect(ofRow: header + expected.count))
         guard let writer = data.outlineView(list, pasteboardWriterForItem: source),
               drag.draggingPasteboard.writeObjects([writer]),
+              data.outlineView(list, validateDrop: drag, proposedItem: folder, proposedChildIndex: drop) == .move,
+              list.feedback == .folder(area),
+              data.outlineView(list, validateDrop: drag, proposedItem: expected.last, proposedChildIndex: drop) == .move,
+              list.feedback == .folder(area),
+              data.outlineView(list, validateDrop: drag, proposedItem: folder, proposedChildIndex: 1) == .move,
+              list.feedback == .folder(area),
+              data.outlineView(list, validateDrop: drag, proposedItem: folder, proposedChildIndex: expected.count) == .move,
+              list.feedback == nil, list.draggingDestinationFeedbackStyle == .regular,
+              data.outlineView(list, validateDrop: drag, proposedItem: nil, proposedChildIndex: 0) == .move,
+              list.feedback == .top, list.visibleRect.contains(list.topMarker), list.bounds.contains(list.topMarker),
               data.outlineView(list, validateDrop: drag, proposedItem: nil, proposedChildIndex: 1) == .move,
-              list.draggingDestinationFeedbackStyle == .regular,
+              list.feedback == nil, list.draggingDestinationFeedbackStyle == .regular,
               data.outlineView(list, validateDrop: drag, proposedItem: empty.id, proposedChildIndex: drop) == .move,
-              list.draggingDestinationFeedbackStyle == .regular,
+              list.feedback == .folder(list.rect(ofRow: list.row(forItem: empty.id))),
               tree().roots == prior.roots, tree().children == prior.children else {
             throw ExecError("Drag validation should preserve native feedback and leave all rows in place")
         }
         guard data.outlineView(list, acceptDrop: drag, item: empty.id, childIndex: drop),
-              tree().children[empty.id] == [source], tree().folders[empty.id]?.expanded == false else {
+              list.feedback == nil, tree().children[empty.id] == [source], tree().folders[empty.id]?.expanded == false else {
             throw ExecError("Failed to file session in empty folder")
         }
         host.layoutSubtreeIfNeeded()

@@ -15,6 +15,9 @@ struct PreviewRows<Row: View>: View {
             }
             guard let group = tree.sessions[id] else { return AnyView(EmptyView()) }
             return AnyView(session(group).environment(organizer)
+                // Supply the native List cell insets around the shared session content.
+                .padding(.horizontal, SidebarLayoutMetrics.edgeInset)
+                .padding(.vertical, 4)
                 .background(Color.primary.opacity(store.sidebarSelectionID == id ? 0.08 : 0), in: .rect(cornerRadius: 8)))
         }
     }
@@ -45,9 +48,9 @@ struct OutlineTree {
     @MainActor func move(_ source: UUID, into parent: UUID?, at index: Int, organizer: Organizer, store: ChatLibrary) -> Bool {
         guard store.canReorderSessions else { return false }
         if let parent {
-            guard let folder = folders[parent], sessions[source] != nil else { return false }
-            let slot = index == NSOutlineViewDropOnItemIndex ? folder.groups.count : index
-            return organizer.place([source], in: folder, at: slot, store: store)
+            guard index == NSOutlineViewDropOnItemIndex, let folder = folders[parent],
+                  sessions[source] != nil else { return false }
+            return organizer.placeFirst(source, in: folder, store: store)
         }
         guard (0...roots.count).contains(index), folders[source] != nil || sessions[source] != nil else { return false }
         var order = roots
