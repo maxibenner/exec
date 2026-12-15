@@ -109,6 +109,7 @@ import CryptoKit
                 }
             } catch {
                 pendingCommands.removeAll()
+                if commandsClosed, error is CancellationError { return }
                 self.error = error.localizedDescription
             }
         }
@@ -1075,6 +1076,9 @@ import CryptoKit
                     try await Task.sleep(for: .milliseconds(100))
                 }
             } catch {
+                // Confirmed quit can close the change stream while Stop is still
+                // reading it. Don't show that expected teardown as a Stop failure.
+                if commandsClosed, error is CancellationError { return }
                 // The parent may save the interrupted result and remove its child
                 // before this cleanup read. Only confirmed absence makes a 404
                 // expected; cancellation/transport/storage failures remain actionable.

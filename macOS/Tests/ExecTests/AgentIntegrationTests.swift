@@ -286,7 +286,8 @@ actor FakeAgentTransport: AgentTransport {
         let preferences = UserDefaults(suiteName: suite)!
         defer { preferences.removePersistentDomain(forName: suite) }
         let transport = FakeAgentTransport()
-        let library = ChatLibrary(provider: AgentAccounts(api: AgentAPI(transport: transport)), preferences: preferences)
+        let api = AgentAPI(transport: transport)
+        let library = ChatLibrary(provider: AgentAccounts(api: api), preferences: preferences)
         try library.current.apply(Self.fixture().decoded(AgentSnapshot.self))
         defer { library.closePresentations() }
         let delegate = AppDelegate()
@@ -303,7 +304,11 @@ actor FakeAgentTransport: AgentTransport {
             alertTitle = alert.messageText
             buttonTitles = alert.buttons.map(\.title)
             alertText = alert.informativeText
-            return await withCheckedContinuation { decision = $0 }
+            let response = await withCheckedContinuation { decision = $0 }
+            // Make the shutdown race deterministic: the Stop read will start
+            // after its change stream is closed, rather than racing the broker.
+            if response == .alertFirstButtonReturn { await api.changes.close() }
+            return response
         }
         delegate.shutdownBackend = {
             shutdowns += 1
@@ -323,10 +328,13 @@ actor FakeAgentTransport: AgentTransport {
         try await wait { decision != nil }
         decision?.resume(returning: .alertFirstButtonReturn); decision = nil
         try await wait { shutdown != nil }
+        try await wait { !library.current.isStopping }
+        let errorDuringShutdown = library.current.error
         try expect(delegate.applicationShouldTerminate(NSApplication.shared) == .terminateCancel)
         try expect(replies == [false] && confirmations == 2 && shutdowns == 1)
         shutdown?.resume(); shutdown = nil
         try await wait { replies == [false, true] }
+        try expect(errorDuringShutdown == nil)
         try expect(delegate.applicationShouldTerminate(NSApplication.shared) == .terminateNow)
     }
 
