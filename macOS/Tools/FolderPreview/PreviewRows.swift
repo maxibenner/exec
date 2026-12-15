@@ -44,6 +44,14 @@ struct OutlineTree {
         roots.compactMap { sessions[$0]?.session }.prefix(9).enumerated().map { ($0.offset + 1, $0.element) }
     }
 
+    // Treat a collapsed folder like an expanded one for deletion navigation.
+    // Empty folders contribute no destinations, and subagents stay with their root.
+    func selectionAfterDeleting(_ id: UUID) -> UUID? {
+        let order = roots.flatMap { children[$0] ?? [$0] }
+        guard let index = order.firstIndex(of: id) else { return nil }
+        return order[..<index].last ?? order.dropFirst(index + 1).first
+    }
+
     func items(in parent: UUID?) -> [UUID] {
         if let parent { return children[parent] ?? [] }
         return roots

@@ -58,15 +58,29 @@ sed '
     let organizer: Organizer
     s/ForEach(store.sessionShortcuts,/ForEach(organizer.outline(SidebarSessionGroup.snapshot(store)).shortcuts,/
 ' "$commands" > "$staging/SessionCommands.swift"
+# Resolve the neighbor before deleting, while the current sidebar still contains
+# the target. Leave the library's confirmation, cascade and failure handling intact.
+library=Sources/Exec/Backend/ChatLibrary.swift
+for hook in 'let rows = sidebarSessions.map' 'let nextID: UUID? = parentID ?? rows.firstIndex' 'if removed.contains(id) || currentRemoved {'; do
+    [[ $(grep -Fc "$hook" "$library") == 1 ]] || { echo "Missing deletion hook: $hook" >&2; exit 1; }
+done
+sed '
+    /^@MainActor @Observable final class ChatLibrary {$/a\
+    @ObservationIgnored var deletionNeighbor: ((ChatLibrary, UUID) -> UUID?)?
+    /let rows = sidebarSessions.map/d
+    /let nextID: UUID? = parentID ?? rows.firstIndex/,/^        }$/c\
+        let nextID = parentID ?? deletionNeighbor?(self, id)
+    s/if removed.contains(id) || currentRemoved {/if currentRemoved {/
+' "$library" > "$staging/ChatLibrary.swift"
 sources=()
 while IFS= read -r file; do sources+=("$file"); done < <(
     find Sources/Exec ../shared/ExecRemote/Sources/ExecRemote -name '*.swift' \
-        ! -name ExecApp.swift ! -name SparkleUpdater.swift ! -name SessionSidebar.swift ! -name SessionCommands.swift | sort
+        ! -name ExecApp.swift ! -name SparkleUpdater.swift ! -name SessionSidebar.swift ! -name SessionCommands.swift ! -name ChatLibrary.swift | sort
 )
 swiftc -swift-version 6 -parse-as-library -whole-module-optimization -target "$(uname -m)-apple-macosx26.0" \
     -I "$exec_transcript_bin/Modules" -L "$exec_transcript_bin" -lExecTranscript \
     -F "$webrtc_slice" -framework WebRTC -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
-    "${sources[@]}" "$staging/SessionSidebar.swift" "$staging/SessionCommands.swift" Tools/FolderPreview/*.swift -o "$bundle/Contents/MacOS/FolderPreview"
+    "${sources[@]}" "$staging/SessionSidebar.swift" "$staging/SessionCommands.swift" "$staging/ChatLibrary.swift" Tools/FolderPreview/*.swift -o "$bundle/Contents/MacOS/FolderPreview"
 copy_exec_transcript_resources "$bundle/Contents/Resources"
 mkdir -p "$bundle/Contents/Frameworks"
 ditto "$webrtc_slice/WebRTC.framework" "$bundle/Contents/Frameworks/WebRTC.framework"

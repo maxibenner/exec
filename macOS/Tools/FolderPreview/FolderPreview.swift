@@ -72,6 +72,9 @@ struct FolderPreview: App {
         accounts = AgentAccounts(api: AgentAPI(transport: PreviewTransport(samples)))
         store = ChatLibrary(provider: accounts, preferences: preferences)
         windows = SessionWindows(library: store)
+        store.deletionNeighbor = { [organizer] library, id in
+            organizer.outline(SidebarSessionGroup.snapshot(library)).selectionAfterDeleting(id)
+        }
     }
 
     func load() async throws {

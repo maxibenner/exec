@@ -112,6 +112,7 @@ extension PreviewDemo {
         organizer.remove(target)
         guard organizer.membership[first] == nil, store.sessionList.count == 12 else { throw ExecError("Folder deletion lost sessions") }
         try await checkFolderDeletion(child: child.id)
+        try await checkDeletionFocus()
     }
 
     // The following root can slide even if the children pop into place. Sample
@@ -196,6 +197,33 @@ extension PreviewDemo {
               Set(store.sessionList.map(\.id)) == before.subtracting(members.union([child])) else {
             throw ExecError("Folder deletion did not remove exactly its session families")
         }
+    }
+
+    private func checkDeletionFocus() async throws {
+        let tree = organizer.outline(SidebarSessionGroup.snapshot(store))
+        let loose = tree.roots.filter { tree.sessions[$0] != nil }
+        guard let folder = organizer.folders.first, !folder.expanded,
+              let members = tree.children[folder.id], members.count >= 2, loose.count >= 3 else {
+            throw ExecError("Missing deletion navigation fixture")
+        }
+        let empty = Folder(name: "Empty")
+        organizer.save(empty)
+        organizer.setRootOrder([loose[1], folder.id, empty.id, loose[0]] + loose.dropFirst(2))
+        func delete(_ id: UUID, expecting next: UUID) async throws {
+            store.deleteSession(id)
+            await store.waitForNavigation()
+            guard store.currentSessionID == next, !store.sessionList.contains(where: { $0.id == id }) else {
+                throw ExecError("Deletion did not preserve sidebar focus order")
+            }
+        }
+        store.openSession(loose[0])
+        await store.waitForNavigation()
+        try await delete(loose[2], expecting: loose[0]) // Unselected row.
+        try await delete(loose[0], expecting: members[1]) // Skip the empty folder above.
+        try await delete(members[1], expecting: members[0])
+        store.openSession(loose[1])
+        await store.waitForNavigation()
+        try await delete(loose[1], expecting: members[0]) // No previous row.
     }
 
     private func checkCrossFolderDrops() async throws {
