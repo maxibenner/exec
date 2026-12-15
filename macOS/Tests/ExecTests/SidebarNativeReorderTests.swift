@@ -42,6 +42,41 @@ import SwiftUI
         }
     }
 
+    func folderDragFeedback() async throws {
+        _ = NSApplication.shared
+        let fixture = try await SidebarCreationFixture(topLevelCount: 2)
+        defer { fixture.close() }
+        let library = fixture.library
+        let folder = Folder(name: "Design")
+        library.organizer.install([folder], order: library.sidebarTree.roots + [folder.id])
+        let host = NSHostingView(rootView: SessionSidebar(store: library, open: { _ in }, delete: { _ in })
+            .environment(fixture.windows))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 480),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        guard let outline = nativeTable(in: host) as? NSOutlineView, outline.numberOfRows == 3 else {
+            throw CheckFailure(description: "Expected two session rows and a folder")
+        }
+        try expect(outline.draggingDestinationFeedbackStyle == .sourceList)
+        for row in 0..<outline.numberOfRows {
+            guard let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: true) as? NSTableCellView,
+                  let component = cell.draggingImageComponents.first, let image = component.contents as? NSImage,
+                  let bitmap = image.representations.first as? NSBitmapImageRep else {
+                throw CheckFailure(description: "Missing sidebar drag content at row \(row)")
+            }
+            // No extra marker slot inside the first row, and no card behind the label.
+            try expect(cell.frame.minY == SidebarLayoutMetrics.rowGap / 2)
+            try expect(component.frame == cell.bounds && !component.frame.isEmpty)
+            try expect(bitmap.colorAt(x: bitmap.pixelsWide / 2, y: 1)?.alphaComponent == 0)
+            let hasContent = (0..<bitmap.pixelsHigh).contains { y in
+                (0..<bitmap.pixelsWide).contains { x in (bitmap.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.5 }
+            }
+            try expect(hasContent)
+        }
+    }
+
     private func nativeTable(in view: NSView) -> NSTableView? {
         if let table = view as? NSTableView { return table }
         for child in view.subviews {

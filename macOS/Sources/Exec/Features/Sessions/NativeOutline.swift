@@ -2,8 +2,33 @@ import SwiftUI
 
 // Align the folder icon and disclosure with the session title and date.
 private let headingInset = 3 * SidebarLayoutMetrics.edgeInset
-// The first row reserves a slot for the 8-point marker and a point on each side.
-private let markerSpace: CGFloat = 10
+
+// AppKit can build the drag from a cell's text and image outlets. Our SwiftUI
+// content occupies a single component, separate from the row's selection.
+private final class SidebarCell: NSTableCellView {
+    let host: NSHostingView<AnyView>
+
+    init(content: AnyView) {
+        host = NSHostingView(rootView: content)
+        super.init(frame: .zero)
+        host.sizingOptions = []
+        host.autoresizingMask = [.width, .height]
+        addSubview(host)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var draggingImageComponents: [NSDraggingImageComponent] {
+        guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return [] }
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        let image = NSImage(size: host.bounds.size)
+        image.addRepresentation(bitmap)
+        let component = NSDraggingImageComponent(key: .label)
+        component.contents = image
+        component.frame = host.frame
+        return [component]
+    }
+}
 
 private final class SidebarRowView: NSTableRowView {
     // A collapsing row loses its outline index before its animation finishes.
@@ -25,11 +50,23 @@ private final class SidebarRowView: NSTableRowView {
     }
 
     var kind = Kind.standalone {
-        didSet { if kind != oldValue { needsLayout = true } }
+        didSet {
+            if kind != oldValue {
+                needsLayout = true
+                needsDisplay = true
+            }
+        }
     }
 
-    var first = false {
-        didSet { if first != oldValue { needsLayout = true } }
+    var showsSelection = false {
+        didSet { if showsSelection != oldValue { needsDisplay = true } }
+    }
+
+    override func drawBackground(in dirtyRect: NSRect) {
+        super.drawBackground(in: dirtyRect)
+        guard showsSelection else { return }
+        NSColor.labelColor.withAlphaComponent(0.08).setFill()
+        NSBezierPath(roundedRect: kind.contentRect(in: bounds), xRadius: 8, yRadius: 8).fill()
     }
 
     override func layout() {
@@ -40,37 +77,12 @@ private final class SidebarRowView: NSTableRowView {
             let x = bounds.maxX - headingInset - button.frame.width
             if button.frame.minX != x { button.frame.origin.x = x }
         }
-        var frame = kind.contentRect(in: bounds)
-        if first {
-            frame.size.height -= markerSpace
-            if isFlipped { frame.origin.y += markerSpace }
-        }
+        let frame = kind.contentRect(in: bounds)
         if !frame.isEmpty, cell.frame != frame { cell.frame = frame }
     }
 }
 
-// Use the same marker for every slot, including the first and last rows.
-final class FolderOutline: NSOutlineView {
-    enum Feedback: Equatable { case insertion(NSRect), folder(NSRect) }
-    var dropTarget: FolderDropTarget?
-    var feedback: Feedback? {
-        didSet {
-            guard feedback != oldValue else { return }
-            if case .folder(let rect) = oldValue { setFolderHighlight(false, in: rect) }
-            if case .folder(let rect) = feedback { setFolderHighlight(true, in: rect) }
-            needsDisplay = true
-        }
-    }
-
-    private func setFolderHighlight(_ highlighted: Bool, in rect: NSRect) {
-        let row = row(at: NSPoint(x: rect.midX, y: rect.midY))
-        if !highlighted { dropTarget?.id = nil }
-        guard row >= 0 else { return }
-        if highlighted { dropTarget?.id = item(atRow: row) as? UUID }
-        let button = rowView(atRow: row, makeIfNecessary: false)?.subviews.first { $0 is NSButton } as? NSButton
-        button?.contentTintColor = highlighted ? .white : nil
-    }
-
+private final class FolderOutline: NSOutlineView {
     override func setFrameSize(_ size: NSSize) {
         let resized = size.width != frame.width
         super.setFrameSize(size)
@@ -90,41 +102,7 @@ final class FolderOutline: NSOutlineView {
         var frame = super.frameOfOutlineCell(atRow: row)
         guard !frame.isEmpty else { return frame }
         frame.origin.x = bounds.maxX - headingInset - frame.width
-        if row == 0 {
-            frame.origin.y += markerSpace
-            frame.size.height -= markerSpace
-        }
         return frame
-    }
-
-    func insertion(before row: Int, nested: Bool = false) -> Feedback {
-        let edge = SidebarLayoutMetrics.edgeInset
-        let left = nested ? 2 * edge : edge
-        let y = row < numberOfRows ? rect(ofRow: row).minY : rect(ofRow: numberOfRows - 1).maxY
-        let top = row == 0 ? y + (markerSpace - 8) / 2 : min(y - 4, bounds.maxY - 9)
-        return .insertion(NSRect(x: left, y: top, width: bounds.width - left - edge, height: 8))
-    }
-
-    override func drawBackground(inClipRect clipRect: NSRect) {
-        super.drawBackground(inClipRect: clipRect)
-        let accent = NSColor.controlAccentColor
-        switch feedback {
-        case .insertion(let marker):
-            let dot = NSRect(origin: marker.origin, size: NSSize(width: marker.height, height: marker.height))
-            accent.setFill()
-            NSBezierPath(ovalIn: dot).fill()
-            NSRect(x: dot.midX, y: dot.midY - 1, width: marker.maxX - dot.midX, height: 2).fill()
-        case .folder(let frame):
-            accent.setFill()
-            let highlight = frame.insetBy(dx: SidebarLayoutMetrics.edgeInset, dy: SidebarLayoutMetrics.rowGap / 2)
-            NSBezierPath(roundedRect: highlight, xRadius: 8, yRadius: 8).fill()
-        case nil: break
-        }
-    }
-
-    override func draggingExited(_ sender: NSDraggingInfo?) {
-        feedback = nil
-        super.draggingExited(sender)
     }
 }
 
@@ -134,7 +112,6 @@ struct NativeOutline: NSViewRepresentable {
     let organizer: Organizer
     let store: ChatLibrary
     let selected: UUID?
-    let dropTarget: FolderDropTarget
     let content: (UUID) -> AnyView
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -145,7 +122,6 @@ struct NativeOutline: NSViewRepresentable {
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         let outline = FolderOutline(frame: scroll.bounds)
-        outline.dropTarget = dropTarget
         outline.style = .sourceList
         outline.headerView = nil
         outline.backgroundColor = .clear
@@ -154,8 +130,6 @@ struct NativeOutline: NSViewRepresentable {
         outline.rowHeight = 54
         outline.focusRingType = .none
         outline.verticalMotionCanBeginDrag = true
-        // Never shift rows until AppKit accepts the drop.
-        outline.draggingDestinationFeedbackStyle = .none
         outline.allowsEmptySelection = true
         let column = NSTableColumn(identifier: .init("session"))
         column.resizingMask = .autoresizingMask
@@ -217,17 +191,10 @@ struct NativeOutline: NSViewRepresentable {
                 }
             }
             var changedHeights = IndexSet()
-            if loaded, previous.roots.first != next.tree.roots.first {
-                // AppKit caches heights by item, including offscreen rows.
-                for id in [previous.roots.first, next.tree.roots.first].compactMap({ $0 }) {
-                    let row = outline.row(forItem: object(id))
-                    if row >= 0 { changedHeights.insert(row) }
-                }
-            }
             loaded = true
             outline.enumerateAvailableRowViews { rowView, row in
                 guard row >= 0, let id = outline.item(atRow: row) as? UUID,
-                      let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: false) as? NSHostingView<AnyView> else { return }
+                      let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: false) as? SidebarCell else { return }
                 // A move into or out of a folder can retain the same row view.
                 if let rowView = rowView as? SidebarRowView {
                     let kind = self.kind(for: id)
@@ -236,9 +203,9 @@ struct NativeOutline: NSViewRepresentable {
                         changedHeights.insert(row)
                     }
                     rowView.kind = kind
-                    rowView.first = row == 0
+                    rowView.showsSelection = next.selected == id
                 }
-                cell.rootView = next.content(id)
+                cell.host.rootView = next.content(id)
             }
             if !changedHeights.isEmpty { outline.noteHeightOfRows(withIndexesChanged: changedHeights) }
             if reveal, let id = next.selected {
@@ -304,51 +271,30 @@ struct NativeOutline: NSViewRepresentable {
             let width = kind(for: id).contentRect(in: view.bounds).width
             guard width > 0 else { return -1 }
             let cell = NSHostingView(rootView: owner.content(id).frame(width: width))
-            let top = id == owner.tree.roots.first ? markerSpace : 0
-            return cell.fittingSize.height + SidebarLayoutMetrics.rowGap + top
+            return cell.fittingSize.height + SidebarLayoutMetrics.rowGap
         }
 
         func outlineView(_ view: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? {
             guard let id = item as? UUID else { return nil }
             let row = SidebarRowView()
             row.kind = kind(for: id)
-            row.first = id == owner.tree.roots.first
+            row.showsSelection = owner.selected == id
             return row
         }
 
         func outlineView(_ view: NSOutlineView, viewFor column: NSTableColumn?, item: Any) -> NSView? {
             guard let id = item as? UUID else { return nil }
-            return NSHostingView(rootView: owner.content(id))
+            return SidebarCell(content: owner.content(id))
         }
 
         func outlineView(_ view: NSOutlineView, selectionIndexesForProposedSelection proposedSelectionIndexes: IndexSet) -> IndexSet { [] }
 
         func outlineView(_ view: NSOutlineView, draggingSession session: NSDraggingSession, willBeginAt screenPoint: NSPoint, forItems items: [Any]) {
             dragging = true
-            // Use just the hosted cell, not a second, wider AppKit card behind it.
-            guard let item = items.first, let id = item as? UUID, owner.tree.sessions[id] != nil else { return }
-            let row = view.row(forItem: item)
-            guard row >= 0, let cell = view.view(atColumn: 0, row: row, makeIfNecessary: false),
-                  let bitmap = cell.bitmapImageRepForCachingDisplay(in: cell.bounds) else { return }
-            cell.cacheDisplay(in: cell.bounds, to: bitmap)
-            let content = NSImage(size: cell.bounds.size)
-            content.addRepresentation(bitmap)
-            let image = NSImage(size: content.size, flipped: false) { rect in
-                NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8).addClip()
-                NSColor.controlBackgroundColor.setFill()
-                rect.fill()
-                content.draw(in: rect)
-                return true
-            }
-            let frame = cell.convert(cell.bounds, to: view)
-            session.enumerateDraggingItems(for: view, classes: [NSPasteboardItem.self]) { drag, _, _ in
-                drag.setDraggingFrame(frame, contents: image)
-            }
         }
 
         func outlineView(_ view: NSOutlineView, draggingSession session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
             dragging = false
-            (view as? FolderOutline)?.feedback = nil
         }
 
         func outlineView(_ view: NSOutlineView, shouldExpandItem item: Any) -> Bool {
@@ -377,19 +323,13 @@ struct NativeOutline: NSViewRepresentable {
         }
 
         func outlineView(_ view: NSOutlineView, validateDrop info: NSDraggingInfo, proposedItem item: Any?, proposedChildIndex index: Int) -> NSDragOperation {
-            guard let outline = view as? FolderOutline else { return [] }
-            var feedback: FolderOutline.Feedback?
-            defer { outline.feedback = feedback }
             guard let source = source(info, in: view) else { return [] }
             let tree = owner.tree
             func rootLine(_ slot: Int) -> NSDragOperation {
                 guard (0...tree.roots.count).contains(slot) else { return [] }
                 // The slots on either side of the source produce the same order.
                 if let from = tree.roots.firstIndex(of: source), slot == from || slot == from + 1 { return [] }
-                let row = slot == tree.roots.count ? view.numberOfRows : view.row(forItem: object(tree.roots[slot]))
-                guard row >= 0 else { return [] }
                 if item != nil { view.setDropItem(nil, dropChildIndex: slot) }
-                feedback = outline.insertion(before: row)
                 return .move
             }
             guard let target = item as? UUID else { return rootLine(index) }
@@ -399,8 +339,7 @@ struct NativeOutline: NSViewRepresentable {
             let header = object(root)
             let row = view.row(forItem: header)
             guard row >= 0, let position = tree.roots.firstIndex(of: root) else { return [] }
-            var rect = view.rect(ofRow: row)
-            if row == 0 { rect = rect.divided(atDistance: markerSpace, from: .minYEdge).remainder }
+            let rect = view.rect(ofRow: row)
             let count = view.isItemExpanded(header) ? view.numberOfChildren(ofItem: header) : 0
             let point = view.convert(info.draggingLocation, from: nil)
             if row == 0, point.y < rect.minY { return rootLine(0) }
@@ -416,7 +355,6 @@ struct NativeOutline: NSViewRepresentable {
                 }
                 guard (0...count).contains(slot), slot != from, slot != from + 1 else { return [] }
                 if parent != nil { view.setDropItem(header, dropChildIndex: slot) }
-                feedback = outline.insertion(before: row + 1 + slot, nested: true)
                 return .move
             }
 
@@ -427,14 +365,12 @@ struct NativeOutline: NSViewRepresentable {
                 if parent != nil || index != NSOutlineViewDropOnItemIndex {
                     view.setDropItem(header, dropChildIndex: NSOutlineViewDropOnItemIndex)
                 }
-                feedback = .folder(rect)
                 return .move
             }
             return rootLine(position + (point.y >= rect.midY || parent != nil || after ? 1 : 0))
         }
 
         func outlineView(_ view: NSOutlineView, acceptDrop info: NSDraggingInfo, item: Any?, childIndex index: Int) -> Bool {
-            (view as? FolderOutline)?.feedback = nil
             guard let source = source(info, in: view) else { return false }
             return owner.organizer.move(source, to: item as? UUID, at: index == NSOutlineViewDropOnItemIndex ? nil : index)
         }
