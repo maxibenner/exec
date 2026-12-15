@@ -11,6 +11,7 @@ extension PreviewDemo {
             throw ExecError("Expected Auto as the default folder color")
         }
         try checkSessionShortcuts(groups)
+        try await checkExpansionMotion()
         let target = organizer.folders[1].id
         organizer.move(first, to: target)
         let visible = organizer.sections(groups).flatMap(\.visible)
@@ -111,6 +112,42 @@ extension PreviewDemo {
         organizer.remove(target)
         guard organizer.membership[first] == nil, store.sessionList.count == 12 else { throw ExecError("Folder deletion lost sessions") }
         try await checkFolderDeletion(child: child.id)
+    }
+
+    // The following root can slide even if the children pop into place. Sample
+    // the hosted session itself in an invisible, composited preview window.
+    private func checkExpansionMotion() async throws {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        organizer.folders[0].expanded = false
+        let host = NSHostingView(rootView: SessionSidebar(store: store, open: windows.openSession, delete: { _ in })
+            .environment(organizer).environment(windows))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 240, height: 700),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        window.orderBack(nil)
+        defer { window.orderOut(nil); window.contentView = nil; organizer.reset() }
+        host.layoutSubtreeIfNeeded()
+        guard let list = find(FolderOutline.self, in: host) else { throw ExecError("Missing outline") }
+        let folder = organizer.folders[0].id
+        let header = list.row(forItem: folder)
+        let last = header + organizer.membership.values.filter { $0 == folder }.count
+        // Let the window finish its initial layout before animating a disclosure.
+        try await Task.sleep(for: .milliseconds(380))
+        withAnimation(.easeInOut(duration: 0.25)) { organizer.folders[0].expanded = true }
+        var previous: CGFloat?
+        for _ in 0..<18 {
+            try await Task.sleep(for: .milliseconds(16))
+            guard list.isItemExpanded(folder),
+                  let cell = list.rowView(atRow: last, makeIfNecessary: false)?.view(atColumn: 0) as? NSView,
+                  let layer = cell.layer?.presentation(), let outline = list.layer?.presentation() else { continue }
+            let y = layer.convert(layer.bounds, to: outline).minY
+            guard y >= list.rect(ofRow: header).maxY, y < list.rect(ofRow: last).minY, layer.opacity == 1 else { continue }
+            if let previous, y > previous { return }
+            previous = y
+        }
+        throw ExecError("Expanded sessions did not slide down beneath the heading")
     }
 
     private func checkSessionShortcuts(_ groups: [SidebarSessionGroup]) throws {

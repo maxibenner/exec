@@ -5,25 +5,31 @@ import SwiftUI
 private final class SidebarRowView: NSTableRowView {
     // A collapsing row loses its outline index before its animation finishes.
     // Keep its layout on the row, including while AppKit lays it out off-list.
-    var heading = false
-    var nested = false {
-        didSet { if nested != oldValue { needsLayout = true } }
+    enum Kind {
+        case heading, standalone, nested
+
+        func contentRect(in bounds: NSRect) -> NSRect {
+            let edge = SidebarLayoutMetrics.edgeInset
+            let inset = self == .heading ? 3 * edge : edge
+            let left = self == .nested ? 2 * edge : inset
+            return NSRect(x: left, y: 0, width: bounds.width - left - inset, height: bounds.height)
+        }
+    }
+
+    var kind = Kind.standalone {
+        didSet { if kind != oldValue { needsLayout = true } }
     }
 
     override func layout() {
         super.layout()
         guard let cell = view(atColumn: 0) as? NSView else { return }
-        let frame = cell.frame
         let edge = SidebarLayoutMetrics.edgeInset
         // Keep the disclosure in its gutter even after moving rows.
-        if heading, let button = subviews.first(where: { $0 is NSButton }), button.frame.minX != edge {
+        if kind == .heading, let button = subviews.first(where: { $0 is NSButton }), button.frame.minX != edge {
             button.frame.origin.x = edge
         }
-        let inset = heading ? 3 * edge : edge
-        let leading = inset + (nested ? edge : 0)
-        let width = bounds.width - inset - leading
-        guard width > 0, leading != frame.minX || width != frame.width else { return }
-        cell.frame = NSRect(x: leading, y: frame.minY, width: width, height: frame.height)
+        let frame = kind.contentRect(in: bounds)
+        if frame.width > 0, cell.frame != frame { cell.frame = frame }
     }
 }
 
@@ -32,6 +38,21 @@ final class FolderOutline: NSOutlineView {
     enum Feedback: Equatable { case insertion(NSRect), folder(NSRect) }
     var feedback: Feedback? {
         didSet { if feedback != oldValue { needsDisplay = true } }
+    }
+
+    override func setFrameSize(_ size: NSSize) {
+        let resized = size.width != frame.width
+        super.setFrameSize(size)
+        guard resized else { return }
+        // AppKit can resize the outline while asking for row heights. Wait until
+        // that pass completes and discard superseded widths during live resize.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.frame.width == size.width, self.numberOfRows > 0 else { return }
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                self.noteHeightOfRows(withIndexesChanged: IndexSet(0..<self.numberOfRows))
+            }
+        }
     }
 
     override func frameOfOutlineCell(atRow row: Int) -> NSRect {
@@ -91,7 +112,7 @@ struct NativeOutline: NSViewRepresentable {
         outline.headerView = nil
         outline.backgroundColor = .clear
         outline.indentationPerLevel = 14
-        outline.usesAutomaticRowHeights = true
+        outline.usesAutomaticRowHeights = false
         outline.rowHeight = 54
         outline.focusRingType = .none
         outline.verticalMotionCanBeginDrag = true
@@ -125,7 +146,6 @@ struct NativeOutline: NSViewRepresentable {
         private var syncing = false
         private var loaded = false
         private var dragging = false
-        private var expandingFolder: UUID?
 
         init(_ owner: NativeOutline) { self.owner = owner }
 
@@ -159,13 +179,22 @@ struct NativeOutline: NSViewRepresentable {
                 }
             }
             loaded = true
+            var changedHeights = IndexSet()
             outline.enumerateAvailableRowViews { rowView, row in
                 guard row >= 0, let id = outline.item(atRow: row) as? UUID,
                       let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: false) as? NSHostingView<AnyView> else { return }
                 // A move into or out of a folder can retain the same row view.
-                (rowView as? SidebarRowView)?.nested = next.organizer.membership[id] != nil
+                if let rowView = rowView as? SidebarRowView {
+                    let kind = self.kind(for: id)
+                    let old = previous.sessions[id], new = next.tree.sessions[id]
+                    if rowView.kind != kind || old?.session.title != new?.session.title || old?.children.count != new?.children.count {
+                        changedHeights.insert(row)
+                    }
+                    rowView.kind = kind
+                }
                 cell.rootView = next.content(id)
             }
+            if !changedHeights.isEmpty { outline.noteHeightOfRows(withIndexesChanged: changedHeights) }
             if reveal, let id = next.selected {
                 let row = outline.row(forItem: object(id))
                 if row >= 0 { outline.scrollRowToVisible(row) }
@@ -204,8 +233,6 @@ struct NativeOutline: NSViewRepresentable {
         }
 
         func outlineView(_ view: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
-            // Stage the children for one animated insertion after the disclosure opens.
-            if let expandingFolder, item as? UUID == expandingFolder { return 0 }
             return owner.tree.items(in: item as? UUID).count
         }
 
@@ -218,11 +245,26 @@ struct NativeOutline: NSViewRepresentable {
             return owner.tree.folders[id] != nil
         }
 
+        private func kind(for id: UUID) -> SidebarRowView.Kind {
+            if owner.tree.folders[id] != nil { return .heading }
+            return owner.organizer.membership[id] == nil ? .standalone : .nested
+        }
+
+        // Automatic height corrections during expansion cancel the child slide.
+        // Measure the real session (including wrapped titles and subagents)
+        // at its final width before AppKit starts the native animation.
+        func outlineView(_ view: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
+            guard let id = item as? UUID else { return -1 }
+            let width = kind(for: id).contentRect(in: view.bounds).width
+            guard width > 0 else { return -1 }
+            let cell = NSHostingView(rootView: owner.content(id).frame(width: width))
+            return cell.fittingSize.height
+        }
+
         func outlineView(_ view: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? {
             guard let id = item as? UUID else { return nil }
             let row = SidebarRowView()
-            row.heading = owner.tree.folders[id] != nil
-            row.nested = owner.organizer.membership[id] != nil
+            row.kind = kind(for: id)
             return row
         }
 
@@ -266,26 +308,7 @@ struct NativeOutline: NSViewRepresentable {
             !dragging
         }
 
-        func outlineViewItemWillExpand(_ notification: Notification) {
-            guard loaded, !owner.reduceMotion else { return }
-            expandingFolder = notification.userInfo?["NSObject"] as? UUID
-        }
-
-        func outlineViewItemDidExpand(_ notification: Notification) {
-            if let id = expandingFolder, let view = notification.object as? NSOutlineView {
-                expandingFolder = nil
-                let children = owner.tree.items(in: id)
-                if !children.isEmpty {
-                    NSAnimationContext.runAnimationGroup { context in
-                        context.duration = 0.25
-                        context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                        view.insertItems(at: IndexSet(children.indices), inParent: object(id), withAnimation: .slideDown)
-                    }
-                }
-            }
-            expanded(true, notification)
-        }
-
+        func outlineViewItemDidExpand(_ notification: Notification) { expanded(true, notification) }
         func outlineViewItemDidCollapse(_ notification: Notification) { expanded(false, notification) }
         private func expanded(_ expanded: Bool, _ notification: Notification) {
             guard !syncing, let id = notification.userInfo?["NSObject"] as? UUID,
