@@ -1,6 +1,6 @@
 import SwiftUI
 
-private struct SidebarSessionGroup: Identifiable {
+struct SidebarSessionGroup: Identifiable {
     let session: SessionSummary
     let children: [SessionSummary]
     var id: UUID { session.id }
@@ -50,82 +50,106 @@ struct SessionSidebar: View {
     var body: some View {
         let sessions = groups
         let rootIDs = sessions.map(\.id)
-        let shortcutIDs = rootIDs.prefix(9)
+        @Bindable var organizer = store.organizer
+        let tree = organizer.outline(sessions)
+        let shortcutIDs = tree.shortcuts.map { $0.session.id }
+        Group {
+            if tree.folders.isEmpty {
+                List {
+                    ForEach(sessions) { group in
+                        sessionRow(group, shortcutIDs: shortcutIDs)
+                    }
+                    .onMove { offsets, destination in
+                        guard rootIDs == store.sidebarSessions.map(\.id) else { return }
+                        store.moveSidebarSessions(from: offsets, to: destination)
+                    }
+                }
+                .listStyle(.sidebar)
+                .animation(rowAnimation, value: rootIDs)
+            } else {
+                FolderRows(tree: tree, store: store) { group in
+                    sessionRow(group, shortcutIDs: shortcutIDs)
+                }
+                .environment(organizer)
+            }
+        }
+        .contentShape(Rectangle())
+        .contextMenu { Button("Create Folder…") { organizer.newFolder() } }
+        .sheet(item: $organizer.editing) { draft in
+            FolderEditor(folder: draft.folder, session: draft.session).environment(organizer)
+        }
+        .sheet(isPresented: Binding(get: { organizer.moving != nil }, set: { if !$0 { organizer.moving = nil } })) {
+            if let root = organizer.moving { FolderDestinationPicker(root: root).environment(organizer) }
+        }
+        .onChange(of: store.sidebarSelectionID) { _, id in
+            guard let id else { return }
+            organizer.reveal(store.sessionList.first(where: { $0.id == id })?.parent?.sessionId ?? id)
+        }
+        .focusable(false)
+        .background(WindowReference { renamePrompt.window = $0 })
+    }
+
+    private func sessionRow(_ group: SidebarSessionGroup, shortcutIDs: [UUID]) -> some View {
         // The native drag image is drawn offscreen. Resolve both label styles in
         // the sidebar's appearance before AppKit snapshots the row.
         let titleColor = Color(Color.primary.resolve(in: environment))
         let detailColor = Color(Color.secondary.resolve(in: environment))
-        // The library paints grey selection; native table selection stays empty.
-        List {
-            ForEach(sessions) { group in
-                let session = group.session
-                VStack(alignment: .leading, spacing: 0) {
-                    SessionRow(session: session, store: store,
-                               rename: { beginRenaming(session) }, delete: { delete(session) })
-                        .modifier(pressFeedback(session.id))
-                        .onTapGesture { activate(session.id) }
-                        .accessibilityAction { activate(session.id) }
-                        .accessibilityAddTraits(store.sidebarSelectionID == session.id ? [.isSelected] : [])
-                    SidebarChildRows(children: group.children, animation: rowAnimation) { child in
-                        SessionChildRowContent(child: child, store: store)
-                            // Include the native row gutters in the background, then
-                            // cancel that padding so the connector/text do not move.
-                            .padding(.horizontal, 16)
-                            .contentShape(Rectangle())
-                            .modifier(pressFeedback(child.id))
-                            .background {
-                                selectionShape
-                                    .fill(store.sidebarSelectionID == child.id ? Color.primary.opacity(0.08) : Color.clear)
-                            }
-                            .padding(.horizontal, -16)
-                            .onTapGesture { activate(child.id) }
-                            .accessibilityAction { activate(child.id) }
-                            .accessibilityAction(named: "Delete Sub-agent") {
-                                if store.canDeleteSession(child.id) { delete(child) }
-                            }
-                            .accessibilityAddTraits(store.sidebarSelectionID == child.id ? [.isSelected] : [])
-                            .overlay {
-                                SessionContextMenu(items: [
-                                    .action("Delete Sub-agent", enabled: store.canDeleteSession(child.id)) { delete(child) }
-                                ])
-                            }
+        let session = group.session
+        return VStack(alignment: .leading, spacing: 0) {
+            SessionRow(session: session, store: store,
+                       rename: { beginRenaming(session) }, delete: { delete(session) })
+                .modifier(pressFeedback(session.id))
+                .onTapGesture { activate(session.id) }
+                .accessibilityAction { activate(session.id) }
+                .accessibilityAddTraits(store.sidebarSelectionID == session.id ? [.isSelected] : [])
+            SidebarChildRows(children: group.children, animation: rowAnimation) { child in
+                SessionChildRowContent(child: child, store: store)
+                    // Include the native row gutters in the background, then
+                    // cancel that padding so the connector/text do not move.
+                    .padding(.horizontal, 16)
+                    .contentShape(Rectangle())
+                    .modifier(pressFeedback(child.id))
+                    .background {
+                        selectionShape
+                            .fill(store.sidebarSelectionID == child.id ? Color.primary.opacity(0.08) : Color.clear)
                     }
-                    SessionRowMetadata(session: session, shortcut: shortcutIDs.firstIndex(of: session.id).map { $0 + 1 })
-                        .padding(.top, 3).padding(.bottom, 5)
-                        .contentShape(Rectangle())
-                        .modifier(pressFeedback(session.id))
-                        .onTapGesture { activate(session.id) }
-                        .accessibilityAction { activate(session.id) }
-                        .overlay {
-                            ParentSessionContextMenu(session: session, store: store,
-                                rename: { beginRenaming(session) }, delete: { delete(session) })
-                        }
+                    .padding(.horizontal, -16)
+                    .onTapGesture { activate(child.id) }
+                    .accessibilityAction { activate(child.id) }
+                    .accessibilityAction(named: "Delete Sub-agent") {
+                        if store.canDeleteSession(child.id) { delete(child) }
+                    }
+                    .accessibilityAddTraits(store.sidebarSelectionID == child.id ? [.isSelected] : [])
+                    .overlay {
+                        SessionContextMenu(items: [
+                            .action("Delete Sub-agent", enabled: store.canDeleteSession(child.id)) { delete(child) }
+                        ])
+                    }
+            }
+            SessionRowMetadata(session: session, shortcut: shortcutIDs.firstIndex(of: session.id).map { $0 + 1 })
+                .padding(.top, 3).padding(.bottom, 5)
+                .contentShape(Rectangle())
+                .modifier(pressFeedback(session.id))
+                .onTapGesture { activate(session.id) }
+                .accessibilityAction { activate(session.id) }
+                .overlay {
+                    ParentSessionContextMenu(session: session, store: store,
+                        rename: { beginRenaming(session) }, delete: { delete(session) })
                 }
-                .foregroundStyle(titleColor, detailColor)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
-                .modifier(SidebarAnimatedHeight(animation: rowAnimation))
-                // Inset the rows, not the scroll view, so its edge effect spans the sidebar.
-                .padding(.horizontal, SidebarLayoutMetrics.edgeInset)
-                .listRowBackground(
-                    selectionShape
-                        .fill(store.sidebarSelectionID == session.id
-                              ? Color.primary.opacity(0.08) : Color.clear)
-                        .padding(.horizontal, SidebarLayoutMetrics.edgeInset)
-                )
-                .moveDisabled(!store.canReorderSessions)
-            }
-            .onMove { offsets, destination in
-                guard rootIDs == store.sidebarSessions.map(\.id) else { return }
-                store.moveSidebarSessions(from: offsets, to: destination)
-            }
         }
-        .listStyle(.sidebar)
-        // Use the same List transaction for a drop and an external catalog change.
-        // A matching persistence echo does not change the IDs or animate again.
-        .animation(rowAnimation, value: rootIDs)
-        .focusable(false)
-        .background(WindowReference { renamePrompt.window = $0 })
+        .foregroundStyle(titleColor, detailColor)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .modifier(SidebarAnimatedHeight(animation: rowAnimation))
+        // Inset the rows, not the scroll view, so its edge effect spans the sidebar.
+        .padding(.horizontal, SidebarLayoutMetrics.edgeInset)
+        .listRowBackground(
+            selectionShape
+                .fill(store.sidebarSelectionID == session.id
+                      ? Color.primary.opacity(0.08) : Color.clear)
+                .padding(.horizontal, SidebarLayoutMetrics.edgeInset)
+        )
+        .moveDisabled(!store.canReorderSessions)
     }
 }
 
@@ -250,9 +274,9 @@ private struct SessionRowMetadata: View {
                     .help("Switch to session (⌘\(shortcut))")
                     .accessibilityLabel("Keyboard shortcut: Command \(shortcut)")
             }
-            if let workspace = session.workspace {
+            if let workspace = session.workspace, !workspace.isEmpty {
                 Text(URL(fileURLWithPath: workspace).lastPathComponent).lineLimit(1).help(workspace)
-            }
+            } else { Text("—") }
             Spacer(minLength: 4)
             if !session.unreadable {
                 Text(session.updatedAt, format: .dateTime.month(.abbreviated).day()).fixedSize()
@@ -318,8 +342,14 @@ private struct ParentSessionContextMenu: View {
 
     var body: some View {
         SessionContextMenu(items: [
+            .action("Create Folder with Session…", enabled: store.canReorderSessions) { store.organizer.newFolder(with: session.id) },
+            .separator,
             .action("Rename…", enabled: store.canRenameSession(session.id), perform: rename),
             .separator,
+            .action("Move to Folder…", enabled: store.canReorderSessions) {
+                if store.organizer.folders.isEmpty { store.organizer.newFolder(with: session.id) }
+                else { store.organizer.moving = session.id }
+            },
             .action("Delete Session", enabled: store.canDeleteSession(session.id), perform: delete)
         ])
     }

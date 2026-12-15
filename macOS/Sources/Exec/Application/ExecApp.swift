@@ -105,6 +105,7 @@ import SwiftUI
                     SessionSidebar(store: store, open: { windows.openSession($0) }, delete: {
                         windows.requestSessionDeletion($0.id)
                     })
+                    .environment(windows)
                 } else {
                     Color.clear
                 }

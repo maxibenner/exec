@@ -46,11 +46,7 @@ struct FolderPreview: App {
         .restorationBehavior(.disabled)
         .defaultLaunchBehavior(.presented)
         .commands {
-            SessionCommands(organizer: demo.organizer, store: demo.store, windows: demo.windows)
-            CommandGroup(after: .newItem) {
-                Button("Create Folder…") { demo.organizer.newFolder() }
-                    .keyboardShortcut("n", modifiers: [.command, .shift])
-            }
+            SessionCommands(store: demo.store, windows: demo.windows)
         }
     }
 }
@@ -58,7 +54,7 @@ struct FolderPreview: App {
 @MainActor @Observable final class PreviewDemo {
     let store: ChatLibrary
     let windows: SessionWindows
-    let organizer: Organizer
+    var organizer: Organizer { store.organizer }
     let accounts: AgentAccounts
     let first: UUID
     var ready = false
@@ -67,20 +63,21 @@ struct FolderPreview: App {
     init(preferences: UserDefaults = .standard) {
         let samples = Samples()
         first = samples.sessions[0].id
-        organizer = Organizer(samples)
         preferences.set(try? JSONEncoder().encode([ChatModel(id: "deepseek/preview", name: "Preview")]), forKey: "chat.modelCatalog")
         accounts = AgentAccounts(api: AgentAPI(transport: PreviewTransport(samples)))
         store = ChatLibrary(provider: accounts, preferences: preferences)
         windows = SessionWindows(library: store)
-        store.deletionNeighbor = { [organizer] library, id in
-            organizer.outline(SidebarSessionGroup.snapshot(library)).selectionAfterDeleting(id)
-        }
     }
 
     func load() async throws {
         try await accounts.refreshConnections()
         try await store.current.loadSession(first)
         try await store.refreshSharedState()
+        let tree = store.sidebarTree
+        let loose = tree.roots.filter { tree.sessions[$0] != nil }
+        let order = organizer.folders.enumerated().flatMap { index, folder in [folder.id] + loose.dropFirst(index).prefix(1) }
+        organizer.install(organizer.folders, order: order)
+        organizer.setExpanded(true, for: organizer.folders[0].id)
         ready = true
     }
 }
@@ -89,14 +86,7 @@ private struct PreviewWindow: View {
     let demo: PreviewDemo
     private var store: ChatLibrary { demo.store }
     private var windows: SessionWindows { demo.windows }
-    private var organizer: Organizer { demo.organizer }
-    private var selectedRoot: UUID? {
-        guard let id = store.sidebarSelectionID else { return nil }
-        return store.sessionList.first(where: { $0.id == id })?.parent?.sessionId ?? id
-    }
-
     var body: some View {
-        @Bindable var model = organizer
         ChatWindowLayout(initiallyShowsSidebar: true, sidebarRevealRequest: windows.sidebarRevealRequest) {
             SessionSidebar(store: store, open: windows.openSession, delete: { windows.requestSessionDeletion($0.id) })
                 .modifier(SidebarUpdateFooter(showsUpdate: false) {
@@ -104,52 +94,9 @@ private struct PreviewWindow: View {
                         .disabled(!store.canNavigate)
                         .padding(SidebarLayoutMetrics.edgeInset)
                 } banner: { EmptyView() })
-                .onChange(of: selectedRoot) { _, id in
-                    if let id { organizer.reveal(id) }
-                }
-                .contentShape(Rectangle())
-                .contextMenu { Button("Create Folder…") { organizer.newFolder() } }
         } detail: {
             ChatView(store: store, windows: windows)
-                .toolbar {
-                    ToolbarItem(placement: .primaryAction) {
-                        Menu {
-                            if let selectedRoot { Destinations(root: selectedRoot) }
-                            Divider()
-                            Button("Reset Folders") { organizer.reset() }
-                        } label: { Label("Move to Folder", systemImage: "folder") }
-                        .help("Move to Folder")
-                    }
-                }
         }
-        .sheet(item: $model.editing) { FolderEditor(folder: $0.folder, session: $0.session) }
-        .sheet(isPresented: Binding(get: { organizer.moving != nil }, set: { if !$0 { organizer.moving = nil } })) {
-            if let root = organizer.moving {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("Move to Folder").font(.headline)
-                    ScrollView { VStack(alignment: .leading, spacing: 10) { Destinations(root: root) }.frame(maxWidth: .infinity, alignment: .leading) }
-                        .buttonStyle(.plain).frame(height: 180)
-                    HStack { Spacer(); Button("Cancel") { organizer.moving = nil }.keyboardShortcut(.cancelAction) }
-                }.padding(20).frame(width: 300)
-            }
-        }
-        .environment(organizer)
         .environment(windows)
-    }
-}
-
-private struct Destinations: View {
-    @Environment(Organizer.self) var organizer
-    let root: UUID
-
-    var body: some View {
-        ForEach(organizer.folders) { folder in
-            Button(folder.name, systemImage: organizer.membership[root] == folder.id ? "checkmark" : "folder") {
-                organizer.move(root, to: folder.id)
-            }
-        }
-        Button("Top Level", systemImage: organizer.membership[root] == nil ? "checkmark" : "tray") {
-            organizer.move(root, to: nil)
-        }
     }
 }

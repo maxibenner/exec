@@ -64,6 +64,10 @@ struct SessionCommands: Commands {
             .keyboardShortcut("t", modifiers: [.command, .shift])
             .disabled(store?.canNavigate != true)
 
+            Button("Create Folder…") { store?.organizer.newFolder() }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(store?.canReorderSessions != true)
+
             Button("Delete Session", role: .destructive) {
                 actions?.delete?()
             }

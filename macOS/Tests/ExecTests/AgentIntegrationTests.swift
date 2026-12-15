@@ -22,6 +22,41 @@ actor FakeAgentTransport: AgentTransport {
         }
         return replies[path] ?? Data("{}".utf8)
     }
+    // Sidebar fixtures opt into persistence; other tests keep their scripted replies.
+    func libraryConfiguration() throws -> AgentLibraryConfiguration {
+        guard let data = replies["/v1/library"] else { throw ExecError("Missing library fixture") }
+        return try JSONDecoder().decode(AgentLibraryConfiguration.self, from: data)
+    }
+    func patchLibrary(_ body: Data?, roots: Set<UUID>) async throws -> Data {
+        // Use the ordinary request path for request history and injected failures.
+        let current = try await request("PATCH", "/v1/library", body: body)
+        let invalid = AgentHTTPError(status: 400, message: "Invalid library patch")
+        guard let body else { throw invalid }
+        do {
+            var fields = try JSONDecoder().decode([String: AgentJSON].self, from: current)
+            let patch = try JSONDecoder().decode([String: AgentJSON].self, from: body)
+            for (key, value) in patch {
+                if key == "settings", case .object(var settings) = fields[key], case .object(let changes) = value {
+                    settings.merge(changes) { _, new in new }
+                    fields[key] = .object(settings)
+                } else { fields[key] = value }
+            }
+            let next = try AgentJSON.object(fields).decoded(AgentLibraryConfiguration.self)
+            if patch["folders"] != nil {
+                guard next.folders.allSatisfy({ roots.isSuperset(of: $0.sessions) }) else { throw invalid }
+            }
+            let data = try JSONEncoder().encode(next)
+            guard data.count <= 1024 * 1024 else { throw invalid }
+            replies["/v1/library"] = data
+            return data
+        } catch { throw invalid }
+    }
+    func removeLibrarySessions(_ ids: Set<UUID>) throws {
+        var configuration = try libraryConfiguration()
+        configuration.order.removeAll { ids.contains($0) }
+        for id in ids { configuration.removeFolderMember(id) }
+        replies["/v1/library"] = try JSONEncoder().encode(configuration)
+    }
     nonisolated func events(_ method: String, _ path: String, body: Data?) -> AsyncThrowingStream<Data, Error> {
         AsyncThrowingStream { continuation in
             if path == "/v1/changes" {

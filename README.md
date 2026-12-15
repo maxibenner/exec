@@ -42,11 +42,14 @@ In Finder, right-click a file and choose **Services → Ask Exec** (**Ask Exec D
 
 Click **+** in the Mac sidebar to choose **Choose workspace** or **Without workspace**. Both options support private session files.
 
+To organize sessions on Mac, right-click a session and choose **Create Folder with Session…**, or use **Sessions → Create Folder…**. Drag a session onto a folder to put it first, or drag between sessions in the same folder to reorder them. **Remove Folder and Keep Sessions** returns the sessions to the top level. Numbered shortcuts follow standalone sessions in sidebar order.
+
 | Action                          | Shortcut            |
 | ------------------------------- | ------------------- |
 | Choose workspace                | ⌘T                  |
 | New session without workspace   | ⌘⇧T                 |
-| Switch conversations            | ⌘1 - ⌘9             |
+| Create folder                   | ⌘⇧N                 |
+| Switch standalone sessions      | ⌘1 - ⌘9             |
 | Detach conversation             | ⌘D                  |
 | Move detached conversation back | ⌘W                  |
 | Delete conversation             | ⌘⇧Delete            |

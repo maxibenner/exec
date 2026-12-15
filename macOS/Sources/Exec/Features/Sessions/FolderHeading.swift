@@ -48,10 +48,7 @@ struct FolderHeading: View {
     let section: FolderSection
 
     var body: some View {
-        if let folder = section.folder {
-            outline(folder)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
+        outline(section.folder).frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func outline(_ folder: Folder) -> some View {
@@ -73,8 +70,9 @@ struct FolderHeading: View {
     }
 
     private func toggle(_ folder: Folder) {
-        guard let index = organizer.folders.firstIndex(where: { $0.id == folder.id }) else { return }
-        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) { organizer.folders[index].expanded.toggle() }
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
+            organizer.setExpanded(!folder.expanded, for: folder.id)
+        }
     }
 }
 
@@ -89,14 +87,12 @@ private struct FolderActions: View {
         Menu("Choose Color") {
             FolderColors(selection: Binding(
                 get: { organizer.folders.first { $0.id == folder.id }?.tint ?? folder.tint },
-                set: { tint in
-                    guard let index = organizer.folders.firstIndex(where: { $0.id == folder.id }) else { return }
-                    organizer.folders[index].tint = tint
-                }
+                set: { organizer.setColor($0, for: folder.id) }
             ))
         }
         Divider()
-        Button("Remove Folder and Keep Sessions", role: .destructive) { organizer.remove(folder.id) }
+        Button("Remove Folder and Keep Sessions") { organizer.remove(folder.id) }
+            .disabled(!windows.library.canReorderSessions)
         Button("Delete Folder and All Sessions…", role: .destructive) {
             Task { await organizer.deleteFolderAndSessions(folder.id, windows: windows) }
         }
@@ -126,8 +122,40 @@ struct FolderEditor: View {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Save") { folder.name = name; organizer.save(folder, including: session); dismiss() }
-                    .keyboardShortcut(.defaultAction).disabled(name.isEmpty || name.utf8.count > 512)
+                    .keyboardShortcut(.defaultAction).disabled(name.isEmpty || name.utf8.count > 512 || name.rangeOfCharacter(from: .controlCharacters) != nil || organizer.library?.canReorderSessions != true)
             }
         }.padding(22).frame(width: 340)
+    }
+}
+
+struct FolderDestinationPicker: View {
+    @Environment(Organizer.self) private var organizer
+    @Environment(\.dismiss) private var dismiss
+    let root: UUID
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Move to Folder").font(.headline)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(organizer.folders) { folder in
+                        destination(folder.name, id: folder.id, icon: "folder")
+                    }
+                    destination("Top Level", id: nil, icon: "tray")
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }.buttonStyle(.plain).frame(maxHeight: 180)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }.padding(20).frame(width: 300)
+    }
+
+    private func destination(_ name: String, id: UUID?, icon: String) -> some View {
+        let selected = organizer.membership[root] == id
+        return Button(name, systemImage: selected ? "checkmark" : icon) {
+            if !selected { organizer.move(root, to: id) }
+            dismiss()
+        }
     }
 }

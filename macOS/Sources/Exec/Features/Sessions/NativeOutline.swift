@@ -140,7 +140,7 @@ struct NativeOutline: NSViewRepresentable {
     }
 
     @MainActor final class Coordinator: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate {
-        static let type = NSPasteboard.PasteboardType("local.exec.folder-preview.outline-item")
+        static let type = NSPasteboard.PasteboardType("local.exec.sidebar.outline-item")
         private var owner: NativeOutline
         private var objects: [UUID: NSUUID] = [:]
         private var syncing = false
@@ -311,9 +311,8 @@ struct NativeOutline: NSViewRepresentable {
         func outlineViewItemDidExpand(_ notification: Notification) { expanded(true, notification) }
         func outlineViewItemDidCollapse(_ notification: Notification) { expanded(false, notification) }
         private func expanded(_ expanded: Bool, _ notification: Notification) {
-            guard !syncing, let id = notification.userInfo?["NSObject"] as? UUID,
-                  let index = owner.organizer.folders.firstIndex(where: { $0.id == id }) else { return }
-            owner.organizer.folders[index].expanded = expanded
+            guard !syncing, let id = notification.userInfo?["NSObject"] as? UUID else { return }
+            owner.organizer.setExpanded(expanded, for: id)
         }
 
         func outlineView(_ view: NSOutlineView, pasteboardWriterForItem item: Any) -> NSPasteboardWriting? {
@@ -384,7 +383,7 @@ struct NativeOutline: NSViewRepresentable {
         func outlineView(_ view: NSOutlineView, acceptDrop info: NSDraggingInfo, item: Any?, childIndex index: Int) -> Bool {
             (view as? FolderOutline)?.feedback = nil
             guard let source = source(info, in: view) else { return false }
-            return owner.tree.move(source, into: item as? UUID, at: index, organizer: owner.organizer, store: owner.store)
+            return owner.organizer.move(source, to: item as? UUID, at: index == NSOutlineViewDropOnItemIndex ? nil : index)
         }
     }
 }

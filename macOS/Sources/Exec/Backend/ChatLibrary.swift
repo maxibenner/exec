@@ -53,6 +53,7 @@ import Observation
     private var accountGeneration = 0
     private var registeringIDs: Set<UUID> = []
     private let provider: any ChatProvider
+    let organizer: Organizer
     private let sessions: SessionCatalog
     private let preferences: UserDefaults
     private static let modelCacheKey = "chat.modelCatalog"
@@ -106,6 +107,7 @@ import Observation
         self.provider = provider
         self.preferences = preferences
         self.residentLimit = max(1, residentLimit)
+        organizer = Organizer(preferences: preferences)
         sessions = SessionCatalog(api: provider.api, preferences: preferences)
         let remoteToggleCache = remoteAccessProfileName.map {
             RemoteAccessSettings.ToggleCache(preferences: preferences, profileName: $0)
@@ -124,6 +126,7 @@ import Observation
             if let legacy = cached.usage, cachedUsage["openai"] == nil { cachedUsage["openai"] = legacy }
             balances = cached.balances
         }
+        organizer.library = self
         observe(current)
         openConversations = [current]
     }
@@ -224,7 +227,8 @@ import Observation
         }
         return result
     }
-    var sessionShortcuts: [(number: Int, session: SessionSummary)] { sidebarSessions.prefix(9).enumerated().map { ($0.offset + 1, $0.element) } }
+    var sidebarTree: OutlineTree { organizer.outline(SidebarSessionGroup.snapshot(self)) }
+    var sessionShortcuts: [(number: Int, session: SessionSummary)] { sidebarTree.shortcuts }
     var connections: [ProviderConnection] { provider.connections }
     var connectedProviders: [ProviderConnection] { connections.filter { $0.account != nil } }
     var hasConnectedProvider: Bool { !connectedProviders.isEmpty }
@@ -802,6 +806,28 @@ import Observation
         guard reordered != ids else { return }
         // Publish synchronously in the native drop transaction. Persistence must
         // not determine when the list commits its drag animation.
+        persistSidebarOrder(reordered, ids: ids)
+    }
+
+    func saveSidebar(_ folders: [Folder], order: [UUID]) {
+        guard canReorderSessions else { return }
+        let ids = sessionList.map(\.id)
+        let visible = Set(sidebarSessions.map(\.id))
+        let standalone = order.filter(visible.contains)
+        let movable = Set(standalone)
+        var sequence = standalone.makeIterator()
+        let reordered = ids.map { movable.contains($0) ? sequence.next()! : $0 }
+        let previous = organizer.folders
+        organizer.install(folders, order: order)
+        let records = folders.map(\.record)
+        guard records != previous.map(\.record) || reordered != ids else {
+            organizer.rememberLayout()
+            return
+        }
+        persistSidebarOrder(reordered, ids: ids, folders: records)
+    }
+
+    private func persistSidebarOrder(_ reordered: [UUID], ids: [UUID], folders: [AgentSessionFolder]? = nil) {
         pendingSidebarOrder = reordered
         navigate {
             // A visible draft may not have a snapshot yet. Save it before making
@@ -814,7 +840,11 @@ import Observation
                 }
             }
             try Task.checkCancellation()
-            try await self.sessions.reorder(reordered)
+            try await self.sessions.update { config in
+                if reordered != ids { config.order = reordered }
+                if let folders { config.folders = folders }
+            }
+            if folders != nil { self.organizer.rememberLayout() }
             try await self.refreshCatalog()
         }
     }
@@ -852,13 +882,10 @@ import Observation
     func deleteSession(_ id: UUID) {
         guard canDeleteSession(id) else { return }
         let wasDetached = detachedSessionIDs.contains(id)
-        let rows = sidebarSessions.map(\.id)
-        // Child deletion returns to its parent. Top-level deletion uses visible
-        // sidebar order; detached deletions leave the main selection alone.
+        // Child deletion returns to its parent. A selected root prefers its
+        // predecessor, including the last member of a collapsed folder.
         let parentID = sessionList.first { $0.id == id }?.parent?.sessionId
-        let nextID: UUID? = parentID ?? rows.firstIndex(of: id).flatMap { index in
-            index + 1 < rows.count ? rows[index + 1] : (index > 0 ? rows[index - 1] : nil)
-        }
+        let nextID = parentID ?? sidebarTree.selectionAfterDeleting(id)
         // Match the backend cascade, including nonresident grandchildren, even when
         // the successful deletion is followed by a failed catalog refresh.
         let byParent = Dictionary(grouping: sessionList, by: { $0.parent?.sessionId })
@@ -892,7 +919,7 @@ import Observation
             }
             self.openConversations.removeAll { $0.currentSessionID.map(removed.contains) == true }
             self.sidebarOrder.removeAll { removed.contains($0) }
-            if removed.contains(id) || currentRemoved {
+            if currentRemoved {
                 // A partial cascade can remove the selected child but retain its
                 // parent. Keep that parent selected so the failure stays inspectable.
                 let destinationID = removed.contains(id) ? nextID : id
@@ -1128,6 +1155,7 @@ import Observation
         sidebarOrder = pending + summaries.map(\.id).filter { !pending.contains($0) }
         let previous = savedSummaries
         savedSummaries = summaries
+        if pendingSidebarOrder == nil { organizer.restore(sessions.configuration.folders) }
         didApplyCatalog?(previous, summaries)
     }
 
@@ -1151,7 +1179,10 @@ import Observation
                 if request == navigationRequest {
                     // Clear optimistic ordering even if cancelled before operation starts.
                     // Failures expose the latest confirmed catalog without replaying writes.
-                    pendingSidebarOrder = nil
+                    if pendingSidebarOrder != nil {
+                        organizer.restore(sessions.configuration.folders, reconcileOrder: true)
+                        pendingSidebarOrder = nil
+                    }
                     navigating = false; openingSessionID = nil; loading = nil; navigationTask = nil
                     // Observation's willSet can flush pending SwiftUI work before
                     // the gate changes, mounting a still-disabled composer. Publish

@@ -38,20 +38,65 @@ struct AgentSettings: Codable, Sendable, Equatable {
     var effort: String?
     var searchModel: String?
 }
+struct AgentSessionFolder: Codable, Equatable, Sendable, Identifiable {
+    var id: UUID
+    var name: String
+    var sessions: [UUID]
+
+    private enum CodingKeys: String, CodingKey { case id, name, sessions }
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(id.uuidString.lowercased(), forKey: .id)
+        try values.encode(name, forKey: .name)
+        try values.encode(sessions.map { $0.uuidString.lowercased() }, forKey: .sessions)
+    }
+}
 struct AgentLibraryConfiguration: Codable, Sendable {
     var automaticTitles = true
     var defaultModel: String?
     var defaultDisabledTools: [String] = ["shell"]
     var settings = AgentSettings()
     var order: [UUID] = []
-    private enum CodingKeys: String, CodingKey { case automaticTitles, defaultModel, defaultDisabledTools, settings, order }
+    var folders: [AgentSessionFolder] = []
+    private enum CodingKeys: String, CodingKey { case automaticTitles, defaultModel, defaultDisabledTools, settings, order, folders }
+
+    // Reject malformed organization as a unit rather than silently dropping entries
+    // that would be lost on the next whole-array PATCH. Only the service knows the roots.
+    private func validateOrganization() throws {
+        guard order.count <= 10_000, Set(order).count == order.count else {
+            throw ExecError("Invalid session order.")
+        }
+        guard folders.count <= 10_000 else { throw ExecError("Too many session folders.") }
+        var ids = Set(order), members = Set<UUID>()
+        for folder in folders {
+            guard ids.insert(folder.id).inserted, folder.name.utf8.count <= 512,
+                  folder.name.unicodeScalars.contains(where: { !$0.properties.isWhitespace }),
+                  !folder.name.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else {
+                throw ExecError("Invalid session folder.")
+            }
+            for id in folder.sessions {
+                guard members.insert(id).inserted, members.count <= 10_000 else {
+                    throw ExecError("Invalid session folder membership.")
+                }
+            }
+        }
+    }
+
+    mutating func removeFolderMember(_ id: UUID) {
+        if let index = folders.firstIndex(where: { $0.sessions.contains(id) }) {
+            folders[index].sessions.removeAll { $0 == id }
+        }
+    }
+
     func encode(to encoder: Encoder) throws {
+        try validateOrganization()
         var values = encoder.container(keyedBy: CodingKeys.self)
         try values.encode(automaticTitles, forKey: .automaticTitles)
         try values.encode(defaultModel, forKey: .defaultModel)
         try values.encode(defaultDisabledTools, forKey: .defaultDisabledTools)
         try values.encode(settings, forKey: .settings)
         try values.encode(order.map { $0.uuidString.lowercased() }, forKey: .order)
+        try values.encode(folders, forKey: .folders)
     }
 }
 extension AgentLibraryConfiguration {
@@ -63,6 +108,8 @@ extension AgentLibraryConfiguration {
             try values.decodeIfPresent([String].self, forKey: .defaultDisabledTools) ?? ["shell"])
         settings = try values.decode(AgentSettings.self, forKey: .settings)
         order = try values.decode([UUID].self, forKey: .order)
+        if values.contains(.folders) { folders = try values.decode([AgentSessionFolder].self, forKey: .folders) }
+        try validateOrganization()
     }
 }
 struct AgentImage: Codable, Sendable, Equatable {

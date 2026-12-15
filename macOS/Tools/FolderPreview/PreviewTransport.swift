@@ -4,17 +4,21 @@ import Foundation
 /// Serve the real ChatLibrary locally. No profile, service process, credentials or model calls.
 actor PreviewTransport: AgentTransport {
     private var snapshots: [UUID: AgentJSON] = [:]
-    private var order: [UUID] = []
+    private var configuration = AgentLibraryConfiguration()
 
     init(_ samples: Samples) {
+        configuration.folders = samples.folders.map { folder in
+            AgentSessionFolder(id: folder.id, name: folder.name,
+                               sessions: samples.sessions.filter { $0.folder == folder.id }.map(\.id))
+        }
         for (index, session) in samples.sessions.enumerated() {
             let workspace = session.workspace.isEmpty ? nil : "/Preview/\(session.workspace)"
-            order.append(session.id)
+            configuration.order.append(session.id)
             snapshots[session.id] = Self.snapshot(session, workspace: workspace, daysAgo: index)
             if let title = session.child {
                 let child = Session(title: title, question: "Check the sidebar spacing.",
                                     reply: "The title wraps at two lines. The workspace and date stay on one line below it.")
-                order.append(child.id)
+                configuration.order.append(child.id)
                 snapshots[child.id] = Self.snapshot(child, workspace: workspace, parent: session.id, daysAgo: index)
             }
         }
@@ -47,18 +51,35 @@ actor PreviewTransport: AgentTransport {
         switch (method, route) {
         case ("GET", "/v1/providers"):
             result = .array([.object(["id": .string("deepseek"), "name": .string("Preview"), "connected": .bool(true), "manageable": .bool(false)])])
-        case ("GET", "/v1/library"), ("PATCH", "/v1/library"):
-            if case .array(let ids) = input["order"] { order = ids.compactMap { $0.string.flatMap(UUID.init(uuidString:)) } }
-            var config = AgentLibraryConfiguration()
-            config.order = order
-            return try JSONEncoder().encode(config)
+        case ("GET", "/v1/library"):
+            return try JSONEncoder().encode(configuration)
+        case ("PATCH", "/v1/library"):
+            let invalid = AgentHTTPError(status: 400, message: "Invalid preview library organization")
+            guard case .object(let patch) = input else { throw invalid }
+            var next = configuration
+            do {
+                if let order = patch["order"] { next.order = try order.decoded([UUID].self) }
+                if let folders = patch["folders"] {
+                    next.folders = try folders.decoded([AgentSessionFolder].self)
+                    for folder in next.folders {
+                        for id in folder.sessions {
+                            guard snapshots[id]?["metadata"]["parent"] == .null else { throw invalid }
+                        }
+                    }
+                }
+                let data = try JSONEncoder().encode(next)
+                guard data.count <= 1024 * 1024 else { throw invalid }
+                configuration = next
+                return data
+            } catch { throw invalid }
         case ("GET", "/v1/conversations"):
-            result = .array(order.compactMap { snapshots[$0] })
+            let unlisted = Set(snapshots.keys).subtracting(configuration.order).sorted { $0.uuidString < $1.uuidString }
+            result = .array((configuration.order + unlisted).compactMap { snapshots[$0] })
         case ("POST", "/v1/conversations"):
             let new = Session(title: "New Session")
             result = Self.snapshot(new, workspace: input["workspace"].string)
             snapshots[new.id] = result
-            order.insert(new.id, at: 0)
+            configuration.order.insert(new.id, at: 0)
         default:
             let parts = route.split(separator: "/")
             let offline = ExecError("This preview only supports organizing sample sessions.")
@@ -82,7 +103,8 @@ actor PreviewTransport: AgentTransport {
                 snapshots = snapshots.filter { key, item in
                     key != id && item["metadata"]["parent"]["sessionId"].string != id.uuidString
                 }
-                order = order.filter { snapshots[$0] != nil }
+                configuration.order = configuration.order.filter { snapshots[$0] != nil }
+                configuration.removeFolderMember(id)
                 result = .object([:])
             default: throw offline
             }

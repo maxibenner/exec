@@ -46,14 +46,26 @@ actor SidebarCreationTransport: AgentTransport {
             creationRequests += 1
             return try await withCheckedThrowingContinuation { pending = $0 }
         }
-        if method == "DELETE" {
+        if method == "PATCH", path == "/v1/library" {
+            let roots = catalog.filter { $0["metadata"]["parent"] == .null }
+                .compactMap { $0["id"].string.flatMap(UUID.init(uuidString:)) }
+            return try await responses.patchLibrary(body, roots: Set(roots))
+        }
+        if method == "DELETE", path.hasPrefix("/v1/conversations/"),
+           let id = UUID(uuidString: String(path.dropFirst("/v1/conversations/".count))) {
             deletedPath = path
-            var remaining: [AgentJSON] = []
-            for snapshot in catalog {
-                let snapshotPath = try await AgentAPI.path(snapshot.decoded(AgentSnapshot.self).id)
-                if snapshotPath != path { remaining.append(snapshot) }
+            _ = try await responses.request(method, path, body: body)
+            let children = Dictionary(grouping: catalog) { $0["metadata"]["parent"]["sessionId"].string.flatMap(UUID.init(uuidString:)) }
+            var removed = Set<UUID>(), pending = [id]
+            while let next = pending.popLast() {
+                guard removed.insert(next).inserted else { continue }
+                pending += (children[next] ?? []).compactMap { $0["id"].string.flatMap(UUID.init(uuidString:)) }
             }
-            try await setCatalog(remaining)
+            try await responses.removeLibrarySessions(removed)
+            try await setCatalog(catalog.filter { snapshot in
+                guard let id = snapshot["id"].string.flatMap(UUID.init(uuidString:)) else { return true }
+                return !removed.contains(id)
+            })
             return Data("{}".utf8)
         }
         if method == "PUT", path.hasSuffix("/model"), let body,

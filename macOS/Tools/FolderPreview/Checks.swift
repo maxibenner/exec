@@ -10,14 +10,19 @@ extension PreviewDemo {
         guard Folder.Tint.allCases.first == .auto, organizer.folders.allSatisfy({ $0.tint == .auto }) else {
             throw ExecError("Expected Auto as the default folder color")
         }
-        try checkSessionShortcuts(groups)
         try await checkExpansionMotion()
         let target = organizer.folders[1].id
         organizer.move(first, to: target)
-        let visible = organizer.sections(groups).flatMap(\.visible)
-        let sections = organizer.sections(groups)
-        guard sections.flatMap(\.groups).contains(where: { $0.id == first && $0.children == [child] }),
-              Set(visible.map(\.id)).count == visible.count else { throw ExecError("Broken grouping") }
+        await store.waitForNavigation()
+        organizer.reveal(first)
+        let tree = store.sidebarTree
+        let visible = tree.sessions.values.filter { group in
+            guard let id = organizer.membership[group.id] else { return true }
+            return tree.folders[id]?.expanded == true
+        }
+        guard tree.sessions[first]?.children == [child], tree.children[target]?.first == first else {
+            throw ExecError("Broken grouping")
+        }
         let sidebar = SessionSidebar(store: store, open: windows.openSession, delete: { _ in })
             .environment(organizer).environment(windows)
         let host = NSHostingView(rootView: sidebar)
@@ -30,14 +35,12 @@ extension PreviewDemo {
         }
         let original = organizer.folders.map(\.id)
         let members = organizer.membership
-        let expected = [original[1], original[2], original[0]]
-        let tree = OutlineTree(sections, order: organizer.rootOrder)
         guard let outline = list as? NSOutlineView,
               outline.numberOfRows == visible.count + original.count,
               tree.folders[tree.roots[1]] == nil else { throw ExecError("Missing mixed root rows") }
         for index in 0..<outline.numberOfRows { try checkDragWriter(outline, row: index) }
         let edge = SidebarLayoutMetrics.edgeInset
-        for (id, left, right) in [(tree.roots[1], edge, edge), (visible[0].id, 2 * edge, edge),
+        for (id, left, right) in [(tree.roots[1], edge, edge), (first, 2 * edge, edge),
                                   (original[0], 3 * edge, 3 * edge)] {
             let row = outline.row(forItem: id)
             guard let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: true) else {
@@ -57,20 +60,12 @@ extension PreviewDemo {
                 throw ExecError("Folder disclosure is outside its gutter")
             }
         }
-        guard tree.move(original[0], into: nil, at: tree.roots.count, organizer: organizer, store: store),
-              organizer.folders.last?.expanded == true else { throw ExecError("Lost expansion on move") }
-        guard organizer.folders.map(\.id) == expected,
-              organizer.membership == members else {
-            throw ExecError("Moving a folder changed its contents")
-        }
-        organizer.setRootOrder(tree.roots)
-        guard organizer.folders.map(\.id) == original else { throw ExecError("Reverse folder move failed") }
         guard let menu = find(SessionContextMenu.MenuView.self, in: list),
               case let .action("Create Folder with Session…", true, create)? = menu.items.first else {
             throw ExecError("Missing folder creation on a session")
         }
         create()
-        guard var draft = organizer.editing, let root = draft.session, visible.contains(where: { $0.id == root }),
+        guard let draft = organizer.editing, let root = draft.session, visible.contains(where: { $0.id == root }),
               draft.folder.name.isEmpty, draft.folder.tint == .auto, organizer.membership == members else {
             throw ExecError("Opening the editor must capture the clicked root without moving it")
         }
@@ -80,13 +75,6 @@ extension PreviewDemo {
             throw ExecError("Background creation inherited a cancelled session")
         }
         organizer.editing = nil
-        draft.folder.name = "Test"
-        organizer.save(draft.folder, including: draft.session)
-        guard organizer.folders.last?.id == draft.id, organizer.membership[root] == draft.id,
-              store.currentSessionID == first else { throw ExecError("Failed to file the clicked session") }
-        organizer.remove(draft.id)
-        organizer.move(root, to: members[root])
-
         // The row is still drawn while collapsing even after it loses its index.
         guard let outgoing = outline.rowView(atRow: outline.row(forItem: first), makeIfNecessary: true),
               let cell = outgoing.view(atColumn: 0) as? NSView else { throw ExecError("Missing nested session") }
@@ -110,16 +98,17 @@ extension PreviewDemo {
         await store.waitForNavigation()
         guard store.currentSessionID == child.id else { throw ExecError("Unable to select child") }
         organizer.remove(target)
+        await store.waitForNavigation()
         guard organizer.membership[first] == nil, store.sessionList.count == 12 else { throw ExecError("Folder deletion lost sessions") }
         try await checkFolderDeletion(child: child.id)
-        try await checkDeletionFocus()
+
     }
 
     // The following root can slide even if the children pop into place. Sample
     // the hosted session itself in an invisible, composited preview window.
     private func checkExpansionMotion() async throws {
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-        organizer.folders[0].expanded = false
+        organizer.setExpanded(false, for: organizer.folders[0].id)
         let host = NSHostingView(rootView: SessionSidebar(store: store, open: windows.openSession, delete: { _ in })
             .environment(organizer).environment(windows))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 240, height: 700),
@@ -128,7 +117,7 @@ extension PreviewDemo {
         window.alphaValue = 0
         window.ignoresMouseEvents = true
         window.orderBack(nil)
-        defer { window.orderOut(nil); window.contentView = nil; organizer.reset() }
+        defer { window.orderOut(nil); window.contentView = nil }
         host.layoutSubtreeIfNeeded()
         guard let list = find(FolderOutline.self, in: host) else { throw ExecError("Missing outline") }
         let folder = organizer.folders[0].id
@@ -136,7 +125,7 @@ extension PreviewDemo {
         let last = header + organizer.membership.values.filter { $0 == folder }.count
         // Let the window finish its initial layout before animating a disclosure.
         try await Task.sleep(for: .milliseconds(380))
-        withAnimation(.easeInOut(duration: 0.25)) { organizer.folders[0].expanded = true }
+        withAnimation(.easeInOut(duration: 0.25)) { organizer.setExpanded(true, for: folder) }
         var previous: CGFloat?
         for _ in 0..<18 {
             try await Task.sleep(for: .milliseconds(16))
@@ -151,34 +140,10 @@ extension PreviewDemo {
         throw ExecError("Expanded sessions did not slide down beneath the heading")
     }
 
-    private func checkSessionShortcuts(_ groups: [SidebarSessionGroup]) throws {
-        defer { organizer.reset() }
-        func tree() -> OutlineTree { organizer.outline(groups) }
-        func check(_ ids: [UUID]) throws {
-            let shortcuts = tree().shortcuts
-            guard shortcuts.map({ $0.session.id }) == ids,
-                  shortcuts.map(\.number) == ids.indices.map({ $0 + 1 }) else {
-                throw ExecError("Shortcut order does not match standalone sessions")
-            }
-        }
-        let loose = organizer.rootOrder.filter { tree().sessions[$0] != nil }
-        guard loose.count == 2, tree().move(loose[1], into: nil, at: 0, organizer: organizer, store: store) else {
-            throw ExecError("Missing standalone sessions for reorder")
-        }
-        try check([loose[1], loose[0]])
-        organizer.move(loose[1], to: organizer.folders[0].id)
-        try check([loose[0]])
-        guard tree().move(first, into: nil, at: 0, organizer: organizer, store: store) else {
-            throw ExecError("Cannot move session out of folder")
-        }
-        try check([first, loose[0]])
-        for group in groups { organizer.move(group.id, to: nil) }
-        try check(groups.prefix(9).map(\.id))
-    }
-
     private func checkFolderDeletion(child: UUID) async throws {
         let folder = organizer.folders[0].id
         organizer.move(first, to: folder)
+        await store.waitForNavigation()
         let before = Set(store.sessionList.map(\.id))
         let members = Set(before.filter { organizer.membership[$0] == folder })
         let confirm = windows.confirmSessionDeletion
@@ -199,33 +164,6 @@ extension PreviewDemo {
         }
     }
 
-    private func checkDeletionFocus() async throws {
-        let tree = organizer.outline(SidebarSessionGroup.snapshot(store))
-        let loose = tree.roots.filter { tree.sessions[$0] != nil }
-        guard let folder = organizer.folders.first, !folder.expanded,
-              let members = tree.children[folder.id], members.count >= 2, loose.count >= 3 else {
-            throw ExecError("Missing deletion navigation fixture")
-        }
-        let empty = Folder(name: "Empty")
-        organizer.save(empty)
-        organizer.setRootOrder([loose[1], folder.id, empty.id, loose[0]] + loose.dropFirst(2))
-        func delete(_ id: UUID, expecting next: UUID) async throws {
-            store.deleteSession(id)
-            await store.waitForNavigation()
-            guard store.currentSessionID == next, !store.sessionList.contains(where: { $0.id == id }) else {
-                throw ExecError("Deletion did not preserve sidebar focus order")
-            }
-        }
-        store.openSession(loose[0])
-        await store.waitForNavigation()
-        try await delete(loose[2], expecting: loose[0]) // Unselected row.
-        try await delete(loose[0], expecting: members[1]) // Skip the empty folder above.
-        try await delete(members[1], expecting: members[0])
-        store.openSession(loose[1])
-        await store.waitForNavigation()
-        try await delete(loose[1], expecting: members[0]) // No previous row.
-    }
-
     private func checkCrossFolderDrops() async throws {
         func tree() -> OutlineTree {
             organizer.outline(SidebarSessionGroup.snapshot(store))
@@ -236,9 +174,9 @@ extension PreviewDemo {
         var expected = before.children[folder]!
         let drop = NSOutlineViewDropOnItemIndex
         expected.insert(source, at: 0)
-        guard !before.move(source, into: folder, at: 1, organizer: organizer, store: store),
+        guard !organizer.move(source, to: folder, at: 1),
               tree().children == before.children,
-              before.move(source, into: folder, at: drop, organizer: organizer, store: store) else {
+              organizer.move(source, to: folder, at: nil) else {
             throw ExecError("Only drop-on should file a session")
         }
         await store.waitForNavigation()
@@ -246,13 +184,13 @@ extension PreviewDemo {
             throw ExecError("Session did not land first in the folder")
         }
         let initial = tree()
-        guard initial.move(source, into: folder, at: expected.count, organizer: organizer, store: store) else {
+        guard organizer.move(source, to: folder, at: expected.count) else {
             throw ExecError("Unable to move to the end of a folder")
         }
         await store.waitForNavigation()
         guard tree().children[folder] == Array(expected.dropFirst()) + [source],
               tree().roots == initial.roots,
-              tree().move(source, into: folder, at: 1, organizer: organizer, store: store) else {
+              organizer.move(source, to: folder, at: 1) else {
             throw ExecError("Incorrect order after moving down in a folder")
         }
         await store.waitForNavigation()
@@ -262,6 +200,7 @@ extension PreviewDemo {
         }
         let empty = Folder(name: "Empty")
         organizer.save(empty)
+        await store.waitForNavigation()
         // Drive the actual data-source callbacks with an isolated pasteboard.
         let sidebar = SessionSidebar(store: store, open: windows.openSession, delete: { _ in })
             .environment(organizer).environment(windows)
@@ -303,16 +242,19 @@ extension PreviewDemo {
               list.feedback == nil, tree().children[empty.id] == [source], tree().folders[empty.id]?.expanded == false else {
             throw ExecError("Failed to file session in empty folder")
         }
+        await store.waitForNavigation()
         host.layoutSubtreeIfNeeded()
         guard !list.isItemExpanded(empty.id), list.row(forItem: source) == -1 else {
             throw ExecError("A drop opened a collapsed folder")
         }
-        guard tree().move(source, into: nil, at: 1, organizer: organizer, store: store),
+        guard organizer.move(source, to: nil, at: 1),
               tree().roots[1] == source, organizer.membership[source] == nil,
-              !tree().move(folder, into: empty.id, at: 0, organizer: organizer, store: store) else {
+              !organizer.move(folder, to: empty.id, at: 0) else {
             throw ExecError("Invalid root order or nested folder")
         }
+        await store.waitForNavigation()
         organizer.remove(empty.id)
+        await store.waitForNavigation()
     }
 
     private func checkDragWriter(_ list: NSOutlineView, row: Int) throws {

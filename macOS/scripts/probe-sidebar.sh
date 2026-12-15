@@ -43,9 +43,9 @@ sed \
                         .background(SidebarProbeMarker(id: session.id, role: "footer"))' \
   -e '/modifier(SidebarAnimatedHeight/a\
                 .background(SidebarProbeMarker(id: session.id, role: "group"))' \
-  -e '/[.]onMove { offsets, destination in/,/^            }$/ {
+  -e '/[.]onMove { offsets, destination in/,/^                    }$/ {
     s/[.]onMove {/.onMove(perform: SidebarProbeMove.capture {/
-    s/^            }$/            })/
+    s/^                    }$/                    })/
   }' \
   "$sidebar" > .build/ProbeSessionSidebar.swift
 for role in parent child footer group; do

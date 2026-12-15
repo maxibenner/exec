@@ -1,6 +1,6 @@
 import SwiftUI
 
-struct PreviewRows<Row: View>: View {
+struct FolderRows<Row: View>: View {
     @Environment(Organizer.self) private var organizer
     @Environment(SessionWindows.self) private var windows
     let tree: OutlineTree
@@ -30,13 +30,14 @@ struct OutlineTree {
     let sessions: [UUID: SidebarSessionGroup]
     let children: [UUID: [UUID]]
 
-    init(_ sections: [FolderSection], order: [UUID]) {
-        folders = Dictionary(uniqueKeysWithValues: sections.compactMap { section in section.id.map { ($0, section) } })
-        sessions = Dictionary(uniqueKeysWithValues: sections.flatMap(\.groups).map { ($0.id, $0) })
+    init(_ groups: [SidebarSessionGroup], folders values: [Folder], order: [UUID]) {
+        let byID = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
+        sessions = byID
+        folders = Dictionary(uniqueKeysWithValues: values.map { folder in
+            (folder.id, FolderSection(folder: folder, groups: folder.sessions.compactMap { byID[$0] }))
+        })
         children = folders.mapValues { $0.groups.map(\.id) }
-        let current = sections.flatMap { section in section.id.map { [$0] } ?? section.groups.map(\.id) }
-        let valid = Set(current), known = Set(order)
-        roots = current.filter { !known.contains($0) } + order.filter(valid.contains)
+        roots = order
     }
 
     // The sidebar and Sessions menu share the visible top-level session order.
@@ -55,25 +56,5 @@ struct OutlineTree {
     func items(in parent: UUID?) -> [UUID] {
         if let parent { return children[parent] ?? [] }
         return roots
-    }
-
-    @MainActor func move(_ source: UUID, into parent: UUID?, at index: Int, organizer: Organizer, store: ChatLibrary) -> Bool {
-        guard store.canReorderSessions else { return false }
-        if let parent {
-            guard let folder = folders[parent], sessions[source] != nil else { return false }
-            let dropOn = index == NSOutlineViewDropOnItemIndex
-            guard dropOn || organizer.membership[source] == parent else { return false }
-            return organizer.place(source, in: folder, at: dropOn ? 0 : index, store: store)
-        }
-        guard (0...roots.count).contains(index), folders[source] != nil || sessions[source] != nil else { return false }
-        var order = roots
-        if let old = order.firstIndex(of: source) {
-            order.move(fromOffsets: [old], toOffset: index)
-        } else {
-            organizer.move(source, to: nil)
-            order.insert(source, at: index)
-        }
-        organizer.setRootOrder(order)
-        return true
     }
 }

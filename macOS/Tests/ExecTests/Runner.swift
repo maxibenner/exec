@@ -394,6 +394,8 @@ import Foundation
             ("Markdown image rows reflow without changing selection or moving when pixels arrive", { try await MarkdownImageTests().nativeRowsReflowImagesWithoutSplittingText() }),
             ("Markdown image loading is snapshot-scoped and imported cards stay ordinary", { try await MarkdownImageTests().imagesLoadOnlyFromSnapshotAndImportsStayOrdinary() }),
             ("Compact edit diff line numbers and inline highlights", { try DiffTests().compactGutterAndInlineChanges() }),
+            ("Session folders persist membership, layout, order and shortcuts across reopen", { try await SessionFolderTests().persistAndReopen() }),
+            ("Session folders preserve deletion focus and roll back failed writes", { try await SessionFolderTests().deletionAndRollback() }),
             ("Selected and unselected sidebar roots vend native drag payloads", { try await SidebarNativeReorderTests().selectedAndUnselectedRootsVendDragPayloads() }),
             ("Sidebar drops publish immediately and reconcile persistence without retry", { try await SessionPresentationTests().reorderPublishesBeforePersistenceAndReconciles() }),
             ("Workspace picker and creation preserve the current conversation until success", { try await SidebarCreationTests().pickerKeepsCurrentUntilCreationCompletes() }),
