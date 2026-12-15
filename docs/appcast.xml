@@ -6,11 +6,11 @@
         <description>Stable updates for Exec on macOS.</description>
         <language>en</language>
         <item>
-            <title>0.3.1</title>
-            <pubDate>Tue, 15 Dec 2026 22:36:19 +0100</pubDate>
+            <title>0.3.2</title>
+            <pubDate>Tue, 15 Dec 2026 22:55:27 +0100</pubDate>
             <link>https://github.com/maxibenner/exec</link>
-            <sparkle:version>42</sparkle:version>
-            <sparkle:shortVersionString>0.3.1</sparkle:shortVersionString>
+            <sparkle:version>43</sparkle:version>
+            <sparkle:shortVersionString>0.3.2</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
             <description sparkle:format="markdown"><![CDATA[## Features
@@ -18,7 +18,7 @@
 - Added quick sessions through file context menu
 - Added folder support
 ]]></description>
-            <enclosure url="https://github.com/maxibenner/exec/releases/download/v0.3.1/Exec-0.3.1-macOS-arm64.zip" length="32940304" type="application/octet-stream" sparkle:edSignature="DDKsZG5UtGpRaSIikQhiBihxoB/fJpX4Ak1GhA585RmGVJmERp9BDv6Sx+RpOnBbLxrt+bKGKFG9ZM1UfSQkDA=="/>
+            <enclosure url="https://github.com/maxibenner/exec/releases/download/v0.3.2/Exec-0.3.2-macOS-arm64.zip" length="32928375" type="application/octet-stream" sparkle:edSignature="Q5G+/SLptt973WanY3wgrmiprIKQFrueEE2ykFA/yF3y7UplbWcqoXG3vElWtsMI7K3pdTIxqDZmAQ+xzJCXAg=="/>
         </item>
         <item>
             <title>0.2.3</title>
