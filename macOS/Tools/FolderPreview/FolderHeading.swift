@@ -114,7 +114,7 @@ struct FolderHeading: View {
     }
 
     private func browse(_ folder: Folder) -> some View {
-        let inside = organizer.focus != nil
+        let inside = section.expanded
         return Button {
             organizer.focus = inside ? nil : folder.id
         } label: {

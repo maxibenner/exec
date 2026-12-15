@@ -18,16 +18,32 @@ struct PreviewRows<Row: View>: View {
                 return AnyView(session(group).environment(organizer)
                     .background(Color.primary.opacity(store.sidebarSelectionID == id ? 0.08 : 0), in: .rect(cornerRadius: 8)))
             }
-        } else {
-            List {
-                ForEach(sections) { section in
-                    if section.folder != nil || organizer.layout == .filters { FolderHeading(section: section) }
-                    ForEach(section.visible, content: session)
-                        .onMove { offsets, destination in section.reorder(store, offsets, destination) }
+        } else if organizer.layout == .browse {
+            ZStack {
+                if organizer.focus == nil {
+                    list.transition(.move(edge: .leading))
+                } else {
+                    list.transition(.move(edge: .trailing))
                 }
             }
-            .listStyle(.sidebar)
+            .clipped()
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: organizer.focus)
+        } else {
+            list
         }
+    }
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var list: some View {
+        List {
+            ForEach(sections) { section in
+                if section.folder != nil || organizer.layout == .filters { FolderHeading(section: section) }
+                ForEach(section.visible, content: session)
+                    .onMove { offsets, destination in section.reorder(store, offsets, destination) }
+            }
+        }
+        .listStyle(.sidebar)
     }
 }
 
