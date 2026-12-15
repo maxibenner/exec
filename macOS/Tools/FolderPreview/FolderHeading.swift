@@ -65,25 +65,31 @@ struct FolderHeading: View {
         }
         .padding(.horizontal, SidebarLayoutMetrics.edgeInset)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .moveDisabled(true)
+        .moveDisabled(organizer.layout != .outline || section.folder == nil)
     }
 
     private func outline(_ folder: Folder) -> some View {
-        Button {
-            guard let index = organizer.folders.firstIndex(where: { $0.id == folder.id }) else { return }
-            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) { organizer.folders[index].expanded.toggle() }
-        } label: {
-            HStack(spacing: 7) {
-                Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
-                    .rotationEffect(.degrees(section.expanded ? 90 : 0))
-                Image(systemName: section.expanded ? "folder.fill" : "folder").foregroundStyle(folder.tint.color)
-                Text(folder.name).fontWeight(.semibold).lineLimit(1)
-                Spacer(minLength: 4)
-                Text("\(section.groups.count)").font(.caption).foregroundStyle(.secondary)
-            }.frame(height: 30).contentShape(Rectangle())
+        // A row-wide Button consumes the mouse tracking needed for List.onMove.
+        HStack(spacing: 7) {
+            Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
+                .rotationEffect(.degrees(section.expanded ? 90 : 0))
+            Image(systemName: "folder.fill").foregroundStyle(folder.tint.color.gradient)
+            Text(folder.name).fontWeight(.semibold).lineLimit(1)
+            Spacer(minLength: 4)
+            Text("\(section.groups.count)").font(.caption).foregroundStyle(.secondary)
         }
-        .buttonStyle(.plain)
-        .modifier(FolderInteraction(folder: folder))
+        .frame(height: 30).contentShape(Rectangle())
+        .onTapGesture { toggle(folder) }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityValue(section.expanded ? "Expanded" : "Collapsed")
+        .accessibilityAction { toggle(folder) }
+        .contextMenu { FolderActions(folder: folder) }
+    }
+
+    private func toggle(_ folder: Folder) {
+        guard let index = organizer.folders.firstIndex(where: { $0.id == folder.id }) else { return }
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) { organizer.folders[index].expanded.toggle() }
     }
 
     private var filters: some View {
@@ -179,17 +185,21 @@ private struct FolderInteraction: ViewModifier {
     }
 }
 
-// An expanded folder can move a session row under the pointer. The sidebar
-// also accepts that drop, without taking over native session reordering.
+// Filters and Browse also accept drops in the gaps between folder controls.
+// Outline leaves the entire drag session to the native List.
 struct FolderDropTarget: ViewModifier {
     @Environment(Organizer.self) private var organizer
 
     func body(content: Content) -> some View {
-        content
-            .dropDestination(for: FolderDrag.self) { items, _ in
-                if let source = items.first { organizer.finishDrag(source.id, commit: true) }
-            }
-            .dropConfiguration { _ in DropConfiguration(operation: .move) }
+        if organizer.layout == .outline {
+            content
+        } else {
+            content
+                .dropDestination(for: FolderDrag.self) { items, _ in
+                    if let source = items.first { organizer.finishDrag(source.id, commit: true) }
+                }
+                .dropConfiguration { _ in DropConfiguration(operation: .move) }
+        }
     }
 }
 

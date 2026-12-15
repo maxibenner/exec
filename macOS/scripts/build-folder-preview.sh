@@ -42,14 +42,8 @@ sed '
     /action("Rename…"/a\
             .action("Move to Folder…", enabled: true) { organizer.moving = session.id },
     /ForEach(sessions) { group in/c\
-            ForEach(organizer.sections(sessions)) { section in\
-                FolderHeading(section: section)\
-                ForEach(section.visible) { group in
-    /[.]onMove { offsets, destination in/,/^            }$/c\
-                .onMove { offsets, destination in\
-                    section.reorder(store, offsets, destination)\
-                }\
-            }
+            PreviewRows(sections: organizer.sections(sessions), store: store) { group in
+    /[.]onMove { offsets, destination in/,/^            }$/d
 ' "$sidebar" > "$staging/SessionSidebar.swift"
 sources=()
 while IFS= read -r file; do sources+=("$file"); done < <(

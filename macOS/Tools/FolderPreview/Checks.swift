@@ -33,21 +33,32 @@ extension PreviewDemo {
             let members = organizer.membership
             let focus = organizer.focus
             let expected = [original[1], original[2], original[0]]
-            organizer.beginDrag(original[0])
-            organizer.hoverFolder(original[1])
-            organizer.hoverFolder(original[2])
-            host.layoutSubtreeIfNeeded()
-            let projected = layout == .filters ? organizer.displayedFolders.map(\.id) : organizer.sections(groups).compactMap(\.id)
-            guard projected == expected, organizer.folders.map(\.id) == original else {
-                throw ExecError("Folder gap did not move before drop: \(layout)")
+            if layout == .outline {
+                let outline = OutlineRows(sections)
+                guard outline.rows.count == list.numberOfRows else { throw ExecError("Unexpected Outline row count") }
+                for (index, row) in outline.rows.enumerated() where row.group != nil || row.section.folder != nil {
+                    try checkDragWriter(list, row: index)
+                }
+                let unfiled = outline.rows.firstIndex { $0.section.folder == nil }!
+                outline.move([0], to: unfiled, organizer: organizer, store: store)
+                guard organizer.folders.last?.expanded == true else { throw ExecError("Lost expansion on move") }
+            } else {
+                organizer.beginDrag(original[0])
+                organizer.hoverFolder(original[1])
+                organizer.hoverFolder(original[2])
+                host.layoutSubtreeIfNeeded()
+                let projected = layout == .filters ? organizer.displayedFolders.map(\.id) : organizer.sections(groups).compactMap(\.id)
+                guard projected == expected, organizer.folders.map(\.id) == original else {
+                    throw ExecError("Folder gap did not move before drop: \(layout)")
+                }
+                organizer.finishDrag(original[0], commit: false)
+                guard organizer.draggedFolder == nil, organizer.displayedFolders.map(\.id) == original else {
+                    throw ExecError("Cancelled drag did not restore order: \(layout)")
+                }
+                organizer.beginDrag(original[0])
+                organizer.hoverFolder(original[2])
+                organizer.finishDrag(original[0], commit: true)
             }
-            organizer.finishDrag(original[0], commit: false)
-            guard organizer.draggedFolder == nil, organizer.displayedFolders.map(\.id) == original else {
-                throw ExecError("Cancelled drag did not restore order: \(layout)")
-            }
-            organizer.beginDrag(original[0])
-            organizer.hoverFolder(original[2])
-            organizer.finishDrag(original[0], commit: true)
             guard organizer.folders.map(\.id) == expected,
                   organizer.membership == members, organizer.focus == focus else {
                 throw ExecError("Moving a folder changed its contents or focus: \(layout)")
@@ -74,6 +85,23 @@ extension PreviewDemo {
         guard store.currentSessionID == child.id else { throw ExecError("Unable to select child") }
         organizer.remove(target)
         guard organizer.membership[first] == nil, store.sessionList.count == 12 else { throw ExecError("Folder deletion lost sessions") }
+    }
+
+    // Exercise the real table data source without moving the mouse or touching
+    // the user's pasteboard. Both folder and session rows must vend native drags.
+    private func checkDragWriter(_ list: NSTableView, row: Int) throws {
+        let writer: NSPasteboardWriting?
+        if let outline = list as? NSOutlineView, let item = outline.item(atRow: row) {
+            writer = outline.dataSource?.outlineView?(outline, pasteboardWriterForItem: item)
+        } else {
+            writer = list.dataSource?.tableView?(list, pasteboardWriterForRow: row)
+        }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        guard let writer, board.writeObjects([writer]), let item = board.pasteboardItems?.first,
+              item.types.contains(where: { item.data(forType: $0)?.isEmpty == false }) else {
+            throw ExecError("Missing native drag payload at Outline row \(row)")
+        }
     }
 
     private func find<T: NSView>(_ type: T.Type, in view: NSView) -> T? {

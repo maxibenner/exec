@@ -144,7 +144,7 @@ struct FolderSection: Identifiable {
     private var drag: (id: UUID, slot: Int)?
     var draggedFolder: UUID? { drag?.id }
     var displayedFolders: [Folder] {
-        guard let drag else { return folders }
+        guard layout != .outline, let drag else { return folders }
         var result = folders
         Self.move(drag.id, to: drag.slot, in: &result)
         return result
