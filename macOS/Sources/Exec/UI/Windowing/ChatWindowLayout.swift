@@ -3,6 +3,7 @@ import SwiftUI
 enum SidebarLayoutMetrics {
     // Match the native toolbar's sidebar toggle gutter.
     static let edgeInset: CGFloat = 8
+    static let rowGap: CGFloat = 1
 }
 
 /// Keep the split view and sizing constraints mounted while local data

@@ -58,6 +58,7 @@ struct SessionSidebar: View {
                 List {
                     ForEach(sessions) { group in
                         sessionRow(group, shortcutIDs: shortcutIDs)
+                            .padding(.vertical, SidebarLayoutMetrics.rowGap / 2)
                     }
                     .onMove { offsets, destination in
                         guard rootIDs == store.sidebarSessions.map(\.id) else { return }
@@ -148,6 +149,7 @@ struct SessionSidebar: View {
                 .fill(store.sidebarSelectionID == session.id
                       ? Color.primary.opacity(0.08) : Color.clear)
                 .padding(.horizontal, SidebarLayoutMetrics.edgeInset)
+                .padding(.vertical, SidebarLayoutMetrics.rowGap / 2)
         )
         .moveDisabled(!store.canReorderSessions)
     }

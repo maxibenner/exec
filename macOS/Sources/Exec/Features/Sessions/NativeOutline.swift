@@ -1,7 +1,10 @@
 import SwiftUI
 
-// Sessions include two inner insets around their content. Folder headings
-// start directly on that content column, leaving the gutter for disclosure.
+// Align the disclosure with standalone titles, inside the row highlight.
+private let disclosureInset = 3 * SidebarLayoutMetrics.edgeInset
+// The first row reserves a slot for the 8-point marker and a point on each side.
+private let markerSpace: CGFloat = 10
+
 private final class SidebarRowView: NSTableRowView {
     // A collapsing row loses its outline index before its animation finishes.
     // Keep its layout on the row, including while AppKit lays it out off-list.
@@ -10,9 +13,14 @@ private final class SidebarRowView: NSTableRowView {
 
         func contentRect(in bounds: NSRect) -> NSRect {
             let edge = SidebarLayoutMetrics.edgeInset
-            let inset = self == .heading ? 3 * edge : edge
-            let left = self == .nested ? 2 * edge : inset
-            return NSRect(x: left, y: 0, width: bounds.width - left - inset, height: bounds.height)
+            let right = self == .heading ? 3 * edge : edge
+            let left: CGFloat = switch self {
+            case .heading: disclosureInset + 2 * edge
+            case .standalone: edge
+            case .nested: 2 * edge
+            }
+            return NSRect(x: left, y: 0, width: bounds.width - left - right, height: bounds.height)
+                .insetBy(dx: 0, dy: SidebarLayoutMetrics.rowGap / 2)
         }
     }
 
@@ -20,16 +28,23 @@ private final class SidebarRowView: NSTableRowView {
         didSet { if kind != oldValue { needsLayout = true } }
     }
 
+    var first = false {
+        didSet { if first != oldValue { needsLayout = true } }
+    }
+
     override func layout() {
         super.layout()
         guard let cell = view(atColumn: 0) as? NSView else { return }
-        let edge = SidebarLayoutMetrics.edgeInset
         // Keep the disclosure in its gutter even after moving rows.
-        if kind == .heading, let button = subviews.first(where: { $0 is NSButton }), button.frame.minX != edge {
-            button.frame.origin.x = edge
+        if kind == .heading, let button = subviews.first(where: { $0 is NSButton }), button.frame.minX != disclosureInset {
+            button.frame.origin.x = disclosureInset
         }
-        let frame = kind.contentRect(in: bounds)
-        if frame.width > 0, cell.frame != frame { cell.frame = frame }
+        var frame = kind.contentRect(in: bounds)
+        if first {
+            frame.size.height -= markerSpace
+            if isFlipped { frame.origin.y += markerSpace }
+        }
+        if !frame.isEmpty, cell.frame != frame { cell.frame = frame }
     }
 }
 
@@ -57,7 +72,12 @@ final class FolderOutline: NSOutlineView {
 
     override func frameOfOutlineCell(atRow row: Int) -> NSRect {
         var frame = super.frameOfOutlineCell(atRow: row)
-        if !frame.isEmpty { frame.origin.x = SidebarLayoutMetrics.edgeInset }
+        guard !frame.isEmpty else { return frame }
+        frame.origin.x = disclosureInset
+        if row == 0 {
+            frame.origin.y += markerSpace
+            frame.size.height -= markerSpace
+        }
         return frame
     }
 
@@ -65,8 +85,7 @@ final class FolderOutline: NSOutlineView {
         let edge = SidebarLayoutMetrics.edgeInset
         let left = nested ? 2 * edge : edge
         let y = row < numberOfRows ? rect(ofRow: row).minY : rect(ofRow: numberOfRows - 1).maxY
-        // Keep the entire circular endpoint inside the document at either end.
-        let top = min(max(y - 4, bounds.minY + 1), bounds.maxY - 9)
+        let top = row == 0 ? y + (markerSpace - 8) / 2 : min(y - 4, bounds.maxY - 9)
         return .insertion(NSRect(x: left, y: top, width: bounds.width - left - edge, height: 8))
     }
 
@@ -81,7 +100,8 @@ final class FolderOutline: NSOutlineView {
             NSRect(x: dot.midX, y: dot.midY - 1, width: marker.maxX - dot.midX, height: 2).fill()
         case .folder(let frame):
             accent.withAlphaComponent(0.18).setFill()
-            NSBezierPath(roundedRect: frame.insetBy(dx: SidebarLayoutMetrics.edgeInset, dy: 0), xRadius: 8, yRadius: 8).fill()
+            let highlight = frame.insetBy(dx: SidebarLayoutMetrics.edgeInset, dy: SidebarLayoutMetrics.rowGap / 2)
+            NSBezierPath(roundedRect: highlight, xRadius: 8, yRadius: 8).fill()
         case nil: break
         }
     }
@@ -178,8 +198,15 @@ struct NativeOutline: NSViewRepresentable {
                     if folder.expanded { target.expandItem(item) } else { target.collapseItem(item) }
                 }
             }
-            loaded = true
             var changedHeights = IndexSet()
+            if loaded, previous.roots.first != next.tree.roots.first {
+                // AppKit caches heights by item, including offscreen rows.
+                for id in [previous.roots.first, next.tree.roots.first].compactMap({ $0 }) {
+                    let row = outline.row(forItem: object(id))
+                    if row >= 0 { changedHeights.insert(row) }
+                }
+            }
+            loaded = true
             outline.enumerateAvailableRowViews { rowView, row in
                 guard row >= 0, let id = outline.item(atRow: row) as? UUID,
                       let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: false) as? NSHostingView<AnyView> else { return }
@@ -191,6 +218,7 @@ struct NativeOutline: NSViewRepresentable {
                         changedHeights.insert(row)
                     }
                     rowView.kind = kind
+                    rowView.first = row == 0
                 }
                 cell.rootView = next.content(id)
             }
@@ -258,13 +286,15 @@ struct NativeOutline: NSViewRepresentable {
             let width = kind(for: id).contentRect(in: view.bounds).width
             guard width > 0 else { return -1 }
             let cell = NSHostingView(rootView: owner.content(id).frame(width: width))
-            return cell.fittingSize.height
+            let top = id == owner.tree.roots.first ? markerSpace : 0
+            return cell.fittingSize.height + SidebarLayoutMetrics.rowGap + top
         }
 
         func outlineView(_ view: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? {
             guard let id = item as? UUID else { return nil }
             let row = SidebarRowView()
             row.kind = kind(for: id)
+            row.first = id == owner.tree.roots.first
             return row
         }
 
@@ -336,6 +366,8 @@ struct NativeOutline: NSViewRepresentable {
             let tree = owner.tree
             func rootLine(_ slot: Int) -> NSDragOperation {
                 guard (0...tree.roots.count).contains(slot) else { return [] }
+                // The slots on either side of the source produce the same order.
+                if let from = tree.roots.firstIndex(of: source), slot == from || slot == from + 1 { return [] }
                 let row = slot == tree.roots.count ? view.numberOfRows : view.row(forItem: object(tree.roots[slot]))
                 guard row >= 0 else { return [] }
                 if item != nil { view.setDropItem(nil, dropChildIndex: slot) }
@@ -349,21 +381,23 @@ struct NativeOutline: NSViewRepresentable {
             let header = object(root)
             let row = view.row(forItem: header)
             guard row >= 0, let position = tree.roots.firstIndex(of: root) else { return [] }
-            let rect = view.rect(ofRow: row)
+            var rect = view.rect(ofRow: row)
+            if row == 0 { rect = rect.divided(atDistance: markerSpace, from: .minYEdge).remainder }
             let count = view.isItemExpanded(header) ? view.numberOfChildren(ofItem: header) : 0
             let point = view.convert(info.draggingLocation, from: nil)
+            if row == 0, point.y < rect.minY { return rootLine(0) }
 
             // Only a member of this folder can insert between its sessions.
             // AppKit proposes either a gap or the session under the pointer.
-            if let members = tree.children[root], members.contains(source), count > 0,
+            if let members = tree.children[root], let from = members.firstIndex(of: source), count > 0,
                parent != nil || index >= 0 {
                 var slot = index
                 if let child = members.firstIndex(of: target) {
                     let childRect = view.rect(ofRow: row + 1 + child)
                     slot = child + (point.y >= childRect.midY ? 1 : 0)
-                    view.setDropItem(header, dropChildIndex: slot)
                 }
-                guard (0...count).contains(slot) else { return [] }
+                guard (0...count).contains(slot), slot != from, slot != from + 1 else { return [] }
+                if parent != nil { view.setDropItem(header, dropChildIndex: slot) }
                 feedback = outline.insertion(before: row + 1 + slot, nested: true)
                 return .move
             }
@@ -371,6 +405,7 @@ struct NativeOutline: NSViewRepresentable {
             // Incoming sessions still drop on the heading and land first.
             let after = index == count
             if tree.sessions[source] != nil, tree.folders[root] != nil, !after {
+                guard tree.children[root]?.first != source else { return [] }
                 if parent != nil || index != NSOutlineViewDropOnItemIndex {
                     view.setDropItem(header, dropChildIndex: NSOutlineViewDropOnItemIndex)
                 }

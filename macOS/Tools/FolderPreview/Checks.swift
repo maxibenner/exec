@@ -41,7 +41,7 @@ extension PreviewDemo {
         for index in 0..<outline.numberOfRows { try checkDragWriter(outline, row: index) }
         let edge = SidebarLayoutMetrics.edgeInset
         for (id, left, right) in [(tree.roots[1], edge, edge), (first, 2 * edge, edge),
-                                  (original[0], 3 * edge, 3 * edge)] {
+                                  (original[0], 5 * edge, 3 * edge)] {
             let row = outline.row(forItem: id)
             guard let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: true) else {
                 throw ExecError("Missing session cell")
@@ -56,7 +56,7 @@ extension PreviewDemo {
         for id in original {
             let row = outline.row(forItem: id)
             guard let button = outline.rowView(atRow: row, makeIfNecessary: true)?.subviews.first(where: { $0 is NSButton }),
-                  button.frame.minX == edge, button.frame.maxX < 3 * edge else {
+                  button.frame.minX == 3 * edge, button.frame.maxX < 5 * edge else {
                 throw ExecError("Folder disclosure is outside its gutter")
             }
         }
@@ -216,20 +216,33 @@ extension PreviewDemo {
         defer { drag.draggingPasteboard.releaseGlobally() }
         let prior = tree()
         let header = list.row(forItem: folder)
-        let heading = list.rect(ofRow: header)
+        guard let cell = list.view(atColumn: 0, row: header, makeIfNecessary: true) else { throw ExecError("Missing heading") }
+        let content = cell.convert(cell.bounds, to: list)
+        let heading = NSRect(x: 0, y: content.minY - SidebarLayoutMetrics.rowGap / 2,
+                             width: list.bounds.width, height: content.height + SidebarLayoutMetrics.rowGap)
+        guard let rootWriter = data.outlineView(list, pasteboardWriterForItem: folder),
+              drag.draggingPasteboard.writeObjects([rootWriter]),
+              data.outlineView(list, validateDrop: drag, proposedItem: nil, proposedChildIndex: header) == [],
+              data.outlineView(list, validateDrop: drag, proposedItem: nil, proposedChildIndex: header + 1) == [],
+              list.feedback == nil else { throw ExecError("Unchanged root order showed an insertion line") }
+        drag.draggingPasteboard.clearContents()
         guard let writer = data.outlineView(list, pasteboardWriterForItem: source),
               drag.draggingPasteboard.writeObjects([writer]),
               data.outlineView(list, validateDrop: drag, proposedItem: folder, proposedChildIndex: drop) == .move,
               list.feedback == .folder(heading),
               data.outlineView(list, validateDrop: drag, proposedItem: expected.last, proposedChildIndex: drop) == .move,
               case .insertion = list.feedback,
-              data.outlineView(list, validateDrop: drag, proposedItem: folder, proposedChildIndex: 1) == .move,
+              data.outlineView(list, validateDrop: drag, proposedItem: folder, proposedChildIndex: 1) == [],
+              list.feedback == nil,
+              data.outlineView(list, validateDrop: drag, proposedItem: folder, proposedChildIndex: 2) == [],
+              list.feedback == nil,
+              data.outlineView(list, validateDrop: drag, proposedItem: folder, proposedChildIndex: 0) == .move,
               case .insertion(let inner) = list.feedback,
-              inner.midY == list.rect(ofRow: header + 2).minY,
+              inner.midY == list.rect(ofRow: header + 1).minY,
               data.outlineView(list, validateDrop: drag, proposedItem: folder, proposedChildIndex: expected.count) == .move,
               case .insertion(let last) = list.feedback, last.width == inner.width,
               data.outlineView(list, validateDrop: drag, proposedItem: nil, proposedChildIndex: 0) == .move,
-              case .insertion(let top) = list.feedback, list.visibleRect.contains(top), list.bounds.contains(top),
+              case .insertion(let top) = list.feedback, list.visibleRect.contains(top), list.bounds.contains(top), top.maxY < content.minY,
               data.outlineView(list, validateDrop: drag, proposedItem: nil, proposedChildIndex: 1) == .move,
               case .insertion(let middle) = list.feedback, middle.minX == top.minX, middle.width == top.width,
               inner.minX > middle.minX, inner.maxX == middle.maxX,
