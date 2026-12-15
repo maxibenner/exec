@@ -83,6 +83,8 @@ if [[ "$dev" == 1 ]]; then
     /usr/libexec/PlistBuddy -c "Set :CFBundleName $app_name" "$plist"
     /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string $app_name" "$plist"
     /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable $app_name" "$plist"
+    /usr/libexec/PlistBuddy -c "Set :NSServices:0:NSPortName $app_name" "$plist"
+    /usr/libexec/PlistBuddy -c "Set :NSServices:0:NSMenuItem:default Ask $app_name" "$plist"
     /usr/libexec/PlistBuddy -c "Add :ExecProfileName string $app_name" "$plist"
     /usr/libexec/PlistBuddy -c 'Add :ExecAgentPort integer 8766' "$plist"
     /usr/libexec/PlistBuddy -c 'Delete :SUFeedURL' "$plist"

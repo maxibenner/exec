@@ -1,6 +1,7 @@
 import AppKit
 
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let finderService = FinderService()
     private let sessionNotifications = SessionNotifications()
     weak var store: ChatLibrary? {
         didSet {
@@ -17,9 +18,11 @@ import AppKit
     func connect(to windows: SessionWindows?) {
         store = windows?.library
         sessionNotifications.windows = windows
+        finderService.windows = windows
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
+        NSApplication.shared.servicesProvider = finderService
         sessionNotifications.registerForResponses()
     }
 

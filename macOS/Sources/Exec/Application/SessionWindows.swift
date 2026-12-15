@@ -44,9 +44,14 @@ import Observation
     }
 
     func newConversation(withoutWorkspace: Bool = false) {
+        startConversation(withoutWorkspace ? .withoutWorkspace : .chooseWorkspace)
+    }
+
+    func startConversation(_ start: ChatLibrary.SessionStart) {
         let previousIDs = topLevelSessionIDs
-        library.newConversation(withoutWorkspace: withoutWorkspace) { [weak self] in
+        library.newConversation(start) { [weak self] in
             self?.revealSidebarAfterCreation(previousIDs: previousIDs)
+            if case .folder = start { self?.composerFocusRequest += 1 }
         }
         showMainWindow()
     }

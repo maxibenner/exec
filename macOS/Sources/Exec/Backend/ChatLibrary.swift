@@ -680,7 +680,12 @@ import Observation
         }
     }
 
-    func newConversation(withoutWorkspace: Bool = false, onCreated: @escaping @MainActor () -> Void = {}) {
+    enum SessionStart {
+        case chooseWorkspace, withoutWorkspace
+        case folder(URL, draft: String)
+    }
+
+    func newConversation(_ start: SessionStart = .chooseWorkspace, onCreated: @escaping @MainActor () -> Void = {}) {
         guard canNavigate else { return }
         if let pendingNewConversation,
            !pendingNewConversation.needsInitialWorkspaceSelection, pendingNewConversation.error == nil { return }
@@ -698,15 +703,22 @@ import Observation
                     next.didCheckpoint = checkpoint
                     // Only a confirmed creation may replace the visible conversation.
                     // Explicit navigation while it was pending takes precedence.
-                    if self.pendingNewConversation === next { self.activate(next) }
+                    if self.pendingNewConversation === next {
+                        if case .folder(_, let draft) = start { next.draft = draft }
+                        self.activate(next)
+                    }
                     onCreated()
                 }
                 try await checkpoint?()
             }
-            if !withoutWorkspace { next.requestInitialWorkspaceSelection() }
+            if case .chooseWorkspace = start { next.requestInitialWorkspaceSelection() }
             pendingNewConversation = next
             remember(next)
-            if withoutWorkspace { configureWorkspace(nil, in: next) }
+            switch start {
+            case .chooseWorkspace: break
+            case .withoutWorkspace: configureWorkspace(nil, in: next)
+            case .folder(let url, _): configureWorkspace(url, in: next)
+            }
         } catch { navigationError = error.localizedDescription }
     }
 

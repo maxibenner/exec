@@ -158,7 +158,7 @@ actor SidebarCreationTransport: AgentTransport {
         try expect(!panel.hasConversation && panel.canChooseWorkspace)
         var created = 0
         if withoutWorkspace {
-            library.newConversation(withoutWorkspace: true) { created += 1 }
+            library.newConversation(.withoutWorkspace) { created += 1 }
             try expect(library.pendingNewConversation?.needsInitialWorkspaceSelection == false)
         } else {
             fixture.windows.newConversation()

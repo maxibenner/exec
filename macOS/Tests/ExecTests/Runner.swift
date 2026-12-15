@@ -150,6 +150,8 @@ import Foundation
             ("Navigation completion runs after cleanup and permits reentry", { try await NavigationCompletionTests().successRunsAfterCleanupAndAllowsReentry() }),
             ("Navigation completion never publishes failed opens or forks", { try await NavigationCompletionTests().failuresNeverPublishSuccess() }),
             ("Navigation completion ignores cancellation and superseded requests", { try await NavigationCompletionTests().cancellationAndSupersessionNeverPublishSuccess() }),
+            ("Finder service preserves the selection through startup without sending", { try await FinderServiceTests().startupSelection() }),
+            ("Finder service opens folders and rejects mixed workspaces", { try await FinderServiceTests().folderSelection() }),
             ("Only successful second top-level creation reveals the sidebar", { try await SidebarCreationTests().onlySecondTopLevelCreationRevealsAfterSuccess() }),
             ("Blank creation waits for workspace selection before revealing", { try await SidebarCreationTests().blankWorkspaceCreationRevealsOnlyAfterSelectionAndSave() }),
             ("No-workspace creation sends explicit null and can send after model recovery", { try await SidebarCreationTests().providerlessCreationAndModelRecovery(withoutWorkspace: true) }),
