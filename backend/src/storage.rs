@@ -551,12 +551,14 @@ impl ConversationStore for JsonConversationStore {
                 Err(_) => return Err(Error::Storage),
             };
             let metadata = file.metadata()?;
-            if !metadata.is_file() || metadata.len() > 1024 * 1024 {
+            if !metadata.is_file() || metadata.len() > LIBRARY_LIMIT as u64 {
                 return Err(Error::Storage);
             }
             let mut data = Vec::new();
-            (&file).take(1024 * 1024 + 1).read_to_end(&mut data)?;
-            if data.len() > 1024 * 1024 || !unchanged(&metadata, &file.metadata()?) {
+            (&file)
+                .take(LIBRARY_LIMIT as u64 + 1)
+                .read_to_end(&mut data)?;
+            if data.len() > LIBRARY_LIMIT || !unchanged(&metadata, &file.metadata()?) {
                 return Err(Error::Storage);
             }
             let config: LibraryConfiguration = serde_json::from_slice(&data)?;

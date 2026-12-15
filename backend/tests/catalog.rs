@@ -65,6 +65,7 @@ async fn defaults_order_rename_model_and_fork_survive_restart_without_mutating_s
             auto_approve: false,
         },
         order: vec![],
+        folders: vec![],
     };
     client.update_library(config.clone()).await.unwrap();
     let c: ConversationSnapshot = serde_json::from_value(

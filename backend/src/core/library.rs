@@ -1,6 +1,7 @@
 use super::{ILLUSTRATION_TOOL_NAME, SessionSettings, valid_id};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 /// Immutable provenance of a delegated session, including its owning tool call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,7 +177,7 @@ impl VisualPolicyMigration {
 }
 
 fn validate_disabled_tools(disabled_tools: &[String]) -> Result<()> {
-    let mut names = std::collections::HashSet::new();
+    let mut names = HashSet::new();
     const LIMIT: usize = 256;
     const EXPANDED_LIMIT: usize = LIMIT - 1 + HTML_TO_FILE.len();
     // A previous migration could retain four HTML names and three file permissions.
@@ -227,6 +228,17 @@ fn validate_disabled_tools(disabled_tools: &[String]) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const LIBRARY_LIMIT: usize = 1024 * 1024;
+
+/// Library organization only. Descendants follow their root without separate membership.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionFolder {
+    pub id: String,
+    pub name: String,
+    pub sessions: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LibraryConfiguration {
@@ -238,6 +250,9 @@ pub struct LibraryConfiguration {
     pub default_disabled_tools: Vec<String>,
     pub settings: SessionSettings,
     pub order: Vec<String>,
+    /// Both folder order and the order of roots within each folder are explicit.
+    #[serde(default)]
+    pub folders: Vec<SessionFolder>,
 }
 fn enabled() -> bool {
     true
@@ -253,10 +268,15 @@ impl Default for LibraryConfiguration {
             default_disabled_tools: default_disabled_tools(),
             settings: SessionSettings::default(),
             order: vec![],
+            folders: vec![],
         }
     }
 }
 impl LibraryConfiguration {
+    pub(crate) fn folder_members(&self) -> impl Iterator<Item = &String> {
+        self.folders.iter().flat_map(|folder| &folder.sessions)
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.settings.validate()?;
         validate_disabled_tools(&self.default_disabled_tools)?;
@@ -264,13 +284,35 @@ impl LibraryConfiguration {
             .default_model
             .as_ref()
             .is_some_and(|s| !valid_model_id(s))
-            || self.order.len() > 10000
+            || self.order.len() > 10_000
+            || self.folders.len() > 10_000
         {
             return Err(Error::Invalid("Invalid library configuration."));
         }
-        let mut ids = std::collections::HashSet::new();
+        let mut ids = HashSet::new();
         if self.order.iter().any(|id| !valid_id(id) || !ids.insert(id)) {
             return Err(Error::Invalid("Invalid conversation ordering."));
+        }
+        let mut folders = HashSet::new();
+        for folder in &self.folders {
+            if !valid_id(&folder.id)
+                || !folders.insert(folder.id.to_ascii_lowercase())
+                || folder.name.trim().is_empty()
+                || folder.name.len() > 512
+                || folder.name.chars().any(char::is_control)
+            {
+                return Err(Error::Invalid("Invalid session folder."));
+            }
+        }
+        let mut members = HashSet::new();
+        for id in self.folder_members() {
+            if !valid_id(id) || !members.insert(id.to_ascii_lowercase()) || members.len() > 10_000 {
+                return Err(Error::Invalid("Invalid session folder membership."));
+            }
+        }
+        // Never accept a combination of settings, order and folders that cannot reopen.
+        if serde_json::to_vec(self).map_err(|_| Error::Internal)?.len() > LIBRARY_LIMIT {
+            return Err(Error::Invalid("Library configuration is too large."));
         }
         Ok(())
     }
