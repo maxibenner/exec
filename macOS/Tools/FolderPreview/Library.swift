@@ -96,7 +96,12 @@ struct FolderSection: Identifiable {
     var membership: [UUID: UUID]
     var focus: UUID?
     var moving: UUID?
-    var editing: Folder?
+    struct FolderDraft: Identifiable {
+        var folder: Folder
+        var session: UUID?
+        var id: UUID { folder.id }
+    }
+    var editing: FolderDraft?
     private var initial: [Folder]
     private var original: [UUID: UUID]
 
@@ -153,8 +158,8 @@ struct FolderSection: Identifiable {
         for id in ids where membership[id] != target.id { move(id, to: target.id) }
     }
 
-    func newFolder() {
-        editing = Folder(name: "", expanded: true)
+    func newFolder(with session: UUID? = nil) {
+        editing = FolderDraft(folder: Folder(name: "", expanded: true), session: session)
     }
 
     // Only the sidebar projects the gap. Menus and the saved order don't change
@@ -195,10 +200,11 @@ struct FolderSection: Identifiable {
         folders.move(fromOffsets: IndexSet(integer: source), toOffset: destination + (source < destination ? 1 : 0))
     }
 
-    func save(_ folder: Folder) {
+    func save(_ folder: Folder, including session: UUID? = nil) {
         if let i = folders.firstIndex(where: { $0.id == folder.id }) { folders[i] = folder }
         else {
             folders.append(folder)
+            if let session { move(session, to: folder.id) }
             if layout != .outline { focus = folder.id }
         }
     }

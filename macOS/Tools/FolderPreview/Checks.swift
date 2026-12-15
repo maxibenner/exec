@@ -66,18 +66,26 @@ extension PreviewDemo {
             organizer.moveFolder(original[0], to: 0)
             guard organizer.folders.map(\.id) == original else { throw ExecError("Reverse folder move failed") }
             guard let menu = find(SessionContextMenu.MenuView.self, in: list),
-                  case let .action("New Folder…", true, create)? = menu.items.first else {
-                throw ExecError("Missing New Folder on a session: \(layout)")
+                  case let .action("Create Folder with Session…", true, create)? = menu.items.first else {
+                throw ExecError("Missing folder creation on a session: \(layout)")
             }
             create()
-            guard var draft = organizer.editing, draft.name.isEmpty, draft.tint == .auto else {
-                throw ExecError("Expected a new folder with automatic color")
+            guard var draft = organizer.editing, let root = draft.session, visible.contains(where: { $0.id == root }),
+                  draft.folder.name.isEmpty, draft.folder.tint == .auto, organizer.membership == members else {
+                throw ExecError("Opening the editor must capture the clicked root without moving it")
             }
-            draft.name = "Test"
-            organizer.save(draft)
             organizer.editing = nil
-            guard organizer.folders.last?.id == draft.id else { throw ExecError("Missing new folder") }
+            organizer.newFolder()
+            guard organizer.editing?.session == nil, organizer.membership == members else {
+                throw ExecError("Background creation inherited a cancelled session")
+            }
+            organizer.editing = nil
+            draft.folder.name = "Test"
+            organizer.save(draft.folder, including: draft.session)
+            guard organizer.folders.last?.id == draft.id, organizer.membership[root] == draft.id,
+                  store.currentSessionID == first else { throw ExecError("Failed to file the clicked session") }
             organizer.remove(draft.id)
+            organizer.move(root, to: members[root])
             window.contentView = nil
         }
         try await checkCrossFolderDrops()

@@ -45,7 +45,13 @@ struct FolderPreview: App {
         .defaultSize(width: 980, height: 700)
         .restorationBehavior(.disabled)
         .defaultLaunchBehavior(.presented)
-        .commands { SessionCommands(store: demo.store, windows: demo.windows) }
+        .commands {
+            SessionCommands(store: demo.store, windows: demo.windows)
+            CommandGroup(after: .newItem) {
+                Button("Create Folder…") { demo.organizer.newFolder() }
+                    .keyboardShortcut("n", modifiers: [.command, .shift])
+            }
+        }
     }
 }
 
@@ -93,15 +99,9 @@ private struct PreviewWindow: View {
                 SessionSidebar(store: store, open: windows.openSession, delete: { windows.requestSessionDeletion($0.id) })
                     .modifier(FolderDropTarget())
                     .modifier(SidebarUpdateFooter(showsUpdate: false) {
-                        HStack {
-                            Button("New Folder", systemImage: "folder.badge.plus", action: organizer.newFolder)
-                            .labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(.secondary)
-                            .font(.system(size: 16)).frame(width: 36, height: 36)
-                            .keyboardShortcut("n", modifiers: [.command, .shift]).help("New Folder")
-                            Spacer()
-                            SidebarNewSessionButton(action: windows.newConversation).disabled(!store.canNavigate)
-                        }
-                        .padding(SidebarLayoutMetrics.edgeInset)
+                        SidebarNewSessionButton(action: windows.newConversation)
+                            .disabled(!store.canNavigate)
+                            .padding(SidebarLayoutMetrics.edgeInset)
                     } banner: { EmptyView() })
                     .onChange(of: selectedRoot) { _, id in
                         guard let id else { return }
@@ -109,6 +109,8 @@ private struct PreviewWindow: View {
                         Task { await Task.yield(); reader.scrollTo(id) }
                     }
             }
+            .contentShape(Rectangle())
+            .contextMenu { Button("Create Folder…") { organizer.newFolder() } }
         } detail: {
             ChatView(store: store, windows: windows)
                 .toolbar {
@@ -132,7 +134,7 @@ private struct PreviewWindow: View {
             organizer.focus = nil
             if organizer.layout == .outline, let selectedRoot { organizer.reveal(selectedRoot) }
         }
-        .sheet(item: $model.editing) { FolderEditor(folder: $0) }
+        .sheet(item: $model.editing) { FolderEditor(folder: $0.folder, session: $0.session) }
         .sheet(isPresented: Binding(get: { organizer.moving != nil }, set: { if !$0 { organizer.moving = nil } })) {
             if let root = organizer.moving {
                 VStack(alignment: .leading, spacing: 14) {

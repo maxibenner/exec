@@ -207,9 +207,9 @@ private struct FolderActions: View {
     @Environment(Organizer.self) var organizer
     let folder: Folder
     var body: some View {
-        Button("New Folder…", action: organizer.newFolder)
+        Button("Create Folder…") { organizer.newFolder() }
         Divider()
-        Button("Rename Folder…") { organizer.editing = folder }
+        Button("Rename Folder…") { organizer.editing = Organizer.FolderDraft(folder: folder) }
         Menu("Choose Color") {
             FolderColors(selection: Binding(
                 get: { organizer.folders.first { $0.id == folder.id }?.tint ?? folder.tint },
@@ -233,10 +233,12 @@ struct FolderEditor: View {
     @Environment(Organizer.self) var organizer
     @Environment(\.dismiss) var dismiss
     @State var folder: Folder
+    let session: UUID?
     var body: some View {
         let name = folder.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let creating = session == nil ? "Create Folder" : "Create Folder with Session"
         VStack(alignment: .leading, spacing: 16) {
-            Text(organizer.folders.contains { $0.id == folder.id } ? "Rename Folder" : "New Folder").font(.headline)
+            Text(organizer.folders.contains { $0.id == folder.id } ? "Rename Folder" : creating).font(.headline)
             TextField("Name", text: $folder.name).textFieldStyle(.roundedBorder)
             HStack {
                 Menu {
@@ -248,7 +250,7 @@ struct FolderEditor: View {
                 .accessibilityLabel("Choose Color")
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Save") { folder.name = name; organizer.save(folder); dismiss() }
+                Button("Save") { folder.name = name; organizer.save(folder, including: session); dismiss() }
                     .keyboardShortcut(.defaultAction).disabled(name.isEmpty || name.utf8.count > 512)
             }
         }.padding(22).frame(width: 340)
