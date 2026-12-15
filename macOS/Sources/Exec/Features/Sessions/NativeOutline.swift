@@ -87,7 +87,7 @@ private final class SidebarRowView: NSTableRowView {
     }
 
     override func drawDraggingDestinationFeedback(in dirtyRect: NSRect) {
-        NSColor.selectedContentBackgroundColor.setFill()
+        NSColor.controlAccentColor.setFill()
         highlight.fill()
     }
 
@@ -315,6 +315,14 @@ struct NativeOutline: NSViewRepresentable {
             row.kind = kind(for: id)
             row.showsSelection = owner.showsSelection(for: id)
             return row
+        }
+
+        func outlineView(_ view: NSOutlineView, didAdd rowView: NSTableRowView, forRow row: Int) {
+            // AppKit sets the source-list style when attaching the row. Its narrower
+            // selection overlay would cover the middle of our folder drop highlight.
+            if (rowView as? SidebarRowView)?.kind == .heading {
+                rowView.selectionHighlightStyle = .none
+            }
         }
 
         func outlineView(_ view: NSOutlineView, viewFor column: NSTableColumn?, item: Any) -> NSView? {
