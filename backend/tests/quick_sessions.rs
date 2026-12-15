@@ -245,3 +245,43 @@ async fn promotion_keeps_one_durable_transcript_and_rejects_stale_discard() {
     assert_eq!(provider.count(), 1);
     service.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn promotion_preserves_an_active_turn_without_waiting_or_replaying() {
+    let profile = directory();
+    let entered = tokio_util::sync::CancellationToken::new();
+    let provider = FakeProvider::new(vec![waiting(entered.clone())]);
+    let service = start_persistent_service(
+        profile.path(),
+        provider.clone(),
+        false,
+        "127.0.0.1:0".parse().unwrap(),
+        http_access(),
+    )
+    .await
+    .unwrap();
+    let client = AgentClient::new(service.address).unwrap();
+    let id = quick(&client).await;
+    let operation = client.submit(&id, "Keep running").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered.cancelled())
+        .await
+        .unwrap();
+    let promoted = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.call(
+            "POST",
+            &format!("/v1/conversations/{id}/promote"),
+            Some(json!({})),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(promoted["operation"]["id"], operation);
+    assert_eq!(promoted["operation"]["state"], "running");
+    assert_eq!(promoted["messages"][0]["text"], "Keep running");
+    assert_eq!(client.list().await.unwrap()[0]["id"], id);
+    assert_eq!(provider.count(), 1);
+    client.cancel(&id, &operation).await.unwrap();
+    service.close().await.unwrap();
+}

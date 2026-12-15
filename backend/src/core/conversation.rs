@@ -724,6 +724,19 @@ impl Conversation {
     }
     /// Durably change the policy for future tool decisions, even during an active turn.
     pub async fn update_auto_approve(self: &Arc<Self>, auto_approve: bool) -> Result<bool> {
+        self.update_live_fields(move |record| {
+            record.configuration.as_mut().unwrap().settings.auto_approve = auto_approve;
+        })
+        .await?;
+        Ok(auto_approve)
+    }
+
+    /// Commit only the changed fields, never replace a transcript that can
+    /// advance during the save. The edit must be deterministic and replayable.
+    async fn update_live_fields(
+        self: &Arc<Self>,
+        edit: impl Fn(&mut ConversationRecord) + Send + Sync + 'static,
+    ) -> Result<()> {
         {
             let mut state = self.state();
             if state.disposed {
@@ -755,7 +768,7 @@ impl Conversation {
                     };
                     (persist, state.record.clone())
                 };
-                record.configuration.as_mut().unwrap().settings.auto_approve = auto_approve;
+                edit(&mut record);
                 persist.save(record).await
             })
             .catch_unwind()
@@ -764,15 +777,13 @@ impl Conversation {
             let mut state = conversation.state();
             state.updating = false;
             if saved.is_ok() {
-                // The transcript and execution state may have advanced during the save.
-                let config = state.record.configuration.as_mut().unwrap();
-                config.settings.auto_approve = auto_approve;
+                edit(&mut state.record);
             } else {
                 state.storage_failed();
             }
             conversation.publish_snapshot(&state);
             saved.map_err(|_| Error::Storage)?;
-            Ok(auto_approve)
+            Ok(())
         })
         .await
         .map_err(|_| Error::Internal)?
@@ -780,18 +791,14 @@ impl Conversation {
     /// Keep the same transcript, assets, provider context and ownership. An
     /// explicit retry after a lost reply must not create another history row.
     pub(crate) async fn promote(self: &Arc<Self>) -> Result<ConversationSnapshot> {
-        // A terminal message can already be visible during the last checkpoint.
-        // Wait only for that finishing phase, never for a running model or approval.
-        if self.state().active.as_ref().is_some_and(|a| a.finishing) {
-            self.settle_active().await;
+        if self.parent().is_some() {
+            return Err(Error::Invalid("Cannot promote a delegated conversation."));
         }
-        self.mutate_record(|record| {
-            if record.metadata.parent.is_some() {
-                return Err(Error::Invalid("Cannot promote a delegated conversation."));
-            }
+        let activity = SessionMetadata::activity();
+        self.update_live_fields(move |record| {
             if record.metadata.temporary {
                 record.metadata.temporary = false;
-                record.metadata.activity_at = SessionMetadata::activity();
+                record.metadata.activity_at = activity;
                 if record.metadata.title.is_none() {
                     record.metadata.title =
                         record.messages.iter().find_map(|message| match message {
@@ -800,9 +807,9 @@ impl Conversation {
                         });
                 }
             }
-            Ok(())
         })
-        .await
+        .await?;
+        Ok(self.snapshot())
     }
 
     /// Tool policy uses the same idle-only, durable boundary as session settings.

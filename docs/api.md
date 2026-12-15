@@ -477,8 +477,9 @@ They and their delegated children stay out of `GET /v1/conversations` and skip b
 fallback and model-generated titles. Tool permissions, approvals, snapshots and
 `/sync` by ID work as usual. A fork inherits the flag but has its own lifetime.
 
-Use `POST /v1/conversations/:id/promote` with `{}` to save an idle top-level Quick
-Session to history. The returned snapshot keeps the same ID, messages, settings and
+Use `POST /v1/conversations/:id/promote` with `{}` to save a top-level Quick
+Session to history, even while a turn is running or awaiting approval. Promotion
+keeps the existing operation and does not replay input or restart inference. The returned snapshot keeps the same ID, messages, settings and
 resources. Repeating this action does not duplicate the conversation. The Mac app
 moves the local composer with it; promoting does not send or upload unsent input.
 
