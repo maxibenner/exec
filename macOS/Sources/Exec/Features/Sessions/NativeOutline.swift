@@ -12,8 +12,15 @@ private final class SidebarCell: NSTableCellView {
         host = NSHostingView(rootView: content)
         super.init(frame: .zero)
         host.sizingOptions = []
-        host.autoresizingMask = [.width, .height]
+        autoresizesSubviews = false
         addSubview(host)
+    }
+
+    override func layout() {
+        super.layout()
+        // AppKit temporarily restores its own insets during animated moves.
+        // Size from current bounds, never from accumulated frame changes.
+        if host.frame != bounds { host.frame = bounds }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -66,7 +73,8 @@ private final class SidebarRowView: NSTableRowView {
         super.drawBackground(in: dirtyRect)
         guard showsSelection else { return }
         NSColor.labelColor.withAlphaComponent(0.08).setFill()
-        NSBezierPath(roundedRect: kind.contentRect(in: bounds), xRadius: 8, yRadius: 8).fill()
+        let background = kind == .heading ? Kind.standalone : kind
+        NSBezierPath(roundedRect: background.contentRect(in: bounds), xRadius: 8, yRadius: 8).fill()
     }
 
     override func layout() {
@@ -113,6 +121,17 @@ struct NativeOutline: NSViewRepresentable {
     let store: ChatLibrary
     let selected: UUID?
     let content: (UUID) -> AnyView
+
+    // A collapsed heading represents the hidden selection without navigating
+    // away from the conversation. Expanded subagents draw their own selection.
+    func showsSelection(for id: UUID) -> Bool {
+        guard let selected else { return false }
+        if id == selected { return true }
+        guard let folder = tree.folders[id], !folder.expanded else { return false }
+        return folder.groups.contains { group in
+            group.id == selected || group.children.contains { $0.id == selected }
+        }
+    }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -205,7 +224,7 @@ struct NativeOutline: NSViewRepresentable {
                         changedHeights.insert(row)
                     }
                     rowView.kind = kind
-                    rowView.showsSelection = next.selected == id
+                    rowView.showsSelection = next.showsSelection(for: id)
                 }
                 cell.host.rootView = next.content(id)
             }
@@ -280,7 +299,7 @@ struct NativeOutline: NSViewRepresentable {
             guard let id = item as? UUID else { return nil }
             let row = SidebarRowView()
             row.kind = kind(for: id)
-            row.showsSelection = owner.selected == id
+            row.showsSelection = owner.showsSelection(for: id)
             return row
         }
 

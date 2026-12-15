@@ -77,6 +77,54 @@ import SwiftUI
         }
     }
 
+    func folderMovesAndSelection() async throws {
+        _ = NSApplication.shared
+        let fixture = try await SidebarCreationFixture(topLevelCount: 2)
+        defer { fixture.close() }
+        let library = fixture.library, organizer = library.organizer
+        guard let selected = library.sidebarSelectionID else { throw CheckFailure(description: "Missing selection") }
+        let folder = Folder(name: "Design", expanded: true)
+        let order = library.sidebarTree.roots + [folder.id]
+        organizer.install([folder], order: order)
+        func sidebar() -> NativeOutline {
+            NativeOutline(tree: library.sidebarTree, organizer: organizer, store: library, selected: library.sidebarSelectionID) { _ in
+                AnyView(Text("Title").frame(maxWidth: .infinity, alignment: .leading))
+            }
+        }
+        let host = NSHostingView(rootView: sidebar())
+        let window = NSWindow(contentRect: NSRect(x: -10000, y: -10000, width: 256, height: 480),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderBack(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        guard let outline = nativeTable(in: host) as? NSOutlineView else { throw CheckFailure(description: "Missing outline") }
+        for nested in [true, false, true] {
+            var updated = folder
+            updated.sessions = nested ? [selected] : []
+            organizer.install([updated], order: order)
+            host.rootView = sidebar()
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(320))
+            let row = outline.row(forItem: selected as NSUUID)
+            try expect(row >= 0 && outline.level(forRow: row) == (nested ? 1 : 0))
+            for index in 0..<outline.numberOfRows {
+                guard let cell = outline.view(atColumn: 0, row: index, makeIfNecessary: true) as? NSTableCellView else {
+                    throw CheckFailure(description: "Missing cell after folder move")
+                }
+                try expect(cell.draggingImageComponents.first?.frame == cell.bounds)
+            }
+        }
+        for expanded in [false, true] {
+            organizer.setExpanded(expanded, for: folder.id)
+            host.rootView = sidebar()
+            host.layoutSubtreeIfNeeded()
+            try expect(library.currentSessionID == selected && library.sidebarSelectionID == selected)
+            try expect(host.rootView.showsSelection(for: folder.id) == !expanded)
+            try expect(host.rootView.showsSelection(for: selected))
+        }
+    }
+
     private func nativeTable(in view: NSView) -> NSTableView? {
         if let table = view as? NSTableView { return table }
         for child in view.subviews {
