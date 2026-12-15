@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 private extension Folder.Tint {
     var color: Color {
@@ -52,14 +53,14 @@ struct FolderHeading: View {
             }.frame(height: 30).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .contextMenu { FolderActions(folder: folder) }
+        .modifier(FolderInteraction(folder: folder))
     }
 
     private var filters: some View {
         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 5) {
             filter(nil)
             ForEach(organizer.folders) { folder in
-                filter(folder).contextMenu { FolderActions(folder: folder) }
+                filter(folder).modifier(FolderInteraction(folder: folder))
             }
         }.padding(.vertical, 5)
     }
@@ -96,7 +97,51 @@ struct FolderHeading: View {
         }
         .buttonStyle(.plain)
         .help(inside ? "Back to Folders" : folder.name)
-        .contextMenu { FolderActions(folder: folder) }
+        .modifier(FolderInteraction(folder: folder, canDrag: !inside))
+    }
+}
+
+// Keep native session drags and drags from other apps out of folder reordering.
+private struct FolderDrag: Codable, Transferable {
+    let id: UUID
+    static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: UTType(exportedAs: "local.exec.folder-preview.folder", conformingTo: .data))
+            .visibility(.ownProcess)
+    }
+}
+
+private struct FolderInteraction: ViewModifier {
+    @Environment(Organizer.self) private var organizer
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var targeted = false
+    let folder: Folder
+    var canDrag = true
+
+    func body(content: Content) -> some View {
+        let button = content.contextMenu { FolderActions(folder: folder) }
+        if canDrag {
+            button
+                .contentShape(Rectangle())
+                .draggable(FolderDrag(id: folder.id)) {
+                    Label(folder.name, systemImage: "folder.fill").lineLimit(1).padding(8)
+                        .background(.regularMaterial, in: .rect(cornerRadius: 8))
+                }
+                .dragConfiguration(.init(operationsWithinApp: .init(allowCopy: false, allowMove: true),
+                                         operationsOutsideApp: .init(allowCopy: false)))
+                .dropDestination(for: FolderDrag.self) { items, _ in
+                    guard let source = items.first, let index = organizer.folders.firstIndex(where: { $0.id == folder.id }) else { return }
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                        organizer.moveFolder(source.id, to: index)
+                    }
+                }
+                .dropConfiguration { _ in DropConfiguration(operation: .move) }
+                .onDropSessionUpdated { session in
+                    targeted = session.phase == .entering || session.phase == .active
+                }
+                .background(Color.accentColor.opacity(targeted ? 0.18 : 0), in: .rect(cornerRadius: 8))
+        } else {
+            button
+        }
     }
 }
 
@@ -104,10 +149,12 @@ private struct FolderActions: View {
     @Environment(Organizer.self) var organizer
     let folder: Folder
     var body: some View {
+        Button("New Folder…", action: organizer.newFolder)
+        Divider()
         Button("Rename Folder…") { organizer.editing = folder }
         if let index = organizer.folders.firstIndex(where: { $0.id == folder.id }) {
-            Button("Move Up") { organizer.folders.swapAt(index, index - 1) }.disabled(index == 0)
-            Button("Move Down") { organizer.folders.swapAt(index, index + 1) }.disabled(index + 1 == organizer.folders.count)
+            Button("Move Up") { organizer.moveFolder(folder.id, to: index - 1) }.disabled(index == 0)
+            Button("Move Down") { organizer.moveFolder(folder.id, to: index + 1) }.disabled(index + 1 == organizer.folders.count)
         }
         Divider()
         Button("Remove Folder and Keep Sessions", role: .destructive) { organizer.remove(folder.id) }

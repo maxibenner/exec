@@ -22,7 +22,7 @@ trap 'rm -rf "$staging"' EXIT
 bundle="$staging/$name.app"
 mkdir -p "$bundle/Contents/MacOS"
 # Like probe-sidebar.sh, compile a diagnostic copy. Only the outer grouping,
-# move offsets and an extra context-menu action differ from the actual sidebar.
+# move offsets and extra context-menu actions differ from the actual sidebar.
 source ./scripts/shared-transcript.sh
 sidebar=Sources/Exec/Features/Sessions/SessionSidebar.swift
 for hook in 'ForEach(sessions) { group in' '.onMove { offsets, destination in' 'action("Rename…"'; do
@@ -34,6 +34,10 @@ sed '
     @Environment(Organizer.self) private var organizer
     /^private struct ParentSessionContextMenu: View {$/a\
     @Environment(Organizer.self) private var organizer
+    /[.]listStyle([.]sidebar)/a\
+        .contextMenu(forSelectionType: UUID.self) { _ in Button("New Folder…", action: organizer.newFolder) }
+    /SessionContextMenu(items: \[/a\
+            .action("New Folder…", enabled: true, perform: organizer.newFolder), .separator,
     /action("Rename…"/a\
             .action("Move to Folder…", enabled: true) { organizer.moving = session.id },
     /ForEach(sessions) { group in/c\
@@ -66,6 +70,10 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>FolderPreview</string>
 <key>CFBundleIdentifier</key><string>local.exec.folder-preview</string>
+<key>UTExportedTypeDeclarations</key><array><dict>
+<key>UTTypeIdentifier</key><string>local.exec.folder-preview.folder</string>
+<key>UTTypeConformsTo</key><array><string>public.data</string></array>
+</dict></array>
 <key>CFBundleName</key><string>$name</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>26.0</string>

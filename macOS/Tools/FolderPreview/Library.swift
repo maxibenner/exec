@@ -134,6 +134,17 @@ struct FolderSection: Identifiable {
         reveal(root)
     }
 
+    func newFolder() {
+        editing = Folder(name: "", tint: .blue, expanded: true)
+    }
+
+    // A drop takes the destination's slot and shifts the intervening folders.
+    func moveFolder(_ id: UUID, to destination: Int) {
+        guard folders.indices.contains(destination), let source = folders.firstIndex(where: { $0.id == id }),
+              source != destination else { return }
+        folders.move(fromOffsets: IndexSet(integer: source), toOffset: destination + (source < destination ? 1 : 0))
+    }
+
     func save(_ folder: Folder) {
         if let i = folders.firstIndex(where: { $0.id == folder.id }) { folders[i] = folder }
         else {

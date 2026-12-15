@@ -22,9 +22,29 @@ extension PreviewDemo {
                                   styleMask: [.borderless], backing: .buffered, defer: false)
             window.contentView = host
             host.layoutSubtreeIfNeeded()
-            guard let list = table(in: host), list.numberOfRows > visible.count else {
+            guard let list = find(NSTableView.self, in: host), list.numberOfRows > visible.count else {
                 throw ExecError("Missing native sidebar or heading: \(layout)")
             }
+            let original = organizer.folders.map(\.id)
+            let members = organizer.membership
+            organizer.moveFolder(original[0], to: 2)
+            guard organizer.folders.map(\.id) == [original[1], original[2], original[0]],
+                  organizer.membership == members, organizer.focus == target else {
+                throw ExecError("Moving a folder changed its contents or focus: \(layout)")
+            }
+            organizer.moveFolder(original[0], to: 0)
+            guard organizer.folders.map(\.id) == original else { throw ExecError("Reverse folder move failed") }
+            guard let menu = find(SessionContextMenu.MenuView.self, in: list),
+                  case let .action("New Folder…", true, create)? = menu.items.first else {
+                throw ExecError("Missing New Folder on a session: \(layout)")
+            }
+            create()
+            guard var draft = organizer.editing, draft.name.isEmpty else { throw ExecError("Expected a new folder editor") }
+            draft.name = "Test"
+            organizer.save(draft)
+            organizer.editing = nil
+            guard organizer.folders.last?.id == draft.id else { throw ExecError("Missing new folder") }
+            organizer.remove(draft.id)
             window.contentView = nil
         }
         store.openSession(child.id)
@@ -34,9 +54,9 @@ extension PreviewDemo {
         guard organizer.membership[first] == nil, store.sessionList.count == 12 else { throw ExecError("Folder deletion lost sessions") }
     }
 
-    private func table(in view: NSView) -> NSTableView? {
-        if let table = view as? NSTableView { return table }
-        for child in view.subviews { if let result = table(in: child) { return result } }
+    private func find<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
+        if let match = view as? T { return match }
+        for child in view.subviews { if let result = find(type, in: child) { return result } }
         return nil
     }
 }

@@ -75,9 +75,7 @@ private struct PreviewWindow: View {
                 SessionSidebar(store: store, open: windows.openSession, delete: { windows.requestSessionDeletion($0.id) })
                     .modifier(SidebarUpdateFooter(showsUpdate: false) {
                         HStack {
-                            Button("New Folder", systemImage: "folder.badge.plus") {
-                                organizer.editing = Folder(name: "", tint: .blue, expanded: true)
-                            }
+                            Button("New Folder", systemImage: "folder.badge.plus", action: organizer.newFolder)
                             .labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(.secondary)
                             .font(.system(size: 16)).frame(width: 36, height: 36)
                             .keyboardShortcut("n", modifiers: [.command, .shift]).help("New Folder")
