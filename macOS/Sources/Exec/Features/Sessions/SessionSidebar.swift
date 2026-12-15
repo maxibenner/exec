@@ -79,9 +79,6 @@ struct SessionSidebar: View {
         .sheet(item: $organizer.editing) { draft in
             FolderEditor(folder: draft.folder, session: draft.session).environment(organizer)
         }
-        .sheet(isPresented: Binding(get: { organizer.moving != nil }, set: { if !$0 { organizer.moving = nil } })) {
-            if let root = organizer.moving { FolderDestinationPicker(root: root).environment(organizer) }
-        }
         .onChange(of: store.sidebarSelectionID) { _, id in
             guard let id else { return }
             organizer.reveal(store.sessionList.first(where: { $0.id == id })?.parent?.sessionId ?? id)
@@ -348,10 +345,6 @@ private struct ParentSessionContextMenu: View {
             .separator,
             .action("Rename…", enabled: store.canRenameSession(session.id), perform: rename),
             .separator,
-            .action("Move to Folder…", enabled: store.canReorderSessions) {
-                if store.organizer.folders.isEmpty { store.organizer.newFolder(with: session.id) }
-                else { store.organizer.moving = session.id }
-            },
             .action("Delete Session", enabled: store.canDeleteSession(session.id), perform: delete)
         ])
     }

@@ -25,7 +25,6 @@ struct FolderSection: Identifiable {
         var id: UUID { folder.id }
     }
     var editing: FolderDraft?
-    var moving: UUID?
     @ObservationIgnored weak var library: ChatLibrary?
     private(set) var folders: [Folder] = []
     private(set) var membership: [UUID: UUID] = [:]

@@ -138,7 +138,7 @@ import SwiftUI
                 let selected = library.sidebarSelectionID, current = library.current
                 deleted.removeAll()
                 let hit = try await click(point, right: !control, control: control)
-                let expected = child ? ["Delete Sub-agent"] : ["Create Folder with Session…", "Rename…", "Move to Folder…", "Delete Session"]
+                let expected = child ? ["Delete Sub-agent"] : ["Create Folder with Session…", "Rename…", "Delete Session"]
                 guard hit.current, let items = hit.items else {
                     throw CheckFailure(description: "\(label), control=\(control): hit \(hit.target), current=\(hit.current); expected \(expected)")
                 }

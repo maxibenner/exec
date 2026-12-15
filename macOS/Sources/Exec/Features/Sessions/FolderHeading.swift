@@ -152,35 +152,3 @@ struct FolderEditor: View {
         }.padding(22).frame(width: 340)
     }
 }
-
-struct FolderDestinationPicker: View {
-    @Environment(Organizer.self) private var organizer
-    @Environment(\.dismiss) private var dismiss
-    let root: UUID
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Move to Folder").font(.headline)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(organizer.folders) { folder in
-                        destination(folder.name, id: folder.id, icon: "folder")
-                    }
-                    destination("Top Level", id: nil, icon: "tray")
-                }.frame(maxWidth: .infinity, alignment: .leading)
-            }.buttonStyle(.plain).frame(maxHeight: 180)
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-            }
-        }.padding(20).frame(width: 300)
-    }
-
-    private func destination(_ name: String, id: UUID?, icon: String) -> some View {
-        let selected = organizer.membership[root] == id
-        return Button(name, systemImage: selected ? "checkmark" : icon) {
-            if !selected { organizer.move(root, to: id) }
-            dismiss()
-        }
-    }
-}
