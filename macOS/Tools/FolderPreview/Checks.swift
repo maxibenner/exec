@@ -37,7 +37,7 @@ extension PreviewDemo {
                 let outline = OutlineRows(sections)
                 guard outline.rows.count == list.numberOfRows else { throw ExecError("Unexpected Outline row count") }
                 for (index, row) in outline.rows.enumerated() where row.group != nil || row.section.folder != nil {
-                    try checkDragWriter(list, row: index)
+                    try checkDragWriter(list, row: index, session: row.group != nil)
                 }
                 let unfiled = outline.rows.firstIndex { $0.section.folder == nil }!
                 outline.move([0], to: unfiled, organizer: organizer, store: store)
@@ -80,6 +80,7 @@ extension PreviewDemo {
             organizer.remove(draft.id)
             window.contentView = nil
         }
+        try await checkCrossFolderDrops()
         store.openSession(child.id)
         await store.waitForNavigation()
         guard store.currentSessionID == child.id else { throw ExecError("Unable to select child") }
@@ -87,9 +88,41 @@ extension PreviewDemo {
         guard organizer.membership[first] == nil, store.sessionList.count == 12 else { throw ExecError("Folder deletion lost sessions") }
     }
 
+    private func checkCrossFolderDrops() async throws {
+        organizer.layout = .outline
+        func sections() -> [FolderSection] { organizer.sections(SidebarSessionGroup.snapshot(store)) }
+        let before = sections()
+        let source = before.last!.groups[0].id
+        let outline = OutlineRows(before)
+        // Drop the first unfiled root between two sessions in the first folder.
+        let from = outline.rows.firstIndex { $0.id == source }!
+        outline.move([from], to: 2, organizer: organizer, store: store)
+        await store.waitForNavigation()
+        var expected = before[0].groups.map(\.id)
+        expected.insert(source, at: 1)
+        guard sections()[0].visible.map(\.id) == expected, organizer.membership[source] == before[0].id else {
+            throw ExecError("Unfiled session missed its insertion line")
+        }
+        let empty = Folder(name: "Empty")
+        organizer.save(empty)
+        let target = sections().first { $0.id == empty.id }!
+        organizer.place([source], in: target, at: 0, store: store)
+        guard sections().first(where: { $0.id == empty.id })?.visible.first?.id == source else {
+            throw ExecError("Dropping on an empty folder didn't reveal the session")
+        }
+        let filed = OutlineRows(sections())
+        let index = filed.rows.firstIndex { $0.id == source }!
+        filed.move([index], to: filed.rows.count, organizer: organizer, store: store)
+        await store.waitForNavigation()
+        guard organizer.membership[source] == nil, sections().last?.visible.last?.id == source else {
+            throw ExecError("Failed to move session back to Unfiled")
+        }
+        organizer.remove(empty.id)
+    }
+
     // Exercise the real table data source without moving the mouse or touching
     // the user's pasteboard. Both folder and session rows must vend native drags.
-    private func checkDragWriter(_ list: NSTableView, row: Int) throws {
+    private func checkDragWriter(_ list: NSTableView, row: Int, session: Bool) throws {
         let writer: NSPasteboardWriting?
         if let outline = list as? NSOutlineView, let item = outline.item(atRow: row) {
             writer = outline.dataSource?.outlineView?(outline, pasteboardWriterForItem: item)
@@ -101,6 +134,10 @@ extension PreviewDemo {
         guard let writer, board.writeObjects([writer]), let item = board.pasteboardItems?.first,
               item.types.contains(where: { item.data(forType: $0)?.isEmpty == false }) else {
             throw ExecError("Missing native drag payload at Outline row \(row)")
+        }
+        let sessionType = NSPasteboard.PasteboardType(OutlineSessionDrag.type.identifier)
+        guard item.types.contains(sessionType) == session else {
+            throw ExecError("Incorrect session drag type on row \(row): \(item.types)")
         }
     }
 

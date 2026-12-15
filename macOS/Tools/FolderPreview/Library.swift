@@ -67,13 +67,25 @@ struct FolderSection: Identifiable {
     // native library's root indices so shortcuts, children and selection survive.
     @MainActor func reorder(_ store: ChatLibrary, _ offsets: IndexSet, _ destination: Int) {
         let ids = visible.map(\.id)
+        guard offsets.allSatisfy(ids.indices.contains) else { return }
+        _ = insert(offsets.map { ids[$0] }, at: destination, store: store)
+    }
+
+    // Resolve against the destination's roots, not the source section. A new
+    // member of an empty folder needs no change to the global session order.
+    @MainActor func insert(_ moving: [UUID], at slot: Int, store: ChatLibrary) -> Bool {
+        let ids = groups.map(\.id)
         let roots = store.sidebarSessions.map(\.id)
         let members = Set(ids)
-        guard roots.filter(members.contains) == ids, destination <= ids.count,
-              offsets.allSatisfy(ids.indices.contains), let last = ids.indices.last else { return }
+        let sources = IndexSet(roots.indices.filter { moving.contains(roots[$0]) })
+        guard store.canReorderSessions, !moving.isEmpty, sources.count == moving.count,
+              roots.filter(members.contains) == ids, (0...ids.count).contains(slot) else { return false }
         let positions = roots.indices.filter { members.contains(roots[$0]) }
-        let target = destination == ids.count ? positions[last] + 1 : positions[destination]
-        store.moveSidebarSessions(from: IndexSet(offsets.map { positions[$0] }), to: target)
+        if let last = positions.last {
+            let target = slot == positions.count ? last + 1 : positions[slot]
+            store.moveSidebarSessions(from: sources, to: target)
+        }
+        return true
     }
 }
 
@@ -133,6 +145,12 @@ struct FolderSection: Identifiable {
         membership[root] = folder
         moving = nil
         reveal(root)
+    }
+
+    func place(_ ids: [UUID], in target: FolderSection, at slot: Int, store: ChatLibrary) {
+        guard layout == .outline, target.id == nil || folders.contains(where: { $0.id == target.id }),
+              target.insert(ids, at: slot, store: store) else { return }
+        for id in ids where membership[id] != target.id { move(id, to: target.id) }
     }
 
     func newFolder() {
