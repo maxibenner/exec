@@ -1,6 +1,31 @@
 import SwiftUI
 
-@main
+@main enum PreviewLauncher {
+    @MainActor static func main() {
+        guard CommandLine.arguments.contains("--check-folders") else { FolderPreview.main(); return }
+        // Checks must run even when another preview owns the foreground window.
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        Task { @MainActor in
+            let suite = "folder-preview-check-\(UUID())"
+            let preferences = UserDefaults(suiteName: suite)!
+            let demo = PreviewDemo(preferences: preferences)
+            do {
+                try await demo.load()
+                try await demo.checkFolders()
+                preferences.removePersistentDomain(forName: suite)
+                print("PASS: native sidebar, live folder order, cancellation and session navigation")
+                exit(0)
+            } catch {
+                preferences.removePersistentDomain(forName: suite)
+                print(error)
+                exit(1)
+            }
+        }
+        app.run()
+    }
+}
+
 struct FolderPreview: App {
     @State private var demo = PreviewDemo()
 
@@ -11,10 +36,15 @@ struct FolderPreview: App {
                 else if let problem = demo.problem { Text(problem).textSelection(.enabled) }
                 else { ProgressView() }
             }
-            .task { await demo.start() }
+            .task {
+                guard !demo.ready else { return }
+                do { try await demo.load() }
+                catch { demo.problem = error.localizedDescription }
+            }
         }
         .defaultSize(width: 980, height: 700)
         .restorationBehavior(.disabled)
+        .defaultLaunchBehavior(.presented)
         .commands { SessionCommands(store: demo.store, windows: demo.windows) }
     }
 }
@@ -28,33 +58,21 @@ struct FolderPreview: App {
     var ready = false
     var problem: String?
 
-    init() {
+    init(preferences: UserDefaults = .standard) {
         let samples = Samples()
         first = samples.sessions[0].id
         organizer = Organizer(samples)
-        let preferences = UserDefaults.standard // The standalone preview's own bundle domain.
         preferences.set(try? JSONEncoder().encode([ChatModel(id: "deepseek/preview", name: "Preview")]), forKey: "chat.modelCatalog")
         accounts = AgentAccounts(api: AgentAPI(transport: PreviewTransport(samples)))
         store = ChatLibrary(provider: accounts, preferences: preferences)
         windows = SessionWindows(library: store)
     }
 
-    func start() async {
-        guard !ready else { return }
-        do {
-            try await accounts.refreshConnections()
-            try await store.current.loadSession(first)
-            try await store.refreshSharedState()
-            if CommandLine.arguments.contains("--check-folders") {
-                try await checkFolders()
-                print("PASS: native sidebar, folder layouts and session navigation")
-                exit(0)
-            }
-            ready = true
-        } catch {
-            if CommandLine.arguments.contains("--check-folders") { print(error); exit(1) }
-            problem = error.localizedDescription
-        }
+    func load() async throws {
+        try await accounts.refreshConnections()
+        try await store.current.loadSession(first)
+        try await store.refreshSharedState()
+        ready = true
     }
 }
 
@@ -73,6 +91,7 @@ private struct PreviewWindow: View {
         ChatWindowLayout(initiallyShowsSidebar: true, sidebarRevealRequest: windows.sidebarRevealRequest) {
             ScrollViewReader { reader in
                 SessionSidebar(store: store, open: windows.openSession, delete: { windows.requestSessionDeletion($0.id) })
+                    .modifier(FolderDropTarget())
                     .modifier(SidebarUpdateFooter(showsUpdate: false) {
                         HStack {
                             Button("New Folder", systemImage: "folder.badge.plus", action: organizer.newFolder)

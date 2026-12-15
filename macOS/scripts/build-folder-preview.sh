@@ -35,6 +35,7 @@ sed '
     /^private struct ParentSessionContextMenu: View {$/a\
     @Environment(Organizer.self) private var organizer
     /[.]listStyle([.]sidebar)/a\
+        .animation(rowAnimation, value: organizer.displayedFolders.map { $0.id })\
         .contextMenu(forSelectionType: UUID.self) { _ in Button("New Folder…", action: organizer.newFolder) }
     /SessionContextMenu(items: \[/a\
             .action("New Folder…", enabled: true, perform: organizer.newFolder), .separator,

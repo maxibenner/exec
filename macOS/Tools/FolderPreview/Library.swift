@@ -99,6 +99,7 @@ struct FolderSection: Identifiable {
     }
 
     func reset() {
+        drag = nil
         folders = initial
         membership = original
         focus = nil
@@ -112,7 +113,7 @@ struct FolderSection: Identifiable {
         if layout == .browse, let folder = folders.first(where: { $0.id == focus }) {
             return [FolderSection(folder: folder, groups: grouped[focus, default: []], expanded: true)]
         }
-        return folders.map {
+        return displayedFolders.map {
             FolderSection(folder: $0, groups: grouped[$0.id, default: []], expanded: layout == .outline && $0.expanded)
         } + [FolderSection(groups: grouped[nil, default: []], expanded: true)]
     }
@@ -138,8 +139,39 @@ struct FolderSection: Identifiable {
         editing = Folder(name: "", tint: .blue, expanded: true)
     }
 
-    // A drop takes the destination's slot and shifts the intervening folders.
+    // Only the sidebar projects the gap. Menus and the saved order don't change
+    // until the drop, so Escape never needs to undo an intermediate move.
+    private var drag: (id: UUID, slot: Int)?
+    var draggedFolder: UUID? { drag?.id }
+    var displayedFolders: [Folder] {
+        guard let drag else { return folders }
+        var result = folders
+        Self.move(drag.id, to: drag.slot, in: &result)
+        return result
+    }
+
+    func beginDrag(_ id: UUID) {
+        guard drag?.id != id, let index = folders.firstIndex(where: { $0.id == id }) else { return }
+        drag = (id, index)
+    }
+
+    func hoverFolder(_ target: UUID) {
+        guard let drag, target != drag.id,
+              let index = displayedFolders.firstIndex(where: { $0.id == target }) else { return }
+        self.drag = (drag.id, index)
+    }
+
+    func finishDrag(_ id: UUID, commit: Bool) {
+        guard let drag, drag.id == id else { return }
+        if commit { moveFolder(id, to: drag.slot) }
+        self.drag = nil
+    }
+
     func moveFolder(_ id: UUID, to destination: Int) {
+        Self.move(id, to: destination, in: &folders)
+    }
+
+    private static func move(_ id: UUID, to destination: Int, in folders: inout [Folder]) {
         guard folders.indices.contains(destination), let source = folders.firstIndex(where: { $0.id == id }),
               source != destination else { return }
         folders.move(fromOffsets: IndexSet(integer: source), toOffset: destination + (source < destination ? 1 : 0))

@@ -59,10 +59,12 @@ struct FolderHeading: View {
     private var filters: some View {
         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 5) {
             filter(nil)
-            ForEach(organizer.folders) { folder in
+            ForEach(organizer.displayedFolders) { folder in
                 filter(folder).modifier(FolderInteraction(folder: folder))
             }
-        }.padding(.vertical, 5)
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: organizer.displayedFolders.map(\.id))
+        .padding(.vertical, 5)
     }
 
     private func filter(_ folder: Folder?) -> some View {
@@ -112,15 +114,16 @@ private struct FolderDrag: Codable, Transferable {
 
 private struct FolderInteraction: ViewModifier {
     @Environment(Organizer.self) private var organizer
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var targeted = false
     let folder: Folder
     var canDrag = true
 
     func body(content: Content) -> some View {
         let button = content.contextMenu { FolderActions(folder: folder) }
         if canDrag {
+            let lifted = organizer.draggedFolder == folder.id
             button
+                .opacity(lifted ? 0 : 1)
+                .background(Color.primary.opacity(lifted ? 0.05 : 0), in: .rect(cornerRadius: 8))
                 .contentShape(Rectangle())
                 .draggable(FolderDrag(id: folder.id)) {
                     Label(folder.name, systemImage: "folder.fill").lineLimit(1).padding(8)
@@ -128,20 +131,34 @@ private struct FolderInteraction: ViewModifier {
                 }
                 .dragConfiguration(.init(operationsWithinApp: .init(allowCopy: false, allowMove: true),
                                          operationsOutsideApp: .init(allowCopy: false)))
-                .dropDestination(for: FolderDrag.self) { items, _ in
-                    guard let source = items.first, let index = organizer.folders.firstIndex(where: { $0.id == folder.id }) else { return }
-                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-                        organizer.moveFolder(source.id, to: index)
+                .onDragSessionUpdated { session in
+                    switch session.phase {
+                    case .initial, .active: organizer.beginDrag(folder.id)
+                    case .ended(let operation): organizer.finishDrag(folder.id, commit: operation == .move)
+                    default: break
                     }
                 }
-                .dropConfiguration { _ in DropConfiguration(operation: .move) }
+                .modifier(FolderDropTarget())
                 .onDropSessionUpdated { session in
-                    targeted = session.phase == .entering || session.phase == .active
+                    if session.phase == .entering { organizer.hoverFolder(folder.id) }
                 }
-                .background(Color.accentColor.opacity(targeted ? 0.18 : 0), in: .rect(cornerRadius: 8))
         } else {
             button
         }
+    }
+}
+
+// An expanded folder can move a session row under the pointer. The sidebar
+// also accepts that drop, without taking over native session reordering.
+struct FolderDropTarget: ViewModifier {
+    @Environment(Organizer.self) private var organizer
+
+    func body(content: Content) -> some View {
+        content
+            .dropDestination(for: FolderDrag.self) { items, _ in
+                if let source = items.first { organizer.finishDrag(source.id, commit: true) }
+            }
+            .dropConfiguration { _ in DropConfiguration(operation: .move) }
     }
 }
 

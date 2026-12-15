@@ -11,9 +11,10 @@ extension PreviewDemo {
         organizer.move(first, to: target)
         for layout in Organizer.Layout.allCases {
             organizer.layout = layout
-            organizer.focus = target
+            organizer.focus = layout == .browse ? nil : target
             let visible = organizer.sections(groups).flatMap(\.visible)
-            guard visible.contains(where: { $0.id == first && $0.children == [child] }),
+            let sections = organizer.sections(groups)
+            guard sections.flatMap(\.groups).contains(where: { $0.id == first && $0.children == [child] }),
                   Set(visible.map(\.id)).count == visible.count else { throw ExecError("Broken grouping: \(layout)") }
             let sidebar = SessionSidebar(store: store, open: windows.openSession, delete: { _ in })
                 .environment(organizer).environment(windows)
@@ -27,9 +28,25 @@ extension PreviewDemo {
             }
             let original = organizer.folders.map(\.id)
             let members = organizer.membership
-            organizer.moveFolder(original[0], to: 2)
-            guard organizer.folders.map(\.id) == [original[1], original[2], original[0]],
-                  organizer.membership == members, organizer.focus == target else {
+            let focus = organizer.focus
+            let expected = [original[1], original[2], original[0]]
+            organizer.beginDrag(original[0])
+            organizer.hoverFolder(original[1])
+            organizer.hoverFolder(original[2])
+            host.layoutSubtreeIfNeeded()
+            let projected = layout == .filters ? organizer.displayedFolders.map(\.id) : organizer.sections(groups).compactMap(\.id)
+            guard projected == expected, organizer.folders.map(\.id) == original else {
+                throw ExecError("Folder gap did not move before drop: \(layout)")
+            }
+            organizer.finishDrag(original[0], commit: false)
+            guard organizer.draggedFolder == nil, organizer.displayedFolders.map(\.id) == original else {
+                throw ExecError("Cancelled drag did not restore order: \(layout)")
+            }
+            organizer.beginDrag(original[0])
+            organizer.hoverFolder(original[2])
+            organizer.finishDrag(original[0], commit: true)
+            guard organizer.folders.map(\.id) == expected,
+                  organizer.membership == members, organizer.focus == focus else {
                 throw ExecError("Moving a folder changed its contents or focus: \(layout)")
             }
             organizer.moveFolder(original[0], to: 0)
