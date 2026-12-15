@@ -42,25 +42,34 @@ private struct FolderColors: View {
     }
 }
 
+@MainActor @Observable final class FolderDropTarget {
+    var id: UUID?
+}
+
 struct FolderHeading: View {
     @Environment(Organizer.self) private var organizer
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pressedID: UUID?
     let section: FolderSection
+    let dropTarget: FolderDropTarget
 
     var body: some View {
         outline(section.folder).frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func outline(_ folder: Folder) -> some View {
-        HStack(spacing: SidebarLayoutMetrics.edgeInset) {
-            Image(systemName: "folder.fill").frame(width: 16).foregroundStyle(folder.tint.color.gradient)
+        let highlighted = dropTarget.id == folder.id
+        return HStack(spacing: SidebarLayoutMetrics.edgeInset) {
+            Image(systemName: "folder.fill").frame(width: 16)
+                .foregroundStyle(highlighted ? AnyShapeStyle(Color.white) : AnyShapeStyle(folder.tint.color.gradient))
             Text(folder.name).fontWeight(.semibold).lineLimit(1)
+                .foregroundStyle(highlighted ? Color.white : Color.primary)
             Spacer(minLength: 4)
-            Text("\(section.groups.count)").font(.caption2).monospacedDigit().foregroundStyle(.secondary).fixedSize()
         }
         // Match a session title without its metadata line.
         .padding(.vertical, 9)
         .contentShape(Rectangle())
+        .modifier(SidebarPressFeedback(id: folder.id, enabled: true, pressedID: $pressedID))
         .onTapGesture { toggle(folder) }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)

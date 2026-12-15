@@ -41,22 +41,23 @@ extension PreviewDemo {
         for index in 0..<outline.numberOfRows { try checkDragWriter(outline, row: index) }
         let edge = SidebarLayoutMetrics.edgeInset
         for (id, left, right) in [(tree.roots[1], edge, edge), (first, 2 * edge, edge),
-                                  (original[0], 5 * edge, 3 * edge)] {
+                                  (original[0], 3 * edge, 5 * edge)] {
             let row = outline.row(forItem: id)
             guard let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: true) else {
                 throw ExecError("Missing session cell")
             }
             outline.layoutSubtreeIfNeeded()
             let frame = cell.convert(cell.bounds, to: outline)
-            guard frame.minX == left, frame.maxX == outline.bounds.maxX - right,
-                  outline.frameOfOutlineCell(atRow: row).maxX <= left else {
+            guard frame.minX == left, frame.maxX == outline.bounds.maxX - right else {
                 throw ExecError("Unexpected sidebar inset: \(frame) in \(outline.bounds)")
             }
         }
         for id in original {
             let row = outline.row(forItem: id)
             guard let button = outline.rowView(atRow: row, makeIfNecessary: true)?.subviews.first(where: { $0 is NSButton }),
-                  button.frame.minX == 3 * edge, button.frame.maxX < 5 * edge else {
+                  button.frame.minX >= outline.bounds.maxX - 5 * edge,
+                  button.frame.maxX == outline.bounds.maxX - 3 * edge,
+                  outline.frameOfOutlineCell(atRow: row).minX == button.frame.minX else {
                 throw ExecError("Folder disclosure is outside its gutter")
             }
         }

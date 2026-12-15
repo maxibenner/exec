@@ -1,7 +1,7 @@
 import SwiftUI
 
-// Align the disclosure with standalone titles, inside the row highlight.
-private let disclosureInset = 3 * SidebarLayoutMetrics.edgeInset
+// Align the folder icon and disclosure with the session title and date.
+private let headingInset = 3 * SidebarLayoutMetrics.edgeInset
 // The first row reserves a slot for the 8-point marker and a point on each side.
 private let markerSpace: CGFloat = 10
 
@@ -13,9 +13,9 @@ private final class SidebarRowView: NSTableRowView {
 
         func contentRect(in bounds: NSRect) -> NSRect {
             let edge = SidebarLayoutMetrics.edgeInset
-            let right = self == .heading ? 3 * edge : edge
+            let right = self == .heading ? headingInset + 2 * edge : edge
             let left: CGFloat = switch self {
-            case .heading: disclosureInset + 2 * edge
+            case .heading: headingInset
             case .standalone: edge
             case .nested: 2 * edge
             }
@@ -36,8 +36,9 @@ private final class SidebarRowView: NSTableRowView {
         super.layout()
         guard let cell = view(atColumn: 0) as? NSView else { return }
         // Keep the disclosure in its gutter even after moving rows.
-        if kind == .heading, let button = subviews.first(where: { $0 is NSButton }), button.frame.minX != disclosureInset {
-            button.frame.origin.x = disclosureInset
+        if kind == .heading, let button = subviews.first(where: { $0 is NSButton }) {
+            let x = bounds.maxX - headingInset - button.frame.width
+            if button.frame.minX != x { button.frame.origin.x = x }
         }
         var frame = kind.contentRect(in: bounds)
         if first {
@@ -51,8 +52,23 @@ private final class SidebarRowView: NSTableRowView {
 // Use the same marker for every slot, including the first and last rows.
 final class FolderOutline: NSOutlineView {
     enum Feedback: Equatable { case insertion(NSRect), folder(NSRect) }
+    var dropTarget: FolderDropTarget?
     var feedback: Feedback? {
-        didSet { if feedback != oldValue { needsDisplay = true } }
+        didSet {
+            guard feedback != oldValue else { return }
+            if case .folder(let rect) = oldValue { setFolderHighlight(false, in: rect) }
+            if case .folder(let rect) = feedback { setFolderHighlight(true, in: rect) }
+            needsDisplay = true
+        }
+    }
+
+    private func setFolderHighlight(_ highlighted: Bool, in rect: NSRect) {
+        let row = row(at: NSPoint(x: rect.midX, y: rect.midY))
+        if !highlighted { dropTarget?.id = nil }
+        guard row >= 0 else { return }
+        if highlighted { dropTarget?.id = item(atRow: row) as? UUID }
+        let button = rowView(atRow: row, makeIfNecessary: false)?.subviews.first { $0 is NSButton } as? NSButton
+        button?.contentTintColor = highlighted ? .white : nil
     }
 
     override func setFrameSize(_ size: NSSize) {
@@ -73,7 +89,7 @@ final class FolderOutline: NSOutlineView {
     override func frameOfOutlineCell(atRow row: Int) -> NSRect {
         var frame = super.frameOfOutlineCell(atRow: row)
         guard !frame.isEmpty else { return frame }
-        frame.origin.x = disclosureInset
+        frame.origin.x = bounds.maxX - headingInset - frame.width
         if row == 0 {
             frame.origin.y += markerSpace
             frame.size.height -= markerSpace
@@ -99,7 +115,7 @@ final class FolderOutline: NSOutlineView {
             NSBezierPath(ovalIn: dot).fill()
             NSRect(x: dot.midX, y: dot.midY - 1, width: marker.maxX - dot.midX, height: 2).fill()
         case .folder(let frame):
-            accent.withAlphaComponent(0.18).setFill()
+            accent.setFill()
             let highlight = frame.insetBy(dx: SidebarLayoutMetrics.edgeInset, dy: SidebarLayoutMetrics.rowGap / 2)
             NSBezierPath(roundedRect: highlight, xRadius: 8, yRadius: 8).fill()
         case nil: break
@@ -118,6 +134,7 @@ struct NativeOutline: NSViewRepresentable {
     let organizer: Organizer
     let store: ChatLibrary
     let selected: UUID?
+    let dropTarget: FolderDropTarget
     let content: (UUID) -> AnyView
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -128,6 +145,7 @@ struct NativeOutline: NSViewRepresentable {
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         let outline = FolderOutline(frame: scroll.bounds)
+        outline.dropTarget = dropTarget
         outline.style = .sourceList
         outline.headerView = nil
         outline.backgroundColor = .clear

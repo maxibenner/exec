@@ -157,7 +157,7 @@ struct SessionSidebar: View {
 
 /// A row-wide Button consumes the mouse tracking List needs for native reordering.
 /// Observe the press without replacing the tap or changing the selection background.
-private struct SidebarPressFeedback: ViewModifier {
+struct SidebarPressFeedback: ViewModifier {
     let id: UUID
     let enabled: Bool
     @Binding var pressedID: UUID?

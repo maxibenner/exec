@@ -3,14 +3,15 @@ import SwiftUI
 struct FolderRows<Row: View>: View {
     @Environment(Organizer.self) private var organizer
     @Environment(SessionWindows.self) private var windows
+    @State private var dropTarget = FolderDropTarget()
     let tree: OutlineTree
     let store: ChatLibrary
     @ViewBuilder let session: (SidebarSessionGroup) -> Row
 
     var body: some View {
-        NativeOutline(tree: tree, organizer: organizer, store: store, selected: store.sidebarSelectionID) { id in
+        NativeOutline(tree: tree, organizer: organizer, store: store, selected: store.sidebarSelectionID, dropTarget: dropTarget) { id in
             if let folder = tree.folders[id] {
-                return AnyView(FolderHeading(section: folder).environment(organizer).environment(windows))
+                return AnyView(FolderHeading(section: folder, dropTarget: dropTarget).environment(organizer).environment(windows))
             }
             guard let group = tree.sessions[id] else { return AnyView(EmptyView()) }
             return AnyView(session(group).environment(organizer)
