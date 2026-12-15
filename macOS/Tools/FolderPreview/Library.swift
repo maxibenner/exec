@@ -30,7 +30,7 @@ struct Samples {
         sessions = [
             Session(title: "Organize the session sidebar", folder: design.id, workspace: "exec", child: "Review spacing",
                     question: "How could folders fit into the existing sidebar?",
-                    reply: "**Outline** keeps multiple folders open together. **Filters** narrows the existing list without adding rows. **Browse** opens a single folder and leaves the rest behind.\n\nTry moving this session to Platform. The sub-agent stays with its parent, and switching layouts keeps the same selection."),
+                    reply: "Folders and standalone sessions share one list. Drag a session onto a folder to file it, or drop it between rows to choose its position. The sub-agent stays with its parent."),
             Session(title: "Fix sync on wake", folder: platform.id, workspace: "runtime",
                     question: "When should sync resume?", reply: "Refresh once the connection is available. Keep the last snapshot visible during the refresh."),
             Session(title: "App icon studies", folder: design.id, workspace: "exec",
@@ -63,14 +63,6 @@ struct FolderSection: Identifiable {
     var id: UUID? { folder?.id }
     var visible: [SidebarSessionGroup] { expanded ? groups : [] }
 
-    // List offsets are local to the displayed section. Translate back to the
-    // native library's root indices so shortcuts, children and selection survive.
-    @MainActor func reorder(_ store: ChatLibrary, _ offsets: IndexSet, _ destination: Int) {
-        let ids = visible.map(\.id)
-        guard offsets.allSatisfy(ids.indices.contains) else { return }
-        _ = insert(offsets.map { ids[$0] }, at: destination, store: store)
-    }
-
     // Resolve against the destination's roots, not the source section. A new
     // member of an empty folder needs no change to the global session order.
     @MainActor func insert(_ moving: [UUID], at slot: Int, store: ChatLibrary) -> Bool {
@@ -90,11 +82,8 @@ struct FolderSection: Identifiable {
 }
 
 @MainActor @Observable final class Organizer {
-    enum Layout: String, CaseIterable { case outline = "Outline", filters = "Filters", browse = "Browse" }
-    var layout = Layout.outline
     var folders: [Folder]
     var membership: [UUID: UUID]
-    var focus: UUID?
     var moving: UUID?
     struct FolderDraft: Identifiable {
         var folder: Folder
@@ -126,35 +115,21 @@ struct FolderSection: Identifiable {
     }
 
     func reset() {
-        drag = nil
         folders = initial
         rootOrder = initialOrder
         membership = original
-        focus = nil
     }
 
     func sections(_ roots: [SidebarSessionGroup]) -> [FolderSection] {
         let grouped = Dictionary(grouping: roots) { membership[$0.id] }
-        if layout == .filters {
-            return [FolderSection(groups: focus == nil ? roots : grouped[focus, default: []], expanded: true)]
-        }
-        if layout == .browse, let folder = folders.first(where: { $0.id == focus }) {
-            return [FolderSection(folder: folder, groups: grouped[focus, default: []], expanded: true)]
-        }
-        return displayedFolders.map {
-            FolderSection(folder: $0, groups: grouped[$0.id, default: []], expanded: layout == .outline && $0.expanded)
+        return folders.map {
+            FolderSection(folder: $0, groups: grouped[$0.id, default: []], expanded: $0.expanded)
         } + [FolderSection(groups: grouped[nil, default: []], expanded: true)]
     }
 
     func reveal(_ root: UUID) {
-        let folder = membership[root]
-        switch layout {
-        case .outline:
-            if let i = folders.firstIndex(where: { $0.id == folder }) { folders[i].expanded = true }
-        case .filters:
-            if focus != nil { focus = folder }
-        case .browse: focus = folder
-        }
+        guard let id = membership[root], let i = folders.firstIndex(where: { $0.id == id }) else { return }
+        folders[i].expanded = true
     }
 
     func move(_ root: UUID, to folder: UUID?, revealDestination: Bool = true) {
@@ -166,7 +141,7 @@ struct FolderSection: Identifiable {
     }
 
     func place(_ ids: [UUID], in target: FolderSection, at slot: Int, store: ChatLibrary) -> Bool {
-        guard layout == .outline, folders.contains(where: { $0.id == target.id }),
+        guard folders.contains(where: { $0.id == target.id }),
               target.insert(ids, at: slot, store: store) else { return false }
         for id in ids { move(id, to: target.id, revealDestination: false) }
         return true
@@ -182,54 +157,12 @@ struct FolderSection: Identifiable {
         editing = FolderDraft(folder: Folder(name: "", expanded: true), session: session)
     }
 
-    // Only the sidebar projects the gap. Menus and the saved order don't change
-    // until the drop, so Escape never needs to undo an intermediate move.
-    private var drag: (id: UUID, slot: Int)?
-    var draggedFolder: UUID? { drag?.id }
-    var displayedFolders: [Folder] {
-        guard layout != .outline, let drag else { return folders }
-        var result = folders
-        Self.move(drag.id, to: drag.slot, in: &result)
-        return result
-    }
-
-    func beginDrag(_ id: UUID) {
-        guard drag?.id != id, let index = folders.firstIndex(where: { $0.id == id }) else { return }
-        drag = (id, index)
-    }
-
-    func hoverFolder(_ target: UUID) {
-        guard let drag, target != drag.id,
-              let index = displayedFolders.firstIndex(where: { $0.id == target }) else { return }
-        self.drag = (drag.id, index)
-    }
-
-    func finishDrag(_ id: UUID, commit: Bool) {
-        guard let drag, drag.id == id else { return }
-        if commit { moveFolder(id, to: drag.slot) }
-        self.drag = nil
-    }
-
-    func moveFolder(_ id: UUID, to destination: Int) {
-        Self.move(id, to: destination, in: &folders)
-        let folderIDs = Set(folders.map(\.id))
-        var next = folders.makeIterator()
-        rootOrder = rootOrder.map { folderIDs.contains($0) ? next.next()?.id ?? $0 : $0 }
-    }
-
-    private static func move(_ id: UUID, to destination: Int, in folders: inout [Folder]) {
-        guard folders.indices.contains(destination), let source = folders.firstIndex(where: { $0.id == id }),
-              source != destination else { return }
-        folders.move(fromOffsets: IndexSet(integer: source), toOffset: destination + (source < destination ? 1 : 0))
-    }
-
     func save(_ folder: Folder, including session: UUID? = nil) {
         if let i = folders.firstIndex(where: { $0.id == folder.id }) { folders[i] = folder }
         else {
             folders.append(folder)
             rootOrder.append(folder.id)
             if let session { move(session, to: folder.id) }
-            if layout != .outline { focus = folder.id }
         }
     }
 
@@ -265,7 +198,6 @@ struct FolderSection: Identifiable {
     }
 
     func remove(_ id: UUID) {
-        if focus == id { focus = nil }
         let released = membership.compactMap { $0.value == id ? $0.key : nil }
         if let i = rootOrder.firstIndex(of: id) { rootOrder.replaceSubrange(i...i, with: released) }
         membership = membership.filter { $0.value != id }

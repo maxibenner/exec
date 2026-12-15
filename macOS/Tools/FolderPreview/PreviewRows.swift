@@ -8,42 +8,15 @@ struct PreviewRows<Row: View>: View {
     @ViewBuilder let session: (SidebarSessionGroup) -> Row
 
     var body: some View {
-        if organizer.layout == .outline {
-            let tree = OutlineTree(sections, order: organizer.rootOrder)
-            NativeOutline(tree: tree, organizer: organizer, store: store, selected: store.sidebarSelectionID) { id in
-                if let folder = tree.folders[id] {
-                    return AnyView(FolderHeading(section: folder).environment(organizer).environment(windows))
-                }
-                guard let group = tree.sessions[id] else { return AnyView(EmptyView()) }
-                return AnyView(session(group).environment(organizer)
-                    .background(Color.primary.opacity(store.sidebarSelectionID == id ? 0.08 : 0), in: .rect(cornerRadius: 8)))
+        let tree = OutlineTree(sections, order: organizer.rootOrder)
+        NativeOutline(tree: tree, organizer: organizer, store: store, selected: store.sidebarSelectionID) { id in
+            if let folder = tree.folders[id] {
+                return AnyView(FolderHeading(section: folder).environment(organizer).environment(windows))
             }
-        } else if organizer.layout == .browse {
-            ZStack {
-                if organizer.focus == nil {
-                    list.transition(.move(edge: .leading))
-                } else {
-                    list.transition(.move(edge: .trailing))
-                }
-            }
-            .clipped()
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: organizer.focus)
-        } else {
-            list
+            guard let group = tree.sessions[id] else { return AnyView(EmptyView()) }
+            return AnyView(session(group).environment(organizer)
+                .background(Color.primary.opacity(store.sidebarSelectionID == id ? 0.08 : 0), in: .rect(cornerRadius: 8)))
         }
-    }
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private var list: some View {
-        List {
-            ForEach(sections) { section in
-                if section.folder != nil || organizer.layout == .filters { FolderHeading(section: section) }
-                ForEach(section.visible, content: session)
-                    .onMove { offsets, destination in section.reorder(store, offsets, destination) }
-            }
-        }
-        .listStyle(.sidebar)
     }
 }
 
@@ -70,7 +43,7 @@ struct OutlineTree {
     }
 
     @MainActor func move(_ source: UUID, into parent: UUID?, at index: Int, organizer: Organizer, store: ChatLibrary) -> Bool {
-        guard store.canReorderSessions, organizer.layout == .outline else { return false }
+        guard store.canReorderSessions else { return false }
         if let parent {
             guard let folder = folders[parent], sessions[source] != nil else { return false }
             let slot = index == NSOutlineViewDropOnItemIndex ? folder.groups.count : index

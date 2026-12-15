@@ -12,81 +12,58 @@ extension PreviewDemo {
         }
         let target = organizer.folders[1].id
         organizer.move(first, to: target)
-        for layout in Organizer.Layout.allCases {
-            organizer.layout = layout
-            organizer.focus = layout == .browse ? nil : target
-            let visible = organizer.sections(groups).flatMap(\.visible)
-            let sections = organizer.sections(groups)
-            guard sections.flatMap(\.groups).contains(where: { $0.id == first && $0.children == [child] }),
-                  Set(visible.map(\.id)).count == visible.count else { throw ExecError("Broken grouping: \(layout)") }
-            let sidebar = SessionSidebar(store: store, open: windows.openSession, delete: { _ in })
-                .environment(organizer).environment(windows)
-            let host = NSHostingView(rootView: sidebar)
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 240, height: 700),
-                                  styleMask: [.borderless], backing: .buffered, defer: false)
-            window.contentView = host
-            host.layoutSubtreeIfNeeded()
-            guard let list = find(NSTableView.self, in: host), list.numberOfRows > visible.count else {
-                throw ExecError("Missing native sidebar or heading: \(layout)")
-            }
-            let original = organizer.folders.map(\.id)
-            let members = organizer.membership
-            let focus = organizer.focus
-            let expected = [original[1], original[2], original[0]]
-            if layout == .outline {
-                let tree = OutlineTree(sections, order: organizer.rootOrder)
-                guard let outline = list as? NSOutlineView,
-                      outline.numberOfRows == visible.count + original.count,
-                      tree.folders[tree.roots[1]] == nil else { throw ExecError("Missing mixed root rows") }
-                for index in 0..<outline.numberOfRows { try checkDragWriter(outline, row: index) }
-                guard tree.move(original[0], into: nil, at: tree.roots.count, organizer: organizer, store: store),
-                      organizer.folders.last?.expanded == true else { throw ExecError("Lost expansion on move") }
-            } else {
-                organizer.beginDrag(original[0])
-                organizer.hoverFolder(original[1])
-                organizer.hoverFolder(original[2])
-                host.layoutSubtreeIfNeeded()
-                let projected = layout == .filters ? organizer.displayedFolders.map(\.id) : organizer.sections(groups).compactMap(\.id)
-                guard projected == expected, organizer.folders.map(\.id) == original else {
-                    throw ExecError("Folder gap did not move before drop: \(layout)")
-                }
-                organizer.finishDrag(original[0], commit: false)
-                guard organizer.draggedFolder == nil, organizer.displayedFolders.map(\.id) == original else {
-                    throw ExecError("Cancelled drag did not restore order: \(layout)")
-                }
-                organizer.beginDrag(original[0])
-                organizer.hoverFolder(original[2])
-                organizer.finishDrag(original[0], commit: true)
-            }
-            guard organizer.folders.map(\.id) == expected,
-                  organizer.membership == members, organizer.focus == focus else {
-                throw ExecError("Moving a folder changed its contents or focus: \(layout)")
-            }
-            organizer.moveFolder(original[0], to: 0)
-            guard organizer.folders.map(\.id) == original else { throw ExecError("Reverse folder move failed") }
-            guard let menu = find(SessionContextMenu.MenuView.self, in: list),
-                  case let .action("Create Folder with Session…", true, create)? = menu.items.first else {
-                throw ExecError("Missing folder creation on a session: \(layout)")
-            }
-            create()
-            guard var draft = organizer.editing, let root = draft.session, visible.contains(where: { $0.id == root }),
-                  draft.folder.name.isEmpty, draft.folder.tint == .auto, organizer.membership == members else {
-                throw ExecError("Opening the editor must capture the clicked root without moving it")
-            }
-            organizer.editing = nil
-            organizer.newFolder()
-            guard organizer.editing?.session == nil, organizer.membership == members else {
-                throw ExecError("Background creation inherited a cancelled session")
-            }
-            organizer.editing = nil
-            draft.folder.name = "Test"
-            organizer.save(draft.folder, including: draft.session)
-            guard organizer.folders.last?.id == draft.id, organizer.membership[root] == draft.id,
-                  store.currentSessionID == first else { throw ExecError("Failed to file the clicked session") }
-            organizer.remove(draft.id)
-            organizer.move(root, to: members[root])
-            window.contentView = nil
+        let visible = organizer.sections(groups).flatMap(\.visible)
+        let sections = organizer.sections(groups)
+        guard sections.flatMap(\.groups).contains(where: { $0.id == first && $0.children == [child] }),
+              Set(visible.map(\.id)).count == visible.count else { throw ExecError("Broken grouping") }
+        let sidebar = SessionSidebar(store: store, open: windows.openSession, delete: { _ in })
+            .environment(organizer).environment(windows)
+        let host = NSHostingView(rootView: sidebar)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 240, height: 700),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        guard let list = find(NSTableView.self, in: host), list.numberOfRows > visible.count else {
+            throw ExecError("Missing native sidebar or heading")
         }
+        let original = organizer.folders.map(\.id)
+        let members = organizer.membership
+        let expected = [original[1], original[2], original[0]]
+        let tree = OutlineTree(sections, order: organizer.rootOrder)
+        guard let outline = list as? NSOutlineView,
+              outline.numberOfRows == visible.count + original.count,
+              tree.folders[tree.roots[1]] == nil else { throw ExecError("Missing mixed root rows") }
+        for index in 0..<outline.numberOfRows { try checkDragWriter(outline, row: index) }
+        guard tree.move(original[0], into: nil, at: tree.roots.count, organizer: organizer, store: store),
+              organizer.folders.last?.expanded == true else { throw ExecError("Lost expansion on move") }
+        guard organizer.folders.map(\.id) == expected,
+              organizer.membership == members else {
+            throw ExecError("Moving a folder changed its contents")
+        }
+        organizer.setRootOrder(tree.roots)
+        guard organizer.folders.map(\.id) == original else { throw ExecError("Reverse folder move failed") }
+        guard let menu = find(SessionContextMenu.MenuView.self, in: list),
+              case let .action("Create Folder with Session…", true, create)? = menu.items.first else {
+            throw ExecError("Missing folder creation on a session")
+        }
+        create()
+        guard var draft = organizer.editing, let root = draft.session, visible.contains(where: { $0.id == root }),
+              draft.folder.name.isEmpty, draft.folder.tint == .auto, organizer.membership == members else {
+            throw ExecError("Opening the editor must capture the clicked root without moving it")
+        }
+        organizer.editing = nil
+        organizer.newFolder()
+        guard organizer.editing?.session == nil, organizer.membership == members else {
+            throw ExecError("Background creation inherited a cancelled session")
+        }
+        organizer.editing = nil
+        draft.folder.name = "Test"
+        organizer.save(draft.folder, including: draft.session)
+        guard organizer.folders.last?.id == draft.id, organizer.membership[root] == draft.id,
+              store.currentSessionID == first else { throw ExecError("Failed to file the clicked session") }
+        organizer.remove(draft.id)
+        organizer.move(root, to: members[root])
+        window.contentView = nil
         try await checkCrossFolderDrops()
         store.openSession(child.id)
         await store.waitForNavigation()
@@ -120,7 +97,6 @@ extension PreviewDemo {
     }
 
     private func checkCrossFolderDrops() async throws {
-        organizer.layout = .outline
         func tree() -> OutlineTree {
             OutlineTree(organizer.sections(SidebarSessionGroup.snapshot(store)), order: organizer.rootOrder)
         }

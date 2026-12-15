@@ -35,8 +35,7 @@ sed '
     /^private struct ParentSessionContextMenu: View {$/a\
     @Environment(Organizer.self) private var organizer
     /^        List {$/d
-    /^        [.]listStyle([.]sidebar)$/c\
-        .animation(rowAnimation, value: organizer.displayedFolders.map { $0.id })
+    /^        [.]listStyle([.]sidebar)$/d
     /SessionContextMenu(items: \[/a\
             .action("Create Folder with Session…", enabled: true) { organizer.newFolder(with: session.id) }, .separator,
     /action("Rename…"/a\
@@ -65,10 +64,6 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>FolderPreview</string>
 <key>CFBundleIdentifier</key><string>local.exec.folder-preview</string>
-<key>UTExportedTypeDeclarations</key><array><dict>
-<key>UTTypeIdentifier</key><string>local.exec.folder-preview.folder</string>
-<key>UTTypeConformsTo</key><array><string>public.data</string></array>
-</dict></array>
 <key>CFBundleName</key><string>$name</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>26.0</string>

@@ -14,7 +14,7 @@ import SwiftUI
                 try await demo.load()
                 try await demo.checkFolders()
                 preferences.removePersistentDomain(forName: suite)
-                print("PASS: native sidebar, live folder order, cancellation and session navigation")
+                print("PASS: native outline, drop feedback, folder deletion and session navigation")
                 exit(0)
             } catch {
                 preferences.removePersistentDomain(forName: suite)
@@ -95,31 +95,20 @@ private struct PreviewWindow: View {
     var body: some View {
         @Bindable var model = organizer
         ChatWindowLayout(initiallyShowsSidebar: true, sidebarRevealRequest: windows.sidebarRevealRequest) {
-            ScrollViewReader { reader in
-                SessionSidebar(store: store, open: windows.openSession, delete: { windows.requestSessionDeletion($0.id) })
-                    .modifier(FolderDropTarget())
-                    .modifier(SidebarUpdateFooter(showsUpdate: false) {
-                        SidebarNewSessionButton(action: windows.newConversation)
-                            .disabled(!store.canNavigate)
-                            .padding(SidebarLayoutMetrics.edgeInset)
-                    } banner: { EmptyView() })
-                    .onChange(of: selectedRoot) { _, id in
-                        guard let id else { return }
-                        organizer.reveal(id)
-                        Task { await Task.yield(); reader.scrollTo(id) }
-                    }
-            }
-            .contentShape(Rectangle())
-            .contextMenu { Button("Create Folder…") { organizer.newFolder() } }
+            SessionSidebar(store: store, open: windows.openSession, delete: { windows.requestSessionDeletion($0.id) })
+                .modifier(SidebarUpdateFooter(showsUpdate: false) {
+                    SidebarNewSessionButton(action: windows.newConversation)
+                        .disabled(!store.canNavigate)
+                        .padding(SidebarLayoutMetrics.edgeInset)
+                } banner: { EmptyView() })
+                .onChange(of: selectedRoot) { _, id in
+                    if let id { organizer.reveal(id) }
+                }
+                .contentShape(Rectangle())
+                .contextMenu { Button("Create Folder…") { organizer.newFolder() } }
         } detail: {
             ChatView(store: store, windows: windows)
                 .toolbar {
-                    ToolbarItem(placement: .principal) {
-                        Picker("Folder Layout", selection: $model.layout) {
-                            ForEach(Organizer.Layout.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                        }
-                        .pickerStyle(.segmented).labelsHidden().fixedSize()
-                    }
                     ToolbarItem(placement: .primaryAction) {
                         Menu {
                             if let selectedRoot { Destinations(root: selectedRoot) }
@@ -129,10 +118,6 @@ private struct PreviewWindow: View {
                         .help("Move to Folder")
                     }
                 }
-        }
-        .onChange(of: organizer.layout) { _, _ in
-            organizer.focus = nil
-            if organizer.layout == .outline, let selectedRoot { organizer.reveal(selectedRoot) }
         }
         .sheet(item: $model.editing) { FolderEditor(folder: $0.folder, session: $0.session) }
         .sheet(isPresented: Binding(get: { organizer.moving != nil }, set: { if !$0 { organizer.moving = nil } })) {
