@@ -7,6 +7,7 @@ import CryptoKit
 @MainActor @Observable final class ChatStore: Identifiable {
     let id = UUID()
     let provider: any ChatProvider
+    let isTemporary: Bool
     private var api: AgentAPI { provider.api }
     var models: [ChatModel] = []
     var selectedModel = ""
@@ -229,7 +230,7 @@ import CryptoKit
     private var observerGeneration = UUID()
     private var resynchronizingGeneration: UUID?
     private var observationLost = false
-    private var deletionPending = false
+    private(set) var deletionPending = false
     private var settingsDirty = false
     private var configurationUncertain = false
     private var stopTask: Task<Void, Never>?
@@ -346,9 +347,10 @@ import CryptoKit
     private var sleepActivity: NSObjectProtocol?
 
     init(provider: any ChatProvider, workspace: Workspace? = nil, defaultAutoApproveTools: Bool = true, disabledTools: Set<String> = [],
-         sleepPrevention: SessionSleepPrevention = .system,
+         isTemporary: Bool = false, sleepPrevention: SessionSleepPrevention = .system,
          observationSleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
         self.provider = provider
+        self.isTemporary = isTemporary
         self.workspace = workspace
         self.autoApproveTools = defaultAutoApproveTools
         self.disabledTools = disabledTools
@@ -515,10 +517,11 @@ import CryptoKit
                     let workspace: AgentJSON // Encode an explicit null, never omit the key.
                     let settings: AgentSettings
                     let disabledTools: [String]
+                    let temporary: Bool?
                 }
                 let value = try await api.send("POST", "/v1/conversations", body: Create(
                     model: desiredModel, workspace: workspace.map { .string($0.root.path) } ?? .null, settings: desiredSettings,
-                    disabledTools: desiredDisabledTools.sorted()))
+                    disabledTools: desiredDisabledTools.sorted(), temporary: isTemporary ? true : nil))
                 try apply(value.decoded(AgentSnapshot.self), preserveSettings: true)
             }
             // Auto follows the acknowledgement, so it isn't a local edit to save again.

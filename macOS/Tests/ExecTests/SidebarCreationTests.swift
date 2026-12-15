@@ -24,6 +24,8 @@ actor SidebarCreationTransport: AgentTransport {
     private(set) var creationRequests = 0
     private(set) var requestedCreationModel: String?
     private(set) var requestedWorkspace: AgentJSON?
+    private(set) var requestedTemporary = false
+    private(set) var deletedPath: String?
     var creationPending: Bool { pending != nil }
 
     func setCatalog(_ snapshots: [AgentJSON]) async throws {
@@ -39,11 +41,13 @@ actor SidebarCreationTransport: AgentTransport {
                 let request = try JSONDecoder().decode([String: AgentJSON].self, from: body)
                 requestedCreationModel = request["model"]?.string
                 requestedWorkspace = request["workspace"]
+                requestedTemporary = request["temporary"] == .bool(true)
             }
             creationRequests += 1
             return try await withCheckedThrowingContinuation { pending = $0 }
         }
         if method == "DELETE" {
+            deletedPath = path
             var remaining: [AgentJSON] = []
             for snapshot in catalog {
                 let snapshotPath = try await AgentAPI.path(snapshot.decoded(AgentSnapshot.self).id)
@@ -69,7 +73,9 @@ actor SidebarCreationTransport: AgentTransport {
     func finishCreation(_ snapshot: AgentJSON) async throws {
         guard let pending else { throw CheckFailure(description: "No pending sidebar creation") }
         let data = try JSONEncoder().encode(snapshot)
-        try await setCatalog(catalog + [snapshot])
+        if requestedTemporary {
+            try await responses.reply(AgentAPI.path(snapshot.decoded(AgentSnapshot.self).id), snapshot)
+        } else { try await setCatalog(catalog + [snapshot]) }
         self.pending = nil
         pending.resume(returning: data)
     }

@@ -41,6 +41,7 @@ import Observation
     private(set) var pendingNewConversation: ChatStore?
     private var catalogRequest = 0
     private(set) var openConversations: [ChatStore] = []
+    private(set) var quickSessions: [ChatStore] = []
     private(set) var detachedSessionIDs: Set<UUID> = []
     private var loading: ChatStore?
     private var navigationTask: Task<Void, Never>?
@@ -294,7 +295,7 @@ import Observation
         }
     }
     private var conversations: [ChatStore] {
-        var result = openConversations
+        var result = openConversations + quickSessions
         if let loading, !result.contains(where: { $0 === loading }) { result.append(loading) }
         return result
     }
@@ -405,7 +406,7 @@ import Observation
         restoringDefaults = false
         guard try await refreshCatalog() else { return false }
         guard !navigating else { return false }
-        for conversation in openConversations { conversation.reconnectIfNeeded() }
+        for conversation in openConversations + quickSessions { conversation.reconnectIfNeeded() }
         synchronizationError = nil
         return true
     }
@@ -682,7 +683,6 @@ import Observation
 
     enum SessionStart {
         case chooseWorkspace, withoutWorkspace
-        case folder(URL, draft: String)
     }
 
     func newConversation(_ start: SessionStart = .chooseWorkspace, onCreated: @escaping @MainActor () -> Void = {}) {
@@ -703,10 +703,7 @@ import Observation
                     next.didCheckpoint = checkpoint
                     // Only a confirmed creation may replace the visible conversation.
                     // Explicit navigation while it was pending takes precedence.
-                    if self.pendingNewConversation === next {
-                        if case .folder(_, let draft) = start { next.draft = draft }
-                        self.activate(next)
-                    }
+                    if self.pendingNewConversation === next { self.activate(next) }
                     onCreated()
                 }
                 try await checkpoint?()
@@ -714,11 +711,7 @@ import Observation
             if case .chooseWorkspace = start { next.requestInitialWorkspaceSelection() }
             pendingNewConversation = next
             remember(next)
-            switch start {
-            case .chooseWorkspace: break
-            case .withoutWorkspace: configureWorkspace(nil, in: next)
-            case .folder(let url, _): configureWorkspace(url, in: next)
-            }
+            if case .withoutWorkspace = start { configureWorkspace(nil, in: next) }
         } catch { navigationError = error.localizedDescription }
     }
 
@@ -930,16 +923,43 @@ import Observation
         }
     }
 
-    private func makeConversation() throws -> ChatStore {
+    // Quick sessions share providers and quit handling, but are never selectable,
+    // registered in sidebar order, or evicted by normal catalog reconciliation.
+    func newQuickSession(workspace: URL, draft: String) throws -> ChatStore {
+        let session = try makeConversation(temporary: true)
+        try session.setInitialWorkspace(Workspace.load(workspace))
+        if session.selectedModel.isEmpty { session.selectedModel = Self.unconfiguredModelID }
+        session.draft = draft
+        quickSessions.append(session)
+        session.scheduleSave()
+        return session
+    }
+
+    func discardQuickSession(_ session: ChatStore) async throws {
+        guard !session.deletionPending, quickSessions.contains(where: { $0 === session }) else { return }
+        session.beginDeletion()
+        await session.waitForPendingSave()
+        if let id = session.currentSessionID {
+            do { try await sessions.delete(id: id) }
+            catch {
+                session.resumeAfterFailedDeletion()
+                throw error
+            }
+        }
+        session.closePresentation()
+        quickSessions.removeAll { $0 === session }
+    }
+
+    private func makeConversation(temporary: Bool = false) throws -> ChatStore {
         // Keep unavailable names in shared defaults, but only submit this client's
         // selectable tools when creating a session with an explicit selection.
         let conversation = ChatStore(provider: provider, defaultAutoApproveTools: defaultAutoApproveTools,
-                                     disabledTools: defaultDisabledTools.intersection(SessionTool.names))
+                                     disabledTools: defaultDisabledTools.intersection(SessionTool.names), isTemporary: temporary)
         conversation.installModels(models)
         conversation.selectedModel = newConversationModel
         conversation.selectedEffort = effectiveDefaultEffort
         conversation.systemPrompt = systemPrompt
-        observe(conversation)
+        if !temporary { observe(conversation) }
         return conversation
     }
     private func observe(_ conversation: ChatStore) {

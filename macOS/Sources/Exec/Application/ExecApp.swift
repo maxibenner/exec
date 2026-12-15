@@ -53,7 +53,14 @@ import SwiftUI
                     .onChange(of: startup.isReadyForPresentation, initial: true) { _, ready in
                         guard ready, !hasPresentedMainWindow else { return }
                         hasPresentedMainWindow = true
-                        openWindow(id: "chat")
+                        // A Service can be the sole reason for launch. Connect it here,
+                        // without waiting for the main window's content to mount.
+                        if delegate.hasPendingSelection, !startup.showsWelcome, let windows = startup.windows {
+                            windows.reopenMainWindow = { openWindow(id: "chat") }
+                            delegate.connect(to: windows)
+                        } else {
+                            openWindow(id: "chat")
+                        }
                     }))
         } else {
             return SceneBuilder.buildOptional(SceneBuilder.buildLimitedAvailability(chatWindow))
@@ -72,6 +79,9 @@ import SwiftUI
                     if phase == .active { updater.checkSilentlyIfNeeded() }
                 }
                 .onChange(of: startup.windows.map(ObjectIdentifier.init), initial: true) { _, _ in
+                    if #unavailable(macOS 15.0), delegate.hasPendingSelection, !startup.showsWelcome, startup.windows != nil {
+                        NSApp.windows.first { $0.identifier?.rawValue == "chat" }?.orderOut(nil)
+                    }
                     delegate.connect(to: startup.windows)
                 }
         }

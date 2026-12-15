@@ -3,6 +3,14 @@ import AppKit
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
     private let finderService = FinderService()
     private let sessionNotifications = SessionNotifications()
+    var hasPendingSelection: Bool { finderService.hasPendingSelection }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard let windows = finderService.windows, windows.mainWindow == nil,
+              windows.reopenMainWindow != nil else { return true }
+        windows.showMainWindow()
+        return false
+    }
     weak var store: ChatLibrary? {
         didSet {
             guard store !== oldValue else { return }

@@ -25,7 +25,8 @@ import Observation
     var hasConversation: Bool { library.hasConversation(current) }
     var navigating: Bool { library.navigating }
     var canNavigate: Bool {
-        library.canModify && library.openConversations.contains { $0 === current }
+        let sessions = current.isTemporary ? library.quickSessions : library.openConversations
+        return library.canModify && !current.deletionPending && sessions.contains { $0 === current }
     }
     var busy: Bool { !canNavigate || current.busy }
     var isWorking: Bool { !library.removingProvider && current.isWorking }

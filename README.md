@@ -36,7 +36,7 @@ The optional [relay](relay/README.md) and [minimal iOS client](iOS/README.md) le
 
 Exec uses a headless rust backend that [can be run in a docker container](backend/README.md). Once running, you can connect to it e.g. through the iOS client.
 
-In Finder, right-click a file and choose **Services → Ask Exec** (**Ask Exec Dev** in the development build). Exec opens a new session with the containing folder as its workspace and the filename in an editable draft. You can also select multiple files from the same folder or one folder to use as the workspace. The service doesn't copy files or send a message. Workspace tools can access the whole folder, not just the selected files.
+In Finder, right-click a file and choose **Services → Ask Exec** (**Ask Exec Dev** in the development build). Exec opens a compact, untitled Quick Session with the containing folder as its workspace and the filename in an editable draft. The window expands after you send a message and stays out of the sidebar. Closing it discards the chat, not edits to workspace files. Quick Sessions use temporary checkpoints on disk; see [cleanup behavior](docs/api.md#settings-and-instructions). You can also select multiple files from the same folder or one folder to use as the workspace. The service doesn't copy files or send a message. Workspace tools can access the whole folder, not just the selected files.
 
 ## Keyboard controls
 

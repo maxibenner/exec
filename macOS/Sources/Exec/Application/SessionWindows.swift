@@ -9,6 +9,7 @@ import Observation
     weak var mainWindow: NSWindow?
     @ObservationIgnored var reopenMainWindow: (() -> Void)?
     private(set) var activeDetachedID: UUID?
+    @ObservationIgnored private(set) var quickWindows: [UUID: QuickSessionController] = [:]
     @ObservationIgnored private var controllers: [UUID: DetachedSessionController] = [:]
     @ObservationIgnored private var presentations: [ObjectIdentifier: TranscriptState] = [:]
     @ObservationIgnored private(set) var isConfirmingDeletion = false
@@ -43,15 +44,22 @@ import Observation
         }
     }
 
-    func newConversation(withoutWorkspace: Bool = false) {
-        startConversation(withoutWorkspace ? .withoutWorkspace : .chooseWorkspace)
+    func openQuickSession(workspace: URL, draft: String) throws {
+        let session = try library.newQuickSession(workspace: workspace, draft: draft)
+        let controller = QuickSessionController(library: library, session: session, presentation: presentation(for: session))
+        let id = session.id
+        controller.didClose = { [weak self, weak session] in
+            self?.quickWindows[id] = nil
+            if let session { self?.presentations[ObjectIdentifier(session)] = nil }
+        }
+        quickWindows[id] = controller
+        controller.showWindow(nil)
     }
 
-    func startConversation(_ start: ChatLibrary.SessionStart) {
+    func newConversation(withoutWorkspace: Bool = false) {
         let previousIDs = topLevelSessionIDs
-        library.newConversation(start) { [weak self] in
+        library.newConversation(withoutWorkspace ? .withoutWorkspace : .chooseWorkspace) { [weak self] in
             self?.revealSidebarAfterCreation(previousIDs: previousIDs)
-            if case .folder = start { self?.composerFocusRequest += 1 }
         }
         showMainWindow()
     }
@@ -114,13 +122,14 @@ import Observation
     }
 
     func presentation(for conversation: ChatStore) -> TranscriptState {
-        let residents = Set(library.openConversations.map(ObjectIdentifier.init))
+        let residents = Set((library.openConversations + library.quickSessions).map(ObjectIdentifier.init))
         presentations = presentations.filter { residents.contains($0.key) }
         let key = ObjectIdentifier(conversation)
         if let state = presentations[key] { return state }
         let state = TranscriptState()
         state.isSelectedSession = { [weak self, weak conversation] window in
             guard let self, let conversation, let id = conversation.currentSessionID else { return false }
+            if conversation.isTemporary { return quickWindows[conversation.id]?.window === window }
             if library.detachedSessionIDs.contains(id) { return controllers[id]?.window === window }
             return !switchingMainSession && mainWindow === window && library.current === conversation
         }

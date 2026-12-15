@@ -49,7 +49,7 @@ struct ConversationView: View {
                 }
             }
         }
-        .frame(minWidth: 400, minHeight: 480)
+        .frame(minWidth: 400, minHeight: panel.current.isTemporary ? 180 : 480)
         // Both presenters use the detail's safe area, not the scrolled content,
         // window, or sidebar. Images sit above (and never replace) an open answer.
         .mediaPopup(item: { investigations.presentation }, dismiss: dismissPopup) { item, size in
@@ -75,10 +75,12 @@ struct ConversationView: View {
             panel.current.conversationImages.direct.cancelPending()
         }
         .background(WindowReference { panel.window = $0 })
-        .background(ChatWindowTitle(title: panel.title))
-        .navigationTitle(panel.title)
+        .background {
+            if !panel.current.isTemporary { ChatWindowTitle(title: panel.title) }
+        }
+        .navigationTitle(panel.current.isTemporary ? "" : panel.title)
         .toolbar {
-            if panel.hasConversation && !panel.current.isSubagent {
+            if panel.hasConversation && !panel.current.isSubagent && !panel.current.isTemporary {
                 ToolbarItem(placement: .primaryAction) {
                     SessionToolMenu(conversation: panel.current)
                         .disabled(!panel.canNavigate)
@@ -140,6 +142,11 @@ struct ConversationView: View {
                         .disabled(panel.navigating)
                 }
                 .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                    if panel.current.isTemporary, let window = panel.window, height > window.contentLayoutRect.height {
+                        (window.windowController as? QuickSessionController)?.expand()
+                    }
+                }
                 .padding(.trailing, presentation.trailingInset)
                 .environment(\.showChatImage, { presentation.showImage($0, origin: $1) })
             }

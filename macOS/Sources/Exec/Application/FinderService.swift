@@ -3,6 +3,7 @@ import AppKit
 @MainActor final class FinderService: NSObject {
     // Services can launch Exec before the library has finished restoring.
     private var pending: Selection?
+    var hasPendingSelection: Bool { pending != nil }
     weak var windows: SessionWindows? {
         didSet {
             guard let windows, let pending else { return }
@@ -28,10 +29,7 @@ import AppKit
     }
 
     private func open(_ selection: Selection, in windows: SessionWindows) throws {
-        guard windows.library.canModify, windows.library.pendingNewConversation == nil else {
-            throw ExecError("Finish the current session change in Exec, then try again.")
-        }
-        windows.startConversation(.folder(selection.workspace, draft: selection.draft))
+        try windows.openQuickSession(workspace: selection.workspace, draft: selection.draft)
     }
 
     struct Selection {
