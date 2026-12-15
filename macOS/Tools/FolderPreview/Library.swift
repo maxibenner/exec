@@ -1,4 +1,4 @@
-import Foundation
+import SwiftUI
 
 struct Folder: Identifiable {
     enum Tint: String, CaseIterable { case blue, purple, orange, green, pink }
@@ -13,17 +13,14 @@ struct Session: Identifiable {
     var title: String
     var folder: UUID?
     var workspace = ""
-    var day = "Today"
     var child: String?
-    var unread = false
     var question = ""
     var reply = ""
 }
 
-struct Library {
+struct Samples {
     var folders: [Folder]
     var sessions: [Session]
-    var selection: UUID
 
     init() {
         let design = Folder(name: "Design", tint: .blue, expanded: true)
@@ -31,60 +28,123 @@ struct Library {
         let launch = Folder(name: "Launch", tint: .orange)
         folders = [design, platform, launch]
         sessions = [
-            Session(title: "Sidebar layouts", folder: design.id, workspace: "exec", day: "Jun 18", child: "Review spacing",
+            Session(title: "Organize the session sidebar", folder: design.id, workspace: "exec", child: "Review spacing",
                     question: "How could folders fit into the existing sidebar?",
-                    reply: "Keep folders in the session list. Each folder opens independently, so Design and Platform can stay visible together.\n\nKeep the workspace and date below each title. A sub-agent stays with its parent when you move a session."),
-            Session(title: "Fix sync on wake", folder: platform.id, workspace: "runtime", day: "Jun 18",
+                    reply: "**Outline** keeps multiple folders open together. **Filters** narrows the existing list without adding rows. **Browse** opens a single folder and leaves the rest behind.\n\nTry moving this session to Platform. The sub-agent stays with its parent, and switching layouts keeps the same selection."),
+            Session(title: "Fix sync on wake", folder: platform.id, workspace: "runtime",
                     question: "When should sync resume?", reply: "Refresh once the connection is available. Keep the last snapshot visible during the refresh."),
-            Session(title: "App icon studies", folder: design.id, workspace: "exec", day: "Jun 17", unread: true,
+            Session(title: "App icon studies", folder: design.id, workspace: "exec",
                     question: "Which icon reads better in the Dock?", reply: "The simpler silhouette. At small sizes, the narrow gap between the two layers disappears."),
-            Session(title: "Release notes", folder: launch.id, workspace: "docs", day: "Jun 17",
+            Session(title: "Release notes", folder: launch.id, workspace: "docs",
                     question: "Draft a short release note.", reply: "Organize conversations into folders and keep related sessions side by side."),
-            Session(title: "Color tokens", folder: design.id, workspace: "exec", day: "Jun 16",
+            Session(title: "Color tokens", folder: design.id, workspace: "exec",
                     question: "How should selection look in dark mode?", reply: "Use a subtle neutral fill. Reserve the accent color for items that need attention."),
-            Session(title: "Plan the week", workspace: "", day: "Jun 16",
+            Session(title: "Plan the week", workspace: "",
                     question: "What should we test first?", reply: "Start with a short session list, then try a narrow window with several open folders."),
-            Session(title: "Cache invalidation", folder: platform.id, workspace: "runtime", day: "Jun 15",
+            Session(title: "Cache invalidation", folder: platform.id, workspace: "runtime",
                     question: "Which updates invalidate the cache?", reply: "Refresh the affected session after edits. A folder rename only changes the sidebar label."),
-            Session(title: "Keyboard shortcuts", folder: design.id, workspace: "exec", day: "Jun 14",
+            Session(title: "Keyboard shortcuts", folder: design.id, workspace: "exec",
                     question: "Should collapsing a folder change the shortcuts?", reply: "Keep the shortcuts stable. Selecting a hidden session can open its folder automatically."),
-            Session(title: "Update landing page", folder: launch.id, workspace: "web", day: "Jun 13",
+            Session(title: "Update landing page", folder: launch.id, workspace: "web",
                     question: "What should the first screenshot show?", reply: "Show two open folders and one unfiled conversation so the organization is clear."),
-            Session(title: "Test streaming", folder: platform.id, workspace: "runtime", day: "Jun 12",
+            Session(title: "Test streaming", folder: platform.id, workspace: "runtime",
                     question: "What makes a useful test case?", reply: "Switch conversations while a reply is arriving, then return to the original conversation."),
-            Session(title: "Reading list", day: "Jun 11", question: "What should I read next?",
+            Session(title: "Reading list", question: "What should I read next?",
                     reply: "Start with the macOS design guidelines for sidebars and drag and drop.")
         ]
-        selection = sessions[0].id
     }
 
-    var current: Session { sessions.first { $0.id == selection }! }
+}
 
-    mutating func select(_ id: UUID) {
-        guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
-        selection = id
-        sessions[index].unread = false
-        if let folder = folders.firstIndex(where: { $0.id == sessions[index].folder }) {
-            folders[folder].expanded = true
+struct FolderSection: Identifiable {
+    var folder: Folder?
+    var groups: [SidebarSessionGroup]
+    var expanded: Bool
+    var id: UUID? { folder?.id }
+    var visible: [SidebarSessionGroup] { expanded ? groups : [] }
+
+    // List offsets are local to the displayed section. Translate back to the
+    // native library's root indices so shortcuts, children and selection survive.
+    @MainActor func reorder(_ store: ChatLibrary, _ offsets: IndexSet, _ destination: Int) {
+        let ids = visible.map(\.id)
+        let roots = store.sidebarSessions.map(\.id)
+        let members = Set(ids)
+        guard roots.filter(members.contains) == ids, destination <= ids.count,
+              offsets.allSatisfy(ids.indices.contains), let last = ids.indices.last else { return }
+        let positions = roots.indices.filter { members.contains(roots[$0]) }
+        let target = destination == ids.count ? positions[last] + 1 : positions[destination]
+        store.moveSidebarSessions(from: IndexSet(offsets.map { positions[$0] }), to: target)
+    }
+}
+
+@MainActor @Observable final class Organizer {
+    enum Layout: String, CaseIterable { case outline = "Outline", filters = "Filters", browse = "Browse" }
+    var layout = Layout.outline
+    var folders: [Folder]
+    var membership: [UUID: UUID]
+    var focus: UUID?
+    var moving: UUID?
+    var editing: Folder?
+    private var initial: [Folder]
+    private var original: [UUID: UUID]
+
+    init(_ samples: Samples) {
+        initial = samples.folders
+        folders = samples.folders
+        let mapping = Dictionary(uniqueKeysWithValues: samples.sessions.compactMap { session in
+            session.folder.map { (session.id, $0) }
+        })
+        membership = mapping
+        original = mapping
+    }
+
+    func reset() {
+        folders = initial
+        membership = original
+        focus = nil
+    }
+
+    func sections(_ roots: [SidebarSessionGroup]) -> [FolderSection] {
+        let grouped = Dictionary(grouping: roots) { membership[$0.id] }
+        if layout == .filters {
+            return [FolderSection(groups: focus == nil ? roots : grouped[focus, default: []], expanded: true)]
+        }
+        if layout == .browse, let folder = folders.first(where: { $0.id == focus }) {
+            return [FolderSection(folder: folder, groups: grouped[focus, default: []], expanded: true)]
+        }
+        return folders.map {
+            FolderSection(folder: $0, groups: grouped[$0.id, default: []], expanded: layout == .outline && $0.expanded)
+        } + [FolderSection(groups: grouped[nil, default: []], expanded: true)]
+    }
+
+    func reveal(_ root: UUID) {
+        let folder = membership[root]
+        switch layout {
+        case .outline:
+            if let i = folders.firstIndex(where: { $0.id == folder }) { folders[i].expanded = true }
+        case .filters:
+            if focus != nil { focus = folder }
+        case .browse: focus = folder
         }
     }
 
-    mutating func move(_ id: UUID, to folder: UUID?) {
-        guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
-        sessions[index].folder = folder
-        select(id)
+    func move(_ root: UUID, to folder: UUID?) {
+        membership[root] = folder
+        moving = nil
+        reveal(root)
     }
 
-    mutating func removeFolder(_ id: UUID) {
-        for index in sessions.indices where sessions[index].folder == id {
-            sessions[index].folder = nil
+    func save(_ folder: Folder) {
+        if let i = folders.firstIndex(where: { $0.id == folder.id }) { folders[i] = folder }
+        else {
+            folders.append(folder)
+            if layout != .outline { focus = folder.id }
         }
+    }
+
+    func remove(_ id: UUID) {
+        if focus == id { focus = nil }
+        membership = membership.filter { $0.value != id }
         folders.removeAll { $0.id == id }
-    }
-
-    mutating func createSession(_ name: String, in folder: UUID?) {
-        let session = Session(title: name, folder: folder)
-        sessions.append(session)
-        select(session.id)
     }
 }

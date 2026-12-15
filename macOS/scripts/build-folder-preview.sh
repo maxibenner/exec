@@ -21,9 +21,45 @@ staging="$(mktemp -d "$PWD/dist/.folder-preview.XXXXXX")"
 trap 'rm -rf "$staging"' EXIT
 bundle="$staging/$name.app"
 mkdir -p "$bundle/Contents/MacOS"
-# Compile only the mock library and its window, never the Exec target or helper.
-swiftc -swift-version 6 -parse-as-library -target "$(uname -m)-apple-macosx26.0" \
-    Tools/FolderPreview/*.swift -o "$bundle/Contents/MacOS/FolderPreview"
+# Like probe-sidebar.sh, compile a diagnostic copy. Only the outer grouping,
+# move offsets and an extra context-menu action differ from the actual sidebar.
+source ./scripts/shared-transcript.sh
+sidebar=Sources/Exec/Features/Sessions/SessionSidebar.swift
+for hook in 'ForEach(sessions) { group in' '.onMove { offsets, destination in' 'action("Rename…"'; do
+    [[ $(grep -Fc "$hook" "$sidebar") == 1 ]] || { echo "Missing sidebar hook: $hook" >&2; exit 1; }
+done
+sed '
+    s/^private struct SidebarSessionGroup:/struct SidebarSessionGroup:/
+    /^struct SessionSidebar: View {$/a\
+    @Environment(Organizer.self) private var organizer
+    /^private struct ParentSessionContextMenu: View {$/a\
+    @Environment(Organizer.self) private var organizer
+    /action("Rename…"/a\
+            .action("Move to Folder…", enabled: true) { organizer.moving = session.id },
+    /ForEach(sessions) { group in/c\
+            ForEach(organizer.sections(sessions)) { section in\
+                FolderHeading(section: section)\
+                ForEach(section.visible) { group in
+    /[.]onMove { offsets, destination in/,/^            }$/c\
+                .onMove { offsets, destination in\
+                    section.reorder(store, offsets, destination)\
+                }\
+            }
+' "$sidebar" > "$staging/SessionSidebar.swift"
+sources=()
+while IFS= read -r file; do sources+=("$file"); done < <(
+    find Sources/Exec ../shared/ExecRemote/Sources/ExecRemote -name '*.swift' \
+        ! -name ExecApp.swift ! -name SparkleUpdater.swift ! -name SessionSidebar.swift | sort
+)
+swiftc -swift-version 6 -parse-as-library -whole-module-optimization -target "$(uname -m)-apple-macosx26.0" \
+    -I "$exec_transcript_bin/Modules" -L "$exec_transcript_bin" -lExecTranscript \
+    -F "$webrtc_slice" -framework WebRTC -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
+    "${sources[@]}" "$staging/SessionSidebar.swift" Tools/FolderPreview/*.swift -o "$bundle/Contents/MacOS/FolderPreview"
+copy_exec_transcript_resources "$bundle/Contents/Resources"
+mkdir -p "$bundle/Contents/Frameworks"
+ditto "$webrtc_slice/WebRTC.framework" "$bundle/Contents/Frameworks/WebRTC.framework"
+cp "$webrtc_slice/../LICENSE" "$bundle/Contents/Resources/WebRTC-LICENSE.txt"
+codesign "${options[@]}" --sign "$identity" "$bundle/Contents/Frameworks/WebRTC.framework"
 cat > "$bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
