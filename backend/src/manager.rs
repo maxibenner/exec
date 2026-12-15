@@ -119,6 +119,8 @@ struct Catalog {
     library_policy_migration: VisualPolicyMigration,
     library_busy: bool,
     library_error: bool,
+    // IDs that may still be on disk after restore pruning or a lost write acknowledgement.
+    unconfirmed_folder_members: HashSet<String>,
     credential_edit: Option<CredentialEdit>,
     disconnecting_sessions: HashSet<String>,
     account_epoch: u64,
@@ -156,6 +158,10 @@ impl CredentialEdit {
     }
 }
 impl Catalog {
+    fn may_have_folder_membership(&self, id: &str) -> bool {
+        self.unconfirmed_folder_members.contains(id)
+            || self.library.folder_members().any(|member| member == id)
+    }
     fn blocks_sessions(&self) -> bool {
         self.credential_edit == Some(CredentialEdit::Exclusive)
     }
@@ -214,8 +220,7 @@ impl AgentManager {
             ..Self::default()
         });
         let restore = async {
-            let library = store.load_library().await?;
-            manager.catalog.lock().unwrap().library = library;
+            let mut library = store.load_library().await?;
             let deletions: BTreeMap<_, _> = store
                 .load_deletions()
                 .await?
@@ -258,6 +263,23 @@ impl AgentManager {
                     .conversations
                     .insert(conversation.id.clone(), conversation);
             }
+            // A crash can separate transcript deletion from the library checkpoint.
+            // Keep unreadable sessions in place so a repair restores their grouping.
+            let mut catalog = manager.catalog.lock().unwrap();
+            for folder in &mut library.folders {
+                folder.sessions.retain(|id| {
+                    let keep = catalog.unreadable.contains(id)
+                        || catalog
+                            .conversations
+                            .get(id)
+                            .is_some_and(|c| c.parent().is_none());
+                    if !keep {
+                        catalog.unconfirmed_folder_members.insert(id.clone());
+                    }
+                    keep
+                });
+            }
+            catalog.library = library;
             Ok::<_, Error>(())
         }
         .await;
@@ -830,9 +852,11 @@ impl AgentManager {
             let mut value = serde_json::to_value(current).map_err(|_| Error::Internal)?;
             for (key, replacement) in patch {
                 match key.as_str() {
-                    "automaticTitles" | "defaultModel" | "defaultDisabledTools" | "order" => {
-                        value[key] = replacement.clone()
-                    }
+                    "automaticTitles"
+                    | "defaultModel"
+                    | "defaultDisabledTools"
+                    | "order"
+                    | "folders" => value[key] = replacement.clone(),
                     "settings" => {
                         let settings = replacement
                             .as_object()
@@ -874,32 +898,83 @@ impl AgentManager {
             c.library_policy_migration
                 .apply(&mut library.default_disabled_tools)?;
             library.validate()?;
+            if library.folders != c.library.folders {
+                let existing: HashSet<_> = c.library.folder_members().collect();
+                for id in library.folder_members().filter(|id| !existing.contains(id)) {
+                    if c.mutating.contains(id) {
+                        return Err(Error::Busy);
+                    }
+                    if !c
+                        .conversations
+                        .get(id)
+                        .is_some_and(|session| session.parent().is_none() && !session.disposed())
+                    {
+                        return Err(Error::Invalid(
+                            "Folders can only contain existing root sessions.",
+                        ));
+                    }
+                }
+            }
             c.library_busy = true;
         }
         let manager = self.clone();
-        tokio::spawn(async move {
-            let saved = AssertUnwindSafe(async {
-                if let Some(store) = &manager.store {
-                    store.save_library(library.clone()).await?;
-                }
-                Ok::<_, Error>(())
-            })
-            .catch_unwind()
+        tokio::spawn(async move { manager.persist_library(library).await })
             .await
-            .unwrap_or(Err(Error::Storage));
-            let mut c = manager.catalog.lock().unwrap();
-            c.library_busy = false;
-            if saved.is_err() {
-                c.library_error = true;
-            } else {
-                c.library = library.clone();
+            .map_err(|_| Error::Internal)?
+    }
+
+    /// Called by an owned task with the library write reserved under the catalog lock.
+    async fn persist_library(&self, library: LibraryConfiguration) -> Result<LibraryConfiguration> {
+        let saved = AssertUnwindSafe(async {
+            if let Some(store) = &self.store {
+                store.save_library(library.clone()).await?;
             }
-            manager.changes.catalog_changed();
-            saved.map_err(|_| Error::Storage)?;
-            Ok(library)
+            Ok::<_, Error>(())
         })
+        .catch_unwind()
         .await
-        .map_err(|_| Error::Internal)?
+        .unwrap_or(Err(Error::Storage));
+        let mut c = self.catalog.lock().unwrap();
+        c.library_busy = false;
+        if saved.is_err() {
+            c.library_error = true;
+            c.unconfirmed_folder_members
+                .extend(library.folder_members().cloned());
+        } else {
+            c.unconfirmed_folder_members.clear();
+            c.library = library.clone();
+        }
+        self.changes.catalog_changed();
+        saved.map_err(|_| Error::Storage)?;
+        Ok(library)
+    }
+
+    async fn remove_folder_member(&self, id: &str) -> Result<()> {
+        // A write accepted before the delete reservation may still add this root.
+        // Wait for settlement, then edit the latest library, never a stale snapshot.
+        let mut changes = self.subscribe_changes();
+        let library = loop {
+            {
+                let mut c = self.catalog.lock().unwrap();
+                if !c.library_busy {
+                    if !c.may_have_folder_membership(id) {
+                        return Ok(());
+                    }
+                    if c.library_error {
+                        return Err(Error::Storage);
+                    }
+                    let mut library = c.library.clone();
+                    for folder in &mut library.folders {
+                        folder.sessions.retain(|member| member != id);
+                    }
+                    c.library_busy = true;
+                    break library;
+                }
+            }
+            changes.changed().await.map_err(|_| Error::Internal)?;
+        };
+        self.persist_library(library).await?;
+        Ok(())
     }
     fn child_tools(tools: Vec<Arc<dyn Tool>>) -> Vec<Arc<dyn Tool>> {
         // Delegation currently returns text, not durable managed-image ownership.
@@ -1846,6 +1921,10 @@ impl AgentManager {
             {
                 return Err(Error::Invalid("Conversation not found."));
             }
+            // Do not unlink a transcript if its membership is already known to be unwritable.
+            if catalog.library_error && catalog.may_have_folder_membership(id) {
+                return Err(Error::Storage);
+            }
             let mut conversations = Vec::new();
             for session_id in &ids {
                 if let Some(conversation) = catalog.conversations.get(session_id) {
@@ -1969,6 +2048,9 @@ impl AgentManager {
             // On an uncertain error keep both the disposed session and manifest.
             // Only another explicit delete may confirm a missing transcript.
             store.delete(id.clone()).await?;
+        }
+        if manifest.parent_id.is_none() {
+            self.remove_folder_member(id).await?;
         }
         let cleanup = {
             let mut catalog = self.catalog.lock().unwrap();

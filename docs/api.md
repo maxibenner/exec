@@ -312,8 +312,9 @@ The server bounds TCP connections to 64 and separately admits at most 64 non-GET
 | GET | `/v1/providers` | Provider status array; no secrets or account identifiers |
 | PUT | `/v1/providers/:id` | `{apiKey}` → provider statuses after private JSON save |
 | DELETE | `/v1/providers/:id` | Optional `{stopRunning:false}`; confirmed `{stopRunning:true}` cancels affected sessions before disconnect → statuses |
-| GET | `/v1/library` | Shared defaults and ordering |
-| PUT | `/v1/library` | `{defaultModel,settings,order}` → saved configuration |
+| GET | `/v1/library` | Shared defaults, conversation order and [session folders](#session-folders) |
+| PATCH | `/v1/library` | Update supplied fields only → saved configuration |
+| PUT | `/v1/library` | Replace the full library configuration → saved configuration |
 | GET | `/v1/models` | Neutral model array: `id`, `name`, optional `contextWindow`, `maxOutputTokens`, `acceptsImages`, `acceptsAudio` and [effort metadata](#effort-provider-context-and-token-usage) |
 | POST | `/v1/tools/availability` | `{names:[string],conversationID?:string,captureFrontendID?:string|null,model:string,searchModel?:string|null}` → object keyed by requested names, each `{available:boolean,reason?:string}` |
 | GET | `/v1/conversations` | Summary array, omitting `messages`, `approval`, `responseGap`, `generatingToolArguments`, and `generatingIllustration` |
@@ -1008,14 +1009,17 @@ for active forks so continuation is rebuilt from the retained transcript. Existi
 or interrupted transcript entries remain unchanged. Shell/image resource references are
 shared until the last referencing fork is deleted; transient native permissions are never forked.
 
-`GET/PUT /v1/library` owns shared `defaultModel` (nullable), new-session `settings`, and
-`order` (up to 10,000 unique conversation UUIDs). Omitted creation model/settings use these
-defaults; workspace remains explicit. Order IDs missing from the catalog are harmless and
-ignored. Unlisted sessions follow in stable ID order. `library.json` is atomically saved in
-the private conversation store. Failed library writes block library mutations/default-based
-creation until reload; existing conversation execution is independent. Corrupt library data
-fails startup rather than silently resetting preferences. Clients retain their own selected
-session, drafts, windows and scroll state.
+`GET /v1/library` returns `automaticTitles`, `defaultModel` (nullable), `defaultDisabledTools`,
+new-session `settings`, `order` (up to 10,000 unique conversation UUIDs) and `folders`.
+`PATCH` updates only supplied fields (including individual `settings` fields); `PUT` replaces
+the configuration. Omitted creation model/settings use library defaults; workspace remains
+explicit. Order IDs missing from the catalog are harmless and ignored. Unlisted sessions
+follow in stable ID order.
+
+`library.json` is atomically saved in the private conversation store. Failed library writes
+block library edits and creation from defaults until reload. Existing conversations can
+still run. Corrupt library data fails startup rather than silently resetting preferences.
+Clients retain their own selected session, drafts, windows and scroll state.
 
 Accepted library updates/patches, session creation, forks and deletions own their settlement
 and publication even if an embedded caller drops its future (or an HTTP client disconnects).
@@ -1027,6 +1031,39 @@ client write uncertainty. Existing conversations can still execute independently
 Detaching is not cancellation and is not authorization to resubmit. A failed creation/fork
 acknowledgement may follow a committed write; its session remains catalogued but closed to
 new work until explicit deletion or reload, preserving potentially shared asset ownership.
+
+### Session folders
+
+Folders are flat library metadata, not filesystem directories. To create, rename, reorder
+or remove folders, send the complete desired `folders` array in `PATCH /v1/library`:
+
+```json
+{
+  "folders": [
+    {
+      "id": "cbfb5282-361d-46df-b752-04a299da94be",
+      "name": "Work",
+      "sessions": ["c9ba339c-37bc-4113-af8c-a258e9c6ebda"]
+    },
+    {"id": "6fcac9ea-30a8-4597-b691-a3cbffd17191", "name": "Later", "sessions": []}
+  ]
+}
+```
+
+- Array order is the manual folder order. Each `sessions` array lists root session IDs in
+  manual order within that folder. Neither array changes the global conversation `order`.
+- Supply a unique UUID per folder and a nonblank name of at most 512 UTF-8 bytes without
+  control characters. Empty folders are valid. The library allows up to 10,000 folders and
+  10,000 memberships total, subject to a 1 MiB limit on the serialized configuration.
+- A root may appear at most once across all folders. To move it, remove it from one list
+  and insert it in the other in the same request. Use existing root IDs exactly as returned
+  by the catalog. Subagents follow their parent via `metadata.parent` and cannot be listed
+  separately. Invalid assignments reject the entire update.
+- Removing a folder preserves its sessions. Deleting a root removes its membership but
+  keeps the folder, even when empty. On restart, missing transcripts are filtered out;
+  unreadable transcripts retain their grouping for repair.
+- `PATCH` without `folders` preserves them. `{"folders":[]}` clears all folders. Older
+  saved libraries and full `PUT` requests that omit `folders` default to an empty array.
 
 ### Deletion recovery
 
