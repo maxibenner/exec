@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct FolderRows<Row: View>: View {
+    @Environment(\.self) private var environment
     @Environment(Organizer.self) private var organizer
     @Environment(SessionWindows.self) private var windows
     let tree: OutlineTree
@@ -8,9 +9,13 @@ struct FolderRows<Row: View>: View {
     @ViewBuilder let session: (SidebarSessionGroup) -> Row
 
     var body: some View {
+        // Resolve before AppKit draws the drag image offscreen, as for session titles.
+        let titleColor = Color(Color.primary.resolve(in: environment))
         NativeOutline(tree: tree, organizer: organizer, store: store, selected: store.sidebarSelectionID) { id in
             if let folder = tree.folders[id] {
-                return AnyView(FolderHeading(section: folder).environment(organizer).environment(windows))
+                return AnyView(FolderHeading(section: folder)
+                    .foregroundStyle(titleColor)
+                    .environment(organizer).environment(windows))
             }
             guard let group = tree.sessions[id] else { return AnyView(EmptyView()) }
             return AnyView(session(group).environment(organizer)
@@ -18,6 +23,9 @@ struct FolderRows<Row: View>: View {
                 .padding(.horizontal, SidebarLayoutMetrics.edgeInset)
                 .padding(.vertical, 4))
         }
+        // Match List: AppKit insets the rows below the toolbar, but the scroll
+        // view extends behind it so the first insertion ring isn't clipped.
+        .ignoresSafeArea(.container, edges: .top)
     }
 }
 
