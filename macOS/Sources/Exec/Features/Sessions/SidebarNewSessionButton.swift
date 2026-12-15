@@ -75,14 +75,20 @@ struct SidebarNewSessionButton: View {
         VStack(spacing: 0) {
             ForEach(Choice.allCases, id: \.self) { choice in
                 let selected = selection == choice
+                let selectedForeground = Color(nsColor: .selectedMenuItemTextColor)
                 Button { choose(choice) } label: {
                     HStack(spacing: 8) {
-                        Image(systemName: choice.icon).frame(width: 16).accessibilityHidden(true)
-                        Text(choice.rawValue).lineLimit(1)
+                        Image(systemName: choice.icon)
+                            .foregroundStyle(selected ? selectedForeground : .secondary)
+                            .frame(width: 16)
+                            .accessibilityHidden(true)
+                        Text(choice.rawValue)
+                            .foregroundStyle(selected ? selectedForeground : .primary.opacity(0.75))
+                            .lineLimit(1)
                     }
+                    .font(.body)
                     .padding(.horizontal, 10)
                     .frame(width: 170, height: 32, alignment: .leading)
-                    .foregroundStyle(selected ? Color(nsColor: .selectedMenuItemTextColor) : .primary)
                     .background(selected ? Color(nsColor: .selectedContentBackgroundColor) : .clear,
                                 in: .rect(cornerRadius: 12))
                     .contentShape(Rectangle())
