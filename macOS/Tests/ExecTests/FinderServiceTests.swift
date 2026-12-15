@@ -95,7 +95,7 @@ import AppKit
         try expect(button.sendAction(button.action, to: button.target))
         await library.waitForNavigation()
         try expect(library.current === original && session.isTemporary && session.error != nil)
-        try expect(window.isVisible && session.composerDraft == draft && opened == 0)
+        try expect(window.isVisible && window.contentView != nil && session.composerDraft == draft && opened == 0)
         session.error = nil
         try await SessionLifecycleTests.wait("Re-enable Continue in Exec") { button.isEnabled }
         try await fixture.transport.responses.reply(path, snapshot)
@@ -112,6 +112,52 @@ import AppKit
         let deleted = await fixture.transport.responses.requests.last { $0.method == "DELETE" }?.path
         try expect(deleted == nil && requests.filter { $0.path == path }.count == 2)
         try expect(!requests.contains { $0.path.hasSuffix("/turns") || $0.path.hasSuffix("/files") || $0.path.hasSuffix("/images") })
+    }
+
+    func immediateHandoff(running: Bool) async throws {
+        let fixture = try await SidebarCreationFixture()
+        defer { fixture.close() }
+        let library = fixture.library, windows = fixture.windows
+        var opened = 0
+        windows.reopenMainWindow = { opened += 1 }
+        try windows.openQuickSession(workspace: fixture.workspace, draft: "Draft to keep")
+        guard let session = library.quickSessions.first, let controller = windows.quickWindows[session.id],
+              let window = controller.window, let content = window.contentView,
+              let button = window.titlebarAccessoryViewControllers.last?.view.subviews.first as? NSButton,
+              case .object(var fields) = SidebarCreationFixture.snapshot(workspace: fixture.workspace) else {
+            throw CheckFailure(description: "Missing Quick Session")
+        }
+        if running {
+            fields["operation"] = .object(["id": .string(UUID().uuidString), "state": .string("running")])
+            fields["messages"] = .array([.object(["id": .string(UUID().uuidString), "role": .string("user"), "text": .string("Active task")])])
+        }
+        let snapshot = AgentJSON.object(fields)
+        let id = try snapshot.decoded(AgentSnapshot.self).id
+        if running {
+            try await fixture.waitForCreation()
+            try await fixture.transport.finishCreation(snapshot)
+            await session.waitForPendingSave()
+            try expect(session.busy)
+        } else {
+            try expect(session.currentSessionID == nil)
+        }
+        let path = AgentAPI.path(id, "/promote")
+        try await fixture.transport.responses.reply(path, snapshot)
+        try await fixture.transport.setCatalog(fixture.roots + [snapshot])
+        try expect(button.isEnabled && button.sendAction(button.action, to: button.target))
+        // Synchronous disappearance, before creation or promotion can return.
+        try expect(!window.isVisible && content.window == nil && opened == 0)
+        if !running {
+            try await fixture.waitForCreation()
+            try await fixture.transport.finishCreation(snapshot)
+        }
+        await library.waitForNavigation()
+        try expect(opened == 1 && library.current === session && session.currentSessionID == id)
+        try expect(!session.isTemporary && session.busy == running && session.draft == "Draft to keep")
+        try expect(windows.quickWindows.isEmpty && window.titleVisibility == .hidden && window.title.isEmpty)
+        let requests = await fixture.transport.responses.requests
+        try expect(requests.filter { $0.path == path }.count == 1)
+        try expect(!requests.contains { $0.path.hasSuffix("/cancel") || $0.path.hasSuffix("/turns") || $0.method == "DELETE" })
     }
 
     func folderSelection() async throws {

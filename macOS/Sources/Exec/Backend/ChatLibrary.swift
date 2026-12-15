@@ -962,15 +962,21 @@ import Observation
         return session
     }
 
-    func canContinueQuickSession(_ session: ChatStore) -> Bool {
-        canModify && pendingNewConversation == nil && session.isTemporary && session.currentSessionID != nil &&
-            !session.busy && !session.isSaving && !session.deletionPending && !session.hasUnsavedChanges &&
-            quickSessions.contains { $0 === session }
-    }
-
     func continueQuickSession(_ session: ChatStore, onOpened: @escaping @MainActor () -> Void,
                               onFailure: @escaping @MainActor (String) -> Void) {
-        guard canContinueQuickSession(session) else { return }
+        // Accept the click immediately, but never supersede another window's
+        // navigation or race a provider removal. No promotion has been sent yet.
+        if let pending = navigationTask ?? (removingProvider ? accountTask : nil) {
+            Task {
+                await pending.value
+                self.continueQuickSession(session, onOpened: onOpened, onFailure: onFailure)
+            }
+            return
+        }
+        guard quickSessions.contains(where: { $0 === session }) else {
+            onFailure("The Quick Session is no longer available.")
+            return
+        }
         navigate(reportingTo: session, onSuccess: onOpened, onFailure: onFailure) {
             try await session.promoteQuickSession()
             // Transfer the existing store, including rich drafts, uploads and local attachments.

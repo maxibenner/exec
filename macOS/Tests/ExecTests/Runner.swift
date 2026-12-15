@@ -152,6 +152,8 @@ import Foundation
             ("Navigation completion ignores cancellation and superseded requests", { try await NavigationCompletionTests().cancellationAndSupersessionNeverPublishSuccess() }),
             ("Finder service preserves the selection through startup without sending", { try await FinderServiceTests().startupSelection() }),
             ("Finder service continues in Exec without losing or sending drafts", { try await FinderServiceTests().continueInExec() }),
+            ("Finder service continues before creation returns", { try await FinderServiceTests().immediateHandoff(running: false) }),
+            ("Finder service continues a running conversation without redrawing the mini window", { try await FinderServiceTests().immediateHandoff(running: true) }),
             ("Finder service opens folders and rejects mixed workspaces", { try await FinderServiceTests().folderSelection() }),
             ("Only successful second top-level creation reveals the sidebar", { try await SidebarCreationTests().onlySecondTopLevelCreationRevealsAfterSuccess() }),
             ("Blank creation waits for workspace selection before revealing", { try await SidebarCreationTests().blankWorkspaceCreationRevealsOnlyAfterSelectionAndSave() }),

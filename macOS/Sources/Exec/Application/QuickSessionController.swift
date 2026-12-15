@@ -40,7 +40,6 @@ import SwiftUI
         continueButton.autoresizingMask = [.minYMargin, .maxYMargin]
         bar.addSubview(continueButton)
         accessory.view = bar
-        updateContinueButton()
         window.addTitlebarAccessoryViewController(accessory)
         window.contentView = NSHostingView(rootView: QuickTranscript(library: library, session: session,
             presentation: presentation, expand: { [weak self] in self?.expand() }))
@@ -81,17 +80,15 @@ import SwiftUI
         window.setFrame(frame, display: true, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
     }
 
-    private func updateContinueButton() {
-        continueButton.isEnabled = withObservationTracking {
-            library.canContinueQuickSession(session)
-        } onChange: { [weak self] in
-            Task { @MainActor in self?.updateContinueButton() }
-        }
-    }
-
     @objc private func continueInExec() {
-        guard !closing, window?.attachedSheet == nil, library.canContinueQuickSession(session) else { return }
+        guard !closing, let window else { return }
         closing = true
+        // Unmount before changing session ownership. Otherwise SwiftUI can install
+        // the main title, toolbar and minimum size in this window for one frame.
+        let content = window.contentView
+        window.animationBehavior = .none
+        window.orderOut(nil)
+        window.contentView = nil
         let previousIDs = Set(library.sessionList.filter { $0.parent == nil }.map(\.id))
         library.continueQuickSession(session, onOpened: { [weak self] in
             guard let self else { return }
@@ -99,8 +96,12 @@ import SwiftUI
             self.close()
             self.didContinue?(previousIDs)
         }, onFailure: { [weak self] message in
-            self?.closing = false
-            self?.session.error = message
+            guard let self, let window = self.window else { return }
+            self.closing = false
+            window.contentView = content
+            window.animationBehavior = .default
+            self.session.error = message
+            window.makeKeyAndOrderFront(nil)
         })
     }
 

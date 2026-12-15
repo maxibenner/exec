@@ -540,8 +540,14 @@ import CryptoKit
     }
 
     func promoteQuickSession() async throws {
-        guard isTemporary, let id = currentSessionID, !busy, !isSaving, !deletionPending else {
-            throw ExecError("Wait for this Quick Session to finish before continuing.")
+        // Only serialize local writes (including creation and turn acceptance).
+        // A running model, tool or pending approval stays live on the same ID.
+        await waitForPendingSave()
+        if submitting { await task?.value }
+        await commandTask?.value
+        await clearTask?.value
+        guard isTemporary, let id = currentSessionID, !deletionPending else {
+            throw ExecError(error ?? "The Quick Session could not be saved.")
         }
         pauseObservation()
         defer { observe() }
