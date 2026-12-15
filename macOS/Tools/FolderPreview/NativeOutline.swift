@@ -3,24 +3,24 @@ import SwiftUI
 // Sessions include two inner insets around their content. Folder headings
 // start directly on that content column, leaving the gutter for disclosure.
 private final class SidebarRowView: NSTableRowView {
-    weak var outline: NSOutlineView?
+    // A collapsing row loses its outline index before its animation finishes.
+    // Keep its layout on the row, including while AppKit lays it out off-list.
+    var heading = false
+    var nested = false {
+        didSet { if nested != oldValue { needsLayout = true } }
+    }
 
     override func layout() {
         super.layout()
-        guard let outline, let cell = view(atColumn: 0) as? NSView else { return }
-        let row = outline.row(for: self)
-        guard row >= 0 else { return }
+        guard let cell = view(atColumn: 0) as? NSView else { return }
         let frame = cell.frame
         let edge = SidebarLayoutMetrics.edgeInset
-        let heading = outline.isExpandable(outline.item(atRow: row))
-        // AppKit can reposition the first disclosure after moving rows. Keep
-        // the actual button in the same gutter as its outline hit region.
-        if heading, let button = subviews.first(where: { $0 is NSButton }) {
-            let x = outline.frameOfOutlineCell(atRow: row).minX
-            if button.frame.minX != x { button.frame.origin.x = x }
+        // Keep the disclosure in its gutter even after moving rows.
+        if heading, let button = subviews.first(where: { $0 is NSButton }), button.frame.minX != edge {
+            button.frame.origin.x = edge
         }
         let inset = heading ? 3 * edge : edge
-        let leading = inset + (outline.level(forRow: row) > 0 ? edge : 0)
+        let leading = inset + (nested ? edge : 0)
         let width = bounds.width - inset - leading
         guard width > 0, leading != frame.minX || width != frame.width else { return }
         cell.frame = NSRect(x: leading, y: frame.minY, width: width, height: frame.height)
@@ -158,9 +158,11 @@ struct NativeOutline: NSViewRepresentable {
                     if folder.expanded { target.expandItem(item) } else { target.collapseItem(item) }
                 }
             }
-            outline.enumerateAvailableRowViews { _, row in
-                guard let id = outline.item(atRow: row) as? UUID,
+            outline.enumerateAvailableRowViews { rowView, row in
+                guard row >= 0, let id = outline.item(atRow: row) as? UUID,
                       let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: false) as? NSHostingView<AnyView> else { return }
+                // A move into or out of a folder can retain the same row view.
+                (rowView as? SidebarRowView)?.nested = next.organizer.membership[id] != nil
                 cell.rootView = next.content(id)
             }
             if reveal, let id = next.selected {
@@ -214,8 +216,10 @@ struct NativeOutline: NSViewRepresentable {
         }
 
         func outlineView(_ view: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? {
+            guard let id = item as? UUID else { return nil }
             let row = SidebarRowView()
-            row.outline = view
+            row.heading = owner.tree.folders[id] != nil
+            row.nested = owner.organizer.membership[id] != nil
             return row
         }
 
