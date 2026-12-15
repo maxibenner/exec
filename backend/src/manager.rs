@@ -158,6 +158,9 @@ impl CredentialEdit {
     }
 }
 impl Catalog {
+    fn history(&self) -> impl Iterator<Item = &Arc<Conversation>> {
+        self.conversations.values().filter(|c| !c.temporary())
+    }
     fn may_have_folder_membership(&self, id: &str) -> bool {
         self.unconfirmed_folder_members.contains(id)
             || self.library.folder_members().any(|member| member == id)
@@ -214,6 +217,13 @@ impl AgentManager {
     pub async fn open(
         store: Arc<dyn ConversationStore>,
         configure: impl Fn(&ConversationRecord) -> (Arc<dyn ChatProvider>, Vec<Arc<dyn Tool>>),
+    ) -> Result<Arc<Self>> {
+        Self::open_with_setup(store, configure, |_| {}).await
+    }
+    pub(crate) async fn open_with_setup(
+        store: Arc<dyn ConversationStore>,
+        configure: impl Fn(&ConversationRecord) -> (Arc<dyn ChatProvider>, Vec<Arc<dyn Tool>>),
+        setup: impl FnOnce(&Self),
     ) -> Result<Arc<Self>> {
         let manager = Arc::new(Self {
             store: Some(store.clone()),
@@ -288,6 +298,29 @@ impl AgentManager {
             return Err(Error::Invalid(
                 "Could not restore conversations. No work was resumed; inspect the profile before continuing.",
             ));
+        }
+        // Restore all owners and attach asset stores before normal cascade deletion.
+        setup(&manager);
+        let stale: Vec<_> = {
+            let catalog = manager.catalog.lock().unwrap();
+            catalog
+                .conversations
+                .values()
+                .filter(|c| c.temporary() && c.parent().is_none())
+                // Never automatically retry a pending deletion, even for a child.
+                .filter(|c| {
+                    catalog.deletions.is_empty()
+                        || !Self::deletion_family(&catalog, &c.id)
+                            .iter()
+                            .any(|id| catalog.deletions.contains_key(id))
+                })
+                .map(|c| c.id.clone())
+                .collect()
+        };
+        for id in stale {
+            if manager.delete(&id).await.is_err() {
+                eprintln!("Temporary session cleanup failed; inspect deletion recovery.");
+            }
         }
         Ok(manager)
     }
@@ -1089,6 +1122,7 @@ impl AgentManager {
             );
             options.tools = Self::child_tools(tools.clone());
             options.settings = parent.configuration.settings.clone();
+            options.metadata.temporary = parent.metadata.temporary;
             options.metadata.disabled_tools = parent.metadata.disabled_tools.clone();
             options.metadata.title = Some(title.clone());
             options.metadata.parent = Some(SessionParent {
@@ -1123,10 +1157,12 @@ impl AgentManager {
             Some(workspace),
             settings,
             disabled_tools,
+            false,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn create_session_with_workspace(
         self: &Arc<Self>,
         provider: Arc<dyn ChatProvider>,
@@ -1135,6 +1171,7 @@ impl AgentManager {
         workspace: Option<String>,
         settings: Option<SessionSettings>,
         mut disabled_tools: Option<Vec<String>>,
+        temporary: bool,
     ) -> Result<Arc<Conversation>> {
         let defaults = self.library_configuration()?;
         let model = model.or(defaults.default_model).ok_or(Error::Invalid(
@@ -1157,6 +1194,7 @@ impl AgentManager {
         if let Some(names) = &mut disabled_tools {
             normalize_explicit_tools(names, &options.tools)?;
         }
+        options.metadata.temporary = temporary;
         options.metadata.disabled_tools = disabled_tools.unwrap_or(defaults.default_disabled_tools);
         self.create(options).await
     }
@@ -1827,7 +1865,7 @@ impl AgentManager {
         if c.closed {
             return Err(Error::Invalid("Agent manager is closed."));
         }
-        let mut result: Vec<_> = c.conversations.values().map(|c| c.summary()).collect();
+        let mut result: Vec<_> = c.history().map(|c| c.summary()).collect();
         result.sort_by_key(|s| {
             (
                 c.library
@@ -1845,7 +1883,7 @@ impl AgentManager {
         if c.closed {
             return Err(Error::Invalid("Agent manager is closed."));
         }
-        let mut result: Vec<_> = c.conversations.values().map(|c| c.snapshot()).collect();
+        let mut result: Vec<_> = c.history().map(|c| c.snapshot()).collect();
         result.sort_by_key(|s| {
             (
                 c.library

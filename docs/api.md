@@ -317,8 +317,8 @@ The server bounds TCP connections to 64 and separately admits at most 64 non-GET
 | PUT | `/v1/library` | Replace the full library configuration → saved configuration |
 | GET | `/v1/models` | Neutral model array: `id`, `name`, optional `contextWindow`, `maxOutputTokens`, `acceptsImages`, `acceptsAudio` and [effort metadata](#effort-provider-context-and-token-usage) |
 | POST | `/v1/tools/availability` | `{names:[string],conversationID?:string,captureFrontendID?:string|null,model:string,searchModel?:string|null}` → object keyed by requested names, each `{available:boolean,reason?:string}` |
-| GET | `/v1/conversations` | Summary array, omitting `messages`, `approval`, `responseGap`, `generatingToolArguments`, and `generatingIllustration` |
-| POST | `/v1/conversations` | `{model,workspace,settings?,disabledTools?:[string]}` → `201 ConversationSnapshot`, after durable creation |
+| GET | `/v1/conversations` | Non-temporary summaries, omitting `messages`, `approval`, `responseGap`, `generatingToolArguments`, and `generatingIllustration` |
+| POST | `/v1/conversations` | `{model,workspace,settings?,disabledTools?:[string],temporary?:boolean}` → `201 ConversationSnapshot`, after durable creation |
 | PATCH | `/v1/conversations/:id` | `{disabledTools:[string]}` → `200 ConversationSnapshot`, after durable idle-only replacement |
 | PUT | `/v1/conversations/:id/settings` | `{systemPrompt,autoApprove}` → `200 ConversationSnapshot`, after durable idle-only replacement |
 | PUT | `/v1/conversations/:id/auto-approve` | `{"autoApprove":boolean}` → `200 {"autoApprove":boolean}`; authenticated local only, works during a turn |
@@ -470,6 +470,18 @@ or explicit `null` for a session without a host folder. An empty string is inval
 Snapshots, summaries and approvals report `workspace: null` for these sessions.
 Private files remain available with `scope: "session"` when permitted. Shell, workspace
 file access, local rendering sources and project `AGENTS.md` loading are unavailable.
+
+For a Finder quick session, include `"temporary":true` in the create body (default
+`false`). Snapshots report `metadata.temporary:true` only for temporary sessions.
+They and their delegated children stay out of `GET /v1/conversations` and skip both
+fallback and model-generated titles. Tool permissions, approvals, snapshots and
+`/sync` by ID work as usual. A fork inherits the flag but has its own lifetime.
+
+Keep the returned ID and `DELETE /v1/conversations/:id` on dismissal. Temporary
+means hidden from history, not memory-only or access-controlled: checkpoints and
+assets are written normally. On restart the backend deletes leftover temporary roots
+and their children through the same deletion path. Existing pending deletions still
+require [explicit recovery](#deletion-recovery).
 
 `PUT /v1/conversations/:id/workspace` can attach or replace a folder, not clear it.
 Workspace replacement uses the same absolute, existing-directory validation and

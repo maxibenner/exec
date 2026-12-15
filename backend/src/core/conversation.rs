@@ -522,6 +522,9 @@ impl Conversation {
     pub(crate) fn attach_audio(&self, audio: Arc<dyn AudioReader>) {
         *self.audio.lock().unwrap() = Some(audio);
     }
+    pub(crate) fn temporary(&self) -> bool {
+        self.state.lock().unwrap().record.metadata.temporary
+    }
     pub fn parent(&self) -> Option<SessionParent> {
         self.state().record.metadata.parent.clone()
     }
@@ -1307,23 +1310,19 @@ impl Conversation {
             config.workspace_instructions = instructions;
             config.instructions_frozen = true;
         }
-        let title_input = (automatic_titles && !s.record.metadata.manually_named).then(|| {
-            (
-                s.record.metadata.title.clone().unwrap_or_default(),
-                text.clone(),
-            )
-        });
-        s.record.metadata.activity_at = SessionMetadata::activity();
-        if s.record.metadata.title.is_none() && text.trim().is_empty() {
-            s.record.metadata.title = Some(
+        let metadata = &mut s.record.metadata;
+        let title_input = (automatic_titles && !metadata.temporary && !metadata.manually_named)
+            .then(|| (metadata.title.clone().unwrap_or_default(), text.clone()));
+        metadata.activity_at = SessionMetadata::activity();
+        if !metadata.temporary && metadata.title.is_none() {
+            metadata.title = Some(if text.trim().is_empty() {
                 files
                     .first()
                     .map(|f| f.name.chars().take(80).collect())
-                    .unwrap_or_else(|| "Image".into()),
-            );
-        }
-        if s.record.metadata.title.is_none() {
-            s.record.metadata.title = Some(super::titles::fallback(&text));
+                    .unwrap_or_else(|| "Image".into())
+            } else {
+                super::titles::fallback(&text)
+            });
         }
         let operation_id = new_id();
         let cancel = CancellationToken::new();

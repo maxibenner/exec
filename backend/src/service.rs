@@ -152,11 +152,17 @@ pub async fn start_persistent_service_with_native(
         images.clone(),
     ));
     let store = JsonConversationStore::open(profile.join("conversations")).await?;
-    let manager = AgentManager::open(store, |_| (provider.clone(), tools.clone())).await?;
-    manager.attach_logs(logs);
-    manager.attach_images(images);
-    manager.attach_files(files);
-    manager.attach_native(native);
+    let manager = AgentManager::open_with_setup(
+        store,
+        |_| (provider.clone(), tools.clone()),
+        |manager| {
+            manager.attach_logs(logs);
+            manager.attach_images(images);
+            manager.attach_files(files);
+            manager.attach_native(native);
+        },
+    )
+    .await?;
     match start_service_with_remote(
         ServiceOptions {
             manager: manager.clone(),
@@ -437,6 +443,8 @@ struct Create {
     settings: Option<SessionSettings>,
     #[serde(default, deserialize_with = "deserialize_disabled_tools")]
     disabled_tools: Option<Vec<String>>,
+    #[serde(default)]
+    temporary: bool,
 }
 // Omission inherits library defaults; a present value must be an array, not null.
 fn deserialize_disabled_tools<'de, D>(
@@ -1178,6 +1186,7 @@ async fn handle(
                     create.workspace,
                     create.settings,
                     create.disabled_tools,
+                    create.temporary,
                 )
                 .await
                 .map_err(|error| match error {
