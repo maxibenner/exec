@@ -1,47 +1,5 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
-// Add an in-process session type to the native List writer. Folder drags
-// don't advertise it, so they keep only the system insertion indicator.
-struct OutlineSessionDrag: Codable, Transferable {
-    let id: UUID
-    static let type = UTType(exportedAs: "local.exec.folder-preview.session", conformingTo: .data)
-    static var transferRepresentation: some TransferRepresentation {
-        CodableRepresentation(contentType: type).visibility(.ownProcess)
-    }
-
-    func provider() -> NSItemProvider {
-        let provider = NSItemProvider()
-        provider.register(self)
-        return provider
-    }
-}
-
-private struct SessionDropTarget: ViewModifier {
-    @Environment(Organizer.self) var organizer
-    @State private var targeted = false
-    let section: FolderSection
-    let store: ChatLibrary
-
-    func body(content: Content) -> some View {
-        content
-            .background {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.accentColor.opacity(targeted ? 0.18 : 0))
-            }
-            .dropDestination(for: OutlineSessionDrag.self) { items, _ in
-                let ids = items.map(\.id).filter { organizer.membership[$0] != section.id }
-                organizer.place(ids, in: section, at: section.groups.count, store: store)
-            }
-            .dropConfiguration { _ in DropConfiguration(operation: .move) }
-            .onDropSessionUpdated { session in
-                targeted = session.phase == .entering || session.phase == .active
-            }
-    }
-}
-
-/// Outline presents one native List row per heading or session family. A single
-/// onMove gives both kinds of rows the same drag image and insertion indicator.
 struct PreviewRows<Row: View>: View {
     @Environment(Organizer.self) private var organizer
     let sections: [FolderSection]
@@ -50,66 +8,66 @@ struct PreviewRows<Row: View>: View {
 
     var body: some View {
         if organizer.layout == .outline {
-            let outline = OutlineRows(sections)
-            ForEach(outline.rows) { row in
-                if let group = row.group {
-                    session(group)
-                        .itemProvider { OutlineSessionDrag(id: group.id).provider() }
-                } else {
-                    FolderHeading(section: row.section)
-                        .modifier(SessionDropTarget(section: row.section, store: store))
+            let tree = OutlineTree(sections, order: organizer.rootOrder)
+            NativeOutline(tree: tree, organizer: organizer, store: store, selected: store.sidebarSelectionID) { id in
+                if let folder = tree.folders[id] {
+                    return AnyView(FolderHeading(section: folder).environment(organizer))
                 }
-            }
-            .onMove { offsets, destination in
-                outline.move(offsets, to: destination, organizer: organizer, store: store)
+                guard let group = tree.sessions[id] else { return AnyView(EmptyView()) }
+                return AnyView(session(group).environment(organizer)
+                    .background(Color.primary.opacity(store.sidebarSelectionID == id ? 0.08 : 0), in: .rect(cornerRadius: 8)))
             }
         } else {
-            ForEach(sections) { section in
-                FolderHeading(section: section)
-                ForEach(section.visible, content: session)
-                    .onMove { offsets, destination in
-                        section.reorder(store, offsets, destination)
-                    }
+            List {
+                ForEach(sections) { section in
+                    if section.folder != nil || organizer.layout == .filters { FolderHeading(section: section) }
+                    ForEach(section.visible, content: session)
+                        .onMove { offsets, destination in section.reorder(store, offsets, destination) }
+                }
             }
+            .listStyle(.sidebar)
         }
     }
 }
 
-struct OutlineRows {
-    struct Row: Identifiable {
-        let section: FolderSection
-        let group: SidebarSessionGroup?
-        private static let unfiled = UUID()
-        var id: UUID { group?.id ?? section.id ?? Self.unfiled }
+/// The same parent and child indices are used by AppKit for drawing the
+/// insertion line, validating a drop, and committing it. No synthetic rows.
+struct OutlineTree {
+    let roots: [UUID]
+    let folders: [UUID: FolderSection]
+    let sessions: [UUID: SidebarSessionGroup]
+    let children: [UUID: [UUID]]
+
+    init(_ sections: [FolderSection], order: [UUID]) {
+        folders = Dictionary(uniqueKeysWithValues: sections.compactMap { section in section.id.map { ($0, section) } })
+        sessions = Dictionary(uniqueKeysWithValues: sections.flatMap(\.groups).map { ($0.id, $0) })
+        children = folders.mapValues { $0.groups.map(\.id) }
+        let current = sections.flatMap { section in section.id.map { [$0] } ?? section.groups.map(\.id) }
+        let valid = Set(current), known = Set(order)
+        roots = current.filter { !known.contains($0) } + order.filter(valid.contains)
     }
 
-    let rows: [Row]
+    func items(in parent: UUID?) -> [UUID] {
+        if let parent { return children[parent] ?? [] }
+        return roots
+    }
 
-    init(_ sections: [FolderSection]) {
-        rows = sections.flatMap { section in
-            [Row(section: section, group: nil)] + section.visible.map { Row(section: section, group: $0) }
+    @MainActor func move(_ source: UUID, into parent: UUID?, at index: Int, organizer: Organizer, store: ChatLibrary) -> Bool {
+        guard store.canReorderSessions, organizer.layout == .outline else { return false }
+        if let parent {
+            guard let folder = folders[parent], sessions[source] != nil else { return false }
+            let slot = index == NSOutlineViewDropOnItemIndex ? folder.groups.count : index
+            return organizer.place([source], in: folder, at: slot, store: store)
         }
-    }
-
-    @MainActor func move(_ offsets: IndexSet, to destination: Int, organizer: Organizer, store: ChatLibrary) {
-        guard let source = offsets.first, rows.indices.contains(source), (0...rows.count).contains(destination) else { return }
-        let row = rows[source]
-        if row.group == nil {
-            // Count only headings before the insertion line. Expanded sessions
-            // travel with their folder and Unfiled always remains last.
-            let headings = rows.indices.filter { rows[$0].group == nil && rows[$0].section.folder != nil }
-            guard offsets.count == 1, let folder = row.section.folder,
-                  headings.map({ rows[$0].id }) == organizer.folders.map(\.id) else { return }
-            let slot = headings.prefix { $0 < destination }.count
-            organizer.moveFolder(folder.id, to: slot - (source < destination ? 1 : 0))
+        guard (0...roots.count).contains(index), folders[source] != nil || sessions[source] != nil else { return false }
+        var order = roots
+        if let old = order.firstIndex(of: source) {
+            order.move(fromOffsets: [old], toOffset: index)
         } else {
-            // Native offsets describe the insertion line before the move. The
-            // closest preceding header owns the line, even across sections.
-            guard let header = rows[..<destination].lastIndex(where: { $0.group == nil }),
-                  offsets.allSatisfy({ rows.indices.contains($0) && rows[$0].group != nil }) else { return }
-            let target = rows[header].section
-            let slot = target.expanded ? destination - header - 1 : target.groups.count
-            organizer.place(offsets.map { rows[$0].id }, in: target, at: slot, store: store)
+            organizer.move(source, to: nil)
+            order.insert(source, at: index)
         }
+        organizer.setRootOrder(order)
+        return true
     }
 }

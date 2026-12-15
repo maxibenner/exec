@@ -160,7 +160,7 @@ private struct Destinations: View {
                 organizer.move(root, to: folder.id)
             }
         }
-        Button("Unfiled", systemImage: organizer.membership[root] == nil ? "checkmark" : "tray") {
+        Button("Top Level", systemImage: organizer.membership[root] == nil ? "checkmark" : "tray") {
             organizer.move(root, to: nil)
         }
     }

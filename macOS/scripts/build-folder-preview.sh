@@ -34,22 +34,16 @@ sed '
     @Environment(Organizer.self) private var organizer
     /^private struct ParentSessionContextMenu: View {$/a\
     @Environment(Organizer.self) private var organizer
-    /[.]listStyle([.]sidebar)/a\
-        .animation(rowAnimation, value: organizer.displayedFolders.map { $0.id })\
-        .contextMenu(forSelectionType: UUID.self) { ids in\
-            if let id = ids.first, rootIDs.contains(id) {\
-                Button("Create Folder with Session…") { organizer.newFolder(with: id) }\
-            } else {\
-                Button("Create Folder…") { organizer.newFolder() }\
-            }\
-        }
+    /^        List {$/d
+    /^        [.]listStyle([.]sidebar)$/c\
+        .animation(rowAnimation, value: organizer.displayedFolders.map { $0.id })
     /SessionContextMenu(items: \[/a\
             .action("Create Folder with Session…", enabled: true) { organizer.newFolder(with: session.id) }, .separator,
     /action("Rename…"/a\
             .action("Move to Folder…", enabled: true) { organizer.moving = session.id },
     /ForEach(sessions) { group in/c\
-            PreviewRows(sections: organizer.sections(sessions), store: store) { group in
-    /[.]onMove { offsets, destination in/,/^            }$/d
+        PreviewRows(sections: organizer.sections(sessions), store: store) { group in
+    /[.]onMove { offsets, destination in/,/^        }$/d
 ' "$sidebar" > "$staging/SessionSidebar.swift"
 sources=()
 while IFS= read -r file; do sources+=("$file"); done < <(
@@ -73,9 +67,6 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 <key>CFBundleIdentifier</key><string>local.exec.folder-preview</string>
 <key>UTExportedTypeDeclarations</key><array><dict>
 <key>UTTypeIdentifier</key><string>local.exec.folder-preview.folder</string>
-<key>UTTypeConformsTo</key><array><string>public.data</string></array>
-</dict><dict>
-<key>UTTypeIdentifier</key><string>local.exec.folder-preview.session</string>
 <key>UTTypeConformsTo</key><array><string>public.data</string></array>
 </dict></array>
 <key>CFBundleName</key><string>$name</string>

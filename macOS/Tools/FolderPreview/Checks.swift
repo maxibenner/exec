@@ -34,14 +34,13 @@ extension PreviewDemo {
             let focus = organizer.focus
             let expected = [original[1], original[2], original[0]]
             if layout == .outline {
-                let outline = OutlineRows(sections)
-                guard outline.rows.count == list.numberOfRows else { throw ExecError("Unexpected Outline row count") }
-                for (index, row) in outline.rows.enumerated() where row.group != nil || row.section.folder != nil {
-                    try checkDragWriter(list, row: index, session: row.group != nil)
-                }
-                let unfiled = outline.rows.firstIndex { $0.section.folder == nil }!
-                outline.move([0], to: unfiled, organizer: organizer, store: store)
-                guard organizer.folders.last?.expanded == true else { throw ExecError("Lost expansion on move") }
+                let tree = OutlineTree(sections, order: organizer.rootOrder)
+                guard let outline = list as? NSOutlineView,
+                      outline.numberOfRows == visible.count + original.count,
+                      tree.folders[tree.roots[1]] == nil else { throw ExecError("Missing mixed root rows") }
+                for index in 0..<outline.numberOfRows { try checkDragWriter(outline, row: index) }
+                guard tree.move(original[0], into: nil, at: tree.roots.count, organizer: organizer, store: store),
+                      organizer.folders.last?.expanded == true else { throw ExecError("Lost expansion on move") }
             } else {
                 organizer.beginDrag(original[0])
                 organizer.hoverFolder(original[1])
@@ -98,54 +97,61 @@ extension PreviewDemo {
 
     private func checkCrossFolderDrops() async throws {
         organizer.layout = .outline
-        func sections() -> [FolderSection] { organizer.sections(SidebarSessionGroup.snapshot(store)) }
-        let before = sections()
-        let source = before.last!.groups[0].id
-        let outline = OutlineRows(before)
-        // Drop the first unfiled root between two sessions in the first folder.
-        let from = outline.rows.firstIndex { $0.id == source }!
-        outline.move([from], to: 2, organizer: organizer, store: store)
-        await store.waitForNavigation()
-        var expected = before[0].groups.map(\.id)
+        func tree() -> OutlineTree {
+            OutlineTree(organizer.sections(SidebarSessionGroup.snapshot(store)), order: organizer.rootOrder)
+        }
+        let before = tree()
+        let source = before.roots.first { before.sessions[$0] != nil }!
+        let folder = organizer.folders[0].id
+        var expected = before.children[folder]!
         expected.insert(source, at: 1)
-        guard sections()[0].visible.map(\.id) == expected, organizer.membership[source] == before[0].id else {
-            throw ExecError("Unfiled session missed its insertion line")
+        guard before.move(source, into: folder, at: 1, organizer: organizer, store: store) else {
+            throw ExecError("Rejected insertion into folder")
+        }
+        await store.waitForNavigation()
+        guard tree().children[folder] == expected, !tree().roots.contains(source) else {
+            throw ExecError("Session missed its insertion line")
         }
         let empty = Folder(name: "Empty")
         organizer.save(empty)
-        let target = sections().first { $0.id == empty.id }!
-        organizer.place([source], in: target, at: 0, store: store)
-        guard sections().first(where: { $0.id == empty.id })?.visible.first?.id == source else {
-            throw ExecError("Dropping on an empty folder didn't reveal the session")
+        // Drive the actual data-source callbacks with an isolated pasteboard.
+        let sidebar = SessionSidebar(store: store, open: windows.openSession, delete: { _ in })
+            .environment(organizer).environment(windows)
+        let host = NSHostingView(rootView: sidebar)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 240, height: 700),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        guard let list = find(NSOutlineView.self, in: host),
+              let data = list.dataSource as? NativeOutline.Coordinator else { throw ExecError("Missing native outline") }
+        let drag = TestDrag(list)
+        defer { drag.draggingPasteboard.releaseGlobally() }
+        let drop = NSOutlineViewDropOnItemIndex
+        guard let writer = data.outlineView(list, pasteboardWriterForItem: source),
+              drag.draggingPasteboard.writeObjects([writer]),
+              data.outlineView(list, validateDrop: drag, proposedItem: empty.id, proposedChildIndex: drop) == .move,
+              data.outlineView(list, acceptDrop: drag, item: empty.id, childIndex: drop),
+              tree().children[empty.id] == [source], tree().folders[empty.id]?.expanded == true else {
+            throw ExecError("Failed to file session in empty folder")
         }
-        let filed = OutlineRows(sections())
-        let index = filed.rows.firstIndex { $0.id == source }!
-        filed.move([index], to: filed.rows.count, organizer: organizer, store: store)
-        await store.waitForNavigation()
-        guard organizer.membership[source] == nil, sections().last?.visible.last?.id == source else {
-            throw ExecError("Failed to move session back to Unfiled")
+        guard tree().move(source, into: nil, at: 1, organizer: organizer, store: store),
+              tree().roots[1] == source, organizer.membership[source] == nil,
+              !tree().move(folder, into: empty.id, at: 0, organizer: organizer, store: store) else {
+            throw ExecError("Invalid root order or nested folder")
         }
         organizer.remove(empty.id)
     }
 
-    // Exercise the real table data source without moving the mouse or touching
-    // the user's pasteboard. Both folder and session rows must vend native drags.
-    private func checkDragWriter(_ list: NSTableView, row: Int, session: Bool) throws {
-        let writer: NSPasteboardWriting?
-        if let outline = list as? NSOutlineView, let item = outline.item(atRow: row) {
-            writer = outline.dataSource?.outlineView?(outline, pasteboardWriterForItem: item)
-        } else {
-            writer = list.dataSource?.tableView?(list, pasteboardWriterForRow: row)
-        }
+    private func checkDragWriter(_ list: NSOutlineView, row: Int) throws {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
-        guard let writer, board.writeObjects([writer]), let item = board.pasteboardItems?.first,
-              item.types.contains(where: { item.data(forType: $0)?.isEmpty == false }) else {
+        let rect = list.rect(ofRow: row)
+        guard rect.height > 20, list.canDragRows(with: [row], at: NSPoint(x: rect.midX, y: rect.midY)),
+              let item = list.item(atRow: row) as? UUID,
+              let writer = list.dataSource?.outlineView?(list, pasteboardWriterForItem: item),
+              board.writeObjects([writer]), board.string(forType: NativeOutline.Coordinator.type) == item.uuidString else {
             throw ExecError("Missing native drag payload at Outline row \(row)")
-        }
-        let sessionType = NSPasteboard.PasteboardType(OutlineSessionDrag.type.identifier)
-        guard item.types.contains(sessionType) == session else {
-            throw ExecError("Incorrect session drag type on row \(row): \(item.types)")
         }
     }
 
@@ -154,4 +160,24 @@ extension PreviewDemo {
         for child in view.subviews { if let result = find(type, in: child) { return result } }
         return nil
     }
+}
+
+@MainActor private final class TestDrag: NSObject, NSDraggingInfo {
+    let source: NSOutlineView
+    init(_ view: NSOutlineView) { source = view }
+    var draggingSource: Any? { source }
+    var draggingDestinationWindow: NSWindow? { source.window }
+    let draggingPasteboard = NSPasteboard.withUniqueName()
+    var draggingSourceOperationMask: NSDragOperation { .move }
+    var draggingLocation: NSPoint = .zero
+    var draggedImageLocation: NSPoint { .zero }
+    nonisolated var draggedImage: NSImage? { nil }
+    let draggingSequenceNumber = 1
+    func slideDraggedImage(to screenPoint: NSPoint) {}
+    var draggingFormation: NSDraggingFormation = .default
+    var animatesToDestination = false
+    var numberOfValidItemsForDrop = 1
+    var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+    func resetSpringLoading() {}
+    func enumerateDraggingItems(options enumOpts: NSDraggingItemEnumerationOptions = [], for view: NSView?, classes classArray: [AnyClass], searchOptions: [NSPasteboard.ReadingOptionKey : Any] = [:], using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {}
 }

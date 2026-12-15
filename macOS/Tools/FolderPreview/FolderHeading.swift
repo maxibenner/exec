@@ -55,11 +55,8 @@ struct FolderHeading: View {
             } else if let folder = section.folder {
                 if organizer.layout == .outline { outline(folder) }
                 else { browse(folder) }
-            } else {
-                Text("Unfiled").font(.callout.weight(.semibold)).foregroundStyle(.secondary)
-                    .frame(height: 26).padding(.top, 6)
             }
-            if section.expanded && section.groups.isEmpty {
+            if organizer.layout != .outline && section.expanded && section.groups.isEmpty {
                 Text("No sessions").foregroundStyle(.tertiary).font(.callout).padding(.vertical, 6)
             }
         }
@@ -69,10 +66,7 @@ struct FolderHeading: View {
     }
 
     private func outline(_ folder: Folder) -> some View {
-        // A row-wide Button consumes the mouse tracking needed for List.onMove.
         HStack(spacing: 7) {
-            Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
-                .rotationEffect(.degrees(section.expanded ? 90 : 0))
             Image(systemName: "folder.fill").foregroundStyle(folder.tint.color.gradient)
             Text(folder.name).fontWeight(.semibold).lineLimit(1)
             Spacer(minLength: 4)
@@ -220,9 +214,10 @@ private struct FolderActions: View {
             ))
         }
         Divider()
-        if let index = organizer.folders.firstIndex(where: { $0.id == folder.id }) {
-            Button("Move Up") { organizer.moveFolder(folder.id, to: index - 1) }.disabled(index == 0)
-            Button("Move Down") { organizer.moveFolder(folder.id, to: index + 1) }.disabled(index + 1 == organizer.folders.count)
+        let order = organizer.layout == .outline ? organizer.rootOrder : organizer.folders.map(\.id)
+        if let index = order.firstIndex(of: folder.id) {
+            Button("Move Up") { organizer.shift(folder.id, to: index - 1) }.disabled(index == 0)
+            Button("Move Down") { organizer.shift(folder.id, to: index + 1) }.disabled(index + 1 == order.count)
         }
         Divider()
         Button("Remove Folder and Keep Sessions", role: .destructive) { organizer.remove(folder.id) }

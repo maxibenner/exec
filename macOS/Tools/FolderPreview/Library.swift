@@ -102,10 +102,20 @@ struct FolderSection: Identifiable {
         var id: UUID { folder.id }
     }
     var editing: FolderDraft?
+    // Independent of the catalog's global shortcut order. Only folders and
+    // standalone sessions occupy top-level slots.
+    private(set) var rootOrder: [UUID]
+    private let initialOrder: [UUID]
     private var initial: [Folder]
     private var original: [UUID: UUID]
 
     init(_ samples: Samples) {
+        let loose = samples.sessions.filter { $0.folder == nil }.map(\.id)
+        let ids = samples.folders.map(\.id)
+        initialOrder = ids.enumerated().flatMap { index, folder in
+            [folder] + loose.dropFirst(index).prefix(1)
+        } + loose.dropFirst(ids.count)
+        rootOrder = initialOrder
         initial = samples.folders
         folders = samples.folders
         let mapping = Dictionary(uniqueKeysWithValues: samples.sessions.compactMap { session in
@@ -118,6 +128,7 @@ struct FolderSection: Identifiable {
     func reset() {
         drag = nil
         folders = initial
+        rootOrder = initialOrder
         membership = original
         focus = nil
     }
@@ -148,14 +159,31 @@ struct FolderSection: Identifiable {
 
     func move(_ root: UUID, to folder: UUID?) {
         membership[root] = folder
+        rootOrder.removeAll { $0 == root }
+        if folder == nil { rootOrder.append(root) }
         moving = nil
         reveal(root)
     }
 
-    func place(_ ids: [UUID], in target: FolderSection, at slot: Int, store: ChatLibrary) {
-        guard layout == .outline, target.id == nil || folders.contains(where: { $0.id == target.id }),
-              target.insert(ids, at: slot, store: store) else { return }
-        for id in ids where membership[id] != target.id { move(id, to: target.id) }
+    func place(_ ids: [UUID], in target: FolderSection, at slot: Int, store: ChatLibrary) -> Bool {
+        guard layout == .outline, folders.contains(where: { $0.id == target.id }),
+              target.insert(ids, at: slot, store: store) else { return false }
+        for id in ids { move(id, to: target.id) }
+        return true
+    }
+
+    func setRootOrder(_ ids: [UUID]) {
+        rootOrder = ids
+        let byID = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0) })
+        folders = ids.compactMap { byID[$0] }
+    }
+
+    func shift(_ id: UUID, to destination: Int) {
+        guard layout == .outline else { moveFolder(id, to: destination); return }
+        guard let source = rootOrder.firstIndex(of: id), rootOrder.indices.contains(destination) else { return }
+        var ids = rootOrder
+        ids.swapAt(source, destination)
+        setRootOrder(ids)
     }
 
     func newFolder(with session: UUID? = nil) {
@@ -192,6 +220,9 @@ struct FolderSection: Identifiable {
 
     func moveFolder(_ id: UUID, to destination: Int) {
         Self.move(id, to: destination, in: &folders)
+        let folderIDs = Set(folders.map(\.id))
+        var next = folders.makeIterator()
+        rootOrder = rootOrder.map { folderIDs.contains($0) ? next.next()?.id ?? $0 : $0 }
     }
 
     private static func move(_ id: UUID, to destination: Int, in folders: inout [Folder]) {
@@ -204,6 +235,7 @@ struct FolderSection: Identifiable {
         if let i = folders.firstIndex(where: { $0.id == folder.id }) { folders[i] = folder }
         else {
             folders.append(folder)
+            rootOrder.append(folder.id)
             if let session { move(session, to: folder.id) }
             if layout != .outline { focus = folder.id }
         }
@@ -211,6 +243,8 @@ struct FolderSection: Identifiable {
 
     func remove(_ id: UUID) {
         if focus == id { focus = nil }
+        let released = membership.compactMap { $0.value == id ? $0.key : nil }
+        if let i = rootOrder.firstIndex(of: id) { rootOrder.replaceSubrange(i...i, with: released) }
         membership = membership.filter { $0.value != id }
         folders.removeAll { $0.id == id }
     }
