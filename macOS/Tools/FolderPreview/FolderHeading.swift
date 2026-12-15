@@ -4,12 +4,42 @@ import UniformTypeIdentifiers
 private extension Folder.Tint {
     var color: Color {
         switch self {
+        case .auto: .accentColor
+        case .red: .red
+        case .orange: .orange
+        case .yellow: .yellow
+        case .green: .green
         case .blue: .blue
         case .purple: .purple
-        case .orange: .orange
-        case .green: .green
         case .pink: .pink
+        case .gray: .gray
         }
+    }
+
+    // Non-template images keep their color when macOS renders native menu items.
+    var swatch: Image {
+        let fill = NSColor(color)
+        let image = NSImage(size: NSSize(width: 16, height: 16), flipped: false) { rect in
+            fill.setFill()
+            NSBezierPath(ovalIn: rect.insetBy(dx: 2, dy: 2)).fill()
+            return true
+        }
+        return Image(nsImage: image).renderingMode(.original)
+    }
+}
+
+private struct FolderColors: View {
+    @Binding var selection: Folder.Tint
+
+    var body: some View {
+        Picker("Choose Color", selection: $selection) {
+            ForEach(Folder.Tint.allCases, id: \.self) { tint in
+                Label { Text(tint.rawValue.capitalized) } icon: { tint.swatch }
+                    .tag(tint)
+            }
+        }
+        .pickerStyle(.inline)
+        .labelsHidden()
     }
 }
 
@@ -126,7 +156,8 @@ private struct FolderInteraction: ViewModifier {
                 .background(Color.primary.opacity(lifted ? 0.05 : 0), in: .rect(cornerRadius: 8))
                 .contentShape(Rectangle())
                 .draggable(FolderDrag(id: folder.id)) {
-                    Label(folder.name, systemImage: "folder.fill").lineLimit(1).padding(8)
+                    Label { Text(folder.name) } icon: { Image(systemName: "folder.fill").foregroundStyle(folder.tint.color) }
+                        .lineLimit(1).padding(8)
                         .background(.regularMaterial, in: .rect(cornerRadius: 8))
                 }
                 .dragConfiguration(.init(operationsWithinApp: .init(allowCopy: false, allowMove: true),
@@ -169,6 +200,16 @@ private struct FolderActions: View {
         Button("New Folder…", action: organizer.newFolder)
         Divider()
         Button("Rename Folder…") { organizer.editing = folder }
+        Menu("Choose Color") {
+            FolderColors(selection: Binding(
+                get: { organizer.folders.first { $0.id == folder.id }?.tint ?? folder.tint },
+                set: { tint in
+                    guard let index = organizer.folders.firstIndex(where: { $0.id == folder.id }) else { return }
+                    organizer.folders[index].tint = tint
+                }
+            ))
+        }
+        Divider()
         if let index = organizer.folders.firstIndex(where: { $0.id == folder.id }) {
             Button("Move Up") { organizer.moveFolder(folder.id, to: index - 1) }.disabled(index == 0)
             Button("Move Down") { organizer.moveFolder(folder.id, to: index + 1) }.disabled(index + 1 == organizer.folders.count)
@@ -188,11 +229,13 @@ struct FolderEditor: View {
             Text(organizer.folders.contains { $0.id == folder.id } ? "Rename Folder" : "New Folder").font(.headline)
             TextField("Name", text: $folder.name).textFieldStyle(.roundedBorder)
             HStack {
-                ForEach(Folder.Tint.allCases, id: \.self) { tint in
-                    Button { folder.tint = tint } label: {
-                        Image(systemName: tint == folder.tint ? "checkmark.circle.fill" : "circle.fill").foregroundStyle(tint.color).font(.title3)
-                    }.buttonStyle(.plain).accessibilityLabel(tint.rawValue)
+                Menu {
+                    FolderColors(selection: $folder.tint)
+                } label: {
+                    Label { Text(folder.tint.rawValue.capitalized) } icon: { folder.tint.swatch }
                 }
+                .frame(width: 114)
+                .accessibilityLabel("Choose Color")
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Save") { folder.name = name; organizer.save(folder); dismiss() }

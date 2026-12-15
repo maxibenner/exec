@@ -7,6 +7,9 @@ extension PreviewDemo {
               let child = groups.first?.children.first, store.current.messages.count == 2 else {
             throw ExecError("Missing sample sessions, subagent or transcript")
         }
+        guard Folder.Tint.allCases.first == .auto, organizer.folders.allSatisfy({ $0.tint == .auto }) else {
+            throw ExecError("Expected Auto as the default folder color")
+        }
         let target = organizer.folders[1].id
         organizer.move(first, to: target)
         for layout in Organizer.Layout.allCases {
@@ -56,7 +59,9 @@ extension PreviewDemo {
                 throw ExecError("Missing New Folder on a session: \(layout)")
             }
             create()
-            guard var draft = organizer.editing, draft.name.isEmpty else { throw ExecError("Expected a new folder editor") }
+            guard var draft = organizer.editing, draft.name.isEmpty, draft.tint == .auto else {
+                throw ExecError("Expected a new folder with automatic color")
+            }
             draft.name = "Test"
             organizer.save(draft)
             organizer.editing = nil

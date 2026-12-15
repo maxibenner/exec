@@ -1,10 +1,10 @@
 import SwiftUI
 
 struct Folder: Identifiable {
-    enum Tint: String, CaseIterable { case blue, purple, orange, green, pink }
+    enum Tint: String, CaseIterable { case auto, red, orange, yellow, green, blue, purple, pink, gray }
     let id = UUID()
     var name: String
-    var tint: Tint
+    var tint: Tint = .auto
     var expanded = false
 }
 
@@ -23,9 +23,9 @@ struct Samples {
     var sessions: [Session]
 
     init() {
-        let design = Folder(name: "Design", tint: .blue, expanded: true)
-        let platform = Folder(name: "Platform", tint: .purple)
-        let launch = Folder(name: "Launch", tint: .orange)
+        let design = Folder(name: "Design", expanded: true)
+        let platform = Folder(name: "Platform")
+        let launch = Folder(name: "Launch")
         folders = [design, platform, launch]
         sessions = [
             Session(title: "Organize the session sidebar", folder: design.id, workspace: "exec", child: "Review spacing",
@@ -136,7 +136,7 @@ struct FolderSection: Identifiable {
     }
 
     func newFolder() {
-        editing = Folder(name: "", tint: .blue, expanded: true)
+        editing = Folder(name: "", expanded: true)
     }
 
     // Only the sidebar projects the gap. Menus and the saved order don't change
