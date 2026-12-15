@@ -10,6 +10,7 @@ extension PreviewDemo {
         guard Folder.Tint.allCases.first == .auto, organizer.folders.allSatisfy({ $0.tint == .auto }) else {
             throw ExecError("Expected Auto as the default folder color")
         }
+        try checkSessionShortcuts(groups)
         let target = organizer.folders[1].id
         organizer.move(first, to: target)
         let visible = organizer.sections(groups).flatMap(\.visible)
@@ -87,6 +88,31 @@ extension PreviewDemo {
         try await checkFolderDeletion(child: child.id)
     }
 
+    private func checkSessionShortcuts(_ groups: [SidebarSessionGroup]) throws {
+        defer { organizer.reset() }
+        func tree() -> OutlineTree { organizer.outline(groups) }
+        func check(_ ids: [UUID]) throws {
+            let shortcuts = tree().shortcuts
+            guard shortcuts.map({ $0.session.id }) == ids,
+                  shortcuts.map(\.number) == ids.indices.map({ $0 + 1 }) else {
+                throw ExecError("Shortcut order does not match standalone sessions")
+            }
+        }
+        let loose = organizer.rootOrder.filter { tree().sessions[$0] != nil }
+        guard loose.count == 2, tree().move(loose[1], into: nil, at: 0, organizer: organizer, store: store) else {
+            throw ExecError("Missing standalone sessions for reorder")
+        }
+        try check([loose[1], loose[0]])
+        organizer.move(loose[1], to: organizer.folders[0].id)
+        try check([loose[0]])
+        guard tree().move(first, into: nil, at: 0, organizer: organizer, store: store) else {
+            throw ExecError("Cannot move session out of folder")
+        }
+        try check([first, loose[0]])
+        for group in groups { organizer.move(group.id, to: nil) }
+        try check(groups.prefix(9).map(\.id))
+    }
+
     private func checkFolderDeletion(child: UUID) async throws {
         let folder = organizer.folders[0].id
         organizer.move(first, to: folder)
@@ -112,7 +138,7 @@ extension PreviewDemo {
 
     private func checkCrossFolderDrops() async throws {
         func tree() -> OutlineTree {
-            OutlineTree(organizer.sections(SidebarSessionGroup.snapshot(store)), order: organizer.rootOrder)
+            organizer.outline(SidebarSessionGroup.snapshot(store))
         }
         let before = tree()
         let source = before.roots.first { before.sessions[$0] != nil }!

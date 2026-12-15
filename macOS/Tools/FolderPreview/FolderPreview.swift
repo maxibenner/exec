@@ -46,7 +46,7 @@ struct FolderPreview: App {
         .restorationBehavior(.disabled)
         .defaultLaunchBehavior(.presented)
         .commands {
-            SessionCommands(store: demo.store, windows: demo.windows)
+            SessionCommands(organizer: demo.organizer, store: demo.store, windows: demo.windows)
             CommandGroup(after: .newItem) {
                 Button("Create Folder…") { demo.organizer.newFolder() }
                     .keyboardShortcut("n", modifiers: [.command, .shift])

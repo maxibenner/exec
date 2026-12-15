@@ -3,12 +3,11 @@ import SwiftUI
 struct PreviewRows<Row: View>: View {
     @Environment(Organizer.self) private var organizer
     @Environment(SessionWindows.self) private var windows
-    let sections: [FolderSection]
+    let tree: OutlineTree
     let store: ChatLibrary
     @ViewBuilder let session: (SidebarSessionGroup) -> Row
 
     var body: some View {
-        let tree = OutlineTree(sections, order: organizer.rootOrder)
         NativeOutline(tree: tree, organizer: organizer, store: store, selected: store.sidebarSelectionID) { id in
             if let folder = tree.folders[id] {
                 return AnyView(FolderHeading(section: folder).environment(organizer).environment(windows))
@@ -38,6 +37,11 @@ struct OutlineTree {
         let current = sections.flatMap { section in section.id.map { [$0] } ?? section.groups.map(\.id) }
         let valid = Set(current), known = Set(order)
         roots = current.filter { !known.contains($0) } + order.filter(valid.contains)
+    }
+
+    // The sidebar and Sessions menu share the visible top-level session order.
+    var shortcuts: [(number: Int, session: SessionSummary)] {
+        roots.compactMap { sessions[$0]?.session }.prefix(9).enumerated().map { ($0.offset + 1, $0.element) }
     }
 
     func items(in parent: UUID?) -> [UUID] {

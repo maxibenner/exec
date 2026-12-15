@@ -74,8 +74,7 @@ struct FolderSection: Identifiable {
         var id: UUID { folder.id }
     }
     var editing: FolderDraft?
-    // Independent of the catalog's global shortcut order. Only folders and
-    // standalone sessions occupy top-level slots.
+    // Only folders and standalone sessions occupy top-level slots.
     private(set) var rootOrder: [UUID]
     private let initialOrder: [UUID]
     private var initial: [Folder]
@@ -101,6 +100,10 @@ struct FolderSection: Identifiable {
         folders = initial
         rootOrder = initialOrder
         membership = original
+    }
+
+    func outline(_ groups: [SidebarSessionGroup]) -> OutlineTree {
+        OutlineTree(sections(groups), order: rootOrder)
     }
 
     func sections(_ roots: [SidebarSessionGroup]) -> [FolderSection] {
