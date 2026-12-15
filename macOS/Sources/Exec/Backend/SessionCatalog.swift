@@ -75,6 +75,9 @@ import Foundation
     func rename(id: UUID, title: String) async throws {
         _ = try await api.request("PUT", AgentAPI.path(id, "/title"), .object(["title": .string(title)]))
     }
+    func discardTemporary(id: UUID) async throws {
+        _ = try await api.request("DELETE", AgentAPI.path(id, "/temporary"))
+    }
     func delete(id: UUID) async throws {
         _ = try await api.request("DELETE", AgentAPI.path(id))
         // DELETE prunes membership on the service, but the subsequent list refresh

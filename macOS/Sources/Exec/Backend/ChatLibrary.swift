@@ -962,12 +962,33 @@ import Observation
         return session
     }
 
+    func canContinueQuickSession(_ session: ChatStore) -> Bool {
+        canModify && pendingNewConversation == nil && session.isTemporary && session.currentSessionID != nil &&
+            !session.busy && !session.isSaving && !session.deletionPending && !session.hasUnsavedChanges &&
+            quickSessions.contains { $0 === session }
+    }
+
+    func continueQuickSession(_ session: ChatStore, onOpened: @escaping @MainActor () -> Void,
+                              onFailure: @escaping @MainActor (String) -> Void) {
+        guard canContinueQuickSession(session) else { return }
+        navigate(reportingTo: session, onSuccess: onOpened, onFailure: onFailure) {
+            try await session.promoteQuickSession()
+            // Transfer the existing store, including rich drafts, uploads and local attachments.
+            self.quickSessions.removeAll { $0 === session }
+            self.observe(session)
+            self.activate(session)
+            // The promotion is already durable. A catalog failure must not undo the transfer.
+            do { try await session.didCheckpoint?() }
+            catch { session.error = error.localizedDescription }
+        }
+    }
+
     func discardQuickSession(_ session: ChatStore) async throws {
         guard !session.deletionPending, quickSessions.contains(where: { $0 === session }) else { return }
         session.beginDeletion()
         await session.waitForPendingSave()
         if let id = session.currentSessionID {
-            do { try await sessions.delete(id: id) }
+            do { try await sessions.discardTemporary(id: id) }
             catch {
                 session.resumeAfterFailedDeletion()
                 throw error

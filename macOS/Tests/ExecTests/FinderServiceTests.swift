@@ -52,14 +52,66 @@ import AppKit
         current.draft = "Unsent follow-up"
         var prompted = false
         controller.confirmDiscard = { _, _ in prompted = true; return false }
-        window.performClose(nil)
+        try expect(!controller.windowShouldClose(window))
         try await SessionLifecycleTests.wait("Draft protection") { prompted }
         try expect(window.isVisible && current.draft == "Unsent follow-up")
         current.draft = ""
-        window.performClose(nil)
+        try expect(!controller.windowShouldClose(window))
         try await SessionLifecycleTests.wait("Quick Session close") { fixture.windows.quickWindows.isEmpty }
-        let deleted = await fixture.transport.deletedPath
-        try expect(deleted == AgentAPI.path(id) && library.quickSessions.isEmpty && library.current === original)
+        let deleted = await fixture.transport.responses.requests.last { $0.method == "DELETE" }?.path
+        try expect(deleted == AgentAPI.path(id, "/temporary") && library.quickSessions.isEmpty && library.current === original)
+    }
+
+    func continueInExec() async throws {
+        let fixture = try await SidebarCreationFixture()
+        defer { fixture.close() }
+        let library = fixture.library, windows = fixture.windows, original = library.current
+        var opened = 0
+        windows.reopenMainWindow = { opened += 1 }
+        try windows.openQuickSession(workspace: fixture.workspace, draft: "Selected file: x.mov")
+        try await fixture.waitForCreation()
+        guard let session = library.quickSessions.first, let controller = windows.quickWindows[session.id],
+              let window = controller.window, let accessory = window.titlebarAccessoryViewControllers.last else {
+            throw CheckFailure(description: "Missing Quick Session title-bar button")
+        }
+        let snapshot = SidebarCreationFixture.snapshot(workspace: fixture.workspace)
+        try await fixture.transport.finishCreation(snapshot)
+        await session.waitForPendingSave()
+        guard let id = session.currentSessionID else { throw CheckFailure(description: "Missing ID") }
+        let path = AgentAPI.path(id, "/promote")
+        let draft = ComposerDraft(parts: [.text("Check this: "), .paste("Unsent notes")])
+        let file = FileAttachment(name: "notes.txt", data: Data("notes".utf8))
+        let image = ImageAttachment(name: "photo.png", mediaType: "image/png", data: Data([1]))
+        session.composerDraft = draft
+        session.draftFiles = [file]
+        session.draftImages = [image]
+        guard let button = accessory.view.subviews.first as? NSButton else {
+            throw CheckFailure(description: "Missing Continue in Exec button")
+        }
+        try await SessionLifecycleTests.wait("Enable Continue in Exec") { button.isEnabled }
+        try expect(accessory.layoutAttribute == .right && button.title == "Continue in Exec")
+        try expect(button.convert(button.bounds, to: nil).midX > window.frame.width / 2)
+        await fixture.transport.responses.failNext(path)
+        try expect(button.sendAction(button.action, to: button.target))
+        await library.waitForNavigation()
+        try expect(library.current === original && session.isTemporary && session.error != nil)
+        try expect(window.isVisible && session.composerDraft == draft && opened == 0)
+        session.error = nil
+        try await SessionLifecycleTests.wait("Re-enable Continue in Exec") { button.isEnabled }
+        try await fixture.transport.responses.reply(path, snapshot)
+        try await fixture.transport.setCatalog(fixture.roots + [snapshot])
+        try expect(button.sendAction(button.action, to: button.target))
+        try expect(button.sendAction(button.action, to: button.target))
+        try expect(!controller.windowShouldClose(window))
+        await library.waitForNavigation()
+        try expect(library.current === session && !session.isTemporary && library.currentSessionID == id)
+        try expect(opened == 1 && !window.isVisible && library.quickSessions.isEmpty && windows.quickWindows.isEmpty)
+        try expect(library.sidebarSessions.filter { $0.id == id }.count == 1)
+        try expect(session.composerDraft == draft && session.draftFiles == [file] && session.draftImages == [image])
+        let requests = await fixture.transport.responses.requests
+        let deleted = await fixture.transport.responses.requests.last { $0.method == "DELETE" }?.path
+        try expect(deleted == nil && requests.filter { $0.path == path }.count == 2)
+        try expect(!requests.contains { $0.path.hasSuffix("/turns") || $0.path.hasSuffix("/files") || $0.path.hasSuffix("/images") })
     }
 
     func folderSelection() async throws {
@@ -78,17 +130,18 @@ import AppKit
         try await fixture.waitForCreation()
         let workspace = await fixture.transport.requestedWorkspace
         try expect(workspace?.string == folder.path)
-        guard let session = fixture.library.quickSessions.first, let window = fixture.windows.quickWindows[session.id]?.window else {
+        guard let session = fixture.library.quickSessions.first, let controller = fixture.windows.quickWindows[session.id],
+              let window = controller.window else {
             throw CheckFailure(description: "Missing folder session")
         }
         try expect(session.draft.isEmpty && session.workspace?.root.path == folder.path)
         // Closing before POST returns must still delete exactly the newly-created ID.
-        window.performClose(nil)
+        try expect(!controller.windowShouldClose(window))
         let snapshot = SidebarCreationFixture.snapshot(workspace: folder)
         try await fixture.transport.finishCreation(snapshot)
         try await SessionLifecycleTests.wait("Close pending Quick Session") { fixture.windows.quickWindows.isEmpty }
-        let deleted = await fixture.transport.deletedPath
+        let deleted = await fixture.transport.responses.requests.last { $0.method == "DELETE" }?.path
         let id = try snapshot.decoded(AgentSnapshot.self).id
-        try expect(deleted == AgentAPI.path(id) && fixture.library.quickSessions.isEmpty)
+        try expect(deleted == AgentAPI.path(id, "/temporary") && fixture.library.quickSessions.isEmpty)
     }
 }

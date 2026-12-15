@@ -5,9 +5,11 @@ import SwiftUI
     private let library: ChatLibrary
     private let session: ChatStore
     private let initialDraft: String
+    private let continueButton = NSButton(title: "Continue in Exec", target: nil, action: nil)
     private var closing = false
     private var fitsDraft = true
     var didClose: (() -> Void)?
+    var didContinue: ((Set<UUID>) -> Void)?
     var confirmDiscard: @MainActor (NSAlert, NSWindow) async -> Bool = { alert, window in
         await SessionDeletionConfirmation.present(alert, in: window) == .alertSecondButtonReturn
     }
@@ -26,6 +28,20 @@ import SwiftUI
         window.tabbingMode = .disallowed
         window.isRestorable = false
         window.contentMinSize = NSSize(width: 440, height: 100)
+        let accessory = NSTitlebarAccessoryViewController()
+        accessory.layoutAttribute = .right
+        continueButton.target = self
+        continueButton.action = #selector(continueInExec)
+        continueButton.controlSize = .small
+        continueButton.bezelStyle = .rounded
+        continueButton.sizeToFit()
+        let bar = NSView(frame: NSRect(origin: .zero, size: NSSize(width: continueButton.frame.width + 10,
+                                                                  height: continueButton.frame.height)))
+        continueButton.autoresizingMask = [.minYMargin, .maxYMargin]
+        bar.addSubview(continueButton)
+        accessory.view = bar
+        updateContinueButton()
+        window.addTitlebarAccessoryViewController(accessory)
         window.contentView = NSHostingView(rootView: QuickTranscript(library: library, session: session,
             presentation: presentation, expand: { [weak self] in self?.expand() }))
         window.center()
@@ -63,6 +79,29 @@ import SwiftUI
         frame.size.height = target
         if let screen = window.screen { frame.origin.y = max(frame.minY, screen.visibleFrame.minY) }
         window.setFrame(frame, display: true, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+    }
+
+    private func updateContinueButton() {
+        continueButton.isEnabled = withObservationTracking {
+            library.canContinueQuickSession(session)
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.updateContinueButton() }
+        }
+    }
+
+    @objc private func continueInExec() {
+        guard !closing, window?.attachedSheet == nil, library.canContinueQuickSession(session) else { return }
+        closing = true
+        let previousIDs = Set(library.sessionList.filter { $0.parent == nil }.map(\.id))
+        library.continueQuickSession(session, onOpened: { [weak self] in
+            guard let self else { return }
+            // Bypass the discard path: the main library now owns this same session.
+            self.close()
+            self.didContinue?(previousIDs)
+        }, onFailure: { [weak self] message in
+            self?.closing = false
+            self?.session.error = message
+        })
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {

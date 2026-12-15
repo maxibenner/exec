@@ -48,9 +48,15 @@ import Observation
         let session = try library.newQuickSession(workspace: workspace, draft: draft)
         let controller = QuickSessionController(library: library, session: session, presentation: presentation(for: session))
         let id = session.id
+        controller.didContinue = { [weak self] previousIDs in
+            guard let self else { return }
+            self.revealSidebarAfterCreation(previousIDs: previousIDs)
+            self.composerFocusRequest += 1
+            self.showMainWindow()
+        }
         controller.didClose = { [weak self, weak session] in
             self?.quickWindows[id] = nil
-            if let session { self?.presentations[ObjectIdentifier(session)] = nil }
+            if let session, session.isTemporary { self?.presentations[ObjectIdentifier(session)] = nil }
         }
         quickWindows[id] = controller
         controller.showWindow(nil)

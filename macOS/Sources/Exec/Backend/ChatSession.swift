@@ -7,7 +7,7 @@ import CryptoKit
 @MainActor @Observable final class ChatStore: Identifiable {
     let id = UUID()
     let provider: any ChatProvider
-    let isTemporary: Bool
+    private(set) var isTemporary: Bool
     private var api: AgentAPI { provider.api }
     var models: [ChatModel] = []
     var selectedModel = ""
@@ -537,6 +537,21 @@ import CryptoKit
             throw error
         }
         try await didCheckpoint?()
+    }
+
+    func promoteQuickSession() async throws {
+        guard isTemporary, let id = currentSessionID, !busy, !isSaving, !deletionPending else {
+            throw ExecError("Wait for this Quick Session to finish before continuing.")
+        }
+        pauseObservation()
+        defer { observe() }
+        let response = try await api.request("POST", AgentAPI.path(id, "/promote"), .object([:]))
+        let saved = try response.decoded(AgentSnapshot.self)
+        guard saved.id == id, response["metadata"]["temporary"] != .bool(true) else {
+            throw ExecError("The Quick Session could not be saved.")
+        }
+        try apply(saved, preserveSettings: true)
+        isTemporary = false
     }
 
     func loadSession(_ id: UUID) async throws {

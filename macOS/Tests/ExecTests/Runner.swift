@@ -151,6 +151,7 @@ import Foundation
             ("Navigation completion never publishes failed opens or forks", { try await NavigationCompletionTests().failuresNeverPublishSuccess() }),
             ("Navigation completion ignores cancellation and superseded requests", { try await NavigationCompletionTests().cancellationAndSupersessionNeverPublishSuccess() }),
             ("Finder service preserves the selection through startup without sending", { try await FinderServiceTests().startupSelection() }),
+            ("Finder service continues in Exec without losing or sending drafts", { try await FinderServiceTests().continueInExec() }),
             ("Finder service opens folders and rejects mixed workspaces", { try await FinderServiceTests().folderSelection() }),
             ("Only successful second top-level creation reveals the sidebar", { try await SidebarCreationTests().onlySecondTopLevelCreationRevealsAfterSuccess() }),
             ("Blank creation waits for workspace selection before revealing", { try await SidebarCreationTests().blankWorkspaceCreationRevealsOnlyAfterSelectionAndSave() }),
