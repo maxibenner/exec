@@ -85,6 +85,17 @@ extension PreviewDemo {
               store.currentSessionID == first else { throw ExecError("Failed to file the clicked session") }
         organizer.remove(draft.id)
         organizer.move(root, to: members[root])
+
+        // The row is still drawn while collapsing even after it loses its index.
+        guard let outgoing = outline.rowView(atRow: outline.row(forItem: first), makeIfNecessary: true),
+              let cell = outgoing.view(atColumn: 0) as? NSView else { throw ExecError("Missing nested session") }
+        let before = cell.frame
+        outline.animator().collapseItem(target)
+        outgoing.needsLayout = true
+        outgoing.layoutSubtreeIfNeeded()
+        guard outline.row(forItem: first) == -1, cell.frame.minX == before.minX, cell.frame.width == before.width else {
+            throw ExecError("Collapsing a folder shifted the outgoing session: \(before) to \(cell.frame)")
+        }
         window.contentView = nil
         try await checkCrossFolderDrops()
         store.openSession(child.id)
