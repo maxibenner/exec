@@ -52,9 +52,10 @@ struct OutlineTree {
     @MainActor func move(_ source: UUID, into parent: UUID?, at index: Int, organizer: Organizer, store: ChatLibrary) -> Bool {
         guard store.canReorderSessions else { return false }
         if let parent {
-            guard index == NSOutlineViewDropOnItemIndex, let folder = folders[parent],
-                  sessions[source] != nil else { return false }
-            return organizer.placeFirst(source, in: folder, store: store)
+            guard let folder = folders[parent], sessions[source] != nil else { return false }
+            let dropOn = index == NSOutlineViewDropOnItemIndex
+            guard dropOn || organizer.membership[source] == parent else { return false }
+            return organizer.place(source, in: folder, at: dropOn ? 0 : index, store: store)
         }
         guard (0...roots.count).contains(index), folders[source] != nil || sessions[source] != nil else { return false }
         var order = roots

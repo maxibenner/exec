@@ -126,16 +126,19 @@ struct FolderSection: Identifiable {
         if revealDestination { reveal(root) }
     }
 
-    func placeFirst(_ id: UUID, in target: FolderSection, store: ChatLibrary) -> Bool {
+    func place(_ id: UUID, in target: FolderSection, at slot: Int, store: ChatLibrary) -> Bool {
         let roots = store.sidebarSessions.map(\.id)
         guard let folder = target.id, folders.contains(where: { $0.id == folder }),
-              let source = roots.firstIndex(of: id) else { return false }
-        // Folder contents follow catalog order. Empty folders need no reorder.
-        if let first = target.groups.first?.id, first != id {
-            guard let destination = roots.firstIndex(of: first) else { return false }
-            store.moveSidebarSessions(from: [source], to: destination)
+              let source = roots.firstIndex(of: id), (0...target.groups.count).contains(slot) else { return false }
+        // Translate the folder-local gap to the original catalog's coordinates.
+        // The last gap is immediately after the final member, not the catalog end.
+        if !target.groups.isEmpty {
+            let append = slot == target.groups.count
+            let anchor = target.groups[append ? slot - 1 : slot].id
+            guard let destination = roots.firstIndex(of: anchor) else { return false }
+            store.moveSidebarSessions(from: [source], to: destination + (append ? 1 : 0))
         }
-        move(id, to: folder, revealDestination: false)
+        if membership[id] != folder { move(id, to: folder, revealDestination: false) }
         return true
     }
 

@@ -25,7 +25,7 @@ mkdir -p "$bundle/Contents/MacOS"
 # grouping, drag handling, folder actions and shortcut order.
 source ./scripts/shared-transcript.sh
 sidebar=Sources/Exec/Features/Sessions/SessionSidebar.swift
-for hook in 'let shortcutIDs = rootIDs.prefix(9)' 'ForEach(sessions) { group in' '.onMove { offsets, destination in' 'action("Rename…"'; do
+for hook in 'if let workspace = session.workspace {' 'let shortcutIDs = rootIDs.prefix(9)' 'ForEach(sessions) { group in' '.onMove { offsets, destination in' 'action("Rename…"'; do
     [[ $(grep -Fc "$hook" "$sidebar") == 1 ]] || { echo "Missing sidebar hook: $hook" >&2; exit 1; }
 done
 sed '
@@ -37,6 +37,10 @@ sed '
     /let shortcutIDs = rootIDs.prefix(9)/c\
         let tree = organizer.outline(sessions)\
         let shortcutIDs = tree.shortcuts.map { $0.session.id }
+    /if let workspace = session.workspace {/,/^            }$/ {
+        s/if let workspace = session.workspace {/if let workspace = session.workspace, !workspace.isEmpty {/
+        s/^            }$/            } else { Text("—") }/
+    }
     /^        List {$/d
     /^        [.]listStyle([.]sidebar)$/d
     /SessionContextMenu(items: \[/a\

@@ -49,6 +49,13 @@ extension PreviewDemo {
                 throw ExecError("Unexpected sidebar inset: \(frame) in \(outline.bounds)")
             }
         }
+        for id in original {
+            let row = outline.row(forItem: id)
+            guard let button = outline.rowView(atRow: row, makeIfNecessary: true)?.subviews.first(where: { $0 is NSButton }),
+                  button.frame.minX == edge, button.frame.maxX < 3 * edge else {
+                throw ExecError("Folder disclosure is outside its gutter")
+            }
+        }
         guard tree.move(original[0], into: nil, at: tree.roots.count, organizer: organizer, store: store),
               organizer.folders.last?.expanded == true else { throw ExecError("Lost expansion on move") }
         guard organizer.folders.map(\.id) == expected,
@@ -155,6 +162,21 @@ extension PreviewDemo {
         guard tree().children[folder] == expected, !tree().roots.contains(source) else {
             throw ExecError("Session did not land first in the folder")
         }
+        let initial = tree()
+        guard initial.move(source, into: folder, at: expected.count, organizer: organizer, store: store) else {
+            throw ExecError("Unable to move to the end of a folder")
+        }
+        await store.waitForNavigation()
+        guard tree().children[folder] == Array(expected.dropFirst()) + [source],
+              tree().roots == initial.roots,
+              tree().move(source, into: folder, at: 1, organizer: organizer, store: store) else {
+            throw ExecError("Incorrect order after moving down in a folder")
+        }
+        await store.waitForNavigation()
+        expected.swapAt(0, 1)
+        guard tree().children[folder] == expected, tree().roots == initial.roots else {
+            throw ExecError("Incorrect order after moving up in a folder")
+        }
         let empty = Folder(name: "Empty")
         organizer.save(empty)
         // Drive the actual data-source callbacks with an isolated pasteboard.
@@ -178,19 +200,21 @@ extension PreviewDemo {
               data.outlineView(list, validateDrop: drag, proposedItem: folder, proposedChildIndex: drop) == .move,
               list.feedback == .folder(heading),
               data.outlineView(list, validateDrop: drag, proposedItem: expected.last, proposedChildIndex: drop) == .move,
-              list.feedback == .folder(heading),
+              case .insertion = list.feedback,
               data.outlineView(list, validateDrop: drag, proposedItem: folder, proposedChildIndex: 1) == .move,
-              list.feedback == .folder(heading),
+              case .insertion(let inner) = list.feedback,
+              inner.midY == list.rect(ofRow: header + 2).minY,
               data.outlineView(list, validateDrop: drag, proposedItem: folder, proposedChildIndex: expected.count) == .move,
-              list.feedback == nil, list.draggingDestinationFeedbackStyle == .regular,
+              case .insertion(let last) = list.feedback, last.width == inner.width,
               data.outlineView(list, validateDrop: drag, proposedItem: nil, proposedChildIndex: 0) == .move,
-              list.feedback == .top, list.visibleRect.contains(list.topMarker), list.bounds.contains(list.topMarker),
+              case .insertion(let top) = list.feedback, list.visibleRect.contains(top), list.bounds.contains(top),
               data.outlineView(list, validateDrop: drag, proposedItem: nil, proposedChildIndex: 1) == .move,
-              list.feedback == nil, list.draggingDestinationFeedbackStyle == .regular,
+              case .insertion(let middle) = list.feedback, middle.minX == top.minX, middle.width == top.width,
+              inner.minX > middle.minX, inner.maxX == middle.maxX,
               data.outlineView(list, validateDrop: drag, proposedItem: empty.id, proposedChildIndex: drop) == .move,
               list.feedback == .folder(list.rect(ofRow: list.row(forItem: empty.id))),
               tree().roots == prior.roots, tree().children == prior.children else {
-            throw ExecError("Drag validation should preserve native feedback and leave all rows in place")
+            throw ExecError("Incorrect insertion geometry or premature row movement")
         }
         guard data.outlineView(list, acceptDrop: drag, item: empty.id, childIndex: drop),
               list.feedback == nil, tree().children[empty.id] == [source], tree().folders[empty.id]?.expanded == false else {
