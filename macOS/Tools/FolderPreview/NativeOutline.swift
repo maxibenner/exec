@@ -1,5 +1,22 @@
 import SwiftUI
 
+// Sessions have no disclosure button. Reclaim its gutter for the whole hosted
+// row (including selection), leaving just a small indent for folder contents.
+private final class SessionRowView: NSTableRowView {
+    weak var outline: NSOutlineView?
+
+    override func layout() {
+        super.layout()
+        guard let outline, let cell = view(atColumn: 0) as? NSView else { return }
+        let row = outline.row(for: self)
+        guard row >= 0 else { return }
+        let frame = cell.frame
+        let leading = bounds.maxX - frame.maxX + (outline.level(forRow: row) > 0 ? 6 : 0)
+        guard leading != frame.minX, frame.maxX > leading else { return }
+        cell.frame = NSRect(x: leading, y: frame.minY, width: frame.maxX - leading, height: frame.height)
+    }
+}
+
 /// One AppKit drag destination handles both insertion lines and drop-on-folder
 /// highlights. The cells still host the application's SwiftUI session families.
 struct NativeOutline: NSViewRepresentable {
@@ -143,6 +160,13 @@ struct NativeOutline: NSViewRepresentable {
         func outlineView(_ view: NSOutlineView, isItemExpandable item: Any) -> Bool {
             guard let id = item as? UUID else { return false }
             return owner.tree.folders[id] != nil
+        }
+
+        func outlineView(_ view: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? {
+            guard !view.isExpandable(item) else { return nil }
+            let row = SessionRowView()
+            row.outline = view
+            return row
         }
 
         func outlineView(_ view: NSOutlineView, viewFor column: NSTableColumn?, item: Any) -> NSView? {
