@@ -152,10 +152,17 @@ extension PreviewDemo {
         let drag = TestDrag(list)
         defer { drag.draggingPasteboard.releaseGlobally() }
         let drop = NSOutlineViewDropOnItemIndex
+        let prior = tree()
         guard let writer = data.outlineView(list, pasteboardWriterForItem: source),
               drag.draggingPasteboard.writeObjects([writer]),
+              data.outlineView(list, validateDrop: drag, proposedItem: nil, proposedChildIndex: 1) == .move,
+              list.draggingDestinationFeedbackStyle == .regular,
               data.outlineView(list, validateDrop: drag, proposedItem: empty.id, proposedChildIndex: drop) == .move,
-              data.outlineView(list, acceptDrop: drag, item: empty.id, childIndex: drop),
+              list.draggingDestinationFeedbackStyle == .regular,
+              tree().roots == prior.roots, tree().children == prior.children else {
+            throw ExecError("Drag validation should preserve native feedback and leave all rows in place")
+        }
+        guard data.outlineView(list, acceptDrop: drag, item: empty.id, childIndex: drop),
               tree().children[empty.id] == [source], tree().folders[empty.id]?.expanded == false else {
             throw ExecError("Failed to file session in empty folder")
         }

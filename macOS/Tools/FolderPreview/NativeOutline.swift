@@ -26,7 +26,9 @@ struct NativeOutline: NSViewRepresentable {
         outline.rowHeight = 42
         outline.focusRingType = .none
         outline.verticalMotionCanBeginDrag = true
-        outline.draggingDestinationFeedbackStyle = reduceMotion ? .regular : .gap
+        // Native insertion lines and drop-on highlights, without opening a gap
+        // or shifting any rows until AppKit accepts the drop.
+        outline.draggingDestinationFeedbackStyle = .regular
         outline.allowsEmptySelection = true
         let column = NSTableColumn(identifier: .init("session"))
         column.resizingMask = .autoresizingMask
@@ -187,9 +189,8 @@ struct NativeOutline: NSViewRepresentable {
         func outlineView(_ view: NSOutlineView, validateDrop info: NSDraggingInfo, proposedItem item: Any?, proposedChildIndex index: Int) -> NSDragOperation {
             guard let source = source(info, in: view) else { return [] }
             let tree = owner.tree
-            let onFolder = index == NSOutlineViewDropOnItemIndex && tree.sessions[source] != nil
-                && (item as? UUID).map { tree.folders[$0] != nil } == true
-            view.draggingDestinationFeedbackStyle = onFolder || owner.reduceMotion ? .regular : .gap
+            // Preserve AppKit's drop-on proposal for a session over a folder.
+            // In particular, do not switch to gap feedback near its edges.
             guard let target = item as? UUID else { return index >= 0 ? .move : [] }
             if tree.folders[target] != nil && tree.sessions[source] != nil { return .move }
 
