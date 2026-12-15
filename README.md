@@ -13,7 +13,7 @@ Current supported providers are OpenAI via subscriptions and DeepSeek via API ke
 Exec is meant to be a lean, day-to-day, independent, cross-platform agent harness. Run it on your personal computer, or on a server as an always-on assistant.
 The frontend is purposefully kept minimal to slot comfortable into existing workflows. For example, Exec does not contain a voice dictation mode, but it can easily be used with tools like [Handy](https://handy.computer). It also does not include a native file viewer, but it does include / commands to open the current workspace in either the Finder or Terminal to easily check e.g. `git status` there.
 
-![Exec in dark mode comparing two oak forest paintings by Robert Zünd, with a tool-run badge, illustrated color palette, and reasoning indicator](docs/assets/exec-oak-forest-7b2cdda3.png)
+![Exec in dark mode comparing Robert Zünd’s oak forest paintings, with the Landscape Studies folder in the sidebar and a color palette in the chat](docs/assets/exec-oak-forest-a1f45975.png)
 
 ## Get started
 
