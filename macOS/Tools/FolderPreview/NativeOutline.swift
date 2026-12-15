@@ -1,8 +1,8 @@
 import SwiftUI
 
-// Sessions have no disclosure button. Reclaim its gutter for the whole hosted
-// row (including selection), leaving just a small indent for folder contents.
-private final class SessionRowView: NSTableRowView {
+// Sessions include two inner insets around their content. Folder headings
+// start directly on that content column, leaving the gutter for disclosure.
+private final class SidebarRowView: NSTableRowView {
     weak var outline: NSOutlineView?
 
     override func layout() {
@@ -12,15 +12,17 @@ private final class SessionRowView: NSTableRowView {
         guard row >= 0 else { return }
         let frame = cell.frame
         let edge = SidebarLayoutMetrics.edgeInset
-        let leading = edge + (outline.level(forRow: row) > 0 ? 6 : 0)
-        let width = bounds.width - edge - leading
+        let heading = outline.isExpandable(outline.item(atRow: row))
+        let inset = heading ? 3 * edge : edge
+        let leading = inset + (outline.level(forRow: row) > 0 ? edge : 0)
+        let width = bounds.width - inset - leading
         guard width > 0, leading != frame.minX || width != frame.width else { return }
         cell.frame = NSRect(x: leading, y: frame.minY, width: width, height: frame.height)
     }
 }
 
 // Keep native insertion lines except at the top, where AppKit clips the marker.
-// A folder highlight spans its heading and all visible children.
+// Both open and closed folders highlight just the heading.
 final class FolderOutline: NSOutlineView {
     enum Feedback: Equatable { case top, folder(NSRect) }
     var feedback: Feedback? {
@@ -29,6 +31,14 @@ final class FolderOutline: NSOutlineView {
             draggingDestinationFeedbackStyle = feedback == nil ? .regular : .none
             needsDisplay = true
         }
+    }
+
+    // Reserve the session's leading gutter for the disclosure. The folder icon
+    // then starts on the same column as standalone titles and metadata.
+    override func frameOfOutlineCell(atRow row: Int) -> NSRect {
+        var frame = super.frameOfOutlineCell(atRow: row)
+        if !frame.isEmpty { frame.origin.x = (2 * SidebarLayoutMetrics.edgeInset - frame.width / 2).rounded() }
+        return frame
     }
 
     var topMarker: NSRect {
@@ -202,8 +212,7 @@ struct NativeOutline: NSViewRepresentable {
         }
 
         func outlineView(_ view: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? {
-            guard !view.isExpandable(item) else { return nil }
-            let row = SessionRowView()
+            let row = SidebarRowView()
             row.outline = view
             return row
         }
@@ -288,7 +297,6 @@ struct NativeOutline: NSViewRepresentable {
             guard row >= 0, let position = tree.roots.firstIndex(of: root) else { return [] }
             let rect = view.rect(ofRow: row)
             let count = view.isItemExpanded(header) ? view.numberOfChildren(ofItem: header) : 0
-            let area = rect.union(view.rect(ofRow: row + count))
             let point = view.convert(info.draggingLocation, from: nil)
 
             // Treat the heading and its contents as a single drop-on target.
@@ -298,7 +306,7 @@ struct NativeOutline: NSViewRepresentable {
                 if parent != nil || index != NSOutlineViewDropOnItemIndex {
                     view.setDropItem(header, dropChildIndex: NSOutlineViewDropOnItemIndex)
                 }
-                feedback = .folder(area)
+                feedback = .folder(rect)
             } else {
                 let slot = position + (point.y >= rect.midY || parent != nil || after ? 1 : 0)
                 view.setDropItem(nil, dropChildIndex: slot)

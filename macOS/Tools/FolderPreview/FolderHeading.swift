@@ -50,19 +50,20 @@ struct FolderHeading: View {
     var body: some View {
         if let folder = section.folder {
             outline(folder)
-                .padding(.horizontal, SidebarLayoutMetrics.edgeInset)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
     private func outline(_ folder: Folder) -> some View {
-        HStack(spacing: 7) {
-            Image(systemName: "folder.fill").foregroundStyle(folder.tint.color.gradient)
+        HStack(spacing: SidebarLayoutMetrics.edgeInset) {
+            Image(systemName: "folder.fill").frame(width: 16).foregroundStyle(folder.tint.color.gradient)
             Text(folder.name).fontWeight(.semibold).lineLimit(1)
             Spacer(minLength: 4)
-            Text("\(section.groups.count)").font(.caption).foregroundStyle(.secondary)
+            Text("\(section.groups.count)").font(.caption2).monospacedDigit().foregroundStyle(.secondary).fixedSize()
         }
-        .frame(height: 30).contentShape(Rectangle())
+        // Match a session title without its metadata line.
+        .padding(.vertical, 9)
+        .contentShape(Rectangle())
         .onTapGesture { toggle(folder) }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)

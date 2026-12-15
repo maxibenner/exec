@@ -34,16 +34,18 @@ extension PreviewDemo {
               outline.numberOfRows == visible.count + original.count,
               tree.folders[tree.roots[1]] == nil else { throw ExecError("Missing mixed root rows") }
         for index in 0..<outline.numberOfRows { try checkDragWriter(outline, row: index) }
-        for (id, indent) in [(tree.roots[1], CGFloat.zero), (visible[0].id, CGFloat(6))] {
+        let edge = SidebarLayoutMetrics.edgeInset
+        for (id, left, right) in [(tree.roots[1], edge, edge), (visible[0].id, 2 * edge, edge),
+                                  (original[0], 3 * edge, 3 * edge)] {
             let row = outline.row(forItem: id)
             guard let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: true) else {
                 throw ExecError("Missing session cell")
             }
             outline.layoutSubtreeIfNeeded()
             let frame = cell.convert(cell.bounds, to: outline)
-            let edge = SidebarLayoutMetrics.edgeInset
-            guard frame.minX == edge + indent, frame.maxX == outline.bounds.maxX - edge else {
-                throw ExecError("Unexpected session inset: \(frame) in \(outline.bounds)")
+            guard frame.minX == left, frame.maxX == outline.bounds.maxX - right,
+                  outline.frameOfOutlineCell(atRow: row).maxX <= left else {
+                throw ExecError("Unexpected sidebar inset: \(frame) in \(outline.bounds)")
             }
         }
         guard tree.move(original[0], into: nil, at: tree.roots.count, organizer: organizer, store: store),
@@ -144,15 +146,15 @@ extension PreviewDemo {
         defer { drag.draggingPasteboard.releaseGlobally() }
         let prior = tree()
         let header = list.row(forItem: folder)
-        let area = list.rect(ofRow: header).union(list.rect(ofRow: header + expected.count))
+        let heading = list.rect(ofRow: header)
         guard let writer = data.outlineView(list, pasteboardWriterForItem: source),
               drag.draggingPasteboard.writeObjects([writer]),
               data.outlineView(list, validateDrop: drag, proposedItem: folder, proposedChildIndex: drop) == .move,
-              list.feedback == .folder(area),
+              list.feedback == .folder(heading),
               data.outlineView(list, validateDrop: drag, proposedItem: expected.last, proposedChildIndex: drop) == .move,
-              list.feedback == .folder(area),
+              list.feedback == .folder(heading),
               data.outlineView(list, validateDrop: drag, proposedItem: folder, proposedChildIndex: 1) == .move,
-              list.feedback == .folder(area),
+              list.feedback == .folder(heading),
               data.outlineView(list, validateDrop: drag, proposedItem: folder, proposedChildIndex: expected.count) == .move,
               list.feedback == nil, list.draggingDestinationFeedbackStyle == .regular,
               data.outlineView(list, validateDrop: drag, proposedItem: nil, proposedChildIndex: 0) == .move,
