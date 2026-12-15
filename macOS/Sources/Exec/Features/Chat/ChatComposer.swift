@@ -94,8 +94,11 @@ struct ChatComposer: View {
         }
     }
 
+    static let topInset: CGFloat = 12
+    static let bottomInset: CGFloat = 20
+
     var body: some View {
-        let topInset: CGFloat = 12
+        let topInset = Self.topInset
         ZStack(alignment: .bottom) {
             VStack(spacing: 0) {
                 input
@@ -103,7 +106,7 @@ struct ChatComposer: View {
                     .frame(maxWidth: 820)
                     .padding(.horizontal, 20).padding(.top, topInset)
                     .frame(maxWidth: .infinity)
-                Color.clear.frame(height: 20).allowsHitTesting(false)
+                Color.clear.frame(height: Self.bottomInset).allowsHitTesting(false)
             }
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                 inputHeight = height

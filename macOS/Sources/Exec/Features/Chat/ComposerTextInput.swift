@@ -178,6 +178,10 @@ struct ComposerTextInput: NSViewRepresentable {
         override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); scheduleFocus() }
         override func layout() {
             super.layout()
+            if window?.windowController is QuickSessionController {
+                let elasticity: NSScrollView.Elasticity = editor.frame.height > contentSize.height ? .automatic : .none
+                if verticalScrollElasticity != elasticity { verticalScrollElasticity = elasticity }
+            }
             restorePositionIfReady()
             scheduleFocus()
         }

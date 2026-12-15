@@ -15,6 +15,7 @@ struct ConversationView: View {
     @State private var errorHeight: CGFloat = 20
     @State private var composerHeight: CGFloat = 140
     @State private var composerAccessoryHeight: CGFloat = 0
+    @State private var quickOverlayHeight: CGFloat?
 
     init(library: ChatLibrary, conversation: ChatStore, presentation: TranscriptState,
          focused: Binding<Bool>, showsNavigationError: Bool = false,
@@ -49,7 +50,7 @@ struct ConversationView: View {
                 }
             }
         }
-        .frame(minWidth: 400, minHeight: panel.current.isTemporary ? 180 : 480)
+        .frame(minWidth: 400, minHeight: panel.current.isTemporary ? 100 : 480)
         // Both presenters use the detail's safe area, not the scrolled content,
         // window, or sidebar. Images sit above (and never replace) an open answer.
         .mediaPopup(item: { investigations.presentation }, dismiss: dismissPopup) { item, size in
@@ -143,9 +144,12 @@ struct ConversationView: View {
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                    if panel.current.isTemporary, let window = panel.window, height > window.contentLayoutRect.height {
-                        (window.windowController as? QuickSessionController)?.expand()
-                    }
+                    if panel.current.isTemporary { quickOverlayHeight = height }
+                }
+                // The first measurement can arrive before AppKit attaches the host.
+                .task(id: panel.window == nil ? nil : quickOverlayHeight) {
+                    guard let height = quickOverlayHeight, let controller = panel.window?.windowController as? QuickSessionController else { return }
+                    controller.fitComposer(height: height)
                 }
                 .padding(.trailing, presentation.trailingInset)
                 .environment(\.showChatImage, { presentation.showImage($0, origin: $1) })

@@ -6,6 +6,7 @@ import SwiftUI
     private let session: ChatStore
     private let initialDraft: String
     private var closing = false
+    private var fitsDraft = true
     var didClose: (() -> Void)?
     var confirmDiscard: @MainActor (NSAlert, NSWindow) async -> Bool = { alert, window in
         await SessionDeletionConfirmation.present(alert, in: window) == .alertSecondButtonReturn
@@ -24,7 +25,7 @@ import SwiftUI
         window.titlebarAppearsTransparent = true
         window.tabbingMode = .disallowed
         window.isRestorable = false
-        window.contentMinSize = NSSize(width: 440, height: 180)
+        window.contentMinSize = NSSize(width: 440, height: 100)
         window.contentView = NSHostingView(rootView: QuickTranscript(library: library, session: session,
             presentation: presentation, expand: { [weak self] in self?.expand() }))
         window.center()
@@ -32,7 +33,28 @@ import SwiftUI
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    func windowWillStartLiveResize(_ notification: Notification) { fitsDraft = false }
+
+    func fitComposer(height: CGFloat) {
+        guard let window, !window.styleMask.contains(.fullScreen) else { return }
+        guard fitsDraft, let control = window.standardWindowButton(.closeButton) else {
+            if height > window.contentLayoutRect.height { expand() }
+            return
+        }
+        // Both coordinates start at the bottom of the window. Keep the top
+        // edge fixed while the draft wraps or the model picker opens.
+        let controlBottom = control.convert(control.bounds, to: nil).minY
+        let composerTop = height - ChatComposer.topInset
+        let delta = (composerTop + ChatComposer.bottomInset - controlBottom).rounded()
+        guard delta != 0 else { return }
+        var frame = window.frame
+        frame.origin.y -= delta
+        frame.size.height += delta
+        window.setFrame(frame, display: true)
+    }
+
     func expand() {
+        fitsDraft = false
         guard let window, !window.styleMask.contains(.fullScreen) else { return }
         var frame = window.frame
         let target = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: 520, height: 500)).height
