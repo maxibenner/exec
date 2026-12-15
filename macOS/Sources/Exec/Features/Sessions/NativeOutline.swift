@@ -125,7 +125,9 @@ struct NativeOutline: NSViewRepresentable {
         outline.style = .sourceList
         outline.headerView = nil
         outline.backgroundColor = .clear
-        outline.indentationPerLevel = 14
+        // Match the nested row offset. Zero would remove the distinct drop
+        // positions inside and after the last child of an expanded folder.
+        outline.indentationPerLevel = SidebarLayoutMetrics.edgeInset
         outline.usesAutomaticRowHeights = false
         outline.rowHeight = 54
         outline.focusRingType = .none
