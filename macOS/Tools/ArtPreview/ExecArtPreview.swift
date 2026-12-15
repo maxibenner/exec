@@ -69,11 +69,15 @@ import WebKit
             catalog.append(item)
             try await transport.reply(AgentAPI.path(item.decoded(AgentSnapshot.self).id), item)
         }
-        let config = AgentLibraryConfiguration(defaultModel: model.id)
+        let studies = AgentSessionFolder(id: UUID(), name: "Landscape Studies",
+                                         sessions: try catalog.suffix(2).map { try $0.decoded(AgentSnapshot.self).id })
+        var config = AgentLibraryConfiguration(defaultModel: model.id)
+        config.folders = [studies]
         try await transport.reply("/v1/library", JSONDecoder().decode(AgentJSON.self, from: JSONEncoder().encode(config)))
         try await transport.reply("/v1/conversations", .array(catalog))
         try library.current.apply(catalog[0].decoded(AgentSnapshot.self))
         try await library.refreshSharedState()
+        library.organizer.setExpanded(true, for: studies.id)
         guard library.sidebarSessions.count == 5, library.current.messages.last?.toolResult?.visual?.authoredDocument != nil else { throw ExecError("Fixture projection failed") }
     }
 }
