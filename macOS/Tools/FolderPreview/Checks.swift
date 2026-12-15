@@ -96,6 +96,13 @@ extension PreviewDemo {
         guard outline.row(forItem: first) == -1, cell.frame.minX == before.minX, cell.frame.width == before.width else {
             throw ExecError("Collapsing a folder shifted the outgoing session: \(before) to \(cell.frame)")
         }
+        outline.animator().expandItem(target)
+        let restored = outline.row(forItem: target) + 1
+        let ids = tree.items(in: target)
+        guard outline.numberOfRows == visible.count + original.count,
+              ids.indices.allSatisfy({ outline.item(atRow: restored + $0) as? UUID == ids[$0] }) else {
+            throw ExecError("Reopening a folder failed to restore its sessions in order")
+        }
         window.contentView = nil
         try await checkCrossFolderDrops()
         store.openSession(child.id)

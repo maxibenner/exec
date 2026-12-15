@@ -125,6 +125,7 @@ struct NativeOutline: NSViewRepresentable {
         private var syncing = false
         private var loaded = false
         private var dragging = false
+        private var expandingFolder: UUID?
 
         init(_ owner: NativeOutline) { self.owner = owner }
 
@@ -147,7 +148,6 @@ struct NativeOutline: NSViewRepresentable {
                 context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                 if !loaded {
                     outline.reloadData()
-                    loaded = true
                 } else if previous.roots != next.tree.roots || previous.children != next.tree.children {
                     updateRows(in: outline, from: previous, to: next.tree)
                 }
@@ -158,6 +158,7 @@ struct NativeOutline: NSViewRepresentable {
                     if folder.expanded { target.expandItem(item) } else { target.collapseItem(item) }
                 }
             }
+            loaded = true
             outline.enumerateAvailableRowViews { rowView, row in
                 guard row >= 0, let id = outline.item(atRow: row) as? UUID,
                       let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: false) as? NSHostingView<AnyView> else { return }
@@ -203,7 +204,9 @@ struct NativeOutline: NSViewRepresentable {
         }
 
         func outlineView(_ view: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
-            owner.tree.items(in: item as? UUID).count
+            // Stage the children for one animated insertion after the disclosure opens.
+            if let expandingFolder, item as? UUID == expandingFolder { return 0 }
+            return owner.tree.items(in: item as? UUID).count
         }
 
         func outlineView(_ view: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
@@ -263,7 +266,26 @@ struct NativeOutline: NSViewRepresentable {
             !dragging
         }
 
-        func outlineViewItemDidExpand(_ notification: Notification) { expanded(true, notification) }
+        func outlineViewItemWillExpand(_ notification: Notification) {
+            guard loaded, !owner.reduceMotion else { return }
+            expandingFolder = notification.userInfo?["NSObject"] as? UUID
+        }
+
+        func outlineViewItemDidExpand(_ notification: Notification) {
+            if let id = expandingFolder, let view = notification.object as? NSOutlineView {
+                expandingFolder = nil
+                let children = owner.tree.items(in: id)
+                if !children.isEmpty {
+                    NSAnimationContext.runAnimationGroup { context in
+                        context.duration = 0.25
+                        context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                        view.insertItems(at: IndexSet(children.indices), inParent: object(id), withAnimation: .slideDown)
+                    }
+                }
+            }
+            expanded(true, notification)
+        }
+
         func outlineViewItemDidCollapse(_ notification: Notification) { expanded(false, notification) }
         private func expanded(_ expanded: Bool, _ notification: Notification) {
             guard !syncing, let id = notification.userInfo?["NSObject"] as? UUID,
