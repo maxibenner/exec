@@ -6,6 +6,43 @@ import SwiftUI
         (root as? V).map { [$0] } ?? root.subviews.flatMap { views($0, type) }
     }
 
+    func returnSavesFullFolderName() async throws {
+        let fixture = try await SidebarCreationFixture()
+        defer { fixture.close() }
+        let library = fixture.library
+        let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 440, height: 500),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = NSHostingView(rootView: SessionSidebar(store: library, open: { _ in }, delete: { _ in })
+            .environment(fixture.windows))
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        defer { window.orderOut(nil); window.contentView = nil }
+        library.organizer.newFolder()
+        try await SessionLifecycleTests.wait("active folder sheet") {
+            window.attachedSheet?.isKeyWindow == true && window.attachedSheet?.firstResponder is NSTextView
+        }
+        guard let sheet = window.attachedSheet, let editor = sheet.firstResponder as? NSTextView else {
+            throw CheckFailure(description: "Missing folder field editor")
+        }
+        // Allow the default shortcut to register after the first valid character.
+        for part in ["T", "est folder  "] {
+            editor.insertText(part, replacementRange: editor.selectedRange())
+            sheet.contentView?.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try expect(editor.string == "Test folder  ")
+        for type in [NSEvent.EventType.keyDown, .keyUp] {
+            let key = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [],
+                                       timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: sheet.windowNumber,
+                                       context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+                                       isARepeat: false, keyCode: 36)!
+            NSApp.postEvent(key, atStart: false)
+        }
+        try await SessionLifecycleTests.wait("folder creation") { window.attachedSheet == nil }
+        await library.waitForNavigation()
+        try expect(library.organizer.folders.map(\.name) == ["Test folder"])
+    }
+
     func repeatedRenamesSelectTheCurrentTitle() async throws {
         _ = NSApplication.shared
         try expect(NSApp.isRunning)

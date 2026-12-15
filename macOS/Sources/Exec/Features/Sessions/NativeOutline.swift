@@ -69,12 +69,26 @@ private final class SidebarRowView: NSTableRowView {
         didSet { if showsSelection != oldValue { needsDisplay = true } }
     }
 
+    // A folder drop and a top-level selection share the toolbar's gutter.
+    private var highlight: NSBezierPath {
+        let background = kind == .heading ? Kind.standalone : kind
+        return NSBezierPath(roundedRect: background.contentRect(in: bounds), xRadius: 8, yRadius: 8)
+    }
+
+    override var interiorBackgroundStyle: NSView.BackgroundStyle {
+        isTargetForDropOperation ? .emphasized : super.interiorBackgroundStyle
+    }
+
     override func drawBackground(in dirtyRect: NSRect) {
         super.drawBackground(in: dirtyRect)
         guard showsSelection else { return }
         NSColor.labelColor.withAlphaComponent(0.08).setFill()
-        let background = kind == .heading ? Kind.standalone : kind
-        NSBezierPath(roundedRect: background.contentRect(in: bounds), xRadius: 8, yRadius: 8).fill()
+        highlight.fill()
+    }
+
+    override func drawDraggingDestinationFeedback(in dirtyRect: NSRect) {
+        NSColor.selectedContentBackgroundColor.setFill()
+        highlight.fill()
     }
 
     override func layout() {

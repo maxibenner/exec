@@ -64,6 +64,9 @@ import Foundation
                 ("Native scrollbar actions preserve reader intent across styles", {
                     try await TranscriptScrollerTests().nativeActionsPreserveReaderIntentAcrossStyles()
                 }),
+                ("Session folders save the full name on Return", {
+                    try await SessionRenameTests().returnSavesFullFolderName()
+                }),
                 ("Session rename dialogs repeatedly select the current title", {
                     try await SessionRenameTests().repeatedRenamesSelectTheCurrentTitle()
                 }),

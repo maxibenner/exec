@@ -45,6 +45,7 @@ private struct FolderColors: View {
 struct FolderHeading: View {
     @Environment(Organizer.self) private var organizer
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.backgroundProminence) private var prominence
     @State private var pressedID: UUID?
     let section: FolderSection
 
@@ -55,7 +56,7 @@ struct FolderHeading: View {
     private func outline(_ folder: Folder) -> some View {
         HStack(spacing: SidebarLayoutMetrics.edgeInset) {
             Image(systemName: "folder.fill").frame(width: 16)
-                .foregroundStyle(folder.tint.color.gradient)
+                .foregroundStyle(prominence == .increased ? AnyShapeStyle(.white) : AnyShapeStyle(folder.tint.color.gradient))
             Text(folder.name).fontWeight(.semibold).lineLimit(1)
             Spacer(minLength: 4)
         }
@@ -93,12 +94,17 @@ private struct FolderActions: View {
             ))
         }
         Divider()
-        Button("Remove Folder and Keep Sessions") { organizer.remove(folder.id) }
-            .disabled(!windows.library.canReorderSessions)
-        Button("Delete Folder and All Sessions…", role: .destructive) {
-            Task { await organizer.deleteFolderAndSessions(folder.id, windows: windows) }
+        if folder.sessions.isEmpty {
+            Button("Delete Folder", role: .destructive) { organizer.remove(folder.id) }
+                .disabled(!windows.library.canReorderSessions)
+        } else {
+            Button("Remove Folder and Keep Sessions") { organizer.remove(folder.id) }
+                .disabled(!windows.library.canReorderSessions)
+            Button("Delete Folder and All Sessions…", role: .destructive) {
+                Task { await organizer.deleteFolderAndSessions(folder.id, windows: windows) }
+            }
+            .disabled(organizer.confirmingDeletion || !windows.library.canReorderSessions)
         }
-        .disabled(organizer.confirmingDeletion || !windows.library.canReorderSessions)
     }
 }
 
@@ -107,8 +113,24 @@ struct FolderEditor: View {
     @Environment(\.dismiss) var dismiss
     @State var folder: Folder
     let session: UUID?
+
+    private var validatedFolder: Folder? {
+        var draft = folder
+        draft.name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !draft.name.isEmpty, draft.name.utf8.count <= 512,
+              draft.name.rangeOfCharacter(from: .controlCharacters) == nil,
+              organizer.library?.canReorderSessions == true else { return nil }
+        return draft
+    }
+
+    private func save() {
+        // Return can invoke the default action registered when Save first became enabled.
+        guard let draft = validatedFolder else { return }
+        organizer.save(draft, including: session)
+        dismiss()
+    }
+
     var body: some View {
-        let name = folder.name.trimmingCharacters(in: .whitespacesAndNewlines)
         let creating = session == nil ? "Create Folder" : "Create Folder with Session"
         VStack(alignment: .leading, spacing: 16) {
             Text(organizer.folders.contains { $0.id == folder.id } ? "Rename Folder" : creating).font(.headline)
@@ -123,8 +145,9 @@ struct FolderEditor: View {
                 .accessibilityLabel("Choose Color")
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Save") { folder.name = name; organizer.save(folder, including: session); dismiss() }
-                    .keyboardShortcut(.defaultAction).disabled(name.isEmpty || name.utf8.count > 512 || name.rangeOfCharacter(from: .controlCharacters) != nil || organizer.library?.canReorderSessions != true)
+                Button("Save", action: save)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(validatedFolder == nil)
             }
         }.padding(22).frame(width: 340)
     }

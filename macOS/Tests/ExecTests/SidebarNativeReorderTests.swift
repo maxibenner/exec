@@ -75,6 +75,22 @@ import SwiftUI
             }
             try expect(hasContent)
         }
+        guard let heading = outline.rowView(atRow: outline.row(forItem: folder.id as NSUUID), makeIfNecessary: true),
+              let cell = heading.view(atColumn: 0) as? NSTableCellView else {
+            throw CheckFailure(description: "Missing folder heading")
+        }
+        for targeted in [false, true, false] {
+            heading.isTargetForDropOperation = targeted
+            heading.layoutSubtreeIfNeeded()
+            guard let image = cell.draggingImageComponents.first?.contents as? NSImage,
+                  let bitmap = image.representations.first as? NSBitmapImageRep,
+                  let icon = bitmap.colorAt(x: Int(8 * CGFloat(bitmap.pixelsWide) / cell.bounds.width),
+                                            y: bitmap.pixelsHigh / 2)?.usingColorSpace(.sRGB) else {
+                throw CheckFailure(description: "Missing folder icon")
+            }
+            try expect(icon.alphaComponent > 0.9)
+            try expect((min(icon.redComponent, icon.greenComponent, icon.blueComponent) > 0.95) == targeted)
+        }
     }
 
     func folderMovesAndSelection() async throws {
