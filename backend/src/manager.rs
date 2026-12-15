@@ -1921,7 +1921,10 @@ impl AgentManager {
         ids
     }
     pub async fn delete(&self, id: &str) -> Result<()> {
-        self.delete_session(id, None).await
+        self.delete_session(id, None, false).await
+    }
+    pub(crate) async fn discard_temporary(&self, id: &str) -> Result<()> {
+        self.delete_session(id, None, true).await
     }
     pub(crate) async fn delete_returned_child(
         &self,
@@ -1929,9 +1932,15 @@ impl AgentManager {
         parent_id: &str,
         call_id: &str,
     ) -> Result<()> {
-        self.delete_session(id, Some((parent_id, call_id))).await
+        self.delete_session(id, Some((parent_id, call_id)), false)
+            .await
     }
-    async fn delete_session(&self, id: &str, returned_child: Option<(&str, &str)>) -> Result<()> {
+    async fn delete_session(
+        &self,
+        id: &str,
+        returned_child: Option<(&str, &str)>,
+        temporary_only: bool,
+    ) -> Result<()> {
         let (mut reserved, mut conversations) = {
             let mut catalog = self.catalog.lock().unwrap();
             // Provider removal preserves affected child records too. Their results
@@ -1988,7 +1997,13 @@ impl AgentManager {
                             return Err(Error::Busy);
                         }
                     }
-                    conversations.push((conversation.clone(), conversation.reserve_delete()?));
+                    let reservation = conversation.reserve_delete()?;
+                    // A promotion may have committed even if the client lost its reply.
+                    // Check under the reservation, never before acquiring it.
+                    if temporary_only && !conversation.temporary() {
+                        return Err(Error::Busy);
+                    }
+                    conversations.push((conversation.clone(), reservation));
                 }
             }
             let reserved: HashSet<_> = ids.into_iter().collect();

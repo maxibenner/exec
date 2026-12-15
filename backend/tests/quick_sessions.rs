@@ -175,3 +175,73 @@ async fn restart_does_not_retry_pending_child_deletion() {
     assert!(store.load_deletions().await.unwrap().is_empty());
     manager.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn promotion_keeps_one_durable_transcript_and_rejects_stale_discard() {
+    let profile = directory();
+    let provider = FakeProvider::new(vec![answer()]);
+    let start = || {
+        start_persistent_service(
+            profile.path(),
+            provider.clone(),
+            false,
+            "127.0.0.1:0".parse().unwrap(),
+            http_access(),
+        )
+    };
+    let service = start().await.unwrap();
+    let client = AgentClient::new(service.address).unwrap();
+    let id = quick(&client).await;
+    client.submit(&id, "Inspect this file").await.unwrap();
+    let before = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snapshot = client.get(&id).await.unwrap();
+            if snapshot
+                .operation
+                .as_ref()
+                .is_some_and(|op| !op.state.active())
+            {
+                break snapshot;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        let saved = client
+            .call(
+                "POST",
+                &format!("/v1/conversations/{id}/promote"),
+                Some(json!({})),
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved["id"], id);
+        assert_eq!(saved["metadata"]["title"], "Inspect this file");
+        assert_eq!(saved["messages"], json!(before.messages));
+    }
+    assert!(matches!(
+        client
+            .call("DELETE", &format!("/v1/conversations/{id}/temporary"), None)
+            .await,
+        Err(Error::Api(409))
+    ));
+    let other = quick(&client).await;
+    client
+        .call(
+            "DELETE",
+            &format!("/v1/conversations/{other}/temporary"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(client.get(&other).await, Err(Error::Api(404))));
+    service.close().await.unwrap();
+    let service = start().await.unwrap();
+    let client = AgentClient::new(service.address).unwrap();
+    assert_eq!(client.list().await.unwrap().as_array().unwrap().len(), 1);
+    assert!(!client.get(&id).await.unwrap().metadata.temporary);
+    assert_eq!(provider.count(), 1);
+    service.close().await.unwrap();
+}

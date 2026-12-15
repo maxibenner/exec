@@ -777,6 +777,34 @@ impl Conversation {
         .await
         .map_err(|_| Error::Internal)?
     }
+    /// Keep the same transcript, assets, provider context and ownership. An
+    /// explicit retry after a lost reply must not create another history row.
+    pub(crate) async fn promote(self: &Arc<Self>) -> Result<ConversationSnapshot> {
+        // A terminal message can already be visible during the last checkpoint.
+        // Wait only for that finishing phase, never for a running model or approval.
+        if self.state().active.as_ref().is_some_and(|a| a.finishing) {
+            self.settle_active().await;
+        }
+        self.mutate_record(|record| {
+            if record.metadata.parent.is_some() {
+                return Err(Error::Invalid("Cannot promote a delegated conversation."));
+            }
+            if record.metadata.temporary {
+                record.metadata.temporary = false;
+                record.metadata.activity_at = SessionMetadata::activity();
+                if record.metadata.title.is_none() {
+                    record.metadata.title =
+                        record.messages.iter().find_map(|message| match message {
+                            Message::User { text, .. } => Some(super::titles::fallback(text)),
+                            _ => None,
+                        });
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// Tool policy uses the same idle-only, durable boundary as session settings.
     pub async fn update_disabled_tools(
         self: &Arc<Self>,

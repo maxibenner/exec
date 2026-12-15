@@ -477,7 +477,14 @@ They and their delegated children stay out of `GET /v1/conversations` and skip b
 fallback and model-generated titles. Tool permissions, approvals, snapshots and
 `/sync` by ID work as usual. A fork inherits the flag but has its own lifetime.
 
-Keep the returned ID and `DELETE /v1/conversations/:id` on dismissal. Temporary
+Use `POST /v1/conversations/:id/promote` with `{}` to save an idle top-level Quick
+Session to history. The returned snapshot keeps the same ID, messages, settings and
+resources. Repeating this action does not duplicate the conversation. The Mac app
+moves the local composer with it; promoting does not send or upload unsent input.
+
+Use `DELETE /v1/conversations/:id/temporary` to discard a Quick Session on dismissal.
+It rejects an already promoted session (409), even if the promotion reply was lost.
+The ordinary `DELETE /v1/conversations/:id` still deletes permanent chats. Temporary
 means hidden from history, not memory-only or access-controlled: checkpoints and
 assets are written normally. On restart the backend deletes leftover temporary roots
 and their children through the same deletion path. Existing pending deletions still

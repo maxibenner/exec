@@ -1268,6 +1268,8 @@ async fn handle(
                 "steer",
                 "cancel-input",
                 "title",
+                "promote",
+                "temporary",
                 "model",
                 "workspace",
                 "fork",
@@ -1410,11 +1412,22 @@ async fn handle(
                     .await?,
             ))
         }
-        ("DELETE", None) => {
+        ("POST", Some("promote")) => {
+            let _: Empty = body(request, &request_cancel).await?;
             if host.stop.is_cancelled() {
                 return Err(ApiError::rejected(503, "Service is stopping."));
             }
-            options.manager.delete(parts[0]).await?;
+            Ok(json_response(200, conversation.promote().await?))
+        }
+        ("DELETE", None | Some("temporary")) => {
+            if host.stop.is_cancelled() {
+                return Err(ApiError::rejected(503, "Service is stopping."));
+            }
+            if action.is_some() {
+                options.manager.discard_temporary(parts[0]).await?;
+            } else {
+                options.manager.delete(parts[0]).await?;
+            }
             Ok(json_response(200, json!({"deleted":true})))
         }
         ("PUT", Some("title")) => {
