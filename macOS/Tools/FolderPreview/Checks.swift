@@ -146,7 +146,7 @@ extension PreviewDemo {
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
         let host = NSHostingView(rootView: SessionSidebar(store: store, open: windows.openSession, delete: { _ in })
             .environment(organizer).environment(windows).environment(\.folderCue, .indent))
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 240, height: 700),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 264, height: 700),
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = host
         window.alphaValue = 0
@@ -156,18 +156,33 @@ extension PreviewDemo {
         host.layoutSubtreeIfNeeded()
         guard let list = find(NSOutlineView.self, in: host) else { throw ExecError("Missing outline") }
         let folder = organizer.folders[0].id
-        let session = store.sidebarTree.roots[1]
+        let session = first
         try await Task.sleep(for: .milliseconds(350))
-        for nested in [true, false] {
-            guard organizer.move(session, to: nested ? folder : nil, at: nested ? nil : 1) else {
+        // At this width the first title wraps only inside the folder.
+        let tall = list.rect(ofRow: list.row(forItem: session)).height
+        var short: CGFloat = 0
+        for nested in [false, true] {
+            guard organizer.move(session, to: nested ? folder : nil, at: nested ? nil : 0) else {
                 throw ExecError("Could not change session depth")
             }
             var samples: [CGFloat] = []
+            var heights: [CGFloat] = []
+            var positions: [CGFloat] = []
             for _ in 0..<24 {
                 try await Task.sleep(for: .milliseconds(16))
                 let row = list.row(forItem: session)
                 guard row >= 0, let cell = list.view(atColumn: 0, row: row, makeIfNecessary: false) else { continue }
+                if let layer = cell.layer?.presentation(), let outline = list.layer?.presentation() {
+                    positions.append(layer.convert(layer.bounds, to: outline).minY)
+                }
                 samples.append(cell.frame.minX)
+                heights.append(cell.frame.height + SidebarLayoutMetrics.rowGap)
+            }
+            if !nested { short = heights.last ?? tall }
+            guard short < tall, heights.last == (nested ? tall : short),
+                  Set(heights.filter { $0 > short && $0 < tall }).count >= 2,
+                  Set(positions.map { $0.rounded() }).count >= 4 else {
+                throw ExecError("Expected height and vertical motion during title reflow: \(heights), \(positions)")
             }
             guard samples.last == (nested ? 32 : 8), samples.filter({ $0 > 8 && $0 < 32 }).count >= 2 else {
                 throw ExecError("Expected animated indentation, got \(samples)")
