@@ -92,9 +92,9 @@ private final class SidebarRowView: NSTableRowView {
         didSet { if showsSelection != oldValue { needsDisplay = true } }
     }
 
-    // A folder drop and a top-level selection share the toolbar's gutter.
+    // Only the content indents; every highlight shares the toolbar gutter.
     private var highlight: NSBezierPath {
-        let background = sessionRect(indent: nesting * SidebarLayoutMetrics.edgeInset)
+        let background = Kind.standalone.contentRect(in: bounds)
         return NSBezierPath(roundedRect: background, xRadius: 8, yRadius: 8)
     }
 
@@ -181,8 +181,7 @@ struct NativeOutline: NSViewRepresentable {
         outline.style = .sourceList
         outline.headerView = nil
         outline.backgroundColor = .clear
-        // Match the nested selection gutter. Zero would remove the distinct drop
-        // positions inside and after the last child of an expanded folder.
+        // Keep distinct drop positions inside and after an expanded folder.
         outline.indentationPerLevel = SidebarLayoutMetrics.edgeInset
         outline.usesAutomaticRowHeights = false
         outline.rowHeight = 54
