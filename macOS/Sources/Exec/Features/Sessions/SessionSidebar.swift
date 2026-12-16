@@ -70,10 +70,6 @@ struct SessionSidebar: View {
             } else {
                 FolderRows(tree: tree, store: store) { group in
                     sessionRow(group, shortcutIDs: shortcutIDs)
-                        #if FOLDER_PREVIEW
-                        .modifier(FolderCueStyle(cue: environment.folderCue, id: group.id,
-                                                 parent: organizer.membership[group.id], tree: tree))
-                        #endif
                 }
                 .environment(organizer)
             }
@@ -395,13 +391,13 @@ struct SessionRow: View {
             // title dissolves; subagents and metadata move together below it.
             let progress = reflow.nesting
             text.fixedSize(horizontal: false, vertical: true)
-                .padding(.trailing, (1 - progress) * reflow.travel)
+                .padding(.trailing, (1 - progress) * SidebarLayoutMetrics.folderIndent)
                 .opacity(progress)
                 .padding(.bottom, reflow.height - reflow.nested)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .overlay(alignment: .topLeading) {
                     text.fixedSize(horizontal: false, vertical: true)
-                        .padding(.trailing, -progress * reflow.travel)
+                        .padding(.trailing, -progress * SidebarLayoutMetrics.folderIndent)
                         .opacity(1 - progress)
                         .accessibilityHidden(true)
                 }

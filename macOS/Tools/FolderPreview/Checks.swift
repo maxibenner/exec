@@ -41,7 +41,7 @@ extension PreviewDemo {
               tree.folders[tree.roots[1]] == nil else { throw ExecError("Missing mixed root rows") }
         for index in 0..<outline.numberOfRows { try checkDragWriter(outline, row: index) }
         let edge = SidebarLayoutMetrics.edgeInset
-        for (id, left, right) in [(tree.roots[1], edge, edge), (first, 2 * edge, edge),
+        for (id, left, right) in [(tree.roots[1], edge, edge), (first, 4 * edge, edge),
                                   (original[0], 3 * edge, 5 * edge)] {
             let row = outline.row(forItem: id)
             guard let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: true) else {
@@ -145,7 +145,7 @@ extension PreviewDemo {
     private func checkIndentMotion() async throws {
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
         let host = NSHostingView(rootView: SessionSidebar(store: store, open: windows.openSession, delete: { _ in })
-            .environment(organizer).environment(windows).environment(\.folderCue, .indent))
+            .environment(organizer).environment(windows))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 264, height: 700),
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = host

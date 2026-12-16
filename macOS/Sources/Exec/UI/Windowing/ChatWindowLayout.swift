@@ -3,6 +3,8 @@ import SwiftUI
 enum SidebarLayoutMetrics {
     // Match the native toolbar's sidebar toggle gutter.
     static let edgeInset: CGFloat = 8
+    // Align nested titles with the folder name after its icon and spacing.
+    static let folderIndent: CGFloat = 16 + edgeInset
     static let rowGap: CGFloat = 1
 }
 

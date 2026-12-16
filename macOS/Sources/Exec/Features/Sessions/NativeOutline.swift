@@ -41,11 +41,10 @@ private final class SidebarRowView: NSTableRowView {
     // A collapsing row loses its outline index before its animation finishes.
     // Keep its layout on the row, including while AppKit lays it out off-list.
     enum Kind: Equatable {
-        case heading, standalone, nested(extra: CGFloat)
+        case heading, standalone, nested
 
         var indent: CGFloat {
-            if case let .nested(extra) = self { return SidebarLayoutMetrics.edgeInset + extra }
-            return 0
+            self == .nested ? SidebarLayoutMetrics.folderIndent : 0
         }
 
         func contentRect(in bounds: NSRect) -> NSRect {
@@ -58,7 +57,6 @@ private final class SidebarRowView: NSTableRowView {
     }
 
     private(set) var kind = Kind.standalone
-    private var travel = SidebarLayoutMetrics.edgeInset
 
     // Keep the trailing edge fixed while AppKit moves the same row vertically.
     var onNestingChange: ((CGFloat) -> Void)?
@@ -74,7 +72,6 @@ private final class SidebarRowView: NSTableRowView {
     func setKind(_ next: Kind, animated: Bool) {
         guard kind != next else { return }
         kind = next
-        if next.indent > 0 { travel = next.indent }
         let progress: CGFloat = next.indent > 0 ? 1 : 0
         if animated {
             needsLayout = true
@@ -125,7 +122,7 @@ private final class SidebarRowView: NSTableRowView {
             let x = bounds.maxX - headingInset - button.frame.width
             if button.frame.minX != x { button.frame.origin.x = x }
         }
-        let frame = kind == .heading ? kind.contentRect(in: bounds) : sessionRect(indent: nesting * travel)
+        let frame = kind == .heading ? kind.contentRect(in: bounds) : sessionRect(indent: nesting * SidebarLayoutMetrics.folderIndent)
         if !frame.isEmpty, cell.frame != frame { cell.frame = frame }
     }
 }
@@ -156,9 +153,6 @@ private final class FolderOutline: NSOutlineView {
 
 struct NativeOutline: NSViewRepresentable {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    #if FOLDER_PREVIEW
-    @Environment(\.folderCue) private var cue
-    #endif
     let tree: OutlineTree
     let organizer: Organizer
     let store: ChatLibrary
@@ -187,7 +181,7 @@ struct NativeOutline: NSViewRepresentable {
         outline.style = .sourceList
         outline.headerView = nil
         outline.backgroundColor = .clear
-        // Match the nested row offset. Zero would remove the distinct drop
+        // Match the nested selection gutter. Zero would remove the distinct drop
         // positions inside and after the last child of an expanded folder.
         outline.indentationPerLevel = SidebarLayoutMetrics.edgeInset
         outline.usesAutomaticRowHeights = false
@@ -325,7 +319,7 @@ struct NativeOutline: NSViewRepresentable {
             guard start != end, next.indent != row.kind.indent else { return }
             let reflow = SessionReflow(root: next == .standalone ? end : start,
                                        nested: next == .standalone ? start : end,
-                                       travel: max(row.kind.indent, next.indent), nesting: row.nesting)
+                                       nesting: row.nesting)
             reflows[id] = reflow
             row.onNestingChange = { [weak self, weak outline, weak row] progress in
                 guard let self, let outline, self.reflows[id] === reflow else { return }
@@ -361,10 +355,7 @@ struct NativeOutline: NSViewRepresentable {
         private func kind(for id: UUID) -> SidebarRowView.Kind {
             if owner.tree.folders[id] != nil { return .heading }
             guard owner.organizer.membership[id] != nil else { return .standalone }
-            #if FOLDER_PREVIEW
-            if owner.cue == .indent { return .nested(extra: 16) }
-            #endif
-            return .nested(extra: 0)
+            return .nested
         }
 
         // Automatic height corrections during expansion cancel the child slide.

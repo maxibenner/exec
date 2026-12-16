@@ -28,7 +28,7 @@ while IFS= read -r file; do sources+=("$file"); done < <(
     find Sources/Exec ../shared/ExecRemote/Sources/ExecRemote -name '*.swift' \
         ! -name ExecApp.swift ! -name SparkleUpdater.swift | sort
 )
-swiftc -D FOLDER_PREVIEW -swift-version 6 -parse-as-library -whole-module-optimization -target "$(uname -m)-apple-macosx26.0" \
+swiftc -swift-version 6 -parse-as-library -whole-module-optimization -target "$(uname -m)-apple-macosx26.0" \
     -I "$exec_transcript_bin/Modules" -L "$exec_transcript_bin" -lExecTranscript \
     -F "$webrtc_slice" -framework WebRTC -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
     "${sources[@]}" Tools/FolderPreview/*.swift -o "$bundle/Contents/MacOS/FolderPreview"

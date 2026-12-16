@@ -3,14 +3,12 @@ import SwiftUI
 @Observable final class SessionReflow {
     let root: CGFloat
     let nested: CGFloat
-    let travel: CGFloat
     var nesting: CGFloat
     var height: CGFloat { root + ((nested - root) * nesting).rounded() }
 
-    init(root: CGFloat, nested: CGFloat, travel: CGFloat, nesting: CGFloat) {
+    init(root: CGFloat, nested: CGFloat, nesting: CGFloat) {
         self.root = root
         self.nested = nested
-        self.travel = travel
         self.nesting = nesting
     }
 }
