@@ -44,9 +44,9 @@ struct FolderCueStyle: ViewModifier {
     let tree: OutlineTree
 
     func body(content: Content) -> some View {
-        if let parent, let siblings = tree.children[parent], cue != .current {
+        if let parent, let siblings = tree.children[parent], cue != .current, cue != .indent {
             content
-                .padding(.leading, cue == .indent ? 16 : (cue == .branches ? 6 : 0))
+                .padding(.leading, cue == .branches ? 6 : 0)
                 .background {
                     // Extend through the host's horizontal and vertical cell insets.
                     decoration(first: siblings.first == id, last: siblings.last == id)

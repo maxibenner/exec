@@ -11,6 +11,7 @@ extension PreviewDemo {
             throw ExecError("Expected Auto as the default folder color")
         }
         try await checkExpansionMotion()
+        try await checkIndentMotion()
         let target = organizer.folders[1].id
         organizer.move(first, to: target)
         await store.waitForNavigation()
@@ -139,6 +140,40 @@ extension PreviewDemo {
             previous = y
         }
         throw ExecError("Expanded sessions did not slide down beneath the heading")
+    }
+
+    private func checkIndentMotion() async throws {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        let host = NSHostingView(rootView: SessionSidebar(store: store, open: windows.openSession, delete: { _ in })
+            .environment(organizer).environment(windows).environment(\.folderCue, .indent))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 240, height: 700),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
+        window.orderBack(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        host.layoutSubtreeIfNeeded()
+        guard let list = find(NSOutlineView.self, in: host) else { throw ExecError("Missing outline") }
+        let folder = organizer.folders[0].id
+        let session = store.sidebarTree.roots[1]
+        try await Task.sleep(for: .milliseconds(350))
+        for nested in [true, false] {
+            guard organizer.move(session, to: nested ? folder : nil, at: nested ? nil : 1) else {
+                throw ExecError("Could not change session depth")
+            }
+            var samples: [CGFloat] = []
+            for _ in 0..<24 {
+                try await Task.sleep(for: .milliseconds(16))
+                let row = list.row(forItem: session)
+                guard row >= 0, let cell = list.view(atColumn: 0, row: row, makeIfNecessary: false) else { continue }
+                samples.append(cell.frame.minX)
+            }
+            guard samples.last == (nested ? 32 : 8), samples.filter({ $0 > 8 && $0 < 32 }).count >= 2 else {
+                throw ExecError("Expected animated indentation, got \(samples)")
+            }
+            await store.waitForNavigation()
+        }
     }
 
     private func checkFolderDeletion(child: UUID) async throws {

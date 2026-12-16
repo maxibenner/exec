@@ -84,7 +84,7 @@ struct FolderPreview: App {
 
 private struct PreviewWindow: View {
     let demo: PreviewDemo
-    @State private var cue = FolderCue.guide
+    @State private var cue = FolderCue.indent
     private var store: ChatLibrary { demo.store }
     private var windows: SessionWindows { demo.windows }
     var body: some View {

@@ -40,29 +40,53 @@ private final class SidebarCell: NSTableCellView {
 private final class SidebarRowView: NSTableRowView {
     // A collapsing row loses its outline index before its animation finishes.
     // Keep its layout on the row, including while AppKit lays it out off-list.
-    enum Kind {
-        case heading, standalone, nested
+    enum Kind: Equatable {
+        case heading, standalone, nested(extra: CGFloat)
+
+        var indent: CGFloat {
+            if case let .nested(extra) = self { return SidebarLayoutMetrics.edgeInset + extra }
+            return 0
+        }
 
         func contentRect(in bounds: NSRect) -> NSRect {
             let edge = SidebarLayoutMetrics.edgeInset
             let right = self == .heading ? headingInset + 2 * edge : edge
-            let left: CGFloat = switch self {
-            case .heading: headingInset
-            case .standalone: edge
-            case .nested: 2 * edge
-            }
+            let left = self == .heading ? headingInset : edge + indent
             return NSRect(x: left, y: 0, width: bounds.width - left - right, height: bounds.height)
                 .insetBy(dx: 0, dy: SidebarLayoutMetrics.rowGap / 2)
         }
     }
 
-    var kind = Kind.standalone {
-        didSet {
-            if kind != oldValue {
-                needsLayout = true
-                needsDisplay = true
-            }
+    private(set) var kind = Kind.standalone
+    private var travel = SidebarLayoutMetrics.edgeInset
+
+    // Keep the trailing edge fixed while AppKit moves the same row vertically.
+    @objc dynamic var nesting: CGFloat = 0 {
+        didSet { needsLayout = true; needsDisplay = true }
+    }
+
+    override class func defaultAnimation(forKey key: NSAnimatablePropertyKey) -> Any? {
+        if key == #keyPath(nesting) { return CABasicAnimation() }
+        return super.defaultAnimation(forKey: key)
+    }
+
+    func setKind(_ next: Kind, animated: Bool) {
+        guard kind != next else { return }
+        kind = next
+        if next.indent > 0 { travel = next.indent }
+        let progress: CGFloat = next.indent > 0 ? 1 : 0
+        if animated {
+            animator().nesting = progress
+        } else {
+            nesting = progress
         }
+    }
+
+    private func sessionRect(indent: CGFloat) -> NSRect {
+        var rect = Kind.standalone.contentRect(in: bounds)
+        rect.origin.x += indent
+        rect.size.width -= indent
+        return rect
     }
 
     var showsSelection = false {
@@ -71,8 +95,8 @@ private final class SidebarRowView: NSTableRowView {
 
     // A folder drop and a top-level selection share the toolbar's gutter.
     private var highlight: NSBezierPath {
-        let background = kind == .heading ? Kind.standalone : kind
-        return NSBezierPath(roundedRect: background.contentRect(in: bounds), xRadius: 8, yRadius: 8)
+        let background = sessionRect(indent: nesting * SidebarLayoutMetrics.edgeInset)
+        return NSBezierPath(roundedRect: background, xRadius: 8, yRadius: 8)
     }
 
     override var interiorBackgroundStyle: NSView.BackgroundStyle {
@@ -99,7 +123,7 @@ private final class SidebarRowView: NSTableRowView {
             let x = bounds.maxX - headingInset - button.frame.width
             if button.frame.minX != x { button.frame.origin.x = x }
         }
-        let frame = kind.contentRect(in: bounds)
+        let frame = kind == .heading ? kind.contentRect(in: bounds) : sessionRect(indent: nesting * travel)
         if !frame.isEmpty, cell.frame != frame { cell.frame = frame }
     }
 }
@@ -130,6 +154,9 @@ private final class FolderOutline: NSOutlineView {
 
 struct NativeOutline: NSViewRepresentable {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #if FOLDER_PREVIEW
+    @Environment(\.folderCue) private var cue
+    #endif
     let tree: OutlineTree
     let organizer: Organizer
     let store: ChatLibrary
@@ -209,6 +236,7 @@ struct NativeOutline: NSViewRepresentable {
             owner = next
             syncing = true
             defer { syncing = false }
+            var changedHeights = IndexSet()
             let animate = loaded && !next.reduceMotion
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = animate ? 0.25 : 0
@@ -224,23 +252,22 @@ struct NativeOutline: NSViewRepresentable {
                     let target = animate ? outline.animator() : outline
                     if folder.expanded { target.expandItem(item) } else { target.collapseItem(item) }
                 }
-            }
-            var changedHeights = IndexSet()
-            loaded = true
-            outline.enumerateAvailableRowViews { rowView, row in
-                guard row >= 0, let id = outline.item(atRow: row) as? UUID,
-                      let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: false) as? SidebarCell else { return }
-                // A move into or out of a folder can retain the same row view.
-                if let rowView = rowView as? SidebarRowView {
-                    let kind = self.kind(for: id)
-                    let old = previous.sessions[id], new = next.tree.sessions[id]
-                    if rowView.kind != kind || old?.session.title != new?.session.title || old?.children.count != new?.children.count {
-                        changedHeights.insert(row)
+                loaded = true
+                outline.enumerateAvailableRowViews { rowView, row in
+                    guard row >= 0, let id = outline.item(atRow: row) as? UUID,
+                          let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: false) as? SidebarCell else { return }
+                    // A move into or out of a folder can retain the same row view.
+                    if let rowView = rowView as? SidebarRowView {
+                        let kind = self.kind(for: id)
+                        let old = previous.sessions[id], new = next.tree.sessions[id]
+                        if rowView.kind != kind || old?.session.title != new?.session.title || old?.children.count != new?.children.count {
+                            changedHeights.insert(row)
+                        }
+                        rowView.setKind(kind, animated: animate)
+                        rowView.showsSelection = next.showsSelection(for: id)
                     }
-                    rowView.kind = kind
-                    rowView.showsSelection = next.showsSelection(for: id)
+                    cell.host.rootView = next.content(id)
                 }
-                cell.host.rootView = next.content(id)
             }
             if !changedHeights.isEmpty { outline.noteHeightOfRows(withIndexesChanged: changedHeights) }
             if reveal, let id = next.selected {
@@ -295,7 +322,11 @@ struct NativeOutline: NSViewRepresentable {
 
         private func kind(for id: UUID) -> SidebarRowView.Kind {
             if owner.tree.folders[id] != nil { return .heading }
-            return owner.organizer.membership[id] == nil ? .standalone : .nested
+            guard owner.organizer.membership[id] != nil else { return .standalone }
+            #if FOLDER_PREVIEW
+            if owner.cue == .indent { return .nested(extra: 16) }
+            #endif
+            return .nested(extra: 0)
         }
 
         // Automatic height corrections during expansion cancel the child slide.
@@ -312,7 +343,7 @@ struct NativeOutline: NSViewRepresentable {
         func outlineView(_ view: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? {
             guard let id = item as? UUID else { return nil }
             let row = SidebarRowView()
-            row.kind = kind(for: id)
+            row.setKind(kind(for: id), animated: false)
             row.showsSelection = owner.showsSelection(for: id)
             return row
         }
