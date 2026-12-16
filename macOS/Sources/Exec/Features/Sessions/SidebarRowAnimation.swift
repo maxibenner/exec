@@ -1,8 +1,28 @@
 import SwiftUI
 
+@Observable final class SessionReflow {
+    let root: CGFloat
+    let nested: CGFloat
+    let travel: CGFloat
+    var nesting: CGFloat
+    var height: CGFloat { root + ((nested - root) * nesting).rounded() }
+
+    init(root: CGFloat, nested: CGFloat, travel: CGFloat, nesting: CGFloat) {
+        self.root = root
+        self.nested = nested
+        self.travel = travel
+        self.nesting = nesting
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var sessionReflow: SessionReflow?
+}
+
 /// Animate the allocated family height, not only its drawing. A native List row
 /// otherwise adopts the new fitting size before its children finish transitioning.
 struct SidebarAnimatedHeight: ViewModifier {
+    @Environment(\.sessionReflow) private var reflow
     let animation: Animation?
     @State private var measured: CGSize?
 
@@ -15,7 +35,7 @@ struct SidebarAnimatedHeight: ViewModifier {
                     measured = updated
                 }
             }
-            .modifier(InterpolatedHeight(height: measured?.height ?? 0))
+            .modifier(InterpolatedHeight(height: reflow == nil ? measured?.height ?? 0 : 0))
     }
 
     struct InterpolatedHeight: AnimatableModifier {

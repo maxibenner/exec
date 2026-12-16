@@ -61,8 +61,9 @@ private final class SidebarRowView: NSTableRowView {
     private var travel = SidebarLayoutMetrics.edgeInset
 
     // Keep the trailing edge fixed while AppKit moves the same row vertically.
+    var onNestingChange: ((CGFloat) -> Void)?
     @objc dynamic var nesting: CGFloat = 0 {
-        didSet { needsLayout = true; needsDisplay = true }
+        didSet { needsLayout = true; needsDisplay = true; onNestingChange?(nesting) }
     }
 
     override class func defaultAnimation(forKey key: NSAnimatablePropertyKey) -> Any? {
@@ -76,6 +77,7 @@ private final class SidebarRowView: NSTableRowView {
         if next.indent > 0 { travel = next.indent }
         let progress: CGFloat = next.indent > 0 ? 1 : 0
         if animated {
+            needsLayout = true
             animator().nesting = progress
         } else {
             nesting = progress
@@ -220,6 +222,7 @@ struct NativeOutline: NSViewRepresentable {
         private var syncing = false
         private var loaded = false
         private var dragging = false
+        private var reflows: [UUID: SessionReflow] = [:]
 
         init(_ owner: NativeOutline) { self.owner = owner }
 
@@ -244,7 +247,7 @@ struct NativeOutline: NSViewRepresentable {
                 if !loaded {
                     outline.reloadData()
                 } else if previous.roots != next.tree.roots || previous.children != next.tree.children {
-                    updateRows(in: outline, from: previous, to: next.tree)
+                    updateRows(in: outline, from: previous, to: next.tree, animate: animate)
                 }
                 for (id, folder) in next.tree.folders {
                     let item = object(id)
@@ -266,7 +269,7 @@ struct NativeOutline: NSViewRepresentable {
                         rowView.setKind(kind, animated: animate)
                         rowView.showsSelection = next.showsSelection(for: id)
                     }
-                    cell.host.rootView = next.content(id)
+                    cell.host.rootView = AnyView(next.content(id).environment(\.sessionReflow, self.reflows[id]))
                 }
             }
             if !changedHeights.isEmpty { outline.noteHeightOfRows(withIndexesChanged: changedHeights) }
@@ -278,7 +281,7 @@ struct NativeOutline: NSViewRepresentable {
 
         // A visible move keeps the native row alive. For collapsed parents only
         // the visible end of the move is inserted/removed; hidden rows aren't loaded.
-        private func updateRows(in outline: NSOutlineView, from old: OutlineTree, to new: OutlineTree) {
+        private func updateRows(in outline: NSOutlineView, from old: OutlineTree, to new: OutlineTree, animate: Bool) {
             typealias Change = (id: UUID, parent: NSUUID?, index: Int)
             var removed: [Change] = [], inserted: [Change] = []
             func diff(_ parent: UUID?) {
@@ -298,6 +301,9 @@ struct NativeOutline: NSViewRepresentable {
             outline.beginUpdates()
             if removed.count == 1, inserted.count == 1, removed[0].id == inserted[0].id {
                 let from = removed[0], to = inserted[0]
+                if animate, (from.parent == nil) != (to.parent == nil), new.sessions[from.id] != nil {
+                    prepareReflow(from.id, in: outline)
+                }
                 outline.moveItem(at: from.index, inParent: from.parent, to: to.index, inParent: to.parent)
             } else {
                 // CollectionDifference supplies descending removals, then ascending insertions.
@@ -305,6 +311,38 @@ struct NativeOutline: NSViewRepresentable {
                 for entry in inserted { outline.insertItems(at: [entry.index], inParent: entry.parent, withAnimation: .effectFade) }
             }
             outline.endUpdates()
+        }
+
+        // A move asks for the destination height before the cell changes width.
+        // Supply the in-flight height instead, using the same clock as its inset.
+        private func prepareReflow(_ id: UUID, in outline: NSOutlineView) {
+            let item = object(id)
+            let index = outline.row(forItem: item)
+            guard index >= 0, let row = outline.rowView(atRow: index, makeIfNecessary: false) as? SidebarRowView else { return }
+            let next = kind(for: id)
+            let start = outline.rect(ofRow: index).height
+            let end = measuredHeight(id, in: outline)
+            guard start != end, next.indent != row.kind.indent else { return }
+            let reflow = SessionReflow(root: next == .standalone ? end : start,
+                                       nested: next == .standalone ? start : end,
+                                       travel: max(row.kind.indent, next.indent), nesting: row.nesting)
+            reflows[id] = reflow
+            row.onNestingChange = { [weak self, weak outline, weak row] progress in
+                guard let self, let outline, self.reflows[id] === reflow else { return }
+                let oldHeight = reflow.height
+                reflow.nesting = progress
+                if progress == (next == .standalone ? 0 : 1) {
+                    self.reflows[id] = nil
+                    row?.onNestingChange = nil
+                }
+                guard reflow.height != oldHeight else { return }
+                let index = outline.row(forItem: item)
+                guard index >= 0 else { return }
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0
+                    outline.noteHeightOfRows(withIndexesChanged: IndexSet(integer: index))
+                }
+            }
         }
 
         func outlineView(_ view: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
@@ -334,6 +372,10 @@ struct NativeOutline: NSViewRepresentable {
         // at its final width before AppKit starts the native animation.
         func outlineView(_ view: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
             guard let id = item as? UUID else { return -1 }
+            return reflows[id]?.height ?? measuredHeight(id, in: view)
+        }
+
+        private func measuredHeight(_ id: UUID, in view: NSOutlineView) -> CGFloat {
             let width = kind(for: id).contentRect(in: view.bounds).width
             guard width > 0 else { return -1 }
             let cell = NSHostingView(rootView: owner.content(id).frame(width: width))
@@ -358,7 +400,7 @@ struct NativeOutline: NSViewRepresentable {
 
         func outlineView(_ view: NSOutlineView, viewFor column: NSTableColumn?, item: Any) -> NSView? {
             guard let id = item as? UUID else { return nil }
-            return SidebarCell(content: owner.content(id))
+            return SidebarCell(content: AnyView(owner.content(id).environment(\.sessionReflow, reflows[id])))
         }
 
         func outlineView(_ view: NSOutlineView, selectionIndexesForProposedSelection proposedSelectionIndexes: IndexSet) -> IndexSet { [] }

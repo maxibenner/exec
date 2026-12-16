@@ -355,6 +355,7 @@ private struct ParentSessionContextMenu: View {
 }
 
 struct SessionRow: View {
+    @Environment(\.sessionReflow) private var reflow
     let session: SessionSummary
     let store: ChatLibrary
     private var needsApproval: Bool { store.needsApproval(session.id) }
@@ -379,10 +380,31 @@ struct SessionRow: View {
         }
     }
 
+    @ViewBuilder private var title: some View {
+        let text = Text(verbatim: session.title).font(.body.weight(.regular)).lineLimit(2)
+        if let reflow, reflow.nesting > 0, reflow.nesting < 1 {
+            // Lay out both line breaks at their actual endpoint widths. Only the
+            // title dissolves; subagents and metadata move together below it.
+            let progress = reflow.nesting
+            text.fixedSize(horizontal: false, vertical: true)
+                .padding(.trailing, (1 - progress) * reflow.travel)
+                .opacity(progress)
+                .padding(.bottom, reflow.height - reflow.nested)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .overlay(alignment: .topLeading) {
+                    text.fixedSize(horizontal: false, vertical: true)
+                        .padding(.trailing, -progress * reflow.travel)
+                        .opacity(1 - progress)
+                        .accessibilityHidden(true)
+                }
+        } else {
+            text
+        }
+    }
+
     var body: some View {
         HStack(spacing: 8) {
-            Text(verbatim: session.title).font(.body.weight(.regular)).lineLimit(2)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            title.frame(maxWidth: .infinity, alignment: .leading)
             // Reserve horizontal space only. Indicators may overflow vertically,
             // but must never increase a single-line title's layout height.
             Color.clear.frame(width: 16, height: 0)
