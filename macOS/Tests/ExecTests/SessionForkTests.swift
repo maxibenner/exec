@@ -20,6 +20,10 @@ private actor ForkSnapshotTransport: AgentTransport {
         await responses.requests.filter { $0.method != "GET" && $0.path != "/v1/library" }
     }
     func request(_ method: String, _ path: String, body: Data?) async throws -> Data {
+        if method == "PATCH", path == "/v1/library" {
+            let roots = try [source, fork].map { try $0.decoded(AgentSnapshot.self).id }
+            return try await responses.patchLibrary(body, roots: Set(roots))
+        }
         if method == "PUT" || method == "PATCH", let updated = updates.removeValue(forKey: path) {
             source = updated
             try await responses.reply(path, updated)
@@ -61,13 +65,14 @@ private actor ForkSnapshotTransport: AgentTransport {
         return .object(fields)
     }
     private func makeLibrary(_ transport: ForkSnapshotTransport, source: AgentJSON,
-                             preferences: UserDefaults) async throws -> ChatLibrary {
+                             preferences: UserDefaults, inFolder: Bool = false) async throws -> ChatLibrary {
         let efforts = [ChatEffort(id: "low", name: "Low"), ChatEffort(id: "high", name: "High")]
         let models = ["openai/default", "openai/source", "openai/updated"].map {
             ChatModel(id: $0, name: $0, efforts: efforts)
         }
         preferences.set(try JSONEncoder().encode(models), forKey: "chat.modelCatalog")
         var config = AgentLibraryConfiguration()
+        if inFolder { config.folders = [AgentSessionFolder(id: UUID(), name: "Project", sessions: [sourceID])] }
         config.defaultModel = "openai/default"
         config.settings = AgentSettings(systemPrompt: "Settings prompt", autoApprove: true,
                                         effort: "high", searchModel: "openai/default-search")
@@ -101,12 +106,15 @@ private actor ForkSnapshotTransport: AgentTransport {
         let suite = "exec-fork-snapshot-\(UUID())"
         let preferences = UserDefaults(suiteName: suite)!
         defer { preferences.removePersistentDomain(forName: suite) }
-        let library = try await makeLibrary(transport, source: sourceSnapshot, preferences: preferences)
+        let library = try await makeLibrary(transport, source: sourceSnapshot, preferences: preferences, inFolder: true)
         defer { library.closePresentations() }
         let source = library.current
         source.draft = "Leave this unsent input in the source"
         library.forkConversation(source)
         await library.waitForNavigation()
+        let saved = try await transport.responses.libraryConfiguration()
+        try expect(saved.folders.first?.sessions == [forkID, sourceID])
+        try expect(library.organizer.membership[forkID] == saved.folders.first?.id)
         let fork = library.current
         try expect(fork !== source && library.error == nil)
         try expectSnapshot(fork, forkSnapshot)
@@ -133,7 +141,7 @@ private actor ForkSnapshotTransport: AgentTransport {
         let transport = ForkSnapshotTransport(sourcePath: sourcePath, forkPath: forkPath, source: sourceSnapshot, fork: .object(fields))
         let suite = "exec-investigation-fork-\(UUID())", preferences = UserDefaults(suiteName: suite)!
         defer { preferences.removePersistentDomain(forName: suite) }
-        let library = try await makeLibrary(transport, source: sourceSnapshot, preferences: preferences)
+        let library = try await makeLibrary(transport, source: sourceSnapshot, preferences: preferences, inFolder: true)
         defer { library.closePresentations() }
         let source = library.current
         source.draft = "/fork"
@@ -154,6 +162,9 @@ private actor ForkSnapshotTransport: AgentTransport {
         var opened = false
         library.forkConversation(source, investigation: record) { opened = true; controller.dismiss() }
         await library.waitForNavigation()
+        let saved = try await transport.responses.libraryConfiguration()
+        try expect(saved.folders.first?.sessions == [forkID, sourceID])
+        try expect(library.organizer.membership[forkID] == saved.folders.first?.id)
         try expect(opened && !controller.isPresented && library.currentSessionID == forkID)
         try expect(library.current.messages.suffix(2).map(\.text) == [context, answer] && source.draft == "/fork")
         try expectSnapshot(source, sourceSnapshot)
