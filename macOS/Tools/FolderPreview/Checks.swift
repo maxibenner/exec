@@ -1,5 +1,13 @@
 import SwiftUI
 
+struct FolderFooterProbe: NSViewRepresentable {
+    final class Marker: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+    func makeNSView(context: Context) -> Marker { Marker() }
+    func updateNSView(_ view: Marker, context: Context) {}
+}
+
 extension PreviewDemo {
     func checkFolders() async throws {
         let groups = SidebarSessionGroup.snapshot(store)
@@ -175,6 +183,15 @@ extension PreviewDemo {
                 if let layer = cell.layer?.presentation(), let outline = list.layer?.presentation() {
                     positions.append(layer.convert(layer.bounds, to: outline).minY)
                 }
+                guard let footer = find(FolderFooterProbe.Marker.self, in: cell),
+                      let layer = footer.layer?.presentation(), let host = cell.layer?.presentation() else {
+                    throw ExecError("Missing metadata during folder move")
+                }
+                let rect = layer.convert(layer.bounds, to: host)
+                let gap = cell.isFlipped ? host.bounds.maxY - rect.maxY : rect.minY
+                guard abs(gap - 4) <= 1 else {
+                    throw ExecError("Metadata gap during folder move: \(gap), cell \(cell.frame), footer \(rect)")
+                }
                 samples.append(cell.frame.minX)
                 heights.append(cell.frame.height + SidebarLayoutMetrics.rowGap)
             }
@@ -186,6 +203,12 @@ extension PreviewDemo {
             }
             guard samples.last == (nested ? 32 : 8), samples.filter({ $0 > 8 && $0 < 32 }).count >= 2 else {
                 throw ExecError("Expected animated indentation, got \(samples)")
+            }
+            for (x, height) in zip(samples, heights) {
+                let expected = short + (tall - short) * (x - SidebarLayoutMetrics.edgeInset) / SidebarLayoutMetrics.folderIndent
+                guard abs(height - expected) <= 1 else {
+                    throw ExecError("Height out of sync with indentation: \(x), \(height), expected \(expected)")
+                }
             }
             await store.waitForNavigation()
         }

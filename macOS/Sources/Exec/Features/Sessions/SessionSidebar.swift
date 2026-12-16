@@ -132,6 +132,9 @@ struct SessionSidebar: View {
                 }
                 SessionRowMetadata(session: session, shortcut: shortcutIDs.firstIndex(of: session.id).map { $0 + 1 })
                     .padding(.top, 3).padding(.bottom, 5)
+                    #if FOLDER_MOTION_CHECK
+                    .background(FolderFooterProbe())
+                    #endif
                     .contentShape(Rectangle())
                     .modifier(pressFeedback(session.id))
                     .onTapGesture { activate(session.id) }

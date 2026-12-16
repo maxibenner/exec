@@ -59,10 +59,20 @@ private final class SidebarRowView: NSTableRowView {
     private(set) var kind = Kind.standalone
 
     // Keep the trailing edge fixed while AppKit moves the same row vertically.
-    var onNestingChange: ((CGFloat) -> Void)?
+    var reflow: SessionReflow?
+    var onHeightChange: (() -> Void)?
     @objc dynamic var nesting: CGFloat = 0 {
-        didSet { needsLayout = true; needsDisplay = true; onNestingChange?(nesting) }
+        didSet {
+            needsLayout = true
+            needsDisplay = true
+            guard let reflow else { return }
+            let previous = reflow.height
+            reflow.nesting = nesting
+            if previous != reflow.height || nesting == targetNesting { onHeightChange?() }
+        }
     }
+
+    private var targetNesting: CGFloat { kind.indent > 0 ? 1 : 0 }
 
     override class func defaultAnimation(forKey key: NSAnimatablePropertyKey) -> Any? {
         if key == #keyPath(nesting) { return CABasicAnimation() }
@@ -72,7 +82,7 @@ private final class SidebarRowView: NSTableRowView {
     func setKind(_ next: Kind, animated: Bool) {
         guard kind != next else { return }
         kind = next
-        let progress: CGFloat = next.indent > 0 ? 1 : 0
+        let progress = targetNesting
         if animated {
             needsLayout = true
             animator().nesting = progress
@@ -82,7 +92,11 @@ private final class SidebarRowView: NSTableRowView {
     }
 
     private func sessionRect(indent: CGFloat) -> NSRect {
-        var rect = Kind.standalone.contentRect(in: bounds)
+        // The native row bounds may already describe the destination during a
+        // move. Draw the highlight and lay out the host from the same sample.
+        var area = bounds
+        if let reflow { area.size.height = reflow.height }
+        var rect = Kind.standalone.contentRect(in: area)
         rect.origin.x += indent
         rect.size.width -= indent
         return rect
@@ -94,7 +108,7 @@ private final class SidebarRowView: NSTableRowView {
 
     // Only the content indents; every highlight shares the toolbar gutter.
     private var highlight: NSBezierPath {
-        let background = Kind.standalone.contentRect(in: bounds)
+        let background = sessionRect(indent: 0)
         return NSBezierPath(roundedRect: background, xRadius: 8, yRadius: 8)
     }
 
@@ -256,7 +270,8 @@ struct NativeOutline: NSViewRepresentable {
                     if let rowView = rowView as? SidebarRowView {
                         let kind = self.kind(for: id)
                         let old = previous.sessions[id], new = next.tree.sessions[id]
-                        if rowView.kind != kind || old?.session.title != new?.session.title || old?.children.count != new?.children.count {
+                        if self.reflows[id] == nil && (rowView.kind != kind || old?.session.title != new?.session.title
+                            || old?.children.count != new?.children.count) {
                             changedHeights.insert(row)
                         }
                         rowView.setKind(kind, animated: animate)
@@ -291,14 +306,15 @@ struct NativeOutline: NSViewRepresentable {
                 diff(id)
             }
             guard !removed.isEmpty || !inserted.isEmpty else { return }
-            outline.beginUpdates()
             if removed.count == 1, inserted.count == 1, removed[0].id == inserted[0].id {
                 let from = removed[0], to = inserted[0]
                 if animate, (from.parent == nil) != (to.parent == nil), new.sessions[from.id] != nil {
                     prepareReflow(from.id, in: outline)
                 }
+                outline.beginUpdates()
                 outline.moveItem(at: from.index, inParent: from.parent, to: to.index, inParent: to.parent)
             } else {
+                outline.beginUpdates()
                 // CollectionDifference supplies descending removals, then ascending insertions.
                 for entry in removed { outline.removeItems(at: [entry.index], inParent: entry.parent, withAnimation: .effectFade) }
                 for entry in inserted { outline.insertItems(at: [entry.index], inParent: entry.parent, withAnimation: .effectFade) }
@@ -313,22 +329,23 @@ struct NativeOutline: NSViewRepresentable {
             let index = outline.row(forItem: item)
             guard index >= 0, let row = outline.rowView(atRow: index, makeIfNecessary: false) as? SidebarRowView else { return }
             let next = kind(for: id)
-            let start = outline.rect(ofRow: index).height
+            // Capture the displayed source before beginUpdates can query the
+            // destination layout. On reversal keep the original endpoints.
+            let start = row.bounds.height
             let end = measuredHeight(id, in: outline)
-            guard start != end, next.indent != row.kind.indent else { return }
-            let reflow = SessionReflow(root: next == .standalone ? end : start,
-                                       nested: next == .standalone ? start : end,
-                                       nesting: row.nesting)
+            guard next.indent != row.kind.indent, start != end || row.reflow != nil else { return }
+            let reflow = row.reflow ?? SessionReflow(root: next == .standalone ? end : start,
+                nested: next == .standalone ? start : end,
+                nesting: row.nesting)
+            row.reflow = reflow
             reflows[id] = reflow
-            row.onNestingChange = { [weak self, weak outline, weak row] progress in
-                guard let self, let outline, self.reflows[id] === reflow else { return }
-                let oldHeight = reflow.height
-                reflow.nesting = progress
-                if progress == (next == .standalone ? 0 : 1) {
+            row.onHeightChange = { [weak self, weak outline, weak row] in
+                guard let self, let outline, let row, self.reflows[id] === reflow else { return }
+                if reflow.nesting == (next == .standalone ? 0 : 1) {
                     self.reflows[id] = nil
-                    row?.onNestingChange = nil
+                    row.reflow = nil
+                    row.onHeightChange = nil
                 }
-                guard reflow.height != oldHeight else { return }
                 let index = outline.row(forItem: item)
                 guard index >= 0 else { return }
                 NSAnimationContext.runAnimationGroup { context in
