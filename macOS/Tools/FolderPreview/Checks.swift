@@ -170,9 +170,14 @@ extension PreviewDemo {
         let tall = list.rect(ofRow: list.row(forItem: session)).height
         var short: CGFloat = 0
         for nested in [false, true] {
+            let sourceHeight = list.rect(ofRow: list.row(forItem: session)).height
             guard organizer.move(session, to: nested ? folder : nil, at: nested ? nil : 0) else {
                 throw ExecError("Could not change session depth")
             }
+            // Drag tracking can request another measurement after the drop
+            // changes membership but before the outline consumes the new tree.
+            let measured = list.delegate?.outlineView?(list, heightOfRowByItem: session as NSUUID)
+            guard measured == sourceHeight else { throw ExecError("Premature height change during drop") }
             var samples: [CGFloat] = []
             var heights: [CGFloat] = []
             var positions: [CGFloat] = []

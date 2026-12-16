@@ -309,7 +309,7 @@ struct NativeOutline: NSViewRepresentable {
             if removed.count == 1, inserted.count == 1, removed[0].id == inserted[0].id {
                 let from = removed[0], to = inserted[0]
                 if animate, (from.parent == nil) != (to.parent == nil), new.sessions[from.id] != nil {
-                    prepareReflow(from.id, in: outline)
+                    prepareReflow(from.id, previous: old, in: outline)
                 }
                 outline.beginUpdates()
                 outline.moveItem(at: from.index, inParent: from.parent, to: to.index, inParent: to.parent)
@@ -324,19 +324,20 @@ struct NativeOutline: NSViewRepresentable {
 
         // A move asks for the destination height before the cell changes width.
         // Supply the in-flight height instead, using the same clock as its inset.
-        private func prepareReflow(_ id: UUID, in outline: NSOutlineView) {
+        private func prepareReflow(_ id: UUID, previous: OutlineTree, in outline: NSOutlineView) {
             let item = object(id)
             let index = outline.row(forItem: item)
             guard index >= 0, let row = outline.rowView(atRow: index, makeIfNecessary: false) as? SidebarRowView else { return }
             let next = kind(for: id)
-            // Capture the displayed source before beginUpdates can query the
-            // destination layout. On reversal keep the original endpoints.
-            let start = row.bounds.height
-            let end = measuredHeight(id, in: outline)
-            guard next.indent != row.kind.indent, start != end || row.reflow != nil else { return }
-            let reflow = row.reflow ?? SessionReflow(root: next == .standalone ? end : start,
-                nested: next == .standalone ? start : end,
-                nesting: row.nesting)
+            guard next.indent != row.kind.indent else { return }
+            // AppKit may have queried (or applied) the destination height while
+            // tracking the drop. Never infer the source layout from live bounds.
+            let root = measuredHeight(id, in: outline, kind: .standalone)
+            let nested = measuredHeight(id, in: outline, kind: .nested)
+            guard root != nested || row.reflow != nil else { return }
+            let reflow = row.reflow ?? SessionReflow(root: root, nested: nested, nesting: row.nesting)
+            let topLevel = next == .standalone ? owner.tree : previous
+            reflow.shortcut = topLevel.shortcuts.first { $0.session.id == id }?.number
             row.reflow = reflow
             reflows[id] = reflow
             row.onHeightChange = { [weak self, weak outline, weak row] in
@@ -370,8 +371,9 @@ struct NativeOutline: NSViewRepresentable {
 
         private func kind(for id: UUID) -> SidebarRowView.Kind {
             if owner.tree.folders[id] != nil { return .heading }
-            guard owner.organizer.membership[id] != nil else { return .standalone }
-            return .nested
+            // Use the same immutable snapshot as the outline data source. The
+            // organizer already holds the new membership before updateNSView.
+            return owner.tree.nestedIDs.contains(id) ? .nested : .standalone
         }
 
         // Automatic height corrections during expansion cancel the child slide.
@@ -379,11 +381,11 @@ struct NativeOutline: NSViewRepresentable {
         // at its final width before AppKit starts the native animation.
         func outlineView(_ view: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
             guard let id = item as? UUID else { return -1 }
-            return reflows[id]?.height ?? measuredHeight(id, in: view)
+            return reflows[id]?.height ?? measuredHeight(id, in: view, kind: kind(for: id))
         }
 
-        private func measuredHeight(_ id: UUID, in view: NSOutlineView) -> CGFloat {
-            let width = kind(for: id).contentRect(in: view.bounds).width
+        private func measuredHeight(_ id: UUID, in view: NSOutlineView, kind: SidebarRowView.Kind) -> CGFloat {
+            let width = kind.contentRect(in: view.bounds).width
             guard width > 0 else { return -1 }
             let cell = NSHostingView(rootView: owner.content(id).frame(width: width))
             return cell.fittingSize.height + SidebarLayoutMetrics.rowGap

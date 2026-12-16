@@ -35,6 +35,7 @@ struct OutlineTree {
     let folders: [UUID: FolderSection]
     let sessions: [UUID: SidebarSessionGroup]
     let children: [UUID: [UUID]]
+    let nestedIDs: Set<UUID>
 
     init(_ groups: [SidebarSessionGroup], folders values: [Folder], order: [UUID]) {
         let byID = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
@@ -43,6 +44,7 @@ struct OutlineTree {
             (folder.id, FolderSection(folder: folder, groups: folder.sessions.compactMap { byID[$0] }))
         })
         children = folders.mapValues { $0.groups.map(\.id) }
+        nestedIDs = Set(children.values.joined())
         roots = order
     }
 

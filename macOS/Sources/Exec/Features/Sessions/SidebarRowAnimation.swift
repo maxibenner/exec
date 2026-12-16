@@ -3,6 +3,7 @@ import SwiftUI
 @Observable final class SessionReflow {
     let root: CGFloat
     let nested: CGFloat
+    var shortcut: Int?
     var nesting: CGFloat
     var height: CGFloat { root + ((nested - root) * nesting).rounded() }
 
@@ -15,6 +16,17 @@ import SwiftUI
 
 extension EnvironmentValues {
     @Entry var sessionReflow: SessionReflow?
+}
+
+/// Keep ordinary renames clipped, but let the two endpoint layouts dissolve
+/// at their natural height while the folder move controls the title frame.
+struct SidebarTitleClip: ViewModifier {
+    @Environment(\.sessionReflow) private var reflow
+
+    func body(content: Content) -> some View {
+        let overflow = reflow.map { $0.nested - $0.height } ?? 0
+        content.clipShape(Rectangle().inset(by: -overflow))
+    }
 }
 
 /// Animate the allocated family height, not only its drawing. A native List row

@@ -102,7 +102,7 @@ struct SessionSidebar: View {
                 .accessibilityAddTraits(store.sidebarSelectionID == session.id ? [.isSelected] : [])
                 .fixedSize(horizontal: false, vertical: true)
                 .modifier(SidebarAnimatedHeight(animation: reduceMotion ? nil : .easeInOut(duration: 0.17)))
-                .clipped()
+                .modifier(SidebarTitleClip())
             // Animate child changes independently so the footer follows the title
             // without a second height animation on the enclosing row.
             VStack(alignment: .leading, spacing: 0) {
@@ -274,13 +274,20 @@ private struct SessionChildConnector: View {
 }
 
 private struct SessionRowMetadata: View {
+    @Environment(\.sessionReflow) private var reflow
     let session: SessionSummary
     let shortcut: Int?
 
     var body: some View {
         HStack {
-            if let shortcut {
+            if let shortcut = shortcut ?? reflow?.shortcut, reflow?.nesting != 1 {
+                // The shortcut appears at the root. Give its space back gradually
+                // as the row indents so the workspace doesn't jump sideways.
+                let progress = reflow?.nesting ?? 0
                 Text("⌘\(shortcut)").monospacedDigit().fixedSize()
+                    .opacity(1 - progress)
+                    .padding(.leading, -progress * SidebarLayoutMetrics.folderIndent)
+                    .accessibilityHidden(progress > 0)
                     .help("Switch to session (⌘\(shortcut))")
                     .accessibilityLabel("Keyboard shortcut: Command \(shortcut)")
             }
@@ -393,15 +400,18 @@ struct SessionRow: View {
             // Lay out both line breaks at their actual endpoint widths. Only the
             // title dissolves; subagents and metadata move together below it.
             let progress = reflow.nesting
+            // Dissolve the second line before the footer reaches it, rather
+            // than shearing through glyphs with the interpolated title frame.
+            let wrappedOpacity = min(1, max(0, (progress - 0.45) / 0.55))
             text.fixedSize(horizontal: false, vertical: true)
                 .padding(.trailing, (1 - progress) * SidebarLayoutMetrics.folderIndent)
-                .opacity(progress)
+                .opacity(wrappedOpacity)
                 .padding(.bottom, reflow.height - reflow.nested)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .overlay(alignment: .topLeading) {
                     text.fixedSize(horizontal: false, vertical: true)
                         .padding(.trailing, -progress * SidebarLayoutMetrics.folderIndent)
-                        .opacity(1 - progress)
+                        .opacity(1 - wrappedOpacity)
                         .accessibilityHidden(true)
                 }
         } else {
