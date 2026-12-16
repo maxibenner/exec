@@ -132,9 +132,6 @@ struct SessionSidebar: View {
                 }
                 SessionRowMetadata(session: session, shortcut: shortcutIDs.firstIndex(of: session.id).map { $0 + 1 })
                     .padding(.top, 3).padding(.bottom, 5)
-                    #if FOLDER_MOTION_CHECK
-                    .background(FolderFooterProbe())
-                    #endif
                     .contentShape(Rectangle())
                     .modifier(pressFeedback(session.id))
                     .onTapGesture { activate(session.id) }
@@ -279,18 +276,12 @@ private struct SessionRowMetadata: View {
     let shortcut: Int?
 
     var body: some View {
+        // The root shortcut occupies exactly the space used by folder indentation.
+        // Keep the workspace anchored as the native cell's leading edge moves.
+        let number = shortcut ?? reflow?.shortcut
+        let progress = reflow?.nesting ?? 0
+        let indent = SidebarLayoutMetrics.folderIndent
         HStack {
-            if let shortcut = shortcut ?? reflow?.shortcut, reflow?.nesting != 1 {
-                // The shortcut appears at the root. Give its space back gradually
-                // as the row indents so the workspace doesn't jump sideways.
-                let progress = reflow?.nesting ?? 0
-                Text("⌘\(shortcut)").monospacedDigit().fixedSize()
-                    .opacity(1 - progress)
-                    .padding(.leading, -progress * SidebarLayoutMetrics.folderIndent)
-                    .accessibilityHidden(progress > 0)
-                    .help("Switch to session (⌘\(shortcut))")
-                    .accessibilityLabel("Keyboard shortcut: Command \(shortcut)")
-            }
             if let workspace = session.workspace, !workspace.isEmpty {
                 Text(URL(fileURLWithPath: workspace).lastPathComponent).lineLimit(1).help(workspace)
             } else { Text("—") }
@@ -298,6 +289,21 @@ private struct SessionRowMetadata: View {
             if !session.unreadable {
                 Text(session.updatedAt, format: .dateTime.month(.abbreviated).day()).fixedSize()
                     .help(session.updatedAt.formatted(date: .long, time: .shortened))
+            }
+        }
+        #if FOLDER_MOTION_CHECK
+        .background(FolderFooterProbe())
+        #endif
+        .padding(.leading, number == nil ? 0 : (1 - progress) * indent)
+        .overlay(alignment: .leading) {
+            if let number, progress < 1 {
+                Text("⌘\(number)").monospacedDigit().fixedSize()
+                    .offset(x: -progress * indent)
+                    // Finish fading before the glyphs hit the host's left edge.
+                    .opacity(max(0, 1 - 1.5 * progress))
+                    .accessibilityHidden(progress > 0)
+                    .help("Switch to session (⌘\(number))")
+                    .accessibilityLabel("Keyboard shortcut: Command \(number)")
             }
         }
         .font(.caption2).foregroundStyle(.secondary)
@@ -396,7 +402,7 @@ struct SessionRow: View {
 
     @ViewBuilder private var title: some View {
         let text = Text(verbatim: session.title).font(.body.weight(.regular)).lineLimit(2)
-        if let reflow, reflow.nesting > 0, reflow.nesting < 1 {
+        if let reflow, reflow.root != reflow.nested, reflow.nesting > 0, reflow.nesting < 1 {
             // Lay out both line breaks at their actual endpoint widths. Only the
             // title dissolves; subagents and metadata move together below it.
             let progress = reflow.nesting

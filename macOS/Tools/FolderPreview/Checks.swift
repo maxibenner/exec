@@ -19,7 +19,8 @@ extension PreviewDemo {
             throw ExecError("Expected Auto as the default folder color")
         }
         try await checkExpansionMotion()
-        try await checkIndentMotion()
+        try await checkIndentMotion(width: 264, wraps: true)
+        try await checkIndentMotion(width: 320, wraps: false)
         let target = organizer.folders[1].id
         organizer.move(first, to: target)
         await store.waitForNavigation()
@@ -56,7 +57,8 @@ extension PreviewDemo {
                 throw ExecError("Missing session cell")
             }
             outline.layoutSubtreeIfNeeded()
-            let frame = cell.convert(cell.bounds, to: outline)
+            guard let content = find(NSHostingView<AnyView>.self, in: cell) else { throw ExecError("Missing hosted row") }
+            let frame = content.convert(content.bounds, to: outline)
             guard frame.minX == left, frame.maxX == outline.bounds.maxX - right else {
                 throw ExecError("Unexpected sidebar inset: \(frame) in \(outline.bounds)")
             }
@@ -87,7 +89,8 @@ extension PreviewDemo {
         organizer.editing = nil
         // The row is still drawn while collapsing even after it loses its index.
         guard let outgoing = outline.rowView(atRow: outline.row(forItem: first), makeIfNecessary: true),
-              let cell = outgoing.view(atColumn: 0) as? NSView else { throw ExecError("Missing nested session") }
+              let container = outgoing.view(atColumn: 0) as? NSView,
+              let cell = find(NSHostingView<AnyView>.self, in: container) else { throw ExecError("Missing nested session") }
         let before = cell.frame
         outline.animator().collapseItem(target)
         outgoing.needsLayout = true
@@ -150,11 +153,11 @@ extension PreviewDemo {
         throw ExecError("Expanded sessions did not slide down beneath the heading")
     }
 
-    private func checkIndentMotion() async throws {
+    private func checkIndentMotion(width: CGFloat, wraps: Bool) async throws {
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
         let host = NSHostingView(rootView: SessionSidebar(store: store, open: windows.openSession, delete: { _ in })
             .environment(organizer).environment(windows))
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 264, height: 700),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 700),
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = host
         window.alphaValue = 0
@@ -166,8 +169,14 @@ extension PreviewDemo {
         let folder = organizer.folders[0].id
         let session = first
         try await Task.sleep(for: .milliseconds(350))
-        // At this width the first title wraps only inside the folder.
-        let tall = list.rect(ofRow: list.row(forItem: session)).height
+        // Both widths exercise the shortcut; only the narrow layout also wraps.
+        let sourceRow = list.row(forItem: session)
+        let tall = list.rect(ofRow: sourceRow).height
+        guard let source = list.view(atColumn: 0, row: sourceRow, makeIfNecessary: false),
+              let marker = find(FolderFooterProbe.Marker.self, in: source) else {
+            throw ExecError("Missing initial workspace position")
+        }
+        let expectedX = marker.convert(marker.bounds, to: list).minX
         var short: CGFloat = 0
         for nested in [false, true] {
             let sourceHeight = list.rect(ofRow: list.row(forItem: session)).height
@@ -194,15 +203,26 @@ extension PreviewDemo {
                 }
                 let rect = layer.convert(layer.bounds, to: host)
                 let gap = cell.isFlipped ? host.bounds.maxY - rect.maxY : rect.minY
-                guard abs(gap - 4) <= 1 else {
+                // Measure the workspace itself, inside the 5 pt footer padding.
+                guard let outline = list.layer?.presentation() else { throw ExecError("Missing outline layer") }
+                let workspaceX = layer.convert(layer.bounds, to: outline).minX
+                guard let content = find(NSHostingView<AnyView>.self, in: cell)?.layer?.presentation() else {
+                    throw ExecError("Missing hosted row during move")
+                }
+                let contentFrame = content.convert(content.bounds, to: outline)
+                guard abs(workspaceX - expectedX) <= 1 else {
+                    throw ExecError("Shortcut shifted workspace: \(workspaceX), expected \(expectedX), width \(width), nested \(nested), frame \(contentFrame)")
+                }
+                guard abs(gap - (4 + 5)) <= 1 else {
                     throw ExecError("Metadata gap during folder move: \(gap), cell \(cell.frame), footer \(rect)")
                 }
-                samples.append(cell.frame.minX)
-                heights.append(cell.frame.height + SidebarLayoutMetrics.rowGap)
+                samples.append(contentFrame.minX)
+                heights.append(contentFrame.height + SidebarLayoutMetrics.rowGap)
             }
             if !nested { short = heights.last ?? tall }
-            guard short < tall, heights.last == (nested ? tall : short),
-                  Set(heights.filter { $0 > short && $0 < tall }).count >= 2,
+            let intermediate = Set(heights.filter { $0 > short && $0 < tall })
+            let validHeight = wraps ? short < tall && intermediate.count >= 2 : short == tall
+            guard validHeight, heights.last == (nested ? tall : short),
                   Set(positions.map { $0.rounded() }).count >= 4 else {
                 throw ExecError("Expected height and vertical motion during title reflow: \(heights), \(positions)")
             }

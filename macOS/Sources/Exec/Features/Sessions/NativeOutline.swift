@@ -16,11 +16,18 @@ private final class SidebarCell: NSTableCellView {
         addSubview(host)
     }
 
+    var indent: CGFloat = 0 {
+        didSet { if indent != oldValue { needsLayout = true } }
+    }
+
     override func layout() {
         super.layout()
-        // AppKit temporarily restores its own insets during animated moves.
-        // Size from current bounds, never from accumulated frame changes.
-        if host.frame != bounds { host.frame = bounds }
+        // AppKit animates the cell frame during a move. Apply the indentation
+        // to its content instead so each sample is used without a second tween.
+        var frame = bounds
+        frame.origin.x += indent
+        frame.size.width = max(0, frame.width - indent)
+        if host.frame != frame { host.frame = frame }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -91,15 +98,12 @@ private final class SidebarRowView: NSTableRowView {
         }
     }
 
-    private func sessionRect(indent: CGFloat) -> NSRect {
+    private var sessionRect: NSRect {
         // The native row bounds may already describe the destination during a
         // move. Draw the highlight and lay out the host from the same sample.
         var area = bounds
         if let reflow { area.size.height = reflow.height }
-        var rect = Kind.standalone.contentRect(in: area)
-        rect.origin.x += indent
-        rect.size.width -= indent
-        return rect
+        return Kind.standalone.contentRect(in: area)
     }
 
     var showsSelection = false {
@@ -108,8 +112,7 @@ private final class SidebarRowView: NSTableRowView {
 
     // Only the content indents; every highlight shares the toolbar gutter.
     private var highlight: NSBezierPath {
-        let background = sessionRect(indent: 0)
-        return NSBezierPath(roundedRect: background, xRadius: 8, yRadius: 8)
+        NSBezierPath(roundedRect: sessionRect, xRadius: 8, yRadius: 8)
     }
 
     override var interiorBackgroundStyle: NSView.BackgroundStyle {
@@ -136,8 +139,9 @@ private final class SidebarRowView: NSTableRowView {
             let x = bounds.maxX - headingInset - button.frame.width
             if button.frame.minX != x { button.frame.origin.x = x }
         }
-        let frame = kind == .heading ? kind.contentRect(in: bounds) : sessionRect(indent: nesting * SidebarLayoutMetrics.folderIndent)
+        let frame = kind == .heading ? kind.contentRect(in: bounds) : sessionRect
         if !frame.isEmpty, cell.frame != frame { cell.frame = frame }
+        (cell as? SidebarCell)?.indent = nesting * SidebarLayoutMetrics.folderIndent
     }
 }
 
@@ -334,10 +338,11 @@ struct NativeOutline: NSViewRepresentable {
             // tracking the drop. Never infer the source layout from live bounds.
             let root = measuredHeight(id, in: outline, kind: .standalone)
             let nested = measuredHeight(id, in: outline, kind: .nested)
-            guard root != nested || row.reflow != nil else { return }
-            let reflow = row.reflow ?? SessionReflow(root: root, nested: nested, nesting: row.nesting)
             let topLevel = next == .standalone ? owner.tree : previous
-            reflow.shortcut = topLevel.shortcuts.first { $0.session.id == id }?.number
+            let shortcut = topLevel.shortcuts.first { $0.session.id == id }?.number
+            guard root != nested || shortcut != nil || row.reflow != nil else { return }
+            let reflow = row.reflow ?? SessionReflow(root: root, nested: nested, nesting: row.nesting)
+            reflow.shortcut = shortcut
             row.reflow = reflow
             reflows[id] = reflow
             row.onHeightChange = { [weak self, weak outline, weak row] in
