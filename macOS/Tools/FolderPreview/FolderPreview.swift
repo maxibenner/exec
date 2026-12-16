@@ -84,18 +84,25 @@ struct FolderPreview: App {
 
 private struct PreviewWindow: View {
     let demo: PreviewDemo
+    @State private var cue = FolderCue.guide
     private var store: ChatLibrary { demo.store }
     private var windows: SessionWindows { demo.windows }
     var body: some View {
         ChatWindowLayout(initiallyShowsSidebar: true, sidebarRevealRequest: windows.sidebarRevealRequest) {
             SessionSidebar(store: store, open: windows.openSession, delete: { windows.requestSessionDeletion($0.id) })
+                .environment(\.folderCue, cue)
+                .id(cue) // Re-measure wrapped titles when indentation changes.
                 .modifier(SidebarUpdateFooter(showsUpdate: false) {
                     SidebarNewSessionButton(action: windows.newConversation)
                         .disabled(!store.canNavigate)
                         .padding(SidebarLayoutMetrics.edgeInset)
                 } banner: { EmptyView() })
         } detail: {
-            ChatView(store: store, windows: windows)
+            VStack(spacing: 0) {
+                FolderCuePicker(cue: $cue)
+                Divider()
+                ChatView(store: store, windows: windows)
+            }
         }
         .environment(windows)
     }

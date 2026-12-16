@@ -70,6 +70,10 @@ struct SessionSidebar: View {
             } else {
                 FolderRows(tree: tree, store: store) { group in
                     sessionRow(group, shortcutIDs: shortcutIDs)
+                        #if FOLDER_PREVIEW
+                        .modifier(FolderCueStyle(cue: environment.folderCue, id: group.id,
+                                                 parent: organizer.membership[group.id], tree: tree))
+                        #endif
                 }
                 .environment(organizer)
             }
