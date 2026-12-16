@@ -120,7 +120,7 @@ extension PreviewDemo {
         window.orderBack(nil)
         defer { window.orderOut(nil); window.contentView = nil }
         host.layoutSubtreeIfNeeded()
-        guard let list = find(FolderOutline.self, in: host) else { throw ExecError("Missing outline") }
+        guard let list = find(NSOutlineView.self, in: host) else { throw ExecError("Missing outline") }
         let folder = organizer.folders[0].id
         let header = list.row(forItem: folder)
         let last = header + organizer.membership.values.filter { $0 == folder }.count
@@ -211,49 +211,36 @@ extension PreviewDemo {
         window.contentView = host
         defer { window.contentView = nil }
         host.layoutSubtreeIfNeeded()
-        guard let list = find(FolderOutline.self, in: host),
+        guard let list = find(NSOutlineView.self, in: host),
               let data = list.dataSource as? NativeOutline.Coordinator else { throw ExecError("Missing native outline") }
         let drag = TestDrag(list)
         defer { drag.draggingPasteboard.releaseGlobally() }
         let prior = tree()
         let header = list.row(forItem: folder)
-        guard let cell = list.view(atColumn: 0, row: header, makeIfNecessary: true) else { throw ExecError("Missing heading") }
-        let content = cell.convert(cell.bounds, to: list)
-        let heading = NSRect(x: 0, y: content.minY - SidebarLayoutMetrics.rowGap / 2,
-                             width: list.bounds.width, height: content.height + SidebarLayoutMetrics.rowGap)
+        // AppKit draws insertion feedback. Verify the proposed operations and model instead.
+        let rect = list.rect(ofRow: header)
+        drag.draggingLocation = list.convert(NSPoint(x: rect.midX, y: rect.midY), to: nil)
         guard let rootWriter = data.outlineView(list, pasteboardWriterForItem: folder),
               drag.draggingPasteboard.writeObjects([rootWriter]),
               data.outlineView(list, validateDrop: drag, proposedItem: nil, proposedChildIndex: header) == [],
-              data.outlineView(list, validateDrop: drag, proposedItem: nil, proposedChildIndex: header + 1) == [],
-              list.feedback == nil else { throw ExecError("Unchanged root order showed an insertion line") }
+              data.outlineView(list, validateDrop: drag, proposedItem: nil, proposedChildIndex: header + 1) == [] else { throw ExecError("Unchanged root order showed an insertion line") }
         drag.draggingPasteboard.clearContents()
         guard let writer = data.outlineView(list, pasteboardWriterForItem: source),
               drag.draggingPasteboard.writeObjects([writer]),
               data.outlineView(list, validateDrop: drag, proposedItem: folder, proposedChildIndex: drop) == .move,
-              list.feedback == .folder(heading),
               data.outlineView(list, validateDrop: drag, proposedItem: expected.last, proposedChildIndex: drop) == .move,
-              case .insertion = list.feedback,
               data.outlineView(list, validateDrop: drag, proposedItem: folder, proposedChildIndex: 1) == [],
-              list.feedback == nil,
               data.outlineView(list, validateDrop: drag, proposedItem: folder, proposedChildIndex: 2) == [],
-              list.feedback == nil,
               data.outlineView(list, validateDrop: drag, proposedItem: folder, proposedChildIndex: 0) == .move,
-              case .insertion(let inner) = list.feedback,
-              inner.midY == list.rect(ofRow: header + 1).minY,
               data.outlineView(list, validateDrop: drag, proposedItem: folder, proposedChildIndex: expected.count) == .move,
-              case .insertion(let last) = list.feedback, last.width == inner.width,
               data.outlineView(list, validateDrop: drag, proposedItem: nil, proposedChildIndex: 0) == .move,
-              case .insertion(let top) = list.feedback, list.visibleRect.contains(top), list.bounds.contains(top), top.maxY < content.minY,
               data.outlineView(list, validateDrop: drag, proposedItem: nil, proposedChildIndex: 1) == .move,
-              case .insertion(let middle) = list.feedback, middle.minX == top.minX, middle.width == top.width,
-              inner.minX > middle.minX, inner.maxX == middle.maxX,
               data.outlineView(list, validateDrop: drag, proposedItem: empty.id, proposedChildIndex: drop) == .move,
-              list.feedback == .folder(list.rect(ofRow: list.row(forItem: empty.id))),
               tree().roots == prior.roots, tree().children == prior.children else {
-            throw ExecError("Incorrect insertion geometry or premature row movement")
+            throw ExecError("Incorrect drop validation or premature row movement")
         }
         guard data.outlineView(list, acceptDrop: drag, item: empty.id, childIndex: drop),
-              list.feedback == nil, tree().children[empty.id] == [source], tree().folders[empty.id]?.expanded == false else {
+              tree().children[empty.id] == [source], tree().folders[empty.id]?.expanded == false else {
             throw ExecError("Failed to file session in empty folder")
         }
         await store.waitForNavigation()
