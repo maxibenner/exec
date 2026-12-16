@@ -671,10 +671,10 @@ import Observation
             try await next.copyConversation(from: source, investigation: investigation)
             if investigation != nil {
                 // The fork is already durable. A catalog failure must not invite a second fork.
-                do { try await next.didCheckpoint?() }
+                do { try await self.checkpoint(next, forkedFrom: source.currentSessionID) }
                 catch { next.error = error.localizedDescription }
             } else {
-                try await next.didCheckpoint?()
+                try await self.checkpoint(next, forkedFrom: source.currentSessionID)
             }
             try Task.checkCancellation()
             if investigation == nil, source.composerDraft == commandDraft, let command = commandDraft.command,
@@ -1026,18 +1026,7 @@ import Observation
         }
         conversation.didCheckpoint = { [weak self, weak conversation] in
             guard let self, let conversation else { return }
-            if let id = conversation.currentSessionID, !self.savedSummaries.contains(where: { $0.id == id }),
-               self.registeringIDs.insert(id).inserted {
-                defer { self.registeringIDs.remove(id) }
-                self.sidebarOrder.removeAll { $0 == id }
-                self.sidebarOrder.insert(id, at: 0)
-                try await self.sessions.update { config in
-                    config.order.removeAll { $0 == id }
-                    config.order.insert(id, at: 0)
-                }
-            }
-            try await self.refreshCatalog()
-            if conversation === self.current { self.persistSelection() }
+            try await self.checkpoint(conversation)
         }
         conversation.didObserveCompletion = { [weak self, weak conversation] operationID, hadSnapshot in
             guard let self, let conversation, let id = conversation.currentSessionID,
@@ -1051,6 +1040,26 @@ import Observation
             self.trimConversations()
         }
     }
+    private func checkpoint(_ conversation: ChatStore, forkedFrom sourceID: UUID? = nil) async throws {
+        // A catalog refresh can discover a fork before its creation request returns.
+        if let id = conversation.currentSessionID,
+           sourceID != nil || !savedSummaries.contains(where: { $0.id == id }),
+           registeringIDs.insert(id).inserted {
+            defer { registeringIDs.remove(id) }
+            sidebarOrder.removeAll { $0 == id }
+            sidebarOrder.insert(id, at: 0)
+            try await sessions.update { config in
+                config.order.removeAll { $0 == id }
+                config.order.insert(id, at: 0)
+                if let sourceID, let index = config.folders.firstIndex(where: { $0.sessions.contains(sourceID) }) {
+                    config.folders[index].sessions.insert(id, at: 0)
+                }
+            }
+        }
+        try await refreshCatalog()
+        if conversation === current { persistSelection() }
+    }
+
     private func remember(_ conversation: ChatStore) {
         if !openConversations.contains(where: { $0 === conversation }) { openConversations.append(conversation) }
         if let id = conversation.currentSessionID, !sidebarOrder.contains(id),
