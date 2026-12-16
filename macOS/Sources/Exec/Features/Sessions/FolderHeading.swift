@@ -48,6 +48,7 @@ struct FolderHeading: View {
     @Environment(\.backgroundProminence) private var prominence
     @State private var pressedID: UUID?
     let section: FolderSection
+    let titleColor: Color
 
     var body: some View {
         outline(section.folder).frame(maxWidth: .infinity, alignment: .leading)
@@ -58,6 +59,7 @@ struct FolderHeading: View {
             Image(systemName: "folder.fill").frame(width: 16)
                 .foregroundStyle(prominence == .increased ? AnyShapeStyle(.white) : AnyShapeStyle(folder.tint.color.gradient))
             Text(folder.name).fontWeight(.semibold).lineLimit(1)
+                .foregroundStyle(prominence == .increased ? .white : titleColor)
             Spacer(minLength: 4)
         }
         // Match a session title without its metadata line.

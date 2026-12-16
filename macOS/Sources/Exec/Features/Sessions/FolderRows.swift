@@ -13,8 +13,7 @@ struct FolderRows<Row: View>: View {
         let titleColor = Color(Color.primary.resolve(in: environment))
         NativeOutline(tree: tree, organizer: organizer, store: store, selected: store.sidebarSelectionID) { id in
             if let folder = tree.folders[id] {
-                return AnyView(FolderHeading(section: folder)
-                    .foregroundStyle(titleColor)
+                return AnyView(FolderHeading(section: folder, titleColor: titleColor)
                     .environment(organizer).environment(windows))
             }
             guard let group = tree.sessions[id] else { return AnyView(EmptyView()) }
