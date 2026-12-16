@@ -10,6 +10,10 @@ struct AttachmentStripScrollView<Content: View>: View {
     @Environment(\.showChatImage) private var showChatImage
 
     var body: some View {
+        scrollView.clipShape(RoundedRectangle(cornerRadius: ChatImageAppearance.cornerRadius))
+    }
+
+    @ViewBuilder private var scrollView: some View {
         if scrollsWithTranscript {
             TranscriptAttachmentStrip(content: content
                 .foregroundStyle(.white)
