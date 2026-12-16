@@ -626,6 +626,7 @@ private struct ProbeWindow: View {
         var failures = (report.rejectedRoutes ?? []) + pollingFailures(report)
         failures += report.phases.flatMap(ownerFailures)
         let expected: [String: (rows: Int, children: Int)] = [
+            "title-wrap": (5, 0), "title-unwrap": (5, 0),
             "children-insert": (5, 3), "children-swap": (5, 3),
             "children-remove-one": (5, 2), "children-remove-all": (5, 0),
             "parent-insert-and-focus": (6, 0), "parent-move-and-echo": (6, 0),
@@ -706,6 +707,22 @@ private struct ProbeWindow: View {
                 }
                 if excursions < 2 { failures.append("Rollback did not exercise a pending reorder") }
             }
+            let titleChange = phase.name == "title-wrap" || phase.name == "title-unwrap"
+            if titleChange {
+                let changed = initial.intersection(final).filter { $0.hasPrefix("group:") &&
+                    abs(before.markers[$0]!.height - after.markers[$0]!.height) > 1 }
+                guard changed.count == 1, let group = changed.first else {
+                    failures.append("\(phase.name): expected one row to change height")
+                    continue
+                }
+                let footer = "footer:" + group.dropFirst("group:".count)
+                // Window coordinates are bottom-up. The padded footer and row
+                // should share their bottom edge even between settled frames.
+                if phase.samples.contains(where: { sample in
+                    guard let row = sample.markers[group], let metadata = sample.markers[footer] else { return true }
+                    return abs(row.y - metadata.y) > 1
+                }) { failures.append("\(phase.name): footer detached from row bottom") }
+            }
             if report.reduceMotion {
                 if phase.samples.contains(where: { !$0.animations.isEmpty }) { failures.append("\(phase.name): native animation with Reduce Motion") }
                 for key in keys {
@@ -726,6 +743,16 @@ private struct ProbeWindow: View {
                 continue
             }
             for key in initial.intersection(final) {
+                // Text adopts its new line count immediately. Check its top edge,
+                // not its bottom, while the allocated height and footer move.
+                if titleChange, key.hasPrefix("parent:"), let start = before.markers[key],
+                   start.height != after.markers[key]?.height {
+                    if phase.samples.contains(where: { sample in
+                        guard let frame = sample.markers[key] else { return true }
+                        return abs(frame.y + frame.height - start.y - start.height) > 1
+                    }) { failures.append("\(phase.name): title top moved") }
+                    continue
+                }
                 requireMovement(key, \.y)
                 if key.hasPrefix("group:") { requireMovement(key, \.height) }
             }
@@ -1363,6 +1390,15 @@ private struct ProbeWindow: View {
         } else if stress.cycles > 0 {
             phases = try await stressPhases(stress, host: host, library: library, transport: transport)
         } else {
+        var wrapped = parents
+        wrapped[0] = SidebarProbeTransport.snapshot(parentIDs[0], title: SidebarProbeTransport.longTitle)
+        for (name, rows) in [("title-wrap", wrapped), ("title-unwrap", parents)] {
+            phases.append(try await measure(name, host: host) {
+                await transport.install(rows)
+                try library.current.apply(rows[0].decoded(AgentSnapshot.self))
+                try await library.refreshSharedState()
+            })
+        }
         phases.append(try await measure("children-insert", host: host) {
             await transport.install(parents + children)
             try await library.refreshSharedState()

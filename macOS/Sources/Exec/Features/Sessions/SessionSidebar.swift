@@ -104,45 +104,53 @@ struct SessionSidebar: View {
                 .onTapGesture { activate(session.id) }
                 .accessibilityAction { activate(session.id) }
                 .accessibilityAddTraits(store.sidebarSelectionID == session.id ? [.isSelected] : [])
-            SidebarChildRows(children: group.children, animation: rowAnimation) { child in
-                SessionChildRowContent(child: child, store: store)
-                    // Include the native row gutters in the background, then
-                    // cancel that padding so the connector/text do not move.
-                    .padding(.horizontal, 16)
+                .fixedSize(horizontal: false, vertical: true)
+                .modifier(SidebarAnimatedHeight(animation: reduceMotion ? nil : .easeInOut(duration: 0.17)))
+                .clipped()
+            // Animate child changes independently so the footer follows the title
+            // without a second height animation on the enclosing row.
+            VStack(alignment: .leading, spacing: 0) {
+                SidebarChildRows(children: group.children, animation: rowAnimation) { child in
+                    SessionChildRowContent(child: child, store: store)
+                        // Include the native row gutters in the background, then
+                        // cancel that padding so the connector/text do not move.
+                        .padding(.horizontal, 16)
+                        .contentShape(Rectangle())
+                        .modifier(pressFeedback(child.id))
+                        .background {
+                            selectionShape
+                                .fill(store.sidebarSelectionID == child.id ? Color.primary.opacity(0.08) : Color.clear)
+                        }
+                        .padding(.horizontal, -16)
+                        .onTapGesture { activate(child.id) }
+                        .accessibilityAction { activate(child.id) }
+                        .accessibilityAction(named: "Delete Sub-agent") {
+                            if store.canDeleteSession(child.id) { delete(child) }
+                        }
+                        .accessibilityAddTraits(store.sidebarSelectionID == child.id ? [.isSelected] : [])
+                        .overlay {
+                            SessionContextMenu(items: [
+                                .action("Delete Sub-agent", enabled: store.canDeleteSession(child.id)) { delete(child) }
+                            ])
+                        }
+                }
+                SessionRowMetadata(session: session, shortcut: shortcutIDs.firstIndex(of: session.id).map { $0 + 1 })
+                    .padding(.top, 3).padding(.bottom, 5)
                     .contentShape(Rectangle())
-                    .modifier(pressFeedback(child.id))
-                    .background {
-                        selectionShape
-                            .fill(store.sidebarSelectionID == child.id ? Color.primary.opacity(0.08) : Color.clear)
-                    }
-                    .padding(.horizontal, -16)
-                    .onTapGesture { activate(child.id) }
-                    .accessibilityAction { activate(child.id) }
-                    .accessibilityAction(named: "Delete Sub-agent") {
-                        if store.canDeleteSession(child.id) { delete(child) }
-                    }
-                    .accessibilityAddTraits(store.sidebarSelectionID == child.id ? [.isSelected] : [])
+                    .modifier(pressFeedback(session.id))
+                    .onTapGesture { activate(session.id) }
+                    .accessibilityAction { activate(session.id) }
                     .overlay {
-                        SessionContextMenu(items: [
-                            .action("Delete Sub-agent", enabled: store.canDeleteSession(child.id)) { delete(child) }
-                        ])
+                        ParentSessionContextMenu(session: session, store: store,
+                            rename: { beginRenaming(session) }, delete: { delete(session) })
                     }
             }
-            SessionRowMetadata(session: session, shortcut: shortcutIDs.firstIndex(of: session.id).map { $0 + 1 })
-                .padding(.top, 3).padding(.bottom, 5)
-                .contentShape(Rectangle())
-                .modifier(pressFeedback(session.id))
-                .onTapGesture { activate(session.id) }
-                .accessibilityAction { activate(session.id) }
-                .overlay {
-                    ParentSessionContextMenu(session: session, store: store,
-                        rename: { beginRenaming(session) }, delete: { delete(session) })
-                }
+            .fixedSize(horizontal: false, vertical: true)
+            .modifier(SidebarAnimatedHeight(animation: rowAnimation))
         }
         .foregroundStyle(titleColor, detailColor)
         .frame(maxWidth: .infinity, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
-        .modifier(SidebarAnimatedHeight(animation: rowAnimation))
         // Inset the rows, not the scroll view, so its edge effect spans the sidebar.
         .padding(.horizontal, SidebarLayoutMetrics.edgeInset)
         .listRowBackground(

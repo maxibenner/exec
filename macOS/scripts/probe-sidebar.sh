@@ -27,7 +27,7 @@ for hook in '@Environment(\.accessibilityReduceMotion) private var reduceMotion'
     'accessibilityAddTraits(store.sidebarSelectionID == session.id' \
     '.frame(height: 22, alignment: .center)' \
     '.padding(.top, 3).padding(.bottom, 5)' \
-    '.modifier(SidebarAnimatedHeight(animation: rowAnimation))' \
+    '.foregroundStyle(titleColor, detailColor)' \
     '.onMove { offsets, destination in'; do
     require_once "$hook" "$sidebar"
 done
@@ -41,7 +41,7 @@ sed \
                         .background(SidebarProbeMarker(id: child.id, role: "child"))' \
   -e '/padding(.top, 3).padding(.bottom, 5)/a\
                         .background(SidebarProbeMarker(id: session.id, role: "footer"))' \
-  -e '/modifier(SidebarAnimatedHeight/a\
+  -e '/foregroundStyle(titleColor, detailColor)/a\
                 .background(SidebarProbeMarker(id: session.id, role: "group"))' \
   -e '/[.]onMove { offsets, destination in/,/^                    }$/ {
     s/[.]onMove {/.onMove(perform: SidebarProbeMove.capture {/
