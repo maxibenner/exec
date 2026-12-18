@@ -14,6 +14,24 @@ import ServiceManagement
             object: nil, suspensionBehavior: .deliverImmediately
         )
         receive(nil)
+
+        // Login registration survives Quit Exec Helper. Restore it only on a fresh app launch.
+        guard let configuration = Self.helperLaunchConfiguration(
+            status: SMAppService.loginItem(identifier: helperID).status,
+            running: !NSRunningApplication.runningApplications(withBundleIdentifier: helperID).isEmpty
+        ) else { return }
+        let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Library/LoginItems/QuickAssist.app")
+        NSWorkspace.shared.openApplication(at: helper, configuration: configuration) { _, error in
+            if let error { NSLog("Quick Assist launch failed: %@", error.localizedDescription) }
+        }
+    }
+
+    static func helperLaunchConfiguration(status: SMAppService.Status, running: Bool) -> NSWorkspace.OpenConfiguration? {
+        guard status == .enabled, !running else { return nil }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = false
+        configuration.createsNewApplicationInstance = false
+        return configuration
     }
 
     // A distributed notification is only a wakeup. Consume a recent helper request

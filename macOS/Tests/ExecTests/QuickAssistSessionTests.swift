@@ -1,7 +1,17 @@
 import AppKit
+import ServiceManagement
 
 @MainActor struct QuickAssistSessionTests {
     private let image = ImageAttachment(name: "Capture.png", mediaType: "image/png", data: Data([1]))
+
+    func helperStartup() throws {
+        let launch = QuickAssistReceiver.helperLaunchConfiguration
+        guard let config = launch(.enabled, false) else { throw CheckFailure(description: "Missing helper launch") }
+        try expect(!config.activates && !config.createsNewApplicationInstance)
+        try expect(launch(.enabled, true) == nil)
+        try expect(launch(.notRegistered, false) == nil && launch(.requiresApproval, false) == nil)
+        try expect(launch(.notFound, false) == nil)
+    }
 
     func continueInExec() async throws {
         let fixture = try await SidebarCreationFixture()

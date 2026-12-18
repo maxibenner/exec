@@ -153,6 +153,7 @@ import Foundation
             ("Navigation completion runs after cleanup and permits reentry", { try await NavigationCompletionTests().successRunsAfterCleanupAndAllowsReentry() }),
             ("Navigation completion never publishes failed opens or forks", { try await NavigationCompletionTests().failuresNeverPublishSuccess() }),
             ("Navigation completion ignores cancellation and superseded requests", { try await NavigationCompletionTests().cancellationAndSupersessionNeverPublishSuccess() }),
+            ("Quick Assist starts only an enabled missing helper", { try QuickAssistSessionTests().helperStartup() }),
             ("Quick Assist floats without a workspace and promotes the unsent capture", { try await QuickAssistSessionTests().continueInExec() }),
             ("Quick Assist allows removal and protects replacement images on discard", { try await QuickAssistSessionTests().discard() }),
             ("Finder service preserves the selection through startup without sending", { try await FinderServiceTests().startupSelection() }),
