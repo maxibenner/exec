@@ -155,6 +155,7 @@ impl PreparedTool for Render {
             .put(self.resource.id, "Private file preview".into(), preview.png)
             .await?;
         Ok(ToolOutput {
+            media: None,
             text: serde_json::to_string(&preview.facts)?,
             details: Some(ToolDetails::FileInspection { image }),
         })

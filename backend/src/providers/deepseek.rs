@@ -356,6 +356,10 @@ impl Decoder {
     }
 }
 pub fn request_body(request: &ProviderRequest) -> Result<String> {
+    request.validate_media_rows()?;
+    if !request.audio.is_empty() {
+        return Err(Error::Invalid(UNSUPPORTED_AUDIO));
+    }
     if !valid_model(&request.model) || request.messages.is_empty() || request.tools.len() > 64 {
         return Err(error(Failure::Request));
     }
@@ -481,6 +485,17 @@ impl DeepSeekProvider {
             authentication: None,
         })
     }
+    fn inspection_stamp(&self, key: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let slot = self
+            .authentication
+            .as_ref()
+            .map_or("deepseek", |auth| auth.id());
+        format!(
+            "{:x}",
+            Sha256::digest(format!("deepseek:inspection:{slot}:{key}"))
+        )
+    }
     async fn json_service(
         &self,
         path: &str,
@@ -491,7 +506,7 @@ impl DeepSeekProvider {
         let cancel = parent.child_token();
         let _guard = cancel.clone().drop_guard();
         let request = async {
-            let response = self.request(path, cancel, body).await?;
+            let response = self.request(path, cancel, body, None).await?;
             content_type(&response, "application/json")?;
             read_json(response.body).await
         };
@@ -506,6 +521,7 @@ impl DeepSeekProvider {
         path: &str,
         cancel: CancellationToken,
         body: Option<String>,
+        inspection_account: Option<&str>,
     ) -> Result<HttpResponse> {
         check_cancel(&cancel)?;
         let key = (self.credentials)(cancel.clone())
@@ -513,6 +529,11 @@ impl DeepSeekProvider {
             .map_err(|_| error(Failure::Authentication))?;
         check_cancel(&cancel)?;
         let key = key.trim();
+        if inspection_account.is_some_and(|expected| self.inspection_stamp(key) != expected) {
+            return Err(Error::Invalid(
+                "Inspection media belongs to a different account.",
+            ));
+        }
         if key.is_empty() || key.len() > 8192 || !key.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
             return Err(error(Failure::Authentication));
         }
@@ -604,6 +625,16 @@ impl ChatProvider for DeepSeekProvider {
             .and_then(|m| m.accepts_images)
             .unwrap_or(false))
     }
+    // Account stamp only, not a grant for audio. Unmanaged sources have no
+    // stable preflight identity and cannot receive transient inspection frames.
+    fn audio_account(&self, _: &str) -> Option<String> {
+        let key = self
+            .authentication
+            .as_ref()?
+            .key(&CancellationToken::new())
+            .ok()?;
+        Some(self.inspection_stamp(key.trim()))
+    }
     fn metadata_identity(&self, _: &str) -> Option<String> {
         use sha2::{Digest, Sha256};
         self.authentication
@@ -643,8 +674,12 @@ impl ChatProvider for DeepSeekProvider {
             let cancel=request.cancel.child_token();let _guard=cancel.clone().drop_guard();
             let source_cancel=cancel.clone();
             let deadline=tokio::time::sleep(provider.timeout);tokio::pin!(deadline);
+            let account = request.inspection_images().next().map(|(_, a)| a.account.clone());
+            if request.inspection_images().any(|(_, a)| Some(&a.account) != account.as_ref()) {
+                Err(Error::Invalid("Conflicting inspection accounts."))?;
+            }
             let source=async_stream::try_stream!{
-                let response=provider.request("chat/completions",source_cancel,Some(body)).await?;content_type(&response,"text/event-stream")?;
+                let response=provider.request("chat/completions",source_cancel,Some(body),account.as_deref()).await?;content_type(&response,"text/event-stream")?;
                 let mut frames=read_sse(response.body);let mut decoder=Decoder { allow_thinking: thinking, ..Decoder::default() }; let mut state = state;
                 while let Some(frame)=frames.next().await {
                     for event in decoder.decode(&frame?)? {
@@ -673,7 +708,7 @@ impl ChatProvider for DeepSeekProvider {
         let cancel = parent.child_token();
         let _guard = cancel.clone().drop_guard();
         let request = async {
-            let response = self.request("models", cancel, None).await?;
+            let response = self.request("models", cancel, None, None).await?;
             content_type(&response, "application/json")?;
             let result = read_json(response.body).await?;
             let object = object(&result)?;

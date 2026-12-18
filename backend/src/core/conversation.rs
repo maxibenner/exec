@@ -1,9 +1,11 @@
+mod inspection;
 mod investigate;
 mod media;
 use super::*;
 use crate::{Error, ProviderFailure, Result, check_cancel};
 use async_trait::async_trait;
 use futures_util::{FutureExt, StreamExt};
+use inspection::{INSPECT_MEDIA, Inspections};
 pub(crate) use investigate::{InvestigationAnswer, InvestigationExchange};
 use media::ReplayMedia;
 pub(crate) use media::{AudioTarget, UNSUPPORTED_AUDIO};
@@ -862,12 +864,9 @@ impl Conversation {
         definition: &ToolDefinition,
         context: &ToolContext,
     ) -> ToolDefinition {
-        if context.workspace.is_empty()
-            && let Some(scoped) = self.tools[&definition.name].session_only_definition()
-        {
-            return scoped;
-        }
-        definition.clone()
+        self.tools[&definition.name]
+            .contextual_definition(context)
+            .unwrap_or_else(|| definition.clone())
     }
     fn turn_request(
         &self,
@@ -2055,14 +2054,26 @@ impl Conversation {
         let model = self.state().record.model.clone();
         self.provider.prepare_model(&model, cancel.clone()).await?;
         let max_steps = self.state().record.max_steps;
+        // Bind to the recipient before the decision that can request inspection,
+        // not to whichever account happens to be active after tool execution.
+        let account = self
+            .tools
+            .contains_key(INSPECT_MEDIA)
+            .then(|| self.provider.audio_account(&model))
+            .flatten();
+        let mut inspections = Inspections::default();
         for step in 0..max_steps {
             check_cancel(cancel)?;
-            self.compact_history(cancel, true).await?;
-            let (calls, needs_continuation) = self.respond(cancel).await?;
+            // Do not summarize away the result row before its one native delivery.
+            if inspections.results.is_empty() {
+                self.compact_history(cancel, true).await?;
+            }
+            let (calls, needs_continuation) = self.respond(cancel, inspections).await?;
             self.checkpoint(None).await?;
             check_cancel(cancel)?;
             self.validate_tool_batch(&calls, step + 1 < max_steps)?;
-            self.execute_calls(&calls, cancel).await?;
+            inspections = Inspections::new(account.clone());
+            self.execute_calls(&calls, cancel, &mut inspections).await?;
             check_cancel(cancel)?;
             if calls.is_empty() && !needs_continuation {
                 let mut s = self.state();
@@ -2077,7 +2088,11 @@ impl Conversation {
             "Agent step limit reached. No further request was sent.",
         ))
     }
-    async fn respond(&self, cancel: &CancellationToken) -> Result<(Vec<ToolCall>, bool)> {
+    async fn respond(
+        &self,
+        cancel: &CancellationToken,
+        inspections: Inspections,
+    ) -> Result<(Vec<ToolCall>, bool)> {
         let (request, media, index, known) = {
             let mut s = self.state();
             // Include input accepted during compaction too. This lock establishes
@@ -2086,7 +2101,8 @@ impl Conversation {
             let end = s.record.messages.len();
             let request = self.turn_request(&mut s.record, end, cancel);
             let from = s.active.as_ref().unwrap().unrequested_from;
-            let media = ReplayMedia::snapshot(&s.record, end, from)?;
+            let mut media = ReplayMedia::snapshot(&s.record, end, from)?;
+            media.inspections = inspections;
             s.active.as_mut().unwrap().unrequested_from = end;
             let known: HashSet<String> = s
                 .record
@@ -2121,7 +2137,10 @@ impl Conversation {
             loop {
                 self.resolve_media(&mut attempt_request, &media, false).await?;
                 if let Some(retry) = &mut retry_request {
-                    retry.images = attempt_request.images.clone();
+                    // Inspections are already retained for this decision and must be re-gated.
+                    retry.images = attempt_request.images.iter()
+                        .filter(|(i, _)| !media.inspections.results.contains_key(&attempt_request.message_ids[**i]))
+                        .map(|(&i, images)| (i, images.clone())).collect();
                 }
                 let mut known = known.clone();
                 let result = async {
@@ -2369,8 +2388,14 @@ impl Conversation {
         }
         Ok(())
     }
-    async fn execute_calls(&self, calls: &[ToolCall], cancel: &CancellationToken) -> Result<()> {
+    async fn execute_calls(
+        &self,
+        calls: &[ToolCall],
+        cancel: &CancellationToken,
+        inspections: &mut Inspections,
+    ) -> Result<()> {
         for call in calls {
+            let mut media = None;
             let mut outcome = ToolOutcome::NotExecuted;
             let mut details = None;
             let mut text = "Not executed: operation interrupted.".to_string();
@@ -2399,23 +2424,24 @@ impl Conversation {
                                 .filter(|image| owned.contains(image.id.as_str()))
                                 .cloned()
                                 .collect();
-                            let available_files =
-                                if cfg!(target_os = "macos") && call.name == "shell" {
-                                    // User-message files are validated against resource ownership on
-                                    // submission and restoration. Unsubmitted or queued uploads are
-                                    // not part of these consumed messages.
-                                    record
-                                        .messages
-                                        .iter()
-                                        .flat_map(|message| match message {
-                                            Message::User { files, .. } => files.as_slice(),
-                                            _ => &[],
-                                        })
-                                        .cloned()
-                                        .collect()
-                                } else {
-                                    vec![]
-                                };
+                            let available_files = if call.name == INSPECT_MEDIA
+                                || (cfg!(target_os = "macos") && call.name == "shell")
+                            {
+                                // User-message files are validated against resource ownership on
+                                // submission and restoration. Unsubmitted or queued uploads are
+                                // not part of these consumed messages.
+                                record
+                                    .messages
+                                    .iter()
+                                    .flat_map(|message| match message {
+                                        Message::User { files, .. } => files.as_slice(),
+                                        _ => &[],
+                                    })
+                                    .cloned()
+                                    .collect()
+                            } else {
+                                vec![]
+                            };
                             ToolContext {
                                 available_images,
                                 available_files,
@@ -2544,6 +2570,9 @@ impl Conversation {
                         // A known successful effect stays completed even if cancellation
                         // raced its return. The runner stops subsequent work separately.
                         let result = result.unwrap_or(Err(Error::Internal))?;
+                        if call.name == INSPECT_MEDIA {
+                            media = result.media;
+                        }
                         details = result.details;
                         Ok((ToolOutcome::Completed, result.text))
                     })
@@ -2588,7 +2617,7 @@ impl Conversation {
                     text = "Unknown tool. Nothing was executed.".into();
                 }
             }
-            {
+            let result_id = {
                 let mut s = self.state();
                 let index = if let Some(index) = s.record.messages.iter().position(|m| matches!(m,
                     Message::Tool { call_id, outcome: ToolOutcome::Running, .. } if call_id == &call.id
@@ -2615,12 +2644,19 @@ impl Conversation {
                 };
                 s.record.executing_tool_id = None;
                 self.changed(&s, index);
-            }
+                s.record.messages[index].id().to_owned()
+            };
             self.checkpoint(None).await?;
             if matches!(outcome, ToolOutcome::Completed | ToolOutcome::Failed)
                 && let Some(tool) = self.tools.get(&call.name)
             {
                 tool.result_saved(&self.id, &call.id).await?;
+            }
+            if let Some(media) = media
+                && outcome == ToolOutcome::Completed
+                && !cancel.is_cancelled()
+            {
+                inspections.stage(result_id, media, cancel).await?;
             }
         }
         Ok(())
@@ -2969,6 +3005,7 @@ mod tests {
         )
         .unwrap();
         let file = FileRef {
+            media: None,
             id: new_id(),
             name: "ordinary.wav".into(),
             path: "/synthetic/ordinary.wav".into(),

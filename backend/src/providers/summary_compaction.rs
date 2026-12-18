@@ -126,13 +126,7 @@ fn project_through(
     summary: Option<&SummaryState>,
     end: usize,
 ) -> Result<Projection> {
-    if request
-        .audio
-        .keys()
-        .any(|&i| !matches!(request.messages.get(i), Some(ContextMessage::User { .. })))
-    {
-        return Err(Error::Invalid("Audio input requires a user message."));
-    }
+    request.validate_media_rows()?;
     if summary.is_none() && end == request.messages.len() {
         let original_indices = (0..end).map(Some).collect();
         return Ok(Projection {
@@ -197,6 +191,7 @@ fn project_through(
         }
     }
     request.audio = audio;
+    request.audio_admissions.retain(|id, _| ids.contains(id));
     request.messages = messages;
     request.message_ids = ids;
     request

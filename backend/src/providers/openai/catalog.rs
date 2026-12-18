@@ -82,8 +82,15 @@ pub(super) fn parse(response: &Value) -> Result<Vec<ChatModel>> {
     Ok(result)
 }
 
-pub(super) fn accepts_audio(models: &[ChatModel], slug: &str) -> bool {
+pub(super) fn unique_model<'a>(models: &'a [ChatModel], slug: &str) -> Option<&'a ChatModel> {
     let mut matched = models.iter().filter(|m| m.id == slug);
     // Unknown, ambiguous and non-advertised capabilities cannot authorize an upload.
-    matched.next().and_then(|m| m.accepts_audio) == Some(true) && matched.next().is_none()
+    let model = matched.next()?;
+    matched.next().is_none().then_some(model)
+}
+pub(super) fn accepts_audio(models: &[ChatModel], slug: &str) -> bool {
+    unique_model(models, slug).and_then(|m| m.accepts_audio) == Some(true)
+}
+pub(super) fn accepts_images(models: &[ChatModel], slug: &str) -> bool {
+    unique_model(models, slug).and_then(|m| m.accepts_images) == Some(true)
 }

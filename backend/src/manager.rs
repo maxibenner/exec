@@ -1597,26 +1597,49 @@ impl AgentManager {
         }
         catalog.files = Some(files);
     }
+    fn file_upload_store(&self, id: &str) -> Result<Arc<crate::files::FileStore>> {
+        self.get(id)?;
+        let c = self.catalog.lock().unwrap();
+        if c.closed || c.blocks_sessions() || c.mutating.contains(id) {
+            return Err(Error::Busy);
+        }
+        c.files
+            .clone()
+            .ok_or(Error::Invalid("File storage is unavailable."))
+    }
     pub async fn upload_file(
         self: &Arc<Self>,
         id: &str,
         name: String,
         bytes: Vec<u8>,
     ) -> Result<FileRef> {
-        self.get(id)?;
-        let files = {
-            let c = self.catalog.lock().unwrap();
-            if c.closed || c.blocks_sessions() || c.mutating.contains(id) {
-                return Err(Error::Busy);
-            }
-            c.files
-                .clone()
-                .ok_or(Error::Invalid("File storage is unavailable."))?
-        };
+        let files = self.file_upload_store(id)?;
         let asset_id = new_id();
         let prepared = files
             .prepare(id.to_owned(), asset_id.clone(), name, bytes)
             .await?;
+        self.store_upload(id, asset_id, files, prepared).await
+    }
+    pub(crate) async fn upload_video(
+        &self,
+        id: &str,
+        name: String,
+        chunks: impl futures_util::Stream<Item = Result<bytes::Bytes>>,
+    ) -> Result<FileRef> {
+        let files = self.file_upload_store(id)?;
+        let asset_id = new_id();
+        let prepared = files
+            .prepare_video(id.to_owned(), asset_id.clone(), name, chunks)
+            .await?;
+        self.store_upload(id, asset_id, files, prepared).await
+    }
+    async fn store_upload(
+        &self,
+        id: &str,
+        asset_id: String,
+        files: Arc<crate::files::FileStore>,
+        prepared: crate::files::PreparedFile,
+    ) -> Result<FileRef> {
         let conversation = self.get(id)?;
         let resource = ResourceRef {
             id: asset_id,

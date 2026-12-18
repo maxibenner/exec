@@ -142,6 +142,12 @@ pub async fn start_persistent_service_with_native(
         files.clone(),
         images.clone(),
     ));
+    tools.push(crate::tools::create_media_tool(
+        provider.clone(),
+        files.clone(),
+        images.clone(),
+        workspace_tools,
+    ));
     tools.push(crate::tools::create_wait_tool());
     tools.extend(crate::tools::create_image_tools(
         provider.clone(),
@@ -420,6 +426,55 @@ async fn body_with_limit<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&bytes)
         .map_err(|_| ApiError::rejected(400, "Invalid JSON or request fields."))
 }
+fn video_name(query: &str) -> ApiResult<String> {
+    let invalid = || ApiError::rejected(400, "Invalid video attachment name.");
+    let encoded = query
+        .strip_prefix("video=")
+        .filter(|value| !value.contains('&'))
+        .ok_or_else(|| ApiError::rejected(404, "Route not found."))?;
+    // This is a percent-encoded filename, not form data: keep literal '+' intact.
+    let mut bytes = encoded.bytes();
+    let mut decoded = Vec::with_capacity(encoded.len());
+    while let Some(byte) = bytes.next() {
+        decoded.push(if byte == b'%' {
+            let mut hex = || {
+                bytes
+                    .next()
+                    .and_then(|b| char::from(b).to_digit(16))
+                    .ok_or_else(invalid)
+            };
+            (hex()? * 16 + hex()?) as u8
+        } else {
+            byte
+        });
+    }
+    let name = String::from_utf8(decoded).map_err(|_| invalid())?;
+    if !valid_file_name(&name) || !is_video_name(&name) {
+        return Err(invalid());
+    }
+    Ok(name)
+}
+
+fn video_chunks(
+    body: Body,
+    cancel: CancellationToken,
+) -> impl futures_util::Stream<Item = Result<bytes::Bytes>> {
+    use futures_util::StreamExt;
+    async_stream::try_stream! {
+        let mut chunks = body.into_data_stream();
+        loop {
+            // Bound idle time, not the duration of a progressing upload.
+            let next = tokio::select! { biased;
+                _ = cancel.cancelled() => Err(Error::Cancelled),
+                result = tokio::time::timeout(Duration::from_secs(15), chunks.next()) =>
+                    result.map_err(|_| Error::Cancelled),
+            }?;
+            let Some(chunk) = next else { break };
+            yield chunk.map_err(|_| Error::Cancelled)?;
+        }
+    }
+}
+
 fn identifier(id: &str) -> ApiResult<()> {
     if valid_id(id) {
         Ok(())
@@ -776,9 +831,13 @@ async fn handle(
         })?)
     };
     let route = request.uri().path().to_owned();
-    if request.uri().query().is_some() && !route.ends_with("/sync") {
-        return Err(ApiError::rejected(404, "Route not found."));
-    }
+    let video = match request.uri().query() {
+        Some(query) if !remote_client && read_action == Some("files") => Some(video_name(query)?),
+        Some(_) if !route.ends_with("/sync") => {
+            return Err(ApiError::rejected(404, "Route not found."));
+        }
+        _ => None,
+    };
     let method = request.method().as_str().to_owned();
     if route.starts_with("/v1/remote") {
         let remote = host.remote.as_ref().ok_or(ApiError::rejected(
@@ -1562,17 +1621,35 @@ async fn handle(
             ))
         }
         ("POST", Some(kind @ ("files" | "images"))) => {
-            // Admit before buffering large JSON bodies. Only uploads use this envelope;
-            // base64 expands the decoded data by roughly one third.
+            // Share admission for streamed and buffered uploads through publication.
             let _slot = options
                 .manager
                 .media_upload_slots
                 .try_acquire()
                 .map_err(|_| ApiError::rejected(503, "Media upload capacity is full."))?;
+            if let Some(name) = video {
+                let mut types = request.headers().get_all("content-type").iter();
+                if types.next().is_none_or(|t| t != "application/octet-stream")
+                    || types.next().is_some()
+                {
+                    return Err(ApiError::rejected(415, "Use application/octet-stream."));
+                }
+                let chunks = video_chunks(request.into_body(), request_cancel);
+                let file = options
+                    .manager
+                    .upload_video(parts[0], name, chunks)
+                    .await
+                    .map_err(|error| match error {
+                        Error::Cancelled => ApiError::rejected(408, "Video upload interrupted."),
+                        other => other.into(),
+                    })?;
+                return Ok(json_response(201, file));
+            }
             let UploadAsset { name, base64 } =
                 body_with_limit(request, &request_cancel, MAX_INLINE_REQUEST_BYTES).await?;
+            let invalid_data = |_| ApiError::rejected(400, "Invalid or oversized attachment data.");
             let bytes = crate::images::decode_base64_with_limit(&base64, MAX_MESSAGE_IMAGE_BYTES)
-                .map_err(|_| ApiError::rejected(400, "Invalid or oversized attachment data."))?;
+                .map_err(invalid_data)?;
             drop(base64);
             if kind == "files" {
                 let file = options.manager.upload_file(parts[0], name, bytes).await?;

@@ -526,6 +526,7 @@ impl PreparedTool for SessionEdit {
         check_cancel(&self.cancel)?;
         let file = self.files.put_prepared(self.prepared).await?;
         Ok(ToolOutput {
+            media: None,
             text: format!(
                 "Edited session file {}. Revision: {}",
                 quoted(&file.name),

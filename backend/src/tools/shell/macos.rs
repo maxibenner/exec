@@ -1,12 +1,13 @@
-use super::{failure, new_id, workspace::revision};
+use super::{failure, new_id};
 use crate::{
     Result, check_cancel,
     core::{FileRef, shell_attachment_path, validate_message_files},
 };
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Read,
+    io::{Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
@@ -71,18 +72,26 @@ impl ScratchDir {
             if !meta.is_file() || meta.len() != reference.byte_count as u64 {
                 return Err(failed());
             }
-            let mut bytes = Vec::with_capacity(reference.byte_count);
-            file.take(reference.byte_count as u64 + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|_| failed())?;
-            if bytes.len() != reference.byte_count
-                || !revision(&bytes).eq_ignore_ascii_case(&reference.sha256)
+            let path = self.0.join(shell_attachment_path(reference));
+            fs::create_dir_all(path.parent().unwrap()).map_err(|_| failed())?;
+            let mut copy = fs::File::create_new(path).map_err(|_| failed())?;
+            let mut source = file.take(meta.len() + 1);
+            let mut hash = Sha256::new();
+            let mut buffer = vec![0; 128 * 1024];
+            loop {
+                check_cancel(cancel)?;
+                let size = source.read(&mut buffer).map_err(|_| failed())?;
+                if size == 0 {
+                    break;
+                }
+                hash.update(&buffer[..size]);
+                copy.write_all(&buffer[..size]).map_err(|_| failed())?;
+            }
+            if source.limit() != 1
+                || !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(&reference.sha256)
             {
                 return Err(failed());
             }
-            let path = self.0.join(shell_attachment_path(reference));
-            fs::create_dir_all(path.parent().unwrap()).map_err(|_| failed())?;
-            fs::write(path, bytes).map_err(|_| failed())?;
         }
         Ok(())
     }

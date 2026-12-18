@@ -103,6 +103,7 @@ fn mixed_user_payload_contains_only_explicit_native_inputs_and_fits_one_body_lim
     let manifest = file_context(
         "An ordinary attachment",
         &[FileRef {
+            media: None,
             id: new_id(),
             name: "ordinary.mp3".into(),
             path: "/synthetic/ordinary.mp3".into(),
@@ -219,4 +220,19 @@ async fn text_summary_refuses_an_audio_prefix_without_inference() {
             "Text summary compaction does not support audio input."
         ))
     ));
+}
+
+#[test]
+fn reject_media_on_unsuccessful_tools_and_echoed_input_parts() {
+    let mut r = request(vec![ContextMessage::Tool {
+        call_id: "inspect".into(),
+        text: String::new(),
+        outcome: ToolOutcome::Denied,
+    }]);
+    r.audio.insert(0, vec![clip("audio/wav", "AQ==")]);
+    assert!(input(&r, &Context::default()).is_err());
+    assert!(summary_compaction::project(r, None).is_err());
+    for kind in ["input_audio", "input_image"] {
+        assert!(validate_output(&[json!({"output":[{"content":[{"type":kind}]}]})]).is_err());
+    }
 }

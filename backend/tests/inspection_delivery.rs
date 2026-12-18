@@ -1,0 +1,245 @@
+//! Real runner and media validation, synthetic tool and model. No credentials or I/O.
+mod support;
+
+use async_trait::async_trait;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use exec_agent::{Result, core::*};
+use futures_util::stream::BoxStream;
+use std::sync::Arc;
+use support::*;
+use tokio_util::sync::CancellationToken;
+
+struct Inspect(usize);
+#[async_trait]
+impl Tool for Inspect {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "inspect_media".into(),
+            description: "Read clip".into(),
+            parameters: serde_json::json!({"type":"object"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        }
+    }
+    async fn prepare(&self, _: Arguments, _: ToolContext) -> Result<Box<dyn PreparedTool>> {
+        Ok(Box::new(Self(self.0)))
+    }
+}
+fn audio() -> String {
+    STANDARD.encode(include_bytes!("fixtures/audio/silence.wav"))
+}
+fn frame() -> String {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    STANDARD.encode(bytes.into_inner())
+}
+#[async_trait]
+impl PreparedTool for Inspect {
+    fn approval(&self) -> Option<&str> {
+        None
+    }
+    async fn execute(self: Box<Self>) -> Result<String> {
+        unreachable!()
+    }
+    async fn execute_output(self: Box<Self>) -> Result<ToolOutput> {
+        Ok(ToolOutput {
+            text: "Clip metadata".into(),
+            details: None,
+            media: Some(InspectionMedia {
+                images: vec![
+                    ImageInput {
+                        media_type: "image/png".into(),
+                        base64: frame()
+                    };
+                    self.0
+                ],
+                audio: vec![AudioInput {
+                    media_type: "audio/wav".into(),
+                    base64: audio(),
+                }],
+            }),
+        })
+    }
+}
+struct Model {
+    chat: Arc<FakeProvider>,
+    switched: CancellationToken,
+    hold: Option<CancellationToken>,
+    audio: bool,
+}
+impl Model {
+    fn new(responses: Vec<Script>) -> Self {
+        let inspect = ProviderEvent::ToolCall(ToolCall {
+            id: "clip".into(),
+            name: "inspect_media".into(),
+            arguments: Arguments::new(),
+        });
+        let mut scripts = vec![response(vec![inspect, ProviderEvent::Done])];
+        scripts.extend(responses);
+        Self {
+            chat: FakeProvider::new(scripts),
+            switched: CancellationToken::new(),
+            hold: None,
+            audio: true,
+        }
+    }
+}
+#[async_trait]
+impl ChatProvider for Model {
+    fn audio_account(&self, _: &str) -> Option<String> {
+        Some(
+            if self.switched.is_cancelled() {
+                "other"
+            } else {
+                "original"
+            }
+            .into(),
+        )
+    }
+    async fn audio_grant(&self, model: &str, _: CancellationToken) -> Result<Option<String>> {
+        if let Some(entered) = &self.hold {
+            entered.cancel();
+            std::future::pending::<()>().await;
+        }
+        Ok(if self.audio {
+            self.audio_account(model)
+        } else {
+            None
+        })
+    }
+    async fn accepts_images(&self, _: &str, _: CancellationToken) -> Result<bool> {
+        Ok(true)
+    }
+    fn stream(&self, request: ProviderRequest) -> BoxStream<'static, Result<ProviderEvent>> {
+        self.chat.stream(request)
+    }
+}
+fn result(request: &ProviderRequest) -> (usize, &str) {
+    request
+        .messages
+        .iter()
+        .enumerate()
+        .find_map(|(i, m)| match m {
+            ContextMessage::Tool { call_id, text, .. } if call_id == "clip" => {
+                Some((i, text.as_str()))
+            }
+            _ => None,
+        })
+        .unwrap()
+}
+fn no_media(request: &ProviderRequest) {
+    assert!(
+        request.audio.is_empty()
+            && request.images.is_empty()
+            && request.audio_admissions.is_empty()
+    );
+}
+
+#[tokio::test]
+async fn only_the_next_decision_and_its_retry_receive_media() {
+    let model = Arc::new(Model::new(vec![
+        response(vec![]),
+        response(vec![ProviderEvent::Continue]),
+        answer(),
+        answer(),
+    ]));
+    let c = conversation(model.clone(), vec![Arc::new(Inspect(32))]);
+    for text in ["inspect", "another turn"] {
+        assert_eq!(
+            complete(c.submit(text.into()).unwrap()).await.state,
+            OperationState::Completed
+        );
+    }
+    let record = c.record();
+    record.validate().unwrap();
+    let saved = serde_json::to_string(&record).unwrap();
+    assert!(!saved.contains(&audio()) && !saved.contains(&frame()));
+    let requests = model.chat.requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    for request in &requests[1..3] {
+        let (i, text) = result(request);
+        assert_eq!(text, "Clip metadata");
+        assert_eq!(request.audio[&i][0].base64, audio());
+        assert_eq!(request.images[&i].len(), 32);
+        assert_eq!(request.images[&i][0].base64, frame());
+        let grant = &request.audio_admissions[&request.message_ids[i]];
+        assert_eq!(grant.account, "original");
+        assert!(!grant.required);
+    }
+    no_media(&requests[3]);
+    no_media(&requests[4]);
+}
+
+#[tokio::test]
+async fn reports_unsupported_audio_without_applying_attachment_count_to_frames() {
+    let mut model = Model::new(vec![answer()]);
+    model.audio = false;
+    let model = Arc::new(model);
+    let c = conversation(model.clone(), vec![Arc::new(Inspect(601))]);
+    assert_eq!(
+        complete(c.submit("inspect".into()).unwrap()).await.state,
+        OperationState::Completed
+    );
+    let requests = model.chat.requests.lock().unwrap();
+    let (i, text) = result(&requests[1]);
+    assert!(requests[1].audio.is_empty());
+    assert_eq!(requests[1].images[&i].len(), 601);
+    assert!(
+        text.contains("audio clips") && text.contains("omitted") && !text.contains("image frames")
+    );
+    assert!(
+        c.record()
+            .messages
+            .iter()
+            .any(|m| m.text() == "Clip metadata")
+    );
+}
+
+#[tokio::test]
+async fn retry_cannot_redirect_either_modality_to_a_replacement_account() {
+    let switched = CancellationToken::new();
+    let signal = switched.clone();
+    let mut model = Model::new(vec![
+        script(move |_| {
+            signal.cancel();
+            Box::pin(futures_util::stream::empty())
+        }),
+        answer(),
+    ]);
+    model.switched = switched;
+    let model = Arc::new(model);
+    let c = conversation(model.clone(), vec![Arc::new(Inspect(1))]);
+    assert_eq!(
+        complete(c.submit("inspect".into()).unwrap()).await.state,
+        OperationState::Completed
+    );
+    let requests = model.chat.requests.lock().unwrap();
+    assert!(!requests[1].audio.is_empty() && !requests[1].images.is_empty());
+    no_media(&requests[2]);
+    assert!(result(&requests[2]).1.contains("omitted"));
+}
+
+#[tokio::test]
+async fn cancelling_during_capability_lookup_drops_the_pending_batch() {
+    let mut model = Model::new(vec![answer()]);
+    let entered = CancellationToken::new();
+    model.hold = Some(entered.clone());
+    let model = Arc::new(model);
+    let c = conversation(model.clone(), vec![Arc::new(Inspect(1))]);
+    let run = c.submit("inspect".into()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.cancelled())
+        .await
+        .unwrap();
+    assert!(c.cancel(&run.operation_id));
+    assert_eq!(complete(run).await.state, OperationState::Interrupted);
+    assert_eq!(
+        complete(c.submit("continue".into()).unwrap()).await.state,
+        OperationState::Completed
+    );
+    let requests = model.chat.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    no_media(&requests[1]);
+}

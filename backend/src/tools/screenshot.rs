@@ -104,6 +104,7 @@ impl PreparedTool for Capture {
             NativePayload::Windows { windows } => {
                 let text = serde_json::to_string(&windows)?;
                 Ok(ToolOutput {
+                    media: None,
                     text,
                     details: Some(ToolDetails::Windows { windows }),
                 })
@@ -124,6 +125,7 @@ impl PreparedTool for Capture {
                     image_markdown(&image)
                 );
                 Ok(ToolOutput {
+                    media: None,
                     text,
                     details: Some(ToolDetails::Image {
                         image,

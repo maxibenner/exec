@@ -1,10 +1,12 @@
 //! Private session directories, with globally indexed references so forks share ownership.
 use crate::{Error, Result, core::*};
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::CString,
     fs::{self, File, Metadata, OpenOptions},
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     os::fd::{AsRawFd, FromRawFd},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -18,13 +20,13 @@ pub struct FileStore {
 }
 enum OwnedRead<'a> {
     Text(&'a SessionFileRef),
-    Audio(&'a FileRef),
+    Attachment(&'a FileRef),
 }
 impl OwnedRead<'_> {
     fn id(&self) -> &str {
         match self {
             Self::Text(text) => &text.file_id,
-            Self::Audio(audio) => &audio.id,
+            Self::Attachment(file) => &file.id,
         }
     }
     fn matches_manifest(&self, reference: &FileRef) -> bool {
@@ -34,8 +36,7 @@ impl OwnedRead<'_> {
                     && reference.sha256 == text.revision
                     && reference.byte_count <= MAX_SESSION_FILE_BYTES
             }
-            // FileRef validation already enforces the attachment byte limit.
-            Self::Audio(audio) => reference == *audio,
+            Self::Attachment(file) => reference == *file,
         }
     }
     fn allows_links(&self, m: &Metadata) -> bool {
@@ -47,7 +48,19 @@ impl OwnedRead<'_> {
 pub(crate) struct PreparedFile {
     session: String,
     reference: FileRef,
-    bytes: Vec<u8>,
+    payload: Payload,
+}
+enum Payload {
+    Inline(Vec<u8>),
+    Staged(StagedPath, File),
+}
+
+/// A disconnect, read failure or rejected reservation must discard the partial upload.
+struct StagedPath(PathBuf);
+impl Drop for StagedPath {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 fn invalid() -> Error {
     Error::Invalid("File attachment storage is unavailable or invalid.")
@@ -79,7 +92,13 @@ impl FileStore {
         .map_err(|_| Error::Internal)?
     }
     fn check(&self) -> Result<()> {
-        if !crate::storage::same_file(&fs::symlink_metadata(&self.root)?, &self.identity) {
+        self.check_root(&fs::symlink_metadata(&self.root)?)
+    }
+    fn check_root(&self, metadata: &Metadata) -> Result<()> {
+        if metadata.mode() & 0o077 != 0
+            || metadata.uid() != unsafe { libc::getuid() }
+            || !crate::storage::same_file(metadata, &self.identity)
+        {
             return Err(invalid());
         }
         Ok(())
@@ -153,9 +172,8 @@ impl FileStore {
         }
         Ok(reference)
     }
-    /// Blocking read shared by text and audio. Compare the caller's ownership record
-    /// to the private manifest before opening the payload or allocating for its bytes.
-    fn read_owned_bytes(&self, owned: OwnedRead<'_>) -> Result<Vec<u8>> {
+    /// Compare the caller's ownership record to the private manifest before opening the payload.
+    fn open_owned(&self, owned: &OwnedRead<'_>) -> Result<(File, Metadata, FileRef)> {
         let id = owned.id();
         if !valid_id(id) {
             return Err(invalid());
@@ -164,13 +182,7 @@ impl FileStore {
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(&self.root)?;
-        let root_info = root.metadata()?;
-        if root_info.mode() & 0o077 != 0
-            || root_info.uid() != unsafe { libc::getuid() }
-            || !crate::storage::same_file(&root_info, &self.identity)
-        {
-            return Err(invalid());
-        }
+        self.check_root(&root.metadata()?)?;
         let (index, before) = open_private_at(&root, &format!("{id}.json"), false)?;
         if !owned.allows_links(&before) {
             return Err(invalid());
@@ -192,6 +204,43 @@ impl FileStore {
         let (asset, _) = open_private_at(&session, id, true)?;
         let (file, before) = open_private_at(&asset, &reference.name, false)?;
         if !owned.allows_links(&before) || before.len() != reference.byte_count as u64 {
+            return Err(invalid());
+        }
+        Ok((file, before, reference))
+    }
+
+    /// Blocking. The caller must select a consumed attachment from the conversation.
+    /// Check integrity on the pinned descriptor and return it positioned at the start.
+    pub(crate) fn open_attachment(
+        &self,
+        reference: &FileRef,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<File> {
+        let (mut file, before, _) = self.open_owned(&OwnedRead::Attachment(reference))?;
+        let mut hash = Sha256::new();
+        let mut reader = (&file).take(before.len() + 1);
+        let mut buffer = vec![0; 128 * 1024];
+        loop {
+            crate::check_cancel(cancel)?;
+            let n = reader.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buffer[..n]);
+        }
+        if reader.limit() != 1
+            || !crate::storage::unchanged(&before, &file.metadata()?)
+            || format!("{:x}", hash.finalize()) != reference.sha256
+        {
+            return Err(invalid());
+        }
+        file.rewind()?;
+        Ok(file)
+    }
+
+    fn read_owned_bytes(&self, owned: OwnedRead<'_>) -> Result<Vec<u8>> {
+        let (file, before, reference) = self.open_owned(&owned)?;
+        if reference.byte_count > MAX_FILE_BYTES {
             return Err(invalid());
         }
         let mut bytes = Vec::with_capacity(reference.byte_count);
@@ -243,6 +292,18 @@ impl FileStore {
         .await
         .map_err(|_| Error::Internal)?
     }
+    fn upload_path(&self, session: &str, id: &str, name: &str) -> Result<String> {
+        if !valid_id(session) || !valid_id(id) || !valid_file_name(name) {
+            return Err(Error::Invalid("Invalid file attachment."));
+        }
+        self.root
+            .join(session)
+            .join(id)
+            .join(name)
+            .into_os_string()
+            .into_string()
+            .map_err(|_| invalid())
+    }
     pub(crate) async fn prepare(
         &self,
         session: String,
@@ -250,18 +311,37 @@ impl FileStore {
         name: String,
         bytes: Vec<u8>,
     ) -> Result<PreparedFile> {
-        if !valid_id(&session) || !valid_id(&id) || !valid_file_name(&name) {
-            return Err(Error::Invalid("Invalid file attachment."));
-        }
-        if bytes.len() > MAX_FILE_BYTES {
+        let path = self.upload_path(&session, &id, &name)?;
+        if bytes.len() > MAX_FILE_BYTES && !is_video_name(&name) {
             return Err(Error::Invalid("File exceeds its attachment byte limit."));
         }
-        let path = self.root.join(&session).join(&id).join(&name);
+        if is_video_name(&name) {
+            return self
+                .prepare_video(
+                    session,
+                    id,
+                    name,
+                    futures_util::stream::once(async move { Ok(bytes.into()) }),
+                )
+                .await;
+        }
         tokio::task::spawn_blocking(move || {
+            let media = audio_media_type(&name)
+                .and_then(|mime| AudioInput::duration(mime, &bytes))
+                .and_then(|duration| {
+                    Some(MediaMetadata {
+                        duration_seconds: serde_json::Number::from_f64(duration)?,
+                        width: 0,
+                        height: 0,
+                        source_fps: 0.into(),
+                        has_audio: true,
+                    })
+                });
             let reference = FileRef {
+                media,
                 id,
                 name,
-                path: path.to_str().ok_or_else(invalid)?.into(),
+                path,
                 byte_count: bytes.len(),
                 sha256: format!("{:x}", Sha256::digest(&bytes)),
             };
@@ -269,11 +349,69 @@ impl FileStore {
             Ok(PreparedFile {
                 session,
                 reference,
-                bytes,
+                payload: Payload::Inline(bytes),
             })
         })
         .await
         .map_err(|_| Error::Internal)?
+    }
+
+    /// Stage outside the session until the whole request has arrived. No catalog
+    /// lock or durable ownership is held while waiting for the sender.
+    pub(crate) async fn prepare_video(
+        &self,
+        session: String,
+        id: String,
+        name: String,
+        chunks: impl Stream<Item = Result<Bytes>>,
+    ) -> Result<PreparedFile> {
+        use tokio::io::{AsyncWriteExt, BufWriter};
+
+        let path = self.upload_path(&session, &id, &name)?;
+        if !is_video_name(&name) {
+            return Err(Error::Invalid("Expected a video attachment."));
+        }
+        let store = self.clone();
+        let (staged, file) = tokio::task::spawn_blocking(move || {
+            store.check()?;
+            let path = store.root.join(format!(".{}.tmp", new_id()));
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o400)
+                .open(&path)
+                .map_err(|_| Error::Storage)?;
+            Ok::<_, Error>((StagedPath(path), file))
+        })
+        .await
+        .map_err(|_| Error::Storage)??;
+        let mut writer = BufWriter::with_capacity(256 * 1024, tokio::fs::File::from_std(file));
+        let mut hash = Sha256::new();
+        let mut byte_count = 0usize;
+        tokio::pin!(chunks);
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk?;
+            byte_count = byte_count.checked_add(chunk.len()).ok_or(Error::Storage)?;
+            writer.write_all(&chunk).await.map_err(|_| Error::Storage)?;
+            hash.update(&chunk);
+        }
+        writer.flush().await.map_err(|_| Error::Storage)?;
+        let file = writer.into_inner().into_std().await;
+        let reference = FileRef {
+            media: crate::tools::video_metadata(&file).await,
+            id,
+            name,
+            path,
+            byte_count,
+            sha256: format!("{:x}", hash.finalize()),
+        };
+        reference.validate()?;
+        Ok(PreparedFile {
+            session,
+            reference,
+            payload: Payload::Staged(staged, file),
+        })
     }
     pub async fn put(
         &self,
@@ -291,7 +429,7 @@ impl FileStore {
             let PreparedFile {
                 session,
                 reference,
-                bytes,
+                payload,
             } = prepared;
             store.check()?;
             let session = store.root.join(session);
@@ -303,13 +441,30 @@ impl FileStore {
             let staging = store.root.join(format!(".{}.tmp", new_id()));
             let mut published = false;
             let result = (|| -> Result<FileRef> {
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o400)
-                    .open(&path)?;
-                file.write_all(&bytes)?;
-                file.sync_all()?;
+                match payload {
+                    Payload::Inline(bytes) => {
+                        let mut file = OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .mode(0o400)
+                            .open(&path)?;
+                        file.write_all(&bytes)?;
+                        file.sync_all()?;
+                    }
+                    Payload::Staged(staged, file) => {
+                        file.sync_all()?;
+                        publish_exclusive(&staged.0, &path)?;
+                        let metadata = fs::symlink_metadata(&path)?;
+                        if !crate::storage::same_file(&metadata, &file.metadata()?)
+                            || metadata.len() != reference.byte_count as u64
+                            || metadata.nlink() != 1
+                            || metadata.mode() & 0o077 != 0
+                            || metadata.uid() != unsafe { libc::getuid() }
+                        {
+                            return Err(invalid());
+                        }
+                    }
+                }
                 File::open(&directory)?.sync_all()?;
                 File::open(&session)?.sync_all()?;
                 let mut index = OpenOptions::new()
@@ -320,7 +475,7 @@ impl FileStore {
                 index.write_all(&serde_json::to_vec(&reference).map_err(|_| invalid())?)?;
                 index.sync_all()?;
                 store.check()?;
-                publish_manifest(&staging, &store.index(&reference.id)?)?;
+                publish_exclusive(&staging, &store.index(&reference.id)?)?;
                 published = true;
                 File::open(&store.root)?.sync_all()?;
                 Ok(reference)
@@ -404,7 +559,7 @@ impl AudioReader for FileStore {
         let store = self.clone();
         let owned = file.clone();
         tokio::task::spawn_blocking(move || {
-            let bytes = store.read_owned_bytes(OwnedRead::Audio(&owned))?;
+            let bytes = store.read_owned_bytes(OwnedRead::Attachment(&owned))?;
             AudioInput::from_verified_bytes(media_type, &bytes)
         })
         .await
@@ -412,9 +567,9 @@ impl AudioReader for FileStore {
     }
 }
 
-/// Move the complete index into place without replacing an earlier upload. Linking
+/// Move the complete file into place without replacing an earlier upload. Linking
 /// then unlinking leaves a visible (and, after a crash, persistent) staging alias.
-fn publish_manifest(staged: &Path, index: &Path) -> Result<()> {
+fn publish_exclusive(staged: &Path, index: &Path) -> Result<()> {
     let staged = CString::new(staged.as_os_str().as_encoded_bytes()).map_err(|_| invalid())?;
     let index = CString::new(index.as_os_str().as_encoded_bytes()).map_err(|_| invalid())?;
     // SAFETY: both paths are live, NUL-terminated strings for the duration of the call.
@@ -463,6 +618,49 @@ fn open_private_at(parent: &File, name: &str, directory: bool) -> Result<(File, 
 mod session_file_tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[tokio::test]
+    async fn interrupted_video_discards_partial_file_before_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = FileStore::open(temp.path().join("files")).await.unwrap();
+        let chunks = futures_util::stream::iter([
+            Ok(Bytes::from(vec![1; 512 * 1024])),
+            Err(Error::Cancelled),
+        ]);
+        assert!(matches!(
+            store
+                .prepare_video(new_id(), new_id(), "clip.webm".into(), chunks)
+                .await,
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(fs::read_dir(&store.root).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn inspection_requires_the_pinned_owned_attachment_and_matching_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = FileStore::open(temp.path().join("files")).await.unwrap();
+        let file = store
+            .put(new_id(), new_id(), "clip.mp4".into(), b"original".to_vec())
+            .await
+            .unwrap();
+        let mut forged = file.clone();
+        forged.path.push_str(".other");
+        assert!(store.open_attachment(&forged, &Default::default()).is_err());
+        let mut pinned = store.open_attachment(&file, &Default::default()).unwrap();
+        let moved = temp.path().join("moved");
+        fs::rename(&file.path, &moved).unwrap();
+        symlink(&moved, &file.path).unwrap();
+        assert!(store.open_attachment(&file, &Default::default()).is_err());
+        let mut bytes = [0; 8];
+        pinned.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"original");
+        fs::remove_file(&file.path).unwrap();
+        fs::rename(moved, &file.path).unwrap();
+        fs::set_permissions(&file.path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&file.path, b"tampered").unwrap();
+        assert!(store.open_attachment(&file, &Default::default()).is_err());
+    }
 
     #[tokio::test]
     async fn session_reader_enforces_text_bounds_without_restricting_uploads() {

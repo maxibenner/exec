@@ -187,6 +187,7 @@ impl PreparedTool for PreparedImage {
             image.id, image.width, image.height, image.media_type
         );
         Ok(ToolOutput {
+            media: None,
             text,
             details: Some(ToolDetails::Image {
                 image,

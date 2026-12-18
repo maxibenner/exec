@@ -682,7 +682,7 @@ not delegated to summary text. These changes facilitate prefix caching but do no
 provider cache hits, particularly across catalog/model/configuration changes.
 
 The bundled app's tool names are `list_files`, `read_file`, `search_text`, `edit_file`,
-`shell`, `web_search`, `fetch_content`, `generate_image`, `create_illustration`, `inspect_file`, `show_file`, `take_screenshot`,
+`shell`, `web_search`, `fetch_content`, `generate_image`, `create_illustration`, `inspect_file`, `inspect_media`, `show_file`, `take_screenshot`,
 `delegate`, and `wait`.
 Names are exact and case-sensitive; a custom backend accepts only its registered tools.
 Enabling a tool does not install it, connect a provider, bypass approval, or grant screen
@@ -1436,8 +1436,16 @@ is presented as the replacement context's size.
 ## Local file attachments
 
 `POST /v1/conversations/:id/files` accepts `{name,base64}` and returns `201 FileRef`:
-`{id,name,path,byteCount,sha256}`. Files are opaque bytes (including empty files). Any one attachment can use the entire
-32 MiB shared by files and images in a message; unsafe filenames, directories and symlinks are not accepted by the native importer.
+`{id,name,path,byteCount,sha256,media?}`. The inline JSON transport is bounded. Non-video files
+and images share 32 MiB per message; unsafe filenames, directories and symlinks are not accepted by the native importer.
+
+For video, the Mac streams the original bytes with `POST /v1/conversations/:id/files?video=<percent-encoded filename>`
+and `Content-Type: application/octet-stream` to the authenticated agent, not the model provider. This direct upload
+has no file-size or aggregate video-byte cap; disk space, the four-file count and upload concurrency still apply.
+Supported filename extensions: mp4, m4v, mov, webm, mkv, avi, mpg, mpeg, 3gp, ts, mts, m2ts, ogv, flv, wmv.
+The paired iOS client can select the tool but does not stream or download video. Where available, the optional
+`media` manifest includes `durationSeconds`, `width`, `height`, `sourceFps` and `hasAudio`. Missing probe data
+never blocks an attachment.
 No PDF parser, OCR, provider upload or software installation runs during attachment import.
 
 New turns and steering accept optional `files:[assetID]`, at most four file IDs. IDs must
@@ -1461,6 +1469,23 @@ in the workspace. Files are retained until the last owning conversation/fork is 
 unreadable sessions conservatively prevent cleanup. Upload ownership is checkpointed before
 storage. Failed/uncertain uploads are never automatically repeated; unused uploaded files
 remain owned until conversation deletion. Incomplete crash artifacts are not promoted.
+
+### Media inspection
+
+**Inspect media** (`inspect_media`) is enabled by default, independently of Shell. Specify one consumed
+attachment `file_id` or a safe workspace-relative `path`. Use only that source for PNG/JPEG images. For
+standalone audio and video, specify `start` and exclusive `end` in seconds. Only video requires `modalities`:
+`["frames"]`, `["audio"]`, or both. A positive `fps` (fractional allowed) is required only for frames.
+For example, `{"path":"demo.mp4","start":0,"end":30,"modalities":["frames"],"fps":0.5}` samples every two seconds.
+
+The selected model's advertised image and audio inputs determine the available choices. Neither advertised
+means the tool is unavailable. There is no automatic transcription. Install [FFmpeg](https://ffmpeg.org/download.html)
+with `ffprobe` and `fd:` support **on the agent host** for video and audio segments. Whole supported audio tracks
+and still images do not require FFmpeg. Original video never enters the provider request: the tool returns
+ordered, timestamped JPEG samples (up to 1280 px on the longer side) and/or mono 24 kHz WAV for the next
+model decision only. No fixed inspection frame-count or clip-duration cap is imposed. The shared provider media
+and request budgets still apply; choose a shorter range or lower FPS if needed. The transcript stores the call
+and text result, not extracted media.
 
 ### Native audio input
 
@@ -1508,7 +1533,7 @@ must be 1–8192 pixels for 1–14 images, or 1–4096 pixels for every image wh
 15 or more. At most two asset validations run concurrently. Each provider request uses the
 same count, byte and dimension budget
 across history, preferring newer message groups and marking omitted groups without deleting
-them from the transcript. Provider encoded-request bounds can be stricter. The persistent session budget is 500 MB (500,000,000 bytes), combining the JSON record with unique managed image bytes referenced by the transcript or pending inputs. References are validated against immutable
+them from the transcript. Provider encoded-request bounds can be stricter. There is no aggregate persisted transcript byte limit. References are validated against immutable
 asset bytes before delivery. Unsupported user image input fails without sending inference.
 Generated images and screenshots are delivered only to image-capable chat models; other
 models receive metadata, not a claim of visual inspection. Importing an asset for display

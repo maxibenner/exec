@@ -69,6 +69,7 @@ impl ImageReader for Reader {
 fn file() -> FileRef {
     let id = new_id();
     FileRef {
+        media: None,
         byte_count: id.len(),
         id,
         name: "input.wav".into(),

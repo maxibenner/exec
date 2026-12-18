@@ -330,11 +330,10 @@ impl ProviderRegistry {
         } else if !provider.connections().is_empty() {
             return None;
         }
-        d.models
-            .get(id)?
-            .iter()
-            .find(|m| m.id == format!("{id}/{model}"))
-            .cloned()
+        let qualified = format!("{id}/{model}");
+        let mut matches = d.models.get(id)?.iter().filter(|m| m.id == qualified);
+        let found = matches.next()?;
+        matches.next().is_none().then(|| found.clone())
     }
     // Keep every provider request alive through its cleanup before credential writes.
     // try_read never queues new inference behind a disconnect or silently replays it.
@@ -447,6 +446,13 @@ impl ChatProvider for ProviderRegistry {
             window,
         )?;
         projection.image_context_indices(provider.as_ref())
+    }
+    fn advertised_model(&self, model: &str) -> Option<ChatModel> {
+        let (id, bare, provider) = self.route(model).ok()?;
+        let _access = self.read_access(&id).ok()?;
+        provider
+            .advertised_model(&bare)
+            .or_else(|| self.cached_model(&id, &bare, provider.as_ref()))
     }
     async fn accepts_images(&self, model: &str, cancel: CancellationToken) -> Result<bool> {
         let (id, bare, provider) = self.route(model)?;

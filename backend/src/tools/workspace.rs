@@ -119,10 +119,13 @@ impl Workspace {
         }
         Ok((target, info))
     }
-    fn open_regular(&self, path: &str, limit: usize) -> Result<(File, Metadata)> {
+    pub(super) fn open_regular(&self, path: &str, limit: usize) -> Result<(File, Metadata)> {
         let (pathbuf, checked) = self.path(path, false)?;
         let checked = checked.unwrap();
-        if !checked.is_file() || checked.len() > limit as u64 {
+        if !checked.is_file() {
+            return Err(failure("Expected a regular file."));
+        }
+        if checked.len() > limit as u64 {
             return Err(failure(format!(
                 "Read requires a regular UTF-8 file of at most {} MiB.",
                 limit >> 20
@@ -140,7 +143,7 @@ impl Workspace {
         }
         Ok((file, info))
     }
-    fn verify_read(&self, path: &str, file: &File, info: &Metadata) -> Result<()> {
+    pub(super) fn verify_read(&self, path: &str, file: &File, info: &Metadata) -> Result<()> {
         let (_, latest) = self.path(path, false)?;
         if !unchanged(info, &file.metadata()?)
             || latest.as_ref().is_none_or(|m| !unchanged(info, m))

@@ -11,6 +11,7 @@ struct AudioGroup {
 }
 
 pub(super) struct ReplayMedia {
+    pub(super) inspections: Inspections,
     images: HashMap<String, Vec<ImageRef>>,
     audio: HashMap<String, AudioGroup>,
 }
@@ -47,6 +48,7 @@ impl ReplayMedia {
             }
         }
         Ok(Self {
+            inspections: Inspections::default(),
             images: record.provider_images(end),
             audio,
         })
@@ -118,11 +120,18 @@ impl Conversation {
         Ok(())
     }
 
-    async fn accepts_audio(&self, model: &str, cancel: &CancellationToken) -> Result<bool> {
-        tokio::select! { biased;
-            _ = cancel.cancelled() => Err(Error::Cancelled),
-            result = self.provider.accepts_audio(model, cancel.clone()) => result,
+    async fn accepts_audio(&self, request: &ProviderRequest) -> Result<bool> {
+        let Some(grant) = self
+            .provider
+            .audio_grant(&request.model, request.cancel.clone())
+            .await?
+        else {
+            return Ok(false);
+        };
+        if self.provider.audio_account(&request.model).as_ref() != Some(&grant) {
+            return Err(Error::Invalid(AUDIO_ACCOUNT_MISMATCH));
         }
+        Ok(true)
     }
 
     pub(super) fn validate_audio_admission(
@@ -177,22 +186,33 @@ impl Conversation {
         };
         check_cancel(&cancel)?;
         request.audio_admissions.clear();
-        if !request.audio.is_empty() {
-            let account = self
-                .provider
-                .audio_account(&request.model)
-                .ok_or(Error::Invalid(AUDIO_ACCOUNT_MISMATCH))?;
-            for index in request.audio.keys() {
-                let id = request.message_ids.get(*index).ok_or(Error::Internal)?;
-                let group = media.audio.get(id).ok_or(Error::Internal)?;
-                if group.account.as_ref() != Some(&account) {
+        let inspections = &media.inspections;
+        if !request.audio.is_empty() || !inspections.results.is_empty() {
+            let account = self.provider.audio_account(&request.model);
+            for &index in &indices {
+                let id = &request.message_ids[index];
+                let (expected, required) = if inspections.results.contains_key(id) {
+                    if !request.audio.contains_key(&index) && !request.images.contains_key(&index) {
+                        continue;
+                    }
+                    (&inspections.account, false)
+                } else if request.audio.contains_key(&index) {
+                    let group = media.audio.get(id).ok_or(Error::Internal)?;
+                    (&group.account, group.required)
+                } else {
+                    continue;
+                };
+                let Some(account) = account
+                    .as_ref()
+                    .filter(|stamp| expected.as_ref() == Some(*stamp))
+                else {
                     return Err(Error::Invalid(AUDIO_ACCOUNT_MISMATCH));
-                }
+                };
                 request.audio_admissions.insert(
                     id.clone(),
                     AudioAdmission {
                         account: account.clone(),
-                        required: group.required,
+                        required,
                     },
                 );
             }
@@ -222,7 +242,8 @@ impl Conversation {
         {
             return Err(Error::Internal);
         }
-        if media.images.is_empty() && media.audio.is_empty() {
+        let inspections = &media.inspections;
+        if media.images.is_empty() && media.audio.is_empty() && inspections.results.is_empty() {
             return Ok(indices);
         }
         let has_audio = |i: &usize| media.audio.get(&request.message_ids[*i]);
@@ -234,8 +255,24 @@ impl Conversation {
                 "Newly selected audio is missing from the model request.",
             ));
         }
-        let supported =
-            has_visible_audio && self.accepts_audio(&request.model, &request.cancel).await?;
+        let inspect = !inspections.results.is_empty()
+            && request.tools.iter().any(|tool| tool.name == INSPECT_MEDIA)
+            && inspections
+                .account
+                .as_ref()
+                .is_some_and(|stamp| !stamp.is_empty())
+            && inspections.account == self.provider.audio_account(&request.model);
+        let visible_results = indices
+            .iter()
+            .filter_map(|&i| inspections.results.get(&request.message_ids[i]));
+        let tool_audio = inspect && visible_results.clone().any(|result| result.has_audio());
+        let tool_images = inspect
+            && visible_results.clone().any(|result| result.has_images())
+            && self
+                .provider
+                .accepts_images(&request.model, request.cancel.clone())
+                .await?;
+        let supported = (has_visible_audio || tool_audio) && self.accepts_audio(request).await?;
         if !supported && needed > 0 {
             return Err(Error::Invalid(UNSUPPORTED_AUDIO));
         }
@@ -246,6 +283,16 @@ impl Conversation {
         // and images so older media cannot crowd new files out of the transport body.
         for &index in indices.iter().rev() {
             let id = &request.message_ids[index];
+            if let Some(result) = inspections.results.get(id) {
+                result.attach(
+                    request,
+                    index,
+                    &mut budget,
+                    tool_audio && supported,
+                    tool_images,
+                )?;
+                continue;
+            }
             let mut images = media.images.get(id).map_or(&[][..], Vec::as_slice);
             let group = media.audio.get(id);
             let files = if let Some(group) = group {
@@ -337,8 +384,7 @@ impl Conversation {
             }
         }
         // A catalog can be refreshed during I/O. Never send bytes on a stale grant.
-        if !request.audio.is_empty() && !self.accepts_audio(&request.model, &request.cancel).await?
-        {
+        if !request.audio.is_empty() && !self.accepts_audio(request).await? {
             if needed > 0 {
                 return Err(Error::Invalid(UNSUPPORTED_AUDIO));
             }

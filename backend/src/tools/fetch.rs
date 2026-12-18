@@ -43,6 +43,7 @@ impl PreparedTool for PreparedFetch {
         let content = self.fetcher.fetch(&self.url, self.cancel).await?;
         let text = serde_json::to_string(&content).map_err(|_| Error::Internal)?;
         Ok(ToolOutput {
+            media: None,
             text,
             details: Some(ToolDetails::Page { content }),
         })

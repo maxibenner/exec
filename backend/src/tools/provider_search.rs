@@ -31,6 +31,7 @@ impl PreparedTool for PreparedSearch {
             .await?;
         let text = serde_json::to_string(&result).map_err(|_| Error::Internal)?;
         Ok(ToolOutput {
+            media: None,
             text,
             details: Some(ToolDetails::Search { result }),
         })

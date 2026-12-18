@@ -34,22 +34,30 @@ const MAX_AUDIO_SECONDS: u64 = 20 * 60;
 impl AudioInput {
     /// Container preflight, not a decoder. Only encode after all checks succeed.
     pub(crate) fn from_verified_bytes(media_type: &'static str, bytes: &[u8]) -> Result<Self> {
+        Self::validate_bytes(media_type, bytes)?;
+        Ok(Self {
+            media_type: media_type.into(),
+            base64: STANDARD.encode(bytes),
+        })
+    }
+
+    pub(crate) fn validate_bytes(media_type: &str, bytes: &[u8]) -> Result<()> {
         if bytes.is_empty() {
             return Err(Error::Invalid("Audio must be nonempty."));
         }
+        Self::duration(media_type, bytes)
+            .map(|_| ())
+            .ok_or(Error::Invalid(
+                "Invalid or unsupported audio, or duration exceeds 20 minutes.",
+            ))
+    }
+    pub(crate) fn duration(media_type: &str, bytes: &[u8]) -> Option<f64> {
         match media_type {
             "audio/wav" => wave(bytes),
             "audio/mpeg" => mp3(bytes),
             "audio/mp4" => m4a(bytes),
             _ => None,
         }
-        .ok_or(Error::Invalid(
-            "Invalid or unsupported audio, or duration exceeds 20 minutes.",
-        ))?;
-        Ok(Self {
-            media_type: media_type.into(),
-            base64: STANDARD.encode(bytes),
-        })
     }
 }
 
@@ -67,7 +75,7 @@ fn be64(b: &[u8], at: usize) -> Option<u64> {
 }
 
 // Fixed-width WAVE: derive duration from whole sample frames, not a claimed duration.
-fn wave(bytes: &[u8]) -> Option<()> {
+fn wave(bytes: &[u8]) -> Option<f64> {
     let (riff, mut chunks) = bytes.split_first_chunk::<12>()?;
     if &riff[..4] != b"RIFF" || &riff[8..] != b"WAVE" || le32(riff, 4)? as usize != bytes.len() - 8
     {
@@ -120,7 +128,7 @@ fn wave(bytes: &[u8]) -> Option<()> {
         && len != 0
         && len.is_multiple_of(u64::from(align))
         && len <= MAX_AUDIO_SECONDS * byte_rate)
-        .then_some(())
+        .then_some(len as f64 / byte_rate as f64)
 }
 
 // Skip a bounded ID3v2 tag; an ID3 signature alone is not evidence of audio.
@@ -146,7 +154,7 @@ fn after_id3(bytes: &[u8]) -> Option<&[u8]> {
 
 // Walk complete MPEG-1/2/2.5 Layer III frames. Counting samples also works for VBR;
 // free-format frames have no usable length in their header and aren't accepted.
-fn mp3(bytes: &[u8]) -> Option<()> {
+fn mp3(bytes: &[u8]) -> Option<f64> {
     const V1_KBPS: [usize; 15] = [
         0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
     ];
@@ -184,7 +192,7 @@ fn mp3(bytes: &[u8]) -> Option<()> {
             return None;
         }
     }
-    (samples != 0).then_some(())
+    (samples != 0).then_some(samples as f64 / sample_rate? as f64)
 }
 
 // Walk length-delimited ISO BMFF boxes only at known depths. Never search arbitrary
@@ -215,7 +223,7 @@ fn child_box<'a>(mut boxes: &'a [u8], wanted: &[u8; 4]) -> Option<&'a [u8]> {
 
 // mvhd and mdhd share the same leading fields. These bound *declared* movie and
 // media durations, not decoded sample timing. Unknown durations are not accepted.
-fn check_mp4_time(header: &[u8]) -> Option<()> {
+fn check_mp4_time(header: &[u8]) -> Option<f64> {
     let (scale, ticks) = match *header.first()? {
         0 => {
             let ticks = be32(header, 16)?;
@@ -227,7 +235,8 @@ fn check_mp4_time(header: &[u8]) -> Option<()> {
         1 => (be32(header, 20)?, be64(header, 24)?),
         _ => return None,
     };
-    (scale != 0 && ticks != 0 && ticks <= u64::from(scale) * MAX_AUDIO_SECONDS).then_some(())
+    (scale != 0 && ticks != 0 && ticks <= u64::from(scale) * MAX_AUDIO_SECONDS)
+        .then_some(ticks as f64 / f64::from(scale))
 }
 
 fn audio_track(track: &[u8]) -> Option<()> {
@@ -257,7 +266,7 @@ fn audio_track(track: &[u8]) -> Option<()> {
     (count != 0 && entries.is_empty()).then_some(())
 }
 
-fn m4a(mut boxes: &[u8]) -> Option<()> {
+fn m4a(mut boxes: &[u8]) -> Option<f64> {
     let (kind, file_type) = take_box(&mut boxes)?;
     let compatible = file_type.get(8..)?;
     let mp4_brand = |b: &[u8]| matches!(b, b"M4A " | b"isom" | b"mp41" | b"mp42" | b"iso2");
@@ -278,7 +287,7 @@ fn m4a(mut boxes: &[u8]) -> Option<()> {
         }
     }
     let mut movie = movie?;
-    check_mp4_time(child_box(movie, b"mvhd")?)?;
+    let duration = check_mp4_time(child_box(movie, b"mvhd")?)?;
     let mut has_track = false;
     while !movie.is_empty() {
         let (kind, body) = take_box(&mut movie)?;
@@ -292,5 +301,5 @@ fn m4a(mut boxes: &[u8]) -> Option<()> {
             _ => {}
         }
     }
-    (has_data && has_track).then_some(())
+    (has_data && has_track).then_some(duration)
 }

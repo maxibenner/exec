@@ -52,6 +52,93 @@ async fn terminal(client: &AgentClient, id: &str) -> ConversationSnapshot {
 }
 
 #[tokio::test]
+async fn streamed_video_exceeds_inline_limit_but_stays_private_and_owned() {
+    use bytes::Bytes;
+    use sha2::{Digest, Sha256};
+
+    let profile = support::directory();
+    let workspace = support::directory();
+    let service = start_persistent_service(
+        profile.path(),
+        FakeProvider::new(vec![support::answer()]),
+        false,
+        "127.0.0.1:0".parse().unwrap(),
+        support::http_access(),
+    )
+    .await
+    .unwrap();
+    let client = AgentClient::new(service.address).unwrap();
+    let mut library = client.library().await.unwrap();
+    library.automatic_titles = false;
+    client.update_library(library).await.unwrap();
+    let path = workspace.path().to_str().unwrap();
+    let owner = client.create("fake", path).await.unwrap();
+    let other = client.create("fake", path).await.unwrap();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let post = |query: &str| {
+        http.post(format!(
+            "http://{}/v1/conversations/{}/files?{query}",
+            service.address, owner.id
+        ))
+        .header("Content-Type", "application/octet-stream")
+    };
+    let query = "video=caf%C3%A9%20%2B%26%25.MoV";
+    assert_eq!(post(query).send().await.unwrap().status(), 401);
+    for invalid in [
+        "video=notes.txt",
+        "video=..%2Fclip.mp4",
+        "video=%FF.mp4",
+        "video=x%XX.mp4",
+        "video=x.mp4&video=y.mp4",
+    ] {
+        assert!(
+            post(invalid)
+                .bearer_auth(support::API_TOKEN)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_client_error()
+        );
+    }
+    let block = Bytes::from(vec![0xA5; 1024 * 1024]);
+    let count = MAX_FILE_BYTES / block.len() + 1;
+    let mut hash = Sha256::new();
+    for _ in 0..count {
+        hash.update(&block);
+    }
+    let stream =
+        futures_util::stream::iter((0..count).map(move |_| Ok::<_, std::io::Error>(block.clone())));
+    let response = post(query)
+        .bearer_auth(support::API_TOKEN)
+        .body(reqwest::Body::wrap_stream(stream))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 201);
+    let file: FileRef = response.json().await.unwrap();
+    assert_eq!(file.name, "café +&%.MoV");
+    assert_eq!(file.byte_count, count * 1024 * 1024);
+    assert_eq!(file.sha256, format!("{:x}", hash.finalize()));
+    let meta = std::fs::metadata(&file.path).unwrap();
+    assert_eq!(meta.len(), file.byte_count as u64);
+    assert_eq!(meta.permissions().mode() & 0o777, 0o400);
+    for id in [&other.id, &owner.id] {
+        let result = client
+            .call(
+                "POST",
+                &format!("/v1/conversations/{id}/turns"),
+                Some(json!({"text":"", "files":[file.id]})),
+            )
+            .await;
+        assert_eq!(result.is_ok(), id == &owner.id);
+    }
+    let snapshot = terminal(&client, &owner.id).await;
+    assert!(matches!(&snapshot.messages[0], Message::User { files, .. } if files == &[file]));
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn file_cleanup_accepts_committed_unlinks_but_never_follows_replacement_links() {
     for removed in 1..=3 {
         let root = support::directory();

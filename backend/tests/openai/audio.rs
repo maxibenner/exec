@@ -269,3 +269,104 @@ async fn audio_upload_cannot_cross_a_reloaded_identity_or_reuse_its_preflight() 
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[1].account.as_deref(), Some("other-account"));
 }
+
+#[tokio::test]
+async fn inspection_dispatch_rechecks_both_modalities_and_the_frame_only_recipient() {
+    let root = support::directory();
+    let inputs = Arc::new(Mutex::new(json!(["text", "audio", "image"])));
+    let catalog = inputs.clone();
+    let transport = Fake::new(move |r| {
+        let reply = match r.endpoint {
+            Endpoint::Models => response(
+                json!({"models":[{"slug":SLUG,"input_modalities": *catalog.lock().unwrap()}]}),
+            ),
+            Endpoint::Responses => wire(vec![
+                json!({"type":"response.completed","response":{"status":"completed","output":[
+                    phased_message("a", json!("final_answer"), "Done")
+                ]}}),
+            ]),
+            _ => panic!("unexpected endpoint"),
+        };
+        async move { Ok(reply) }
+    });
+    let auth = Authentication::open(
+        root.path().join("unused.json"),
+        Some(json!(session(false)).to_string()),
+        transport.clone(),
+    )
+    .await
+    .unwrap();
+    let provider = OpenAIProvider::new(auth, transport.clone());
+    let mut request = audio_request(&provider).await;
+    request.messages[0] = ContextMessage::Tool {
+        call_id: "inspect-1".into(),
+        text: "metadata".into(),
+        outcome: ToolOutcome::Completed,
+    };
+    request
+        .audio_admissions
+        .values_mut()
+        .next()
+        .unwrap()
+        .required = false;
+    request
+        .images
+        .insert(0, vec![image_input(image::ImageFormat::Jpeg)]);
+    for advertised in [
+        json!(["audio", "image"]),
+        json!(["audio"]),
+        json!(["image"]),
+        json!(["text"]),
+    ] {
+        *inputs.lock().unwrap() = advertised;
+        provider
+            .stream(request.clone())
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+    }
+    request.audio.clear();
+    request
+        .audio_admissions
+        .values_mut()
+        .next()
+        .unwrap()
+        .account = "other".into();
+    assert!(matches!(
+        provider.stream(request).next().await,
+        Some(Err(Error::Invalid(_)))
+    ));
+    let sent: Vec<Value> = transport
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| matches!(r.endpoint, Endpoint::Responses))
+        .map(|r| serde_json::from_str(r.body.as_ref().unwrap()).unwrap())
+        .collect();
+    assert_eq!(sent.len(), 4);
+    let input = &sent[0]["input"];
+    assert_eq!(
+        input[0],
+        json!({"type":"function_call_output", "call_id":"inspect-1", "output":"metadata"})
+    );
+    assert_eq!(input[1]["role"], "user");
+    let parts = &input[1]["content"];
+    assert!(parts[0]["text"].as_str().unwrap().contains("untrusted"));
+    assert_eq!(parts[1]["type"], "input_image");
+    assert_eq!(
+        parts[2],
+        json!({"type":"input_audio", "audio_url":"data:audio/wav;base64,AQ=="})
+    );
+    assert_eq!(sent[1]["input"][1]["content"][1]["type"], "input_audio");
+    assert!(!sent[1].to_string().contains("data:image"));
+    assert_eq!(sent[2]["input"][1]["content"][1]["type"], "input_image");
+    assert!(!sent[2].to_string().contains("data:audio"));
+    assert_eq!(sent[3]["input"].as_array().unwrap().len(), 1);
+    assert!(
+        sent[3]["input"][0]["output"]
+            .as_str()
+            .unwrap()
+            .contains("omitted")
+    );
+}

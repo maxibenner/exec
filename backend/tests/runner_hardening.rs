@@ -124,6 +124,7 @@ impl PreparedTool for SuccessfulAction {
         // The effect succeeded, but cancellation wins just before its result returns.
         self.context.cancel.cancel();
         Ok(ToolOutput {
+            media: None,
             text: "Image saved successfully.".into(),
             details: Some(ToolDetails::Image {
                 image: self.image,

@@ -306,7 +306,8 @@ pub(crate) const AUDIO_ACCOUNT_MISMATCH: &str = "Audio selection does not belong
 pub(crate) const AUDIO_UNAVAILABLE: &str =
     "\n[Audio contents are unavailable to this model. Do not claim to have heard them.]";
 
-/// Admission metadata follows stable user message IDs through request projections.
+/// Admission metadata follows stable message IDs through request projections.
+/// Also binds transient inspection frames (even without audio) to their recipient.
 #[derive(Clone)]
 pub struct AudioAdmission {
     pub account: String,
@@ -319,7 +320,7 @@ pub struct ProviderRequest {
     /// Terminal incomplete replies have no finalized opaque provider output.
     pub incomplete_message_ids: std::collections::HashSet<String>,
     pub images: std::collections::BTreeMap<usize, Vec<super::ImageInput>>,
-    /// Explicit native audio inputs keyed by provider-visible user message index.
+    /// Native audio keyed by provider-visible user or completed tool result index.
     pub audio: std::collections::BTreeMap<usize, Vec<super::AudioInput>>,
     pub audio_admissions: HashMap<String, AudioAdmission>,
     pub model: String,
@@ -330,6 +331,37 @@ pub struct ProviderRequest {
     pub tools: Vec<ToolDefinition>,
     pub cancel: CancellationToken,
 }
+impl ProviderRequest {
+    pub(crate) fn validate_media_rows(&self) -> Result<()> {
+        for &index in self.audio.keys().chain(self.images.keys()) {
+            if !matches!(
+                self.messages.get(index),
+                Some(
+                    ContextMessage::User { .. }
+                        | ContextMessage::Tool {
+                            outcome: ToolOutcome::Completed,
+                            ..
+                        }
+                )
+            ) {
+                return Err(crate::Error::Invalid(
+                    "Media requires a user message or completed tool result.",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn inspection_images(&self) -> impl Iterator<Item = (usize, &AudioAdmission)> {
+        self.images.keys().filter_map(move |&i| {
+            let ContextMessage::Tool { .. } = self.messages.get(i)? else {
+                return None;
+            };
+            Some((i, self.audio_admissions.get(self.message_ids.get(i)?)?))
+        })
+    }
+}
+
 pub(crate) const ILLUSTRATION_TOOL_NAME: &str = "create_illustration";
 
 /// The only information an adapter may disclose about streaming arguments.
@@ -462,10 +494,15 @@ pub trait ChatProvider: Send + Sync {
     fn compaction_image_context_indices(&self, request: &ProviderRequest) -> Result<Vec<usize>> {
         self.image_context_indices(request)
     }
+    /// Local catalog metadata for schema projection, not authorization to send bytes.
+    fn advertised_model(&self, _model: &str) -> Option<ChatModel> {
+        None
+    }
     async fn accepts_images(&self, _model: &str, _cancel: CancellationToken) -> Result<bool> {
         Ok(false)
     }
-    /// Local stamp for the intended upload recipient. Never return credentials or personal IDs.
+    /// Local stamp for the intended audio or inspection recipient, not a capability grant.
+    /// Never return credentials or personal IDs.
     fn audio_account(&self, _model: &str) -> Option<String> {
         None
     }
@@ -815,7 +852,16 @@ pub enum ToolDetails {
         version: u8,
     },
 }
+/// One decision's native inputs. Never part of a message, resource, or checkpoint.
+#[derive(Default)]
+pub struct InspectionMedia {
+    pub images: Vec<super::ImageInput>,
+    pub audio: Vec<super::AudioInput>,
+}
+
 pub struct ToolOutput {
+    /// Only successful inspect_media calls can supply transient native inputs.
+    pub media: Option<InspectionMedia>,
     pub text: String,
     pub details: Option<ToolDetails>,
 }
@@ -827,7 +873,11 @@ pub trait PreparedTool: Send {
     async fn execute_output(self: Box<Self>) -> Result<ToolOutput> {
         let details = self.details();
         let text = self.execute().await?;
-        Ok(ToolOutput { text, details })
+        Ok(ToolOutput {
+            text,
+            details,
+            media: None,
+        })
     }
     fn resources(&self) -> Vec<ResourceRef> {
         vec![]
@@ -861,6 +911,14 @@ pub trait Tool: Send + Sync {
     /// Scoped tools can still offer private files without a workspace.
     fn session_only_definition(&self) -> Option<ToolDefinition> {
         None
+    }
+    /// Tools with model-dependent schemas can specialize the registered definition per turn.
+    fn contextual_definition(&self, context: &ToolContext) -> Option<ToolDefinition> {
+        if context.workspace.is_empty() {
+            self.session_only_definition()
+        } else {
+            None
+        }
     }
     fn execution_policy(&self) -> ToolExecutionPolicy {
         ToolExecutionPolicy::Standard

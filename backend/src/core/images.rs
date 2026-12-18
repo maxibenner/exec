@@ -15,6 +15,7 @@ pub(crate) const MAX_MESSAGE_IMAGE_SIDE: u32 = 8192;
 #[derive(Default, Clone, Copy)]
 pub(crate) struct MediaBudget {
     image_count: usize,
+    attached_images: usize,
     audio_count: usize,
     bytes: usize,
     side: u32,
@@ -25,21 +26,31 @@ impl MediaBudget {
         files: impl IntoIterator<Item = &'a super::FileRef>,
     ) -> Option<Self> {
         for file in files {
-            self.audio_count = self.audio_count.checked_add(1)?;
-            self.bytes = self.bytes.checked_add(file.byte_count)?;
+            self = self.including_clip(file.byte_count)?;
         }
+        Some(self)
+    }
+    pub(crate) fn including_clip(mut self, bytes: usize) -> Option<Self> {
+        self.audio_count = self.audio_count.checked_add(1)?;
+        self.bytes = self.bytes.checked_add(bytes)?;
         (self.audio_count <= super::MAX_MESSAGE_FILES && self.bytes <= MAX_MESSAGE_IMAGE_BYTES)
             .then_some(self)
     }
     pub(crate) fn including_images(mut self, images: &[ImageRef]) -> Option<Self> {
-        self.image_count = self.image_count.checked_add(images.len())?;
-        if self.image_count > MAX_MESSAGE_IMAGES {
-            return None;
-        }
         for image in images {
-            self.bytes = self.bytes.checked_add(image.byte_count)?;
-            self.side = self.side.max(image.width).max(image.height);
+            // The chat attachment count is not a sampling limit for inspect_media.
+            if self.attached_images >= MAX_MESSAGE_IMAGES {
+                return None;
+            }
+            self.attached_images += 1;
+            self = self.including_frame(image.byte_count, image.width.max(image.height))?;
         }
+        Some(self)
+    }
+    pub(crate) fn including_frame(mut self, bytes: usize, side: u32) -> Option<Self> {
+        self.image_count = self.image_count.checked_add(1)?;
+        self.bytes = self.bytes.checked_add(bytes)?;
+        self.side = self.side.max(side);
         let side_limit = if self.image_count >= 15 {
             4096
         } else {
