@@ -33,11 +33,17 @@ private final class QuickSessionWindow: NSWindow {
     }
 
     private let initialImageID: UUID?
+    private let captureScreen: NSScreen?
+
+    func annotationScreen(for id: UUID) -> NSScreen? {
+        session.currentSessionID == id ? captureScreen : nil
+    }
 
     init(windows: SessionWindows, session: ChatStore, presentation: TranscriptState, screen: NSScreen? = nil) {
         self.library = windows.library
         self.session = session
         initialDraft = session.draft
+        captureScreen = screen
         initialImageID = session.draftImages.first?.id
         let window = QuickSessionWindow(contentRect: NSRect(x: 0, y: 0, width: minimumWidth, height: 180),
                                         styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -120,6 +126,7 @@ private final class QuickSessionWindow: NSWindow {
     @objc private func continueInExec() {
         guard closing == nil, let window else { return }
         closing = .handoff
+        dismissAnnotations()
         // Unmount before changing session ownership. Otherwise SwiftUI can install
         // the main title, toolbar and minimum size in this window for one frame.
         let content = window.contentView
@@ -167,7 +174,14 @@ private final class QuickSessionWindow: NSWindow {
         return false
     }
 
-    func windowWillClose(_ notification: Notification) { didClose?() }
+    private func dismissAnnotations() {
+        if let id = session.currentSessionID { session.provider.api.desktop.annotations.dismiss(id) }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        dismissAnnotations()
+        didClose?()
+    }
 }
 
 private struct QuickTranscript: View {

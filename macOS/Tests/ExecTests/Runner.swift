@@ -430,6 +430,7 @@ import Foundation
             ("Uncertain compaction and queue requests never start a fallback turn", { try await CompactionQueueTests().uncertainCompactionOrQueueNeverFallsBackToANewTurn() }),
             ("Stop before compaction acceptance retains drafts and operation ownership", { try await CompactionQueueTests().stopBeforeCompactionReceiptRetainsDraftAndTargetsAcceptedOperation() }),
             ("Compaction sends preserve configuration ordering and uncertain-write safety", { try await CompactionQueueTests().compactionDoesNotBypassConfigurationSavesOrUncertainWrites() }),
+            ("Desktop annotations replace independently and dismiss on interaction", { try ScreenAnnotationTests().replacement() }),
             ("Desktop binds remote chats before capture without prompting", { try await RemoteDesktopTests().remoteBindingEnablesCaptureOnUseAndClearsOnDisconnect() }),
             ("Desktop rejects invalid remote bindings without capture", { try await RemoteDesktopTests().invalidRemoteBindingsFailClosedWithoutCapture() }),
             ("Desktop requests OS access on use and never shares late captures", { try await BackendFollowupTests().desktopRequestsOSPermissionOnUseAndDiscardsCancelledCapture() }),

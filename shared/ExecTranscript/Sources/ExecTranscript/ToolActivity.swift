@@ -17,6 +17,7 @@ public enum ToolActivity {
             }
             return "Running shell command"
         case "generate_image": return "Generating image"
+        case "annotate_screen": return "Annotating screen"
         case "take_screenshot": return target == "list_windows" ? "Listing windows" : "Taking screenshot"
         case "read_file", "read_html": return "Reading file"
         case "edit_file", "write_html": return "Editing file"

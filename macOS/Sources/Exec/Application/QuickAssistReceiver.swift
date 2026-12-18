@@ -29,6 +29,7 @@ import ServiceManagement
               let screen = NSScreen.screens.first(where: {
                   $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID == id
               }) else { return }
+        windows?.library.current.provider.api.desktop.annotations.invalidate()
         target = screen
         capture = Task {
             let result = try await ScreenshotCapture.capture(.init(target: .desktop, window_id: 0), displayID: id)

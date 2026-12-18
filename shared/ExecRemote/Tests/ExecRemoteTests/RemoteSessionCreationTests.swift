@@ -7,7 +7,7 @@ final class RemoteSessionCreationTests: XCTestCase {
         XCTAssertEqual(RemoteSessionCreation.tools.map(\.id), [
             "list_files", "read_file", "inspect_media", "search_text", "web_search", "fetch_content",
             "show_file", "take_screenshot",
-            "edit_file", "generate_image", "create_illustration", "shell"
+            "edit_file", "generate_image", "create_illustration", "annotate_screen", "shell"
         ])
         XCTAssertFalse(RemoteSessionCreation.tools.contains { ["delegate", "wait"].contains($0.id) })
         for tool in RemoteSessionCreation.tools {
