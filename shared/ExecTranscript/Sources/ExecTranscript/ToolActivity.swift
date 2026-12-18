@@ -25,6 +25,7 @@ public enum ToolActivity {
         case "web_search": return "Searching the web"
         case "fetch_content": return "Reading web page"
         case "inspect_file", "inspect_html": return "Inspecting file"
+        case "inspect_media": return "Inspecting media"
         case "show_file", "show_html", "show_visual": return "Showing file"
         case "delegate": return "Working with sub-agents"
         case "compact": return "Compacting history"
