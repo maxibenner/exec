@@ -4,6 +4,25 @@ import ServiceManagement
 @MainActor struct QuickAssistSessionTests {
     private let image = ImageAttachment(name: "Capture.png", mediaType: "image/png", data: Data([1]))
 
+    func largeScreenshot() throws {
+        let config = try ScreenshotCapture.configuration(contentSize: CGSize(width: 1280, height: 720), pointPixelScale: 2)
+        try expect(config.width == 2560 && config.height == 1440)
+        // High-detail synthetic desktop: its lossless PNG exceeds both 4 and 8 MiB.
+        guard let context = CGContext(data: nil, width: config.width, height: config.height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue), let pixels = context.data else {
+            throw CheckFailure(description: "Missing test pixels")
+        }
+        arc4random_buf(pixels, context.bytesPerRow * context.height)
+        guard let frame = context.makeImage() else { throw CheckFailure(description: "Missing test frame") }
+        let draft = try ScreenshotCapture.encode(frame, for: .message)
+        try expect(draft.mediaType == "image/png" && draft.data.count > 8 * 1024 * 1024)
+        try ImageAttachment.validate([draft])
+        let tool = try ScreenshotCapture.encode(frame, for: .tool)
+        try expect(tool.mediaType == "image/jpeg" && tool.data.count <= 8 * 1024 * 1024)
+        try expect(NSBitmapImageRep(data: tool.data)?.pixelsWide == config.width)
+    }
+
     func helperStartup() throws {
         let launch = QuickAssistReceiver.helperLaunchConfiguration
         guard let config = launch(.enabled, false) else { throw CheckFailure(description: "Missing helper launch") }

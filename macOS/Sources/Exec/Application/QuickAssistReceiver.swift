@@ -50,7 +50,8 @@ import ServiceManagement
         windows?.library.current.provider.api.desktop.annotations.invalidate()
         target = screen
         capture = Task {
-            let result = try await ScreenshotCapture.capture(.init(target: .desktop, window_id: 0), displayID: id)
+            let result = try await ScreenshotCapture.capture(.init(target: .desktop, window_id: 0),
+                                                             displayID: id, destination: .message)
             guard let image = result.image else { throw ExecError("No screen image was captured.") }
             return image
         }
