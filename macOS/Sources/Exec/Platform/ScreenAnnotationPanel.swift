@@ -156,26 +156,23 @@ private final class AnnotationCanvas: NSView {
     private func addBadge(_ item: ScreenAnnotation) {
         let marker = item.type == .marker
         let anchor = point(item.x, item.y)
-        let text = NSAttributedString(string: item.text.components(separatedBy: .newlines).joined(separator: " "), attributes: [
-            .font: NSFont.systemFont(ofSize: 13, weight: marker ? .bold : .semibold),
-            .foregroundColor: marker ? NSColor.alternateSelectedControlTextColor : NSColor.labelColor
-        ])
-        let size = text.boundingRect(with: NSSize(width: min(320, bounds.width - 32), height: .greatestFiniteMagnitude),
-                                     options: [.usesLineFragmentOrigin, .usesFontLeading]).integral.size
-        let height = max(marker ? 26 : 30, size.height + (marker ? 8 : 12))
-        let width = max(height, size.width + (marker ? 12 : 22))
+        // Measure the actual field, including AppKit's text insets, before padding the badge.
+        let label = NSTextField(wrappingLabelWithString: item.text.components(separatedBy: .newlines).joined(separator: " "))
+        label.font = .systemFont(ofSize: 13, weight: marker ? .bold : .semibold)
+        label.textColor = marker ? .alternateSelectedControlTextColor : .labelColor
+        label.alignment = .center
+        label.preferredMaxLayoutWidth = min(320, bounds.width - 32)
+        let size = label.fittingSize
+        let height = max(marker ? 26 : 30, ceil(size.height) + (marker ? 8 : 12))
+        let width = max(height, ceil(size.width) + (marker ? 10 : 18))
         let x = marker ? anchor.x - width / 2 : anchor.x
         let y = marker ? anchor.y - height / 2 : item.type == .label ? anchor.y : anchor.y - height - 8
         let frame = NSRect(x: max(4, min(x, bounds.width - width - 4)),
                            y: max(4, min(y, bounds.height - height - 4)), width: width, height: height)
         let radius = marker ? height / 2 : 10
         let content = NSView(frame: NSRect(origin: .zero, size: frame.size))
-        let label = NSTextField(labelWithAttributedString: text)
-        label.maximumNumberOfLines = 0
-        label.lineBreakMode = .byWordWrapping
-        label.alignment = .center
-        label.frame = NSRect(x: (width - size.width) / 2 - 2, y: (height - size.height) / 2,
-                             width: size.width + 4, height: size.height)
+        label.frame = NSRect(x: 2, y: floor((height - size.height) / 2),
+                             width: width - 4, height: ceil(size.height))
         content.addSubview(label)
         if #available(macOS 26, *), !increasedContrast, !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
             let glass = NSGlassEffectView(frame: frame)
