@@ -40,6 +40,7 @@ impl Tool for Screenshot {
         let window = integer(&args, "window_id", 0, u32::MAX as u64, Some(0))? as u32;
         let action = NativeAction {
             target,
+            annotations: None,
             window_id: if window == 0 { None } else { Some(window) },
         };
         action.validate()?;
@@ -133,6 +134,7 @@ impl PreparedTool for Capture {
                     }),
                 })
             }
+            NativePayload::Annotated => Err(Error::Internal),
             NativePayload::Failed => Err(failure(
                 "Native capture failed or OS permission was denied.",
             )),
