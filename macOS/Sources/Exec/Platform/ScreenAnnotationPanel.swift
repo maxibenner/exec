@@ -51,8 +51,8 @@ struct ScreenAnnotation: Decodable, Sendable {
 
     func replace(_ annotations: [ScreenAnnotation], on screen: NSScreen) {
         guard !annotations.isEmpty else { return dismiss() }
-        canvas.annotations = annotations
         panel.setFrame(screen.frame, display: true)
+        canvas.annotations = annotations
         panel.orderFrontRegardless()
     }
 
@@ -64,10 +64,31 @@ struct ScreenAnnotation: Decodable, Sendable {
 
 private final class AnnotationCanvas: NSView {
     override var isFlipped: Bool { true }
-    var annotations: [ScreenAnnotation] = [] { didSet { needsDisplay = true } }
+    var annotations: [ScreenAnnotation] = [] {
+        didSet {
+            subviews.forEach { $0.removeFromSuperview() }
+            for item in annotations where item.type == .marker || !item.text.isEmpty {
+                addBadge(item)
+            }
+            needsDisplay = true
+        }
+    }
 
-    private let accent = NSColor(srgbRed: 0.18, green: 0.92, blue: 1, alpha: 1)
-    private let ink = NSColor(srgbRed: 0.03, green: 0.08, blue: 0.14, alpha: 0.96)
+    private var accent: NSColor { .controlAccentColor }
+    private var increasedContrast: Bool { NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    private func shadow() {
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.28)
+        shadow.shadowBlurRadius = 5
+        shadow.shadowOffset = NSSize(width: 0, height: -2)
+        shadow.set()
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
@@ -87,15 +108,16 @@ private final class AnnotationCanvas: NSView {
             let path = outline(item)
             path.lineCapStyle = .round
             path.lineJoinStyle = .round
-            ink.setStroke()
-            path.lineWidth = 6
+            let pointer = item.type == .arrow || item.type == .line
+            NSGraphicsContext.saveGraphicsState()
+            shadow()
+            (pointer ? NSColor.white.withAlphaComponent(0.85) : accent.withAlphaComponent(0.23)).setStroke()
+            path.lineWidth = pointer ? 4.5 : 7
             path.stroke()
+            NSGraphicsContext.restoreGraphicsState()
             accent.setStroke()
-            path.lineWidth = 3
+            path.lineWidth = increasedContrast ? 3.5 : 2.5
             path.stroke()
-        }
-        for item in annotations where item.type == .marker || !item.text.isEmpty {
-            drawBadge(item)
         }
     }
 
@@ -119,7 +141,7 @@ private final class AnnotationCanvas: NSView {
             path.line(to: end)
             if item.type == .arrow {
                 let angle = atan2(dy, dx)
-                let length = min(18, hypot(dx, dy) * 0.45)
+                let length = min(13, hypot(dx, dy) * 0.45)
                 for direction in [angle - 0.5, angle + 0.5] {
                     path.move(to: end)
                     path.line(to: NSPoint(x: end.x - length * cos(direction), y: end.y - length * sin(direction)))
@@ -131,29 +153,46 @@ private final class AnnotationCanvas: NSView {
         }
     }
 
-    private func drawBadge(_ item: ScreenAnnotation) {
+    private func addBadge(_ item: ScreenAnnotation) {
         let marker = item.type == .marker
         let anchor = point(item.x, item.y)
         let text = NSAttributedString(string: item.text.components(separatedBy: .newlines).joined(separator: " "), attributes: [
-            .font: NSFont.systemFont(ofSize: 16, weight: .semibold),
-            .foregroundColor: marker ? ink : NSColor.white
+            .font: NSFont.systemFont(ofSize: 13, weight: marker ? .bold : .semibold),
+            .foregroundColor: marker ? NSColor.alternateSelectedControlTextColor : NSColor.labelColor
         ])
-        let size = text.boundingRect(with: NSSize(width: min(420, bounds.width - 32), height: .greatestFiniteMagnitude),
+        let size = text.boundingRect(with: NSSize(width: min(320, bounds.width - 32), height: .greatestFiniteMagnitude),
                                      options: [.usesLineFragmentOrigin, .usesFontLeading]).integral.size
-        let height = max(32, size.height + 12)
-        let width = max(height, size.width + 20)
+        let height = max(marker ? 26 : 30, size.height + (marker ? 8 : 12))
+        let width = max(height, size.width + (marker ? 12 : 22))
         let x = marker ? anchor.x - width / 2 : anchor.x
-        let y = marker ? anchor.y - height / 2 : item.type == .label ? anchor.y : anchor.y - height - 6
+        let y = marker ? anchor.y - height / 2 : item.type == .label ? anchor.y : anchor.y - height - 8
         let frame = NSRect(x: max(4, min(x, bounds.width - width - 4)),
                            y: max(4, min(y, bounds.height - height - 4)), width: width, height: height)
-        let radius = marker ? height / 2 : 8
-        let badge = NSBezierPath(roundedRect: frame, xRadius: radius, yRadius: radius)
-        (marker ? accent : ink).setFill()
-        badge.fill()
-        (marker ? ink : accent).setStroke()
-        badge.lineWidth = 2
-        badge.stroke()
-        text.draw(with: NSRect(x: frame.midX - size.width / 2, y: frame.midY - size.height / 2,
-                               width: size.width, height: size.height), options: [.usesLineFragmentOrigin, .usesFontLeading])
+        let radius = marker ? height / 2 : 10
+        let content = NSView(frame: NSRect(origin: .zero, size: frame.size))
+        let label = NSTextField(labelWithAttributedString: text)
+        label.maximumNumberOfLines = 0
+        label.lineBreakMode = .byWordWrapping
+        label.alignment = .center
+        label.frame = NSRect(x: (width - size.width) / 2 - 2, y: (height - size.height) / 2,
+                             width: size.width + 4, height: size.height)
+        content.addSubview(label)
+        if #available(macOS 26, *), !increasedContrast, !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+            let glass = NSGlassEffectView(frame: frame)
+            glass.cornerRadius = radius
+            glass.tintColor = marker ? accent : nil
+            glass.contentView = content
+            addSubview(glass)
+        } else {
+            content.frame = frame
+            content.wantsLayer = true
+            content.layer?.cornerRadius = radius
+            content.layer?.backgroundColor = (marker ? NSColor.selectedContentBackgroundColor : .controlBackgroundColor).cgColor
+            content.layer?.borderColor = (marker ? NSColor.white : .separatorColor).cgColor
+            content.layer?.borderWidth = increasedContrast ? 2 : 1
+            content.layer?.shadowOpacity = 0.24
+            content.layer?.shadowRadius = 4
+            addSubview(content)
+        }
     }
 }
