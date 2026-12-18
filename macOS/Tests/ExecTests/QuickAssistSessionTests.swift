@@ -14,6 +14,8 @@ import AppKit
             throw CheckFailure(description: "Missing Quick Assist window")
         }
         try expect(window.contentLayoutRect.width == 440)
+        let proposed = NSSize(width: 320, height: 300)
+        try expect(window.delegate?.windowWillResize?(window, to: proposed) == NSSize(width: 440, height: 300))
         try expect(window.isVisible && window.level == .floating && window.screen == screen)
         try expect(library.current === original && session.isTemporary && session.workspace == nil)
         try expect(session.draft.isEmpty && session.draftImages == [image])

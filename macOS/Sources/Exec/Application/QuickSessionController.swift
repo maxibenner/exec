@@ -17,6 +17,7 @@ private final class QuickSessionWindow: NSWindow {
 }
 
 @MainActor final class QuickSessionController: NSWindowController, NSWindowDelegate {
+    private let minimumWidth: CGFloat = 440
     private let library: ChatLibrary
     private let session: ChatStore
     private let initialDraft: String
@@ -38,7 +39,6 @@ private final class QuickSessionWindow: NSWindow {
         self.session = session
         initialDraft = session.draft
         initialImageID = session.draftImages.first?.id
-        let minimumWidth: CGFloat = 440
         let window = QuickSessionWindow(contentRect: NSRect(x: 0, y: 0, width: minimumWidth, height: 180),
                                         styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                         backing: .buffered, defer: false)
@@ -49,7 +49,6 @@ private final class QuickSessionWindow: NSWindow {
         window.titlebarAppearsTransparent = true
         window.tabbingMode = .disallowed
         window.isRestorable = false
-        window.contentMinSize = NSSize(width: minimumWidth, height: 100)
         let accessory = NSTitlebarAccessoryViewController()
         accessory.layoutAttribute = .right
         continueButton.target = self
@@ -67,6 +66,7 @@ private final class QuickSessionWindow: NSWindow {
             presentation: presentation, expand: { [weak self] in self?.expand() }))
         host.sizingOptions = [] // The controller sizes the window, not the draft’s ideal width.
         window.contentView = host
+        window.contentMinSize = NSSize(width: minimumWidth, height: 100)
         if let screen {
             window.level = .floating
             window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
@@ -79,6 +79,11 @@ private final class QuickSessionWindow: NSWindow {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    // Hosting view layout can reset contentMinSize after the first draft loads.
+    func windowWillResize(_ sender: NSWindow, to size: NSSize) -> NSSize {
+        NSSize(width: max(minimumWidth, size.width), height: size.height)
+    }
 
     func windowWillStartLiveResize(_ notification: Notification) { fitsDraft = false }
 
