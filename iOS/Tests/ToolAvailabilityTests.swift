@@ -37,6 +37,25 @@ import ExecRemote
         throw RemoteFailure("Test synchronization failed.")
     }
 
+    func testInspectMediaDefaultsOnAndCanBeChangedIndependentlyOfFileTools() {
+        var tools = RemoteSessionCreation.ToolSelection(library: .null)
+        XCTAssertTrue(tools.isEnabled("inspect_media"))
+        XCTAssertNil(tools.creationDisabledTools)
+        tools.setEnabled("inspect_media", false)
+        XCTAssertTrue(tools.isEnabled("show_file"))
+        XCTAssertTrue(tools.isEnabled("read_file"))
+        let create = RemoteSessionCreation.body(workspace: nil, model: model, effort: "", settings: settings, tools: tools)
+        XCTAssertEqual(create["disabledTools"], .array([.string("inspect_media"), .string("shell")]))
+
+        let library: RemoteJSON = .object(["defaultDisabledTools": .array([.string("inspect_media")])])
+        tools = RemoteSessionCreation.ToolSelection(library: library)
+        XCTAssertFalse(tools.isEnabled("inspect_media"))
+        XCTAssertNil(tools.creationDisabledTools)
+        tools.setEnabled("inspect_media", true)
+        let enabled = RemoteSessionCreation.body(workspace: "/Fixture", model: model, effort: "", settings: settings, tools: tools)
+        XCTAssertEqual(enabled["disabledTools"], .array([]))
+    }
+
     func testAvailabilityReadDoesNotAdmitMutationOrChangeDefaultsSelectionOrCreateBody() async throws {
         let transport = FakeTransport(), store = try makeStore(transport)
         await store.connect()
@@ -47,7 +66,8 @@ import ExecRemote
         tools.setEnabled("read_file", false)
         let create = RemoteSessionCreation.body(workspace: "/Fixture", model: model, effort: "", settings: settings, tools: tools)
         let before = await transport.requests.count
-        await transport.setAvailability(response(false))
+        await transport.setAvailability(.object(["shell": .object(["available": .bool(false)]),
+                                                 "inspect_media": .object(["available": .bool(true)])]))
         await transport.holdNextRequest("POST", "/v1/tools/availability")
         let key = request(store)
         let read = Task { await store.refreshToolAvailability(key) }
@@ -57,12 +77,13 @@ import ExecRemote
         XCTAssertTrue(store.canEditSharedSettings)
         XCTAssertTrue(store.toolAvailability(for: key).isEmpty)
         await transport.releaseRequest(); await read.value
-        XCTAssertEqual(store.toolAvailability(for: key), ["shell": false, "read_file": true])
+        XCTAssertEqual(store.toolAvailability(for: key), ["shell": false, "inspect_media": true])
         XCTAssertEqual(store.library, library)
         XCTAssertEqual(tools.disabledTools, ["shell", "read_file"])
         XCTAssertEqual(RemoteSessionCreation.body(workspace: "/Fixture", model: model, effort: "", settings: settings, tools: tools), create)
         let bodies = await transport.availabilityBodies
         XCTAssertEqual(bodies, [RemoteSessionCreation.AvailabilityQuery(model: model, settings: settings).body])
+        XCTAssertTrue(bodies.first?["names"].array.contains(.string("inspect_media")) == true)
         let reads = await Array(transport.requests.dropFirst(before))
         XCTAssertEqual(reads, ["POST /v1/tools/availability"], "No mutation helper or follow-up catalog write/read")
         XCTAssertNil(store.error)

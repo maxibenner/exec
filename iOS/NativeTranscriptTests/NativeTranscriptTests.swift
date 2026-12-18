@@ -141,6 +141,24 @@ import ExecTranscript
         XCTAssertTrue(ancestor === table && table.isScrollEnabled)
     }
 
+    func testLargeVideoAttachmentOnlyShowsFilenameWithoutDownload() async throws {
+        let (window, table, coordinator) = mount()
+        defer { coordinator.detach(table); window.isHidden = true }
+        let video: RemoteJSON = .object(["id": .string(UUID().uuidString), "name": .string("Clip.MOV"),
+                                         "byteCount": .number(5_000_000_000)])
+        let message: RemoteJSON = .object(["id": .string("input"), "role": .string("user"), "text": .string(""),
+                                           "files": .array([video])])
+        coordinator.imageData = { _, _, _, _ in XCTFail("Video files must not request image data"); return nil }
+        coordinator.imageRatio = { _, _, _ in XCTFail("Video files must not request image metadata"); return nil }
+        coordinator.update(conversationID: "fixture", snapshot: .object(["id": .string("fixture"), "messages": .array([message])]),
+                           showsThinkingIndicator: false, viewState: TranscriptViewState(generation: 0), table: table)
+        try await settle(table)
+        func descendants(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap(descendants) }
+        let views = descendants(try XCTUnwrap(table.visibleCells.first))
+        XCTAssertEqual(views.compactMap { ($0 as? MessagePasteTextView)?.text }.first, "📎 Clip.MOV")
+        XCTAssertFalse(views.contains { $0 is TranscriptImageTile })
+    }
+
     func testOutgoingPhotoRendersWithoutDownloadAndKeepsTileWhenUploadSuppliesAssetID() async throws {
         let (window, table, coordinator) = mount()
         defer { coordinator.detach(table); window.isHidden = true }

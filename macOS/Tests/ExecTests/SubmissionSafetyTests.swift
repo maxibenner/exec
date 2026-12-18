@@ -16,6 +16,13 @@ private actor SubmissionSafetyTransport: AgentTransport {
         }
         return try await responses.request(method, path, body: body)
     }
+    private(set) var cancelledVideo = false
+    func uploadVideo(_ path: String, name: String, fromFile url: URL) async throws -> Data {
+        let response = try await request("POST", path, body: nil)
+        cancelledVideo = Task.isCancelled
+        try Task.checkCancellation()
+        return response
+    }
     func finish() { release?.resume(); release = nil }
     nonisolated func events(_ method: String, _ path: String, body: Data?) -> AsyncThrowingStream<Data, Error> {
         responses.events(method, path, body: body)
@@ -37,6 +44,32 @@ private actor SubmissionSafetyTransport: AgentTransport {
         store.installModels([ChatModel(id: "deepseek/test", name: "Test")])
         try store.apply(snapshot.decoded(AgentSnapshot.self))
         return store
+    }
+
+    func cancelledOrCorruptVideoNeverDispatches() async throws {
+        let source = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".webm")
+        try Data([1]).write(to: source)
+        defer { try? FileManager.default.removeItem(at: source) }
+        let files = try AttachmentDrop.loadFile(source).files
+        for stop in [true, false] {
+            let transport = SubmissionSafetyTransport(holding: "/files")
+            let store = try await store(transport, running: false)
+            defer { store.closePresentation() }
+            try await transport.responses.reply(path + "/files", .object([
+                "id": .string(UUID().uuidString), "name": .string(source.lastPathComponent), "path": .string("files/clip.webm"),
+                "byteCount": .number(1), "sha256": .string(String(repeating: "0", count: 64))]))
+            store.draftFiles = files
+            store.send()
+            try await SessionLifecycleTests.wait("held video upload") { await transport.waiting }
+            if stop { store.stop() }
+            await transport.finish()
+            await store.waitUntilIdle()
+            if stop { try await SessionLifecycleTests.wait("video Stop settlement") { !store.isStopping } }
+            let cancelled = await transport.cancelledVideo
+            let writes = await transport.responses.requests.filter { $0.method == "POST" }
+            try expect(cancelled == stop && (store.error == nil) == stop)
+            try expect(writes.map(\.path) == [path + "/files"] && store.draftFiles == files)
+        }
     }
 
     func stopAndCloseDuringUploadsNeverDispatchAndPreserveDrafts() async throws {

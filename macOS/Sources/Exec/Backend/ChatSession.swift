@@ -38,6 +38,7 @@ import CryptoKit
     var draftImages: [ImageAttachment] = []
     var draftFiles: [FileAttachment] = []
     private var uploadedFiles: [UUID: (session: UUID, file: AgentFile)] = [:]
+    @ObservationIgnored private var uploadingVideo = false
     private(set) var isImportingAttachments = false
     var hasUnsentDraft: Bool { !composerDraft.parts.isEmpty || !draftImages.isEmpty || !draftFiles.isEmpty || isImportingAttachments || (!deletedRemotely && snapshot?.pendingInput.isEmpty == false) }
     var error: String?
@@ -135,6 +136,7 @@ import CryptoKit
     }
     func cancelPendingCommands() {
         commandsClosed = true
+        if uploadingVideo { task?.cancel() }
         pendingCommands.removeAll()
         commandTask?.cancel()
     }
@@ -822,6 +824,32 @@ import CryptoKit
         }
     }
 
+    private func uploadFile(_ file: FileAttachment, session: UUID) async throws -> AgentFile {
+        let path = AgentAPI.path(session, "/files")
+        let ref: AgentFile
+        let byteCount: Int
+        let digest: String
+        if FileAttachment.isVideo(file.name) {
+            guard let video = file.video else { throw ExecError("Attach the video again before sending.") }
+            uploadingVideo = true
+            defer { uploadingVideo = false }
+            let response = try await api.transport.uploadVideo(path, name: file.name, fromFile: video.url)
+            ref = try JSONDecoder().decode(AgentFile.self, from: response)
+            byteCount = video.byteCount
+            digest = video.sha256
+        } else {
+            let value = try await api.request("POST", path, .object([
+                "name": .string(file.name), "base64": .string(file.data.base64EncodedString())]))
+            ref = try value.decoded(AgentFile.self)
+            byteCount = file.data.count
+            digest = SHA256.hash(data: file.data).map { String(format: "%02x", $0) }.joined()
+        }
+        guard ref.name == file.name, ref.byteCount == byteCount, ref.sha256.lowercased() == digest else {
+            throw ExecError("The backend returned an invalid file attachment.")
+        }
+        return ref
+    }
+
     // Uploads can suspend. A queued model choice or a replacement operation must not
     // authorize native audio for a different target; the ordinary file IDs still go through.
     private func confirmsAudioTarget(_ modelID: String, sessionID: UUID, operationID: UUID?) -> Bool {
@@ -901,14 +929,8 @@ import CryptoKit
                     if let uploaded = uploadedFiles[file.id], uploaded.session == id {
                         ref = uploaded.file
                     } else {
-                        let value = try await api.request("POST", AgentAPI.path(id, "/files"), .object([
-                            "name": .string(file.name), "base64": .string(file.data.base64EncodedString())]))
+                        ref = try await uploadFile(file, session: id)
                         guard canPrepareSubmission else { return }
-                        ref = try value.decoded(AgentFile.self)
-                        guard ref.name == file.name, ref.byteCount == file.data.count,
-                              ref.sha256.lowercased() == SHA256.hash(data: file.data).map({ String(format: "%02x", $0) }).joined() else {
-                            throw ExecError("The backend returned an invalid file attachment.")
-                        }
                         uploadedFiles[file.id] = (session: id, file: ref)
                     }
                     let managedID = ref.id.uuidString.lowercased()
@@ -947,6 +969,7 @@ import CryptoKit
                 try await resynchronize(id)
                 try await didCheckpoint?()
             } catch {
+                if !requestDispatched, Task.isCancelled { return }
                 self.error = error.localizedDescription
                 // Never resubmit. A lost acknowledgement can follow accepted input or effects.
                 if requestDispatched, let id = currentSessionID { try? await resynchronize(id) }
@@ -1045,6 +1068,8 @@ import CryptoKit
         guard stopTask == nil, clearTask == nil else { return }
         pendingCommands.removeAll()
         commandTask?.cancel()
+        // A video can take arbitrarily long. Cancel only during preparation, never after dispatch.
+        if uploadingVideo { task?.cancel() }
         // A submit may still be awaiting its receipt. Wait for its single request,
         // then target the operation actually accepted; never cancel by session alone.
         let pending = task

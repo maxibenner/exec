@@ -49,6 +49,7 @@ public struct ToolDisplayMetadata: Equatable, Identifiable, Sendable {
     public static let all: [ToolDisplayMetadata] = [
         .init(name: "list_files", label: "List files", icon: "folder", transcriptTitle: "List"),
         .init(name: "read_file", label: "Read file", icon: "doc.text", transcriptTitle: "Read"),
+        .init(name: "inspect_media", label: "Inspect media", icon: "photo.on.rectangle"),
         .init(name: "search_text", label: "Search text", icon: "magnifyingglass", transcriptTitle: "Search"),
         .init(name: "edit_file", label: "Edit file", icon: "pencil", transcriptTitle: "Edit"),
         .init(name: "shell", label: "Run shell command", icon: "terminal", transcriptTitle: "Shell"),

@@ -25,7 +25,7 @@ struct OnboardingToolsPage: View {
             Text(group.rawValue).font(.headline).accessibilityAddTraits(.isHeader)
             ForEach(SessionTool.all.filter { $0.group == group }) { tool in
                 DefaultToolToggle(store: store, tool: tool,
-                                  unavailable: availability.status(for: tool.name, query: query)?.available == false)
+                                  status: availability.status(for: tool.name, query: query))
                     .labelStyle(.titleOnly)
             }
         }

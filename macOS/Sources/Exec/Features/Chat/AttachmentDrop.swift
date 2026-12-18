@@ -23,7 +23,8 @@ enum AttachmentDrop {
                 urls[index] = url
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                if try url.resourceValues(forKeys: [.contentTypeKey]).contentType?.conforms(to: .image) == true { imageCount += 1 }
+                if !FileAttachment.isVideo(url.lastPathComponent),
+                   try url.resourceValues(forKeys: [.contentTypeKey]).contentType?.conforms(to: .image) == true { imageCount += 1 }
             } else { imageCount += 1 }
         }
         let maximumSide = ImageAttachment.maximumSide(count: imageCount)
@@ -48,10 +49,16 @@ enum AttachmentDrop {
         guard values.isRegularFile == true, values.isSymbolicLink != true else {
             throw ExecError("Attach regular files, not folders, packages, or symbolic links.")
         }
+        let name = url.lastPathComponent
+        if FileAttachment.isVideo(name) {
+            var attachment = FileAttachment(name: name)
+            try FileAttachment.validate([attachment])
+            attachment.video = try StagedVideo(copying: url)
+            return Batch(files: [attachment])
+        }
         if values.contentType?.conforms(to: .image) == true {
             return Batch(images: [try ImageDrop.loadFile(url, maximumSide: maximumSide)])
         }
-        let name = url.lastPathComponent
         let limit = ImageAttachment.maximumTotalBytes
         guard (values.fileSize ?? Int.max) <= limit else { throw ExecError(FileAttachment.sizeLimitMessage) }
         let file = try FileHandle(forReadingFrom: url)

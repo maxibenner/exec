@@ -11,7 +11,7 @@ struct ToolsSettingsView: View {
                 Section {
                     ForEach(SessionTool.all.filter { $0.group == group }) { tool in
                         DefaultToolToggle(store: store, tool: tool,
-                                          unavailable: availability.status(for: tool.name, query: query)?.available == false)
+                                          status: availability.status(for: tool.name, query: query))
                     }
                 } header: {
                     Text(group.rawValue)
@@ -32,10 +32,24 @@ struct ToolsSettingsView: View {
 struct DefaultToolToggle: View {
     let store: ChatLibrary
     let tool: SessionTool
-    let unavailable: Bool
+    let status: ToolAvailabilityStatus?
 
     var body: some View {
-        Toggle(isOn: Binding(
+        if tool.name == "inspect_media", status?.videoRequiresFFmpeg == true {
+            VStack(alignment: .leading, spacing: 3) {
+                toggle
+                Text("Video requires [FFmpeg](https://ffmpeg.org/download.html).")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .padding(.leading, 20)
+            }
+        } else {
+            toggle
+        }
+    }
+
+    private var toggle: some View {
+        let unavailable = status?.available == false
+        return Toggle(isOn: Binding(
             get: { !store.defaultDisabledTools.contains(tool.name) },
             set: { store.setDefaultToolEnabled(tool.name, $0) }
         )) {

@@ -97,7 +97,9 @@ import Foundation
         for (name, enabled, disabled) in [
             ("create_illustration", false, ["create_illustration"]),
             ("show_file", false, ["create_illustration", "show_file"]),
-            ("create_illustration", true, ["show_file"])
+            ("create_illustration", true, ["show_file"]),
+            ("inspect_media", false, ["inspect_media", "show_file"]),
+            ("inspect_media", true, ["show_file"])
         ] {
             try await transport.reply("/v1/library", configuration(disabled))
             reopened.setDefaultToolEnabled(name, enabled)

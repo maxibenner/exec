@@ -32,6 +32,11 @@ struct ToolAvailabilityQuery: Encodable, Equatable, Sendable {
 struct ToolAvailabilityStatus: Decodable, Equatable, Sendable {
     let available: Bool
     let reason: String?
+
+    // The installation advisory is independent of the selected model.
+    var videoRequiresFFmpeg: Bool {
+        reason == "Video requires FFmpeg and ffprobe."
+    }
 }
 
 extension AgentAPI {

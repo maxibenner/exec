@@ -11,16 +11,28 @@ private actor AudioFilesTransport: AgentTransport {
     init(holdUpload: Bool = false) { self.holdUpload = holdUpload }
     func release() { holdUpload = false; held?.resume(); held = nil }
 
+    func uploadVideo(_ path: String, name: String, fromFile url: URL) async throws -> Data {
+        let bytes = try Data(contentsOf: url)
+        try expect(bytes == Data("not-audio.mp4".utf8))
+        try await recordFile(path, name: name, bytes: bytes)
+        return try await wire.request("POST", path, body: nil)
+    }
+
+    private func recordFile(_ path: String, name: String, bytes: Data) async throws {
+        let ref = AgentFile(id: UUID(), name: name, path: "files/\(name)", byteCount: bytes.count,
+                            sha256: SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined())
+        uploads.append(ref)
+        if holdUpload { await withCheckedContinuation { held = $0 } }
+        try await wire.reply(path, JSONDecoder().decode(AgentJSON.self, from: JSONEncoder().encode(ref)))
+    }
+
     func request(_ method: String, _ path: String, body: Data?) async throws -> Data {
         if method == "POST", path.hasSuffix("/files"), let body {
             guard body.count <= 48 * 1024 * 1024 else { throw ExecError("File upload JSON exceeded 48 MiB.") }
             struct Upload: Decodable { let name: String; let base64: Data }
             let upload = try JSONDecoder().decode(Upload.self, from: body)
-            let ref = AgentFile(id: UUID(), name: upload.name, path: "files/\(upload.name)", byteCount: upload.base64.count,
-                                sha256: SHA256.hash(data: upload.base64).map { String(format: "%02x", $0) }.joined())
-            uploads.append(ref)
-            if holdUpload { await withCheckedContinuation { held = $0 } }
-            try await wire.reply(path, JSONDecoder().decode(AgentJSON.self, from: JSONEncoder().encode(ref)))
+            try expect(!FileAttachment.isVideo(upload.name))
+            try await recordFile(path, name: upload.name, bytes: upload.base64)
         }
         return try await wire.request(method, path, body: body)
     }
@@ -32,8 +44,15 @@ private actor AudioFilesTransport: AgentTransport {
 @MainActor struct ModelAwareAudioTests {
     private let sol = "test/sol", astra = "test/astra", unknown = "test/legacy", other = "test/other"
     private var path: String { AgentAPI.path(AgentIntegrationTests.conversationID) }
-    private var mixedFiles: [FileAttachment] {
-        ["one.WAV", "not-audio.mp4", "two.mp3", "three.M4a"].map { FileAttachment(name: $0, data: Data($0.utf8)) }
+    private func mixedFiles() throws -> [FileAttachment] {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        return try ["one.WAV", "not-audio.mp4", "two.mp3", "three.M4a"].flatMap { name in
+            let source = root.appendingPathComponent(name)
+            try Data(name.utf8).write(to: source)
+            return try AttachmentDrop.loadFile(source).files
+        }
     }
 
     private func snapshot(_ model: String, running: Bool = false, operationID: UUID = AgentIntegrationTests.operationID) throws -> AgentJSON {
@@ -113,7 +132,7 @@ private actor AudioFilesTransport: AgentTransport {
 
     func solAndUnknownSendOrdinaryFiles() async throws {
         for model in [sol, unknown] {
-            let transport = AudioFilesTransport(), files = mixedFiles
+            let transport = AudioFilesTransport(), files = try mixedFiles()
             let store = try await store(transport, model: model)
             defer { store.closePresentation() }
             store.draftFiles = files
@@ -124,7 +143,7 @@ private actor AudioFilesTransport: AgentTransport {
     }
 
     func selectingAstraAfterDropUsesManagedIDs() async throws {
-        let transport = AudioFilesTransport(), files = mixedFiles
+        let transport = AudioFilesTransport(), files = try mixedFiles()
         let store = try await store(transport, model: sol)
         defer { store.closePresentation() }
         await store.importAttachments { AttachmentDrop.Batch(files: files) }?.value
@@ -140,7 +159,7 @@ private actor AudioFilesTransport: AgentTransport {
 
     func steerRequiresTheConfirmedOperationModel() async throws {
         for active in [astra, sol, other] {
-            let transport = AudioFilesTransport(), files = mixedFiles
+            let transport = AudioFilesTransport(), files = try mixedFiles()
             let store = try await store(transport, model: active, running: true)
             defer { store.closePresentation() }
             if active != astra {

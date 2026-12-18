@@ -5,7 +5,7 @@ import ExecTranscript
 final class RemoteSessionCreationTests: XCTestCase {
     func testCreationToolsFollowVisibleMacOrderWithSharedLabelsAndIcons() {
         XCTAssertEqual(RemoteSessionCreation.tools.map(\.id), [
-            "list_files", "read_file", "search_text", "web_search", "fetch_content",
+            "list_files", "read_file", "inspect_media", "search_text", "web_search", "fetch_content",
             "show_file", "take_screenshot",
             "edit_file", "generate_image", "create_illustration", "shell"
         ])

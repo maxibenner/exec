@@ -61,6 +61,50 @@ private actor FileQueueTransport: AgentTransport {
         try expect(!store.hasUnsentDraft)
     }
 
+    func videoDropsKeepTheOrdinaryBudgetAndFileSlots() async throws {
+        let extensions = ["mp4", "m4v", "mov", "webm", "mkv", "avi", "mpg", "mpeg", "3gp", "ts", "mts", "m2ts", "ogv", "flv", "wmv"]
+        try expect(extensions.allSatisfy { FileAttachment.isVideo("clip." + $0.uppercased()) })
+        try expect(!FileAttachment.isVideo("clip.mp4.txt") && !FileAttachment.isVideo("clip.m4a"))
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("large.MoV")
+        let limit = ImageAttachment.maximumTotalBytes
+        let bytes = Data(repeating: 0x7f, count: limit + 1)
+        try bytes.write(to: source)
+        let link = root.appendingPathComponent("link.mp4")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: source)
+        try expectFailure { _ = try AttachmentDrop.loadFile(link) }
+        let provider = NSItemProvider(item: source.dataRepresentation as NSData, typeIdentifier: UTType.fileURL.identifier)
+        let batch = try await AttachmentDrop.load([provider], existingImages: 0)
+        try FileManager.default.removeItem(at: source)
+        guard let file = batch.files.first, let video = file.video else { throw CheckFailure(description: "Video not staged") }
+        try expect(batch.images.isEmpty && file.name == "large.MoV" && file.data.isEmpty && file.path == nil)
+        try expect(video.byteCount == bytes.count && FileManager.default.fileExists(atPath: video.url.path))
+        try expect(video.sha256 == SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined())
+        let restored = try JSONDecoder().decode(FileAttachment.self, from: JSONEncoder().encode(file))
+        try expect(restored.video == nil && restored.path == nil && restored.data.isEmpty)
+
+        let audio = FileAttachment(name: "full.wav", data: Data(repeating: 0, count: limit))
+        let image = ImageAttachment(name: "one.png", mediaType: "image/png", data: Data([1]))
+        try FileAttachment.validate([file, audio])
+        try expectFailure { try FileAttachment.validate([file, audio], images: [image]) }
+        try expectFailure { try FileAttachment.validate(Array(repeating: file, count: 5)) }
+    }
+
+    func videoRequestEncodesOnlyTheOriginalName() throws {
+        let token = String(repeating: "a", count: 64)
+        let http = HTTPAgentTransport(port: 8766, token: token, nativeToken: String(repeating: "b", count: 64))
+        let path = AgentAPI.path(AgentIntegrationTests.conversationID, "/files")
+        let request = try http.videoUploadRequest(path, name: "雪 +&=?#%.MP4")
+        try expect(request.url?.absoluteString == "http://127.0.0.1:8766\(path)?video=%E9%9B%AA%20%2B%26%3D%3F%23%25.MP4")
+        try expect(request.httpMethod == "POST" && request.httpBody == nil)
+        try expect(request.value(forHTTPHeaderField: "Content-Type") == "application/octet-stream")
+        try expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer " + token)
+        try expect(request.value(forHTTPHeaderField: "X-Exec-Native-Token") == nil)
+    }
+
     func queuesFilesWithoutReplayingOrChangingOperation() async throws {
         for finishesDuringUpload in [false, true] {
             let transport = FileQueueTransport()

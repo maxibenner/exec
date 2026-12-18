@@ -6,10 +6,15 @@ import Network
 protocol AgentTransport: Sendable {
     func request(_ method: String, _ path: String, body: Data?) async throws -> Data
     func request(_ method: String, _ path: String, body: Data?, responseLimit: Int) async throws -> Data
+    func uploadVideo(_ path: String, name: String, fromFile url: URL) async throws -> Data
     func events(_ method: String, _ path: String, body: Data?) -> AsyncThrowingStream<Data, Error>
 }
 
 extension AgentTransport {
+    func uploadVideo(_ path: String, name: String, fromFile url: URL) async throws -> Data {
+        throw ExecError("This transport does not support video uploads.")
+    }
+
     func request(_ method: String, _ path: String, body: Data?, responseLimit: Int) async throws -> Data {
         let data = try await request(method, path, body: body)
         guard data.count <= responseLimit else { throw ExecError("The backend response exceeded its size limit.") }
@@ -57,6 +62,46 @@ struct HTTPAgentTransport: AgentTransport {
         } onCancel: { connection.cancel() }
     }
 
+    func videoUploadRequest(_ path: String, name: String) throws -> URLRequest {
+        var components = URLComponents()
+        components.scheme = usesTLS ? "https" : "http"
+        components.host = host.contains(":") ? "[\(host)]" : host
+        components.port = Int(port)
+        components.path = path
+        // Encode even '+' and '&': the server decodes a query parameter, not a URL path.
+        let unreserved = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
+        guard path.hasPrefix("/v1/conversations/"), path.hasSuffix("/files"),
+              let encoded = name.addingPercentEncoding(withAllowedCharacters: unreserved) else {
+            throw ExecError("Invalid video upload request.")
+        }
+        components.percentEncodedQuery = "video=\(encoded)"
+        guard let url = components.url else { throw ExecError("Invalid backend request.") }
+        var request = URLRequest(url: url, timeoutInterval: 120)
+        request.httpMethod = "POST"
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        if let token {
+            request.setValue("Bearer \(try AgentHTTPConfiguration.validateToken(token))", forHTTPHeaderField: "Authorization")
+        }
+        return request
+    }
+
+    func uploadVideo(_ path: String, name: String, fromFile url: URL) async throws -> Data {
+        let request = try videoUploadRequest(path, name: name)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.connectionProxyDictionary = [:]
+        configuration.urlCredentialStorage = nil
+        configuration.httpCookieStorage = nil
+        configuration.urlCache = nil
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        try Task.checkCancellation()
+        let (data, response) = try await session.upload(for: request, fromFile: url, delegate: NoUploadRedirects())
+        guard let http = response as? HTTPURLResponse else { throw ExecError("Invalid backend HTTP response.") }
+        guard data.count <= HTTPBodyReader.limit else { throw ExecError("The backend response exceeded its size limit.") }
+        try Self.validate(http.statusCode, data: data)
+        return data
+    }
+
     func events(_ method: String, _ path: String, body: Data?) -> AsyncThrowingStream<Data, Error> {
         let connection = AgentHTTPConnection(host: host, port: port, usesTLS: usesTLS, token: token, nativeToken: nativeToken)
         let events = AgentEventReader(connection: connection, method: method, path: path, body: body)
@@ -75,6 +120,14 @@ struct HTTPAgentTransport: AgentTransport {
             let failure = try? JSONDecoder().decode(Failure.self, from: data)
             throw AgentHTTPError(status: status, message: failure?.error ?? "The backend request failed (HTTP \(status)).", code: failure?.code)
         }
+    }
+}
+
+// Do not replay a mutation or forward credentials and video bytes to another endpoint.
+private final class NoUploadRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 }
 

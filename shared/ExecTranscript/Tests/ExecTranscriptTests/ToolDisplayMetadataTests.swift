@@ -12,6 +12,7 @@ final class ToolDisplayMetadataTests: XCTestCase {
         let expected = [
             ("list_files", "List files", "folder", "List"),
             ("read_file", "Read file", "doc.text", "Read"),
+            ("inspect_media", "Inspect media", "photo.on.rectangle", "Inspect media"),
             ("search_text", "Search text", "magnifyingglass", "Search"),
             ("edit_file", "Edit file", "pencil", "Edit"),
             ("shell", "Run shell command", "terminal", "Shell"),

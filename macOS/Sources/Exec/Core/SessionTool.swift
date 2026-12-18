@@ -23,6 +23,7 @@ struct SessionTool: Identifiable, Sendable {
     static let all: [SessionTool] = [
         .init(name: "list_files", group: .inspect),
         .init(name: "read_file", group: .inspect),
+        .init(name: "inspect_media", group: .inspect),
         .init(name: "search_text", group: .inspect),
         .init(name: "edit_file", group: .modify),
         .init(name: "shell", group: .execute),

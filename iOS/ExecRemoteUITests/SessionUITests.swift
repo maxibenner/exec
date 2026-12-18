@@ -1093,6 +1093,11 @@ import UIKit
         app.buttons["New Session"].tap()
         XCTAssertTrue(app.navigationBars["New Session"].waitForExistence(timeout: 5))
         let form = openTools(app)
+        let media = app.switches["new-session-tool-inspect_media"]
+        wait(NSPredicate(format: "enabled == true"), on: media)
+        XCTAssertEqual(media.value as? String, "1")
+        media.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.5)).tap()
+        XCTAssertEqual(media.value as? String, "0")
         var identifiers: [String] = []
         for _ in 0..<5 {
             let toggles = descendants(try form.snapshot()).filter {
@@ -1111,7 +1116,7 @@ import UIKit
             form.swipeUp()
         }
         XCTAssertEqual(identifiers, [
-            "list_files", "read_file", "search_text", "web_search", "fetch_content",
+            "list_files", "read_file", "inspect_media", "search_text", "web_search", "fetch_content",
             "show_file", "take_screenshot",
             "edit_file", "generate_image", "create_illustration", "shell"
         ].map { "new-session-tool-\($0)" })

@@ -788,6 +788,9 @@ struct NewChatScreen: View {
             ForEach(RemoteSessionCreation.tools) { tool in
                 Toggle(isOn: Binding(get: { tools.isEnabled(tool.id) }, set: { tools.setEnabled(tool.id, $0) })) {
                     Label(tool.label, systemImage: tool.icon)
+                    if tool.id == "inspect_media" {
+                        Text("Images, audio, and video from the workspace or attachments.")
+                    }
                 }
                 .disabled(availability[tool.id] != true)
                 .accessibilityIdentifier("new-session-tool-\(tool.id)")

@@ -117,6 +117,25 @@ import os
         try expect(requests.allSatisfy { $0.method == "GET" || ($0.method == "POST" && $0.path == path) })
     }
 
+    func missingFFmpegLeavesMediaSelectable() async throws {
+        let transport = FakeAgentTransport(), api = AgentAPI(transport: transport)
+        let store = ChatStore(provider: AgentAccounts(api: api))
+        defer { store.closePresentation() }
+        let media = "inspect_media", query = store.toolAvailabilityQuery
+        try expect(query.names.contains(media) && !store.disabledTools.contains(media))
+        try await transport.reply(path, response(true, reason: "Video requires FFmpeg and ffprobe.", names: [media]))
+        let statuses = try await api.toolAvailability(query)
+        try expect(statuses[media]?.available == true && statuses[media]?.videoRequiresFFmpeg == true)
+        store.setToolEnabled(media, false)
+        await store.waitForPendingSave()
+        try expect(store.disabledTools == [media])
+        for reason in [nil, "Unrelated advisory"] as [String?] {
+            try await transport.reply(path, response(true, reason: reason, names: [media]))
+            let refreshed = try await api.toolAvailability(query)
+            try expect(refreshed[media]?.videoRequiresFFmpeg == false && store.disabledTools == [media])
+        }
+    }
+
     func frontendChangesInvalidatePreviewsAndSerializeCanonicalID() async throws {
         let suite = "exec-availability-frontend-\(UUID())", preferences = UserDefaults(suiteName: suite)!
         defer { preferences.removePersistentDomain(forName: suite) }
@@ -414,8 +433,9 @@ import os
         try expect(!session.replacingOccurrences(of: ".help(\"Session tools\")", with: "").contains(".help("))
         let onboarding = try String(contentsOf: root.appendingPathComponent("Sources/Exec/Features/Onboarding/OnboardingToolsPage.swift"), encoding: .utf8)
         for selector in [defaults, onboarding] {
-            try expect(selector.contains("unavailable: availability.status(for: tool.name, query: query)?.available == false"))
+            try expect(selector.contains("status: availability.status(for: tool.name, query: query)"))
         }
+        try expect(defaults.contains("let unavailable = status?.available == false"))
         let compactDefaults = defaults.filter { !$0.isWhitespace }
         try expect(compactDefaults.contains("Label(tool.label,systemImage:tool.icon).opacity(unavailable?0.35:1)"))
         try expect(defaults.contains("set: { store.setDefaultToolEnabled(tool.name, $0) }"))

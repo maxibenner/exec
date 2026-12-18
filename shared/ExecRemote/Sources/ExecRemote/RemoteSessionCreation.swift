@@ -10,7 +10,7 @@ public enum RemoteSessionCreation {
     /// Flat configuration order matching macOS's visible Inspect/Modify/Execute
     /// groups. Display metadata does not grant capabilities or bypass approvals.
     public static let tools: [Tool] = [
-        "list_files", "read_file", "search_text", "web_search", "fetch_content",
+        "list_files", "read_file", "inspect_media", "search_text", "web_search", "fetch_content",
         "show_file", "take_screenshot",
         "edit_file", "generate_image", "create_illustration", "shell"
     ].map { ToolDisplayMetadata(name: $0) }
