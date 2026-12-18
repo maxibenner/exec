@@ -4,6 +4,10 @@ import ScreenCaptureKit
 /// One-shot native capture, with no picker, shell, or temporary image files.
 @MainActor enum ScreenshotCapture {
     static func capture(_ request: ScreenshotTool.Request) async throws -> ScreenshotTool.Output {
+        try await capture(request, displayID: CGMainDisplayID())
+    }
+
+    static func capture(_ request: ScreenshotTool.Request, displayID: CGDirectDisplayID) async throws -> ScreenshotTool.Output {
         try Task.checkCancellation()
         let content: SCShareableContent
         do {
@@ -38,8 +42,8 @@ import ScreenCaptureKit
         let filter: SCContentFilter
         switch request.target {
         case .desktop:
-            guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) else {
-                throw ExecError("The main display is unavailable.")
+            guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
+                throw ExecError("The requested display is unavailable.")
             }
             filter = SCContentFilter(display: display, excludingWindows: [])
         case .window:

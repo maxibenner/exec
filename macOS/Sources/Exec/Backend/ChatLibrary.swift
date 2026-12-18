@@ -952,9 +952,13 @@ import Observation
 
     // Quick sessions share providers and quit handling, but are never selectable,
     // registered in sidebar order, or evicted by normal catalog reconciliation.
-    func newQuickSession(workspace: URL, draft: String) throws -> ChatStore {
+    func newQuickSession(workspace: URL?, draft: String, image: ImageAttachment? = nil) throws -> ChatStore {
         let session = try makeConversation(temporary: true)
-        try session.setInitialWorkspace(Workspace.load(workspace))
+        try session.setInitialWorkspace(workspace.map { try Workspace.load($0) })
+        if let image {
+            try ImageAttachment.validate([image])
+            session.draftImages = [image]
+        }
         if session.selectedModel.isEmpty { session.selectedModel = Self.unconfiguredModelID }
         session.draft = draft
         quickSessions.append(session)

@@ -45,8 +45,16 @@ import Observation
     }
 
     func openQuickSession(workspace: URL, draft: String) throws {
-        let session = try library.newQuickSession(workspace: workspace, draft: draft)
-        let controller = QuickSessionController(windows: self, session: session, presentation: presentation(for: session))
+        showQuickSession(try library.newQuickSession(workspace: workspace, draft: draft))
+    }
+
+    func openQuickAssist(image: ImageAttachment, screen: NSScreen) throws {
+        showQuickSession(try library.newQuickSession(workspace: nil, draft: "", image: image), screen: screen)
+    }
+
+    private func showQuickSession(_ session: ChatStore, screen: NSScreen? = nil) {
+        let controller = QuickSessionController(windows: self, session: session,
+                                                presentation: presentation(for: session), screen: screen)
         let id = session.id
         controller.didContinue = { [weak self] previousIDs in
             guard let self else { return }

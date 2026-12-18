@@ -31,11 +31,15 @@ private final class QuickSessionWindow: NSWindow {
         await SessionDeletionConfirmation.present(alert, in: window) == .alertSecondButtonReturn
     }
 
-    init(windows: SessionWindows, session: ChatStore, presentation: TranscriptState) {
+    private let initialImageID: UUID?
+
+    init(windows: SessionWindows, session: ChatStore, presentation: TranscriptState, screen: NSScreen? = nil) {
         self.library = windows.library
         self.session = session
         initialDraft = session.draft
-        let window = QuickSessionWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 180),
+        initialImageID = session.draftImages.first?.id
+        let minimumWidth: CGFloat = 440
+        let window = QuickSessionWindow(contentRect: NSRect(x: 0, y: 0, width: minimumWidth, height: 180),
                                         styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                         backing: .buffered, defer: false)
         super.init(window: window)
@@ -45,7 +49,7 @@ private final class QuickSessionWindow: NSWindow {
         window.titlebarAppearsTransparent = true
         window.tabbingMode = .disallowed
         window.isRestorable = false
-        window.contentMinSize = NSSize(width: 440, height: 100)
+        window.contentMinSize = NSSize(width: minimumWidth, height: 100)
         let accessory = NSTitlebarAccessoryViewController()
         accessory.layoutAttribute = .right
         continueButton.target = self
@@ -59,9 +63,19 @@ private final class QuickSessionWindow: NSWindow {
         bar.addSubview(continueButton)
         accessory.view = bar
         window.addTitlebarAccessoryViewController(accessory)
-        window.contentView = NSHostingView(rootView: QuickTranscript(library: library, session: session,
+        let host = NSHostingView(rootView: QuickTranscript(library: library, session: session,
             presentation: presentation, expand: { [weak self] in self?.expand() }))
-        window.center()
+        host.sizingOptions = [] // The controller sizes the window, not the draft’s ideal width.
+        window.contentView = host
+        if let screen {
+            window.level = .floating
+            window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+            let visible = screen.visibleFrame
+            window.setFrameOrigin(NSPoint(x: visible.midX - window.frame.width / 2,
+                                          y: visible.midY - window.frame.height / 2))
+        } else {
+            window.center()
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -90,7 +104,7 @@ private final class QuickSessionWindow: NSWindow {
         fitsDraft = false
         guard let window, !window.styleMask.contains(.fullScreen) else { return }
         var frame = window.frame
-        let target = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: 520, height: 500)).height
+        let target = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: window.frame.width, height: 500)).height
         guard frame.height < target else { return }
         frame.origin.y -= target - frame.height
         frame.size.height = target
@@ -129,7 +143,7 @@ private final class QuickSessionWindow: NSWindow {
         Task {
             defer { closing = nil }
             let edited = session.hasUnsentDraft && (session.draft != initialDraft || session.isImportingAttachments ||
-                !session.draftFiles.isEmpty || !session.draftImages.isEmpty)
+                !session.draftFiles.isEmpty || session.draftImages.contains { $0.id != initialImageID })
             if session.busy || edited {
                 let alert = NSAlert()
                 alert.messageText = session.busy ? "Stop work and discard this Quick Session?" : "Discard the unsent draft?"

@@ -3,7 +3,8 @@ import AppKit
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
     private let finderService = FinderService()
     private let sessionNotifications = SessionNotifications()
-    var hasPendingSelection: Bool { finderService.hasPendingSelection }
+    private let assist = QuickAssistReceiver()
+    var hasPendingSelection: Bool { finderService.hasPendingSelection || assist.hasPendingRequest }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         guard let windows = finderService.windows, windows.mainWindow == nil,
@@ -27,9 +28,11 @@ import AppKit
         store = windows?.library
         sessionNotifications.windows = windows
         finderService.windows = windows
+        assist.windows = windows
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
+        assist.start()
         NSApplication.shared.servicesProvider = finderService
         sessionNotifications.registerForResponses()
     }
