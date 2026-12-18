@@ -32,7 +32,8 @@ final class QuickAssist: NSObject {
             button.setAccessibilityLabel("Open Exec Quick Assist")
             button.toolTip = "Exec Quick Assist"
             button.target = shared
-            button.action = #selector(invoke)
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.action = #selector(statusItemClicked(_:))
         }
         shared.reload(nil)
         app.run()
@@ -80,7 +81,19 @@ final class QuickAssist: NSObject {
         return RegisterEventHotKey(UInt32(kVK_Space), modifiers, keyID, target, 0, &hotKey) == noErr
     }
 
-    @objc private func invoke() {
+    @objc private func statusItemClicked(_ button: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        guard event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true else {
+            invoke()
+            return
+        }
+        let menu = NSMenu()
+        let quit = menu.addItem(withTitle: "Quit Exec Helper", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+        quit.target = NSApp
+        menu.popUp(positioning: nil, at: NSPoint(x: button.bounds.minX, y: button.bounds.maxY), in: button)
+    }
+
+    private func invoke() {
         // Parent.app/Contents/Library/LoginItems/QuickAssist.app
         var parent = Bundle.main.bundleURL
         for _ in 0..<4 { parent.deleteLastPathComponent() }
