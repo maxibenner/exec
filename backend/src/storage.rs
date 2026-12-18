@@ -14,7 +14,6 @@ use std::{
     sync::Arc,
 };
 use tokio::sync::Mutex;
-const SESSION_LIMIT: u64 = 500_000_000;
 const DELETION_LIMIT: u64 = 16 * 1024 * 1024;
 const DIAGNOSTIC_LIMIT: u64 = 1024 * 1024;
 const DIAGNOSTIC_LOG: &CStr = c"diagnostics.jsonl";
@@ -429,9 +428,6 @@ impl Checkpoint for JsonConversationStore {
     async fn save(&self, record: ConversationRecord) -> Result<()> {
         record.validate()?;
         let data = serde_json::to_vec(&record)?;
-        if (data.len() as u64).saturating_add(record.transcript_image_bytes()) > SESSION_LIMIT {
-            return Err(Error::Storage);
-        }
         self.queued(move |s| {
             if s.deletion(&record.id)?.is_some() {
                 return Err(Error::Storage);
@@ -503,10 +499,6 @@ impl ConversationStore for JsonConversationStore {
                 if !info.is_file() || info.uid() != unsafe { libc::getuid() } {
                     return Err(Error::Storage);
                 }
-                if info.len() > SESSION_LIMIT {
-                    catalog.unreadable.push(id.to_owned());
-                    continue;
-                }
                 let file = OpenOptions::new()
                     .read(true)
                     .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -514,12 +506,24 @@ impl ConversationStore for JsonConversationStore {
                 if !unchanged(&info, &file.metadata()?) {
                     return Err(Error::Storage);
                 }
-                let mut data = Vec::new();
-                (&file).take(SESSION_LIMIT + 1).read_to_end(&mut data)?;
-                if !unchanged(&info, &file.metadata()?) || data.len() as u64 != info.len() {
+                // Stream only the observed snapshot, without buffering a second
+                // transcript or chasing a concurrent append.
+                let mut input = (&file).take(info.len());
+                let record = serde_json::from_reader::<_, ConversationRecord>(
+                    std::io::BufReader::new(&mut input),
+                );
+                if let Err(error) = &record {
+                    if error.is_io() {
+                        return Err(Error::Storage);
+                    }
+                    // A parse error can precede EOF. Still check the entire read
+                    // before treating this as an isolated corrupt transcript.
+                    std::io::copy(&mut input, &mut std::io::sink())?;
+                }
+                if input.limit() != 0 || !unchanged(&info, &file.metadata()?) {
                     return Err(Error::Storage);
                 }
-                match serde_json::from_slice::<ConversationRecord>(&data) {
+                match record {
                     Ok(record) if record.id == id && record.validate().is_ok() => {
                         catalog.records.push(record)
                     }

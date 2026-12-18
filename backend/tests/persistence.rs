@@ -19,7 +19,7 @@ fn empty_record() -> ConversationRecord {
     conversation(FakeProvider::new(vec![]), vec![]).record()
 }
 #[tokio::test]
-async fn sessions_larger_than_the_old_limit_reopen_but_oversized_files_are_skipped() {
+async fn large_transcripts_reopen_and_trailing_garbage_is_isolated() {
     let root = directory();
     let store = JsonConversationStore::open(root.path()).await.unwrap();
     let mut record = empty_record();
@@ -44,21 +44,36 @@ async fn sessions_larger_than_the_old_limit_reopen_but_oversized_files_are_skipp
     let path = root.path().join(format!("{}.json", record.id));
     store.save(record.clone()).await.unwrap();
     assert!(fs::metadata(path).unwrap().len() > 16 * 1024 * 1024);
-    let oversized = new_id();
-    fs::File::create(root.path().join(format!("{oversized}.json")))
-        .unwrap()
-        .set_len(500_000_001)
-        .unwrap();
+    let corrupt = empty_record();
+    let mut bytes = serde_json::to_vec(&corrupt).unwrap();
+    bytes.resize(bytes.len() + 64 * 1024, 0);
+    fs::write(root.path().join(format!("{}.json", corrupt.id)), bytes).unwrap();
     store.close().await.unwrap();
     let store = JsonConversationStore::open(root.path()).await.unwrap();
     let catalog = store.load_catalog().await.unwrap();
     assert!(catalog.records == vec![record]);
-    assert_eq!(catalog.unreadable, vec![oversized]);
+    assert_eq!(catalog.unreadable, vec![corrupt.id]);
     store.close().await.unwrap();
 }
 
 #[tokio::test]
-async fn session_budget_combines_record_and_unique_image_bytes() {
+#[ignore = "writes and parses over 500 MB of JSON"]
+async fn restore_accepts_json_larger_than_the_former_session_limit() {
+    use std::io::{self, Read};
+    let root = directory();
+    let record = empty_record();
+    let mut file = fs::File::create(root.path().join(format!("{}.json", record.id))).unwrap();
+    serde_json::to_writer(&mut file, &record).unwrap();
+    // Valid trailing whitespace exercises the file size without a huge in-memory fixture.
+    io::copy(&mut io::repeat(b' ').take(500_000_000), &mut file).unwrap();
+    drop(file);
+    let store = JsonConversationStore::open(root.path()).await.unwrap();
+    assert!(store.load().await.unwrap() == vec![record]);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn image_bytes_are_limited_per_message_not_across_the_transcript() {
     let root = directory();
     let store = JsonConversationStore::open(root.path()).await.unwrap();
     let mut record = empty_record();
@@ -69,7 +84,8 @@ async fn session_budget_combines_record_and_unique_image_bytes() {
         kind: None,
         error: None,
     });
-    for i in 0..60 {
+    // 60 distinct references at 8 MiB each exceed the former 500 MB budget.
+    for _ in 0..60 {
         let image = ImageRef {
             id: new_id(),
             name: "test.png".into(),
@@ -87,29 +103,23 @@ async fn session_budget_combines_record_and_unique_image_bytes() {
         record.messages.push(Message::User {
             id: new_id(),
             text: "image".into(),
-            images: vec![image.clone()],
+            images: vec![image],
             files: vec![],
             audio_account: None,
             audio: vec![],
             paste_ranges: vec![],
         });
-        if i == 0 {
-            record.messages.push(Message::User {
-                id: new_id(),
-                text: "same asset".into(),
-                images: vec![image],
-                files: vec![],
-                audio_account: None,
-                audio: vec![],
-                paste_ranges: vec![],
-            });
-        }
-        if i == 58 {
-            store.save(record.clone()).await.unwrap();
-        }
     }
-    assert!(matches!(store.save(record).await, Err(Error::Storage)));
-    assert_eq!(store.load().await.unwrap()[0].messages.len(), 60);
+    store.save(record.clone()).await.unwrap();
+    let mut invalid = record.clone();
+    let Message::User { images, .. } = &mut invalid.messages[0] else {
+        unreachable!()
+    };
+    for message in &record.messages[1..5] {
+        images.extend_from_slice(message.images());
+    }
+    assert!(store.save(invalid).await.is_err());
+    assert!(store.load().await.unwrap() == vec![record]);
     store.close().await.unwrap();
 }
 
