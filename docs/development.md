@@ -59,6 +59,8 @@ REQUIRE_STABLE_SIGNING=1 ./scripts/build-app.sh
 
 The scripts keep `CARGO_PROFILE_RELEASE_STRIP=none`: some Rust/macOS combinations produce unloadable stripped proc-macro dylibs. Do not work around this by modifying or re-signing compiler artifacts.
 
+To pin an Apple Development certificate for Exec Dev only, use `git config --local exec.devSigningIdentity "<certificate SHA-1>"`. For `--dev`, this takes precedence over `exec.signingIdentity` but not `SIGNING_IDENTITY`. After switching from ad-hoc signing, macOS may require granting Screen Recording access again.
+
 ### Parallel test builds
 
 From `macOS/`, build the reusable development variant without replacing production:

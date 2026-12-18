@@ -25,7 +25,11 @@ fi
 
 # Pin a certificate once in local Git config, or explicitly override it per build.
 # Never pick an arbitrary certificate or fall back after a signing failure.
-identity="${SIGNING_IDENTITY:-$(git config --local --get exec.signingIdentity 2>/dev/null || true)}"
+identity="${SIGNING_IDENTITY:-}"
+if [[ "$dev" == 1 && -z "$identity" ]]; then
+    identity="$(git config --local --get exec.devSigningIdentity 2>/dev/null || true)"
+fi
+identity="${identity:-$(git config --local --get exec.signingIdentity 2>/dev/null || true)}"
 options=(--force)
 if [[ -z "$identity" || "$identity" == "-" ]]; then
     if [[ "${REQUIRE_STABLE_SIGNING:-0}" == "1" ]]; then
@@ -36,8 +40,9 @@ if [[ -z "$identity" || "$identity" == "-" ]]; then
     printf 'WARNING: Ad-hoc development signing; rebuilds may trigger Keychain prompts.\n' >&2
     printf 'See ../docs/development.md for configuring a stable signing certificate.\n' >&2
 else
-    options+=(--options runtime --timestamp)
-    printf 'Signing with configured identity: %s\n' "$identity"
+    options+=(--options runtime)
+    if [[ "$dev" == 1 ]]; then options+=(--timestamp=none); else options+=(--timestamp); fi
+    printf 'Signing with configured identity.\n'
 fi
 
 sdk_path="$(xcrun --sdk macosx --show-sdk-path)"
