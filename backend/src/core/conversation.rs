@@ -378,10 +378,12 @@ impl Conversation {
             return None;
         }
         let source = lookup(&state.record.messages)?;
-        let reader = if source.source.starts_with("https://") {
-            "fetch_content"
+        let reader = if source.source.starts_with("asset:") {
+            None
+        } else if source.source.starts_with("https://") {
+            Some("fetch_content")
         } else {
-            "read_file"
+            Some("read_file")
         };
         self.illustration_read_allowed(&state, reader).then(|| {
             (
@@ -393,13 +395,16 @@ impl Conversation {
     }
     /// A long-lived read rechecks current policy without scanning/cloning history for each frame.
     pub(crate) fn illustration_stream_allowed(&self) -> bool {
-        self.illustration_read_allowed(&self.state(), "fetch_content")
+        self.illustration_read_allowed(&self.state(), Some("fetch_content"))
     }
-    fn illustration_read_allowed(&self, state: &State, reader: &str) -> bool {
+    fn illustration_read_allowed(&self, state: &State, reader: Option<&str>) -> bool {
         if state.disposed || state.storage_error.is_some() {
             return false;
         }
-        self.read_tools_enabled(state, &["show_file", reader])
+        match reader {
+            Some(reader) => self.read_tools_enabled(state, &["show_file", reader]),
+            None => self.read_tools_enabled(state, &["show_file"]),
+        }
     }
     /// Resolve against settled transcript history, never pending input, streaming
     /// output, a client-supplied message, or an ambiguous historical UUID.

@@ -107,6 +107,7 @@ const LIVE_SOURCE_HELP: &str = concat!(
     "The native macOS viewer automatically reads permitted sources only while the verified publication is in the viewport of the focused session and window and the app is active. Public HTTPS URLs require Fetch Content (fetch_content); safe workspace-relative files require workspace tools and Read File (read_file). Neither requires separate review or approval. ",
     "All code in the illustration, including remote libraries, can read delivered local data and display sensitive workspace contents without prompting. Declare only files suitable for that use. The page has no direct file, network or host access. ",
     "Viewing or reopening can contact the listed servers. Each request discloses the requested URL, client IP and timing. Never put secrets or private data in a URL: the server receives the path and query even when the model wrote them. ",
+    "For a conversation PNG/JPEG (including user attachments), even without a workspace, declare {name:'photo',kind:'image',source:'asset:<UUID>',refresh:false} and use <img data-exec-source='photo'>, not src='asset:...'. ",
     "Set refresh:false for static text, images and all libraries: they load once per renderer. Use refresh:true only for text or images that actually change; the viewer reads them initially and about every 30 seconds while active, without a persistent stream. Listen with window.addEventListener('exec-source', ({detail:{name,kind,value}})=>{ /* update the view */ }); ",
     "For a live dashboard you may instead declare at most one stream: a fixed public HTTPS URL serving text/event-stream. Set refresh:false and omit sha256. Each complete SSE data message supplies a string on exec-source; never open an EventSource or socket in the page. EOF, limits or errors end that stream for this visibility period. ",
     "Text (plain text, CSV or JSON, up to 4 MiB) arrives as a UTF-8 string and images (PNG or JPEG, up to 64 MiB) as image data URLs. On failure the event has value:null. For images you can also use <img data-exec-source=\"name\">. ",
@@ -213,7 +214,7 @@ impl Tool for ShowFile {
             "items":schema(json!({
                 "name":{"type":"string","pattern":"^[A-Za-z][A-Za-z0-9_-]{0,31}$","description":"Unique source name within this publication."},
                 "kind":{"type":"string","enum":["text","image","script","stream"],"description":"At most one stream per publication; it requires a public HTTPS text/event-stream endpoint. For script, provide one browser-ready classic (UMD/IIFE) bundle; workspace scripts require a .js suffix."},
-                "source":{"type":"string","minLength":1,"maxLength":2048,"description":"At most 2048 UTF-8 bytes. Public https:// URL without credentials or fragment, or workspace-relative file using ASCII letters, digits, dots, underscores or hyphens; no hidden components, symlinks, trailing dots or device names."},
+                "source":{"type":"string","minLength":1,"maxLength":2048,"description":"At most 2048 UTF-8 bytes. For static images, asset:<UUID> from this conversation. Otherwise public https:// URL without credentials or fragment, or workspace-relative file using ASCII letters, digits, dots, underscores or hyphens; no hidden components, symlinks, trailing dots or device names."},
                 "refresh":{"type":"boolean","default":false,"description":"Use false for static text, images, scripts and streams; true only for live text or images that need periodic reads."},
                 "sha256":{"type":"string","pattern":"^[0-9a-f]{64}$","description":"Optional for script only: trusted SHA-256 of the exact source bytes. Omit or use null if unknown or not a script; never fabricate a pin."}
             }), &["name", "kind", "source", "refresh"])
@@ -246,7 +247,16 @@ impl Tool for ShowFile {
                 "sources",
             ],
         )?;
-        parse_illustration_sources("show_file", &args)?;
+        for source in parse_illustration_sources("show_file", &args)? {
+            if let Some(id) = source.source.strip_prefix("asset:") {
+                if self.images.is_none() {
+                    return Err(failure("Image store unavailable."));
+                }
+                if !context.available_images.iter().any(|image| image.id == id) {
+                    return Err(failure("Image is not available in this conversation."));
+                }
+            }
+        }
         if let Some(items) = args.get("sources").and_then(|v| v.as_array())
             && items
                 .iter()

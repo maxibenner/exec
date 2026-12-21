@@ -205,7 +205,7 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
                   fields.keys.allSatisfy({ ["name", "kind", "source", "refresh", "sha256"].contains($0) }),
                   let name = item["name"].string, name.utf8.count <= 32, name.utf8.allSatisfy({ $0 < 128 }),
                   name.wholeMatch(of: #/[A-Za-z][A-Za-z0-9_-]{0,31}/#) != nil, seen.insert(name).inserted,
-                  let source = item["source"].string, validDeclaredLocation(source),
+                  let source = item["source"].string,
                   let kind = item["kind"].string else { return [] }
             switch item["refresh"] {
             case .null, .bool(false): break
@@ -216,6 +216,13 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
                 guard kind == "script", let pin = item["sha256"].string,
                       pin.wholeMatch(of: #/[0-9a-f]{64}/#) != nil else { return [] }
             }
+            if source.hasPrefix("asset:") {
+                guard kind == "image", item["refresh"] == .bool(false), source.utf8.count == 42,
+                      UUID(uuidString: String(source.dropFirst(6))) != nil else { return [] }
+                names.append(name)
+                continue
+            }
+            guard validDeclaredLocation(source) else { return [] }
             switch kind {
             case "image":
                 if !disabled.contains(source.hasPrefix("https://") ? "fetch_content" : "read_file") { names.append(name) }

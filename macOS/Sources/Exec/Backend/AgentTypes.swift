@@ -276,7 +276,7 @@ struct FilePublication {
                       name.wholeMatch(of: #/[A-Za-z][A-Za-z0-9_-]{0,31}/#) != nil,
                       !sources.contains(where: { $0.name == name }),
                       let kind = fields["kind"]?.string.flatMap(VisualWidget.LiveSource.Kind.init(rawValue:)),
-                      let source = fields["source"]?.string, validSource(source),
+                      let source = fields["source"]?.string,
                       kind != .script || source.hasPrefix("https://") || source.hasSuffix(".js"),
                       kind != .stream || (source.hasPrefix("https://") && !sources.contains { $0.kind == .stream }) else { return nil }
                 let pin: String?
@@ -292,6 +292,10 @@ struct FilePublication {
                 case .bool(let value) where !value || kind.supportsRefresh: refresh = value
                 default: return nil
                 }
+                if source.hasPrefix("asset:") {
+                    guard kind == .image, refresh == false, source.utf8.count == 42,
+                          UUID(uuidString: String(source.dropFirst(6))) != nil else { return nil }
+                } else if !validSource(source) { return nil }
                 sources.append(.init(name: name, kind: kind, source: source, sha256: pin, refresh: refresh))
             }
             return sources

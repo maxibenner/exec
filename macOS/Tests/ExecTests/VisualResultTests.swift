@@ -162,6 +162,15 @@ import os
         let explicit = try project(.array([item("metrics", refresh: .bool(true)), item("photo", "image", url, refresh: .bool(false)),
                                            item("lib", "script", libraryURL, pin: .null, refresh: .bool(false))])).toolResult?.visual?.liveSources
         try expect(explicit?.map(\.refresh) == [true, false, false] && explicit?.map(\.refreshes) == [true, false, false])
+        let asset = "asset:" + UUID().uuidString.lowercased()
+        let photo = item("photo", "image", asset, refresh: .bool(false))
+        let attached = try project(.array([photo])).toolResult?.visual?.liveSources
+        try expect(attached == [.init(name: "photo", kind: .image, source: asset, refresh: false)])
+        for invalid in [item("photo", "image", asset, refresh: .bool(true)), item("photo", "text", asset, refresh: .bool(false)),
+                        item("photo", "image", "asset:bad", refresh: .bool(false))] {
+            let row = try project(.array([invalid]))
+            try expect(row.toolResult?.visual == nil)
+        }
         let feedURL = "https://example.com/feed"
         for refresh: AgentJSON? in [nil, .null, .bool(false)] {
             let feed = item("updates", "stream", feedURL, pin: .null, refresh: refresh)

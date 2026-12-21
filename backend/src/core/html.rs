@@ -121,7 +121,16 @@ pub(crate) fn parse_illustration_sources(
             }
         };
         let source = field("source")?;
-        if !valid_illustration_source(source) {
+        if let Some(id) = source.strip_prefix("asset:") {
+            if kind != IllustrationSourceKind::Image
+                || !valid_id(id)
+                || fields.get("refresh").and_then(|v| v.as_bool()) != Some(false)
+            {
+                return Err(Error::Invalid(
+                    "Conversation assets require kind image, asset:<UUID> and refresh:false.",
+                ));
+            }
+        } else if !valid_illustration_source(source) {
             return Err(Error::Invalid(
                 "Use a public HTTPS URL without credentials or fragment, or a safe relative workspace file.",
             ));
@@ -391,6 +400,24 @@ mod tests {
             item[key] = bad;
             assert!(parse(json!([item])).is_err(), "{item}");
         }
+    }
+
+    #[test]
+    fn assets_are_static_images_only() {
+        let asset = format!("asset:{}", new_id());
+        let parse = |kind: &str, location: &str, refresh: bool| {
+            illustration_sources(&source_call(
+                "show_file",
+                "plot.html",
+                json!([{
+                    "name":"photo", "kind":kind, "source":location, "refresh":refresh
+                }]),
+            ))
+        };
+        assert!(parse("image", &asset, false).is_ok());
+        assert!(parse("image", &asset, true).is_err());
+        assert!(parse("text", &asset, false).is_err());
+        assert!(parse("image", "asset:../photo.png", false).is_err());
     }
 
     #[test]

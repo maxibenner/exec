@@ -42,6 +42,13 @@ final class IllustrationProjectionTests: XCTestCase {
         XCTAssertNil(images(sources, duplicate: true))
     }
 
+    func testConversationImageDoesNotRequireWorkspaceOrNetworkReaders() {
+        let asset: RemoteJSON = .object(["name": .string("photo"), "kind": .string("image"),
+                                         "source": .string("asset:" + UUID().uuidString), "refresh": .bool(false)])
+        XCTAssertEqual(images([asset, entry("file")], disabled: ["read_file", "fetch_content"])?.names, ["photo"])
+        XCTAssertNil(images([asset], disabled: ["show_file"]))
+    }
+
     func testAmbiguousInvalidOrOversizedManifestGrantsNoImageNames() {
         let names = (0..<12).map { "image\($0)" }
         let full = names.map { entry($0) }

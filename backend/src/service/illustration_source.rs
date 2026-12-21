@@ -181,6 +181,18 @@ pub(super) async fn read_response(
     };
     let run = async {
         check_cancel(&token)?;
+        if let Some(id) = source.source.strip_prefix("asset:") {
+            let pixels = conversation
+                .download_image(id)
+                .await?
+                .ok_or_else(unavailable)?;
+            return encode_with_permit(permit, &token, move |worker| {
+                check_cancel(&worker)?;
+                let value = format!("data:{};base64,{}", pixels.image.media_type, pixels.base64);
+                Ok(serde_json::to_vec(&Payload { value })?)
+            })
+            .await;
+        }
         let kind = source.kind;
         let downloaded = if source.source.starts_with("https://") {
             Some(

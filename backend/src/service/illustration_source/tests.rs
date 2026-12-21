@@ -576,3 +576,66 @@ async fn full_size_published_images_pass_local_and_https_reads_only() {
         );
     }
 }
+
+#[tokio::test]
+async fn attachment_needs_only_show_file_and_must_be_consumed() {
+    let f = Fixture::new(json!([]), false, false).await;
+    let manager = &f.host.options.manager;
+    manager.attach_images(
+        crate::images::ImageStore::open(f.temp.path().join("images"))
+            .await
+            .unwrap(),
+    );
+    let mut png = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(1, 1)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let image = manager
+        .upload_image(
+            &f.conversation.id,
+            "photo.png".into(),
+            png.get_ref().clone(),
+        )
+        .await
+        .unwrap();
+    let asset = format!("asset:{}", image.id);
+    f.conversation
+        .mutate_record(move |record| {
+            record.workspace.clear();
+            let Message::Assistant { calls, .. } = &mut record.messages[3] else {
+                panic!()
+            };
+            calls[0].arguments.insert(
+                "sources".into(),
+                json!([{"name":"photo","kind":"image","source":asset,"refresh":false}]),
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    f.conversation
+        .update_disabled_tools(vec!["fetch_content".into(), "read_file".into()])
+        .await
+        .unwrap();
+    assert_eq!(f.get("photo").await.status(), 400);
+    f.conversation
+        .mutate_record(move |record| {
+            let Message::User { images, .. } = &mut record.messages[0] else {
+                panic!()
+            };
+            images.push(image);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        value(f.get("photo").await).await,
+        json!({"value":format!("data:image/png;base64,{}",STANDARD.encode(png.get_ref()))})
+    );
+    assert!(f.public.requested.lock().unwrap().is_empty());
+    f.conversation
+        .update_disabled_tools(vec!["show_file".into()])
+        .await
+        .unwrap();
+    assert_eq!(f.get("photo").await.status(), 404);
+}
