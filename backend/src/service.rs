@@ -153,7 +153,6 @@ pub async fn start_persistent_service_with_native(
         provider.clone(),
         images.clone(),
     ));
-    tools.push(crate::tools::create_annotation_tool(native.clone()));
     tools.push(crate::tools::create_screenshot_tool(
         native.clone(),
         images.clone(),

@@ -3,7 +3,6 @@ import XCTest
 
 final class ToolDisplayMetadataTests: XCTestCase {
     func testActivityLabels() {
-        XCTAssertEqual(ToolActivity.label(name: "annotate_screen", description: nil), "Annotating screen")
         XCTAssertEqual(ToolActivity.label(name: "shell", description: nil), "Running shell command")
         XCTAssertEqual(ToolActivity.label(name: "shell", description: "  Check\n\tstatus  "), "Check status")
         XCTAssertEqual(ToolActivity.label(name: "generate_image", description: nil), "Generating image")
@@ -23,7 +22,6 @@ final class ToolDisplayMetadataTests: XCTestCase {
             ("create_illustration", "Create Illustration", "chart.xyaxis.line", "Create Illustration"),
             ("show_file", "Show File", "rectangle.on.rectangle", "Show File"),
             ("take_screenshot", "Take screenshot", "camera", "Screenshot"),
-            ("annotate_screen", "Annotate screen", "pencil.tip", "Annotate screen"),
             ("delegate", "Delegate to sub-agents", "person.2", "Sub-agent"),
             ("wait", "Wait", "stopwatch", "Wait")
         ]

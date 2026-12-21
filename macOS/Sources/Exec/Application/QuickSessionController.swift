@@ -17,7 +17,6 @@ private final class QuickSessionWindow: NSWindow {
 }
 
 @MainActor final class QuickSessionController: NSWindowController, NSWindowDelegate {
-    private let minimumWidth: CGFloat = 440
     private let library: ChatLibrary
     private let session: ChatStore
     private let initialDraft: String
@@ -32,20 +31,11 @@ private final class QuickSessionWindow: NSWindow {
         await SessionDeletionConfirmation.present(alert, in: window) == .alertSecondButtonReturn
     }
 
-    private let initialImageID: UUID?
-    private let captureScreen: NSScreen?
-
-    func annotationScreen(for id: UUID) -> NSScreen? {
-        session.currentSessionID == id ? captureScreen : nil
-    }
-
-    init(windows: SessionWindows, session: ChatStore, presentation: TranscriptState, screen: NSScreen? = nil) {
+    init(windows: SessionWindows, session: ChatStore, presentation: TranscriptState) {
         self.library = windows.library
         self.session = session
         initialDraft = session.draft
-        captureScreen = screen
-        initialImageID = session.draftImages.first?.id
-        let window = QuickSessionWindow(contentRect: NSRect(x: 0, y: 0, width: minimumWidth, height: 180),
+        let window = QuickSessionWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 180),
                                         styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                         backing: .buffered, defer: false)
         super.init(window: window)
@@ -55,6 +45,7 @@ private final class QuickSessionWindow: NSWindow {
         window.titlebarAppearsTransparent = true
         window.tabbingMode = .disallowed
         window.isRestorable = false
+        window.contentMinSize = NSSize(width: 440, height: 100)
         let accessory = NSTitlebarAccessoryViewController()
         accessory.layoutAttribute = .right
         continueButton.target = self
@@ -68,28 +59,12 @@ private final class QuickSessionWindow: NSWindow {
         bar.addSubview(continueButton)
         accessory.view = bar
         window.addTitlebarAccessoryViewController(accessory)
-        let host = NSHostingView(rootView: QuickTranscript(library: library, session: session,
+        window.contentView = NSHostingView(rootView: QuickTranscript(library: library, session: session,
             presentation: presentation, expand: { [weak self] in self?.expand() }))
-        host.sizingOptions = [] // The controller sizes the window, not the draft’s ideal width.
-        window.contentView = host
-        window.contentMinSize = NSSize(width: minimumWidth, height: 100)
-        if let screen {
-            window.level = .floating
-            window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
-            let visible = screen.visibleFrame
-            window.setFrameOrigin(NSPoint(x: visible.midX - window.frame.width / 2,
-                                          y: visible.midY - window.frame.height / 2))
-        } else {
-            window.center()
-        }
+        window.center()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-    // Hosting view layout can reset contentMinSize after the first draft loads.
-    func windowWillResize(_ sender: NSWindow, to size: NSSize) -> NSSize {
-        NSSize(width: max(minimumWidth, size.width), height: size.height)
-    }
 
     func windowWillStartLiveResize(_ notification: Notification) { fitsDraft = false }
 
@@ -115,7 +90,7 @@ private final class QuickSessionWindow: NSWindow {
         fitsDraft = false
         guard let window, !window.styleMask.contains(.fullScreen) else { return }
         var frame = window.frame
-        let target = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: window.frame.width, height: 500)).height
+        let target = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: 520, height: 500)).height
         guard frame.height < target else { return }
         frame.origin.y -= target - frame.height
         frame.size.height = target
@@ -126,7 +101,6 @@ private final class QuickSessionWindow: NSWindow {
     @objc private func continueInExec() {
         guard closing == nil, let window else { return }
         closing = .handoff
-        dismissAnnotations()
         // Unmount before changing session ownership. Otherwise SwiftUI can install
         // the main title, toolbar and minimum size in this window for one frame.
         let content = window.contentView
@@ -155,7 +129,7 @@ private final class QuickSessionWindow: NSWindow {
         Task {
             defer { closing = nil }
             let edited = session.hasUnsentDraft && (session.draft != initialDraft || session.isImportingAttachments ||
-                !session.draftFiles.isEmpty || session.draftImages.contains { $0.id != initialImageID })
+                !session.draftFiles.isEmpty || !session.draftImages.isEmpty)
             if session.busy || edited {
                 let alert = NSAlert()
                 alert.messageText = session.busy ? "Stop work and discard this Quick Session?" : "Discard the unsent draft?"
@@ -174,14 +148,7 @@ private final class QuickSessionWindow: NSWindow {
         return false
     }
 
-    private func dismissAnnotations() {
-        if let id = session.currentSessionID { session.provider.api.desktop.annotations.dismiss(id) }
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        dismissAnnotations()
-        didClose?()
-    }
+    func windowWillClose(_ notification: Notification) { didClose?() }
 }
 
 private struct QuickTranscript: View {

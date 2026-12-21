@@ -12,7 +12,7 @@ public struct ToolDisplayMetadata: Equatable, Identifiable, Sendable {
     /// Successful calls only. Failure and approval visibility never depend on this style.
     public func transcriptStyle(target: String?, resultType: String? = nil) -> TranscriptStyle {
         switch name {
-        case "annotate_screen", "list_files", "inspect_file", "inspect_html", "create_illustration", "wait": .activityOnly
+        case "list_files", "inspect_file", "inspect_html", "create_illustration", "wait": .activityOnly
         case "take_screenshot" where target == "list_windows" || resultType == "windows": .activityOnly
         case "show_file", "show_html", "show_visual", "generate_image": .publication
         default: .action
@@ -59,7 +59,6 @@ public struct ToolDisplayMetadata: Equatable, Identifiable, Sendable {
         .init(name: "create_illustration", label: "Create Illustration", icon: "chart.xyaxis.line"),
         .init(name: "show_file", label: "Show File", icon: "rectangle.on.rectangle"),
         .init(name: "take_screenshot", label: "Take screenshot", icon: "camera", transcriptTitle: "Screenshot"),
-        .init(name: "annotate_screen", label: "Annotate screen", icon: "pencil.tip"),
         .init(name: "delegate", label: "Delegate to sub-agents", icon: "person.2", transcriptTitle: "Sub-agent"),
         .init(name: "wait", label: "Wait", icon: "stopwatch")
     ]

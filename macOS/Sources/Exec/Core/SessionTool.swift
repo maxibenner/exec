@@ -33,7 +33,6 @@ struct SessionTool: Identifiable, Sendable {
         .init(name: "create_illustration", group: .modify),
         .init(name: "show_file", group: .inspect),
         .init(name: "take_screenshot", group: .inspect),
-        .init(name: "annotate_screen", group: .modify),
         .init(name: "delegate", group: nil),
         .init(name: "wait", group: nil)
     ]

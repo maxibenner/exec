@@ -1,4 +1,4 @@
-//! Optional native request broker. No capture implementation or fallback exists here.
+//! Optional native capture broker. No capture implementation or fallback exists here.
 //! HTTP registration requires the independently provisioned native capability.
 //! TCP does not attest process identity. Adapter binding, tool consent and OS access are separate.
 use crate::{
@@ -18,62 +18,16 @@ pub enum CaptureTarget {
     Desktop,
     ListWindows,
     Window,
-    Annotations,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct Annotation {
-    #[serde(rename = "type")]
-    kind: AnnotationKind,
-    x: f64,
-    y: f64,
-    x2: f64,
-    y2: f64,
-    text: String,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
-enum AnnotationKind {
-    Rectangle,
-    Ellipse,
-    Arrow,
-    Line,
-    Label,
-    Marker,
-    Spotlight,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NativeAction {
     pub target: CaptureTarget,
-    #[serde(rename = "windowID", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "windowID")]
     pub window_id: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub annotations: Option<Vec<Annotation>>,
 }
 impl NativeAction {
     pub fn validate(&self) -> Result<()> {
-        match (&self.target, &self.annotations) {
-            (CaptureTarget::Annotations, Some(items)) if self.window_id.is_none() => {
-                if items.len() > 20
-                    || items.iter().any(|a| {
-                        a.text.chars().count() > 80
-                            || [a.x, a.y, a.x2, a.y2]
-                                .iter()
-                                .any(|n| !(0.0..=1000.0).contains(n))
-                    })
-                {
-                    return Err(Error::Invalid(
-                        "Expected at most 20 annotations with coordinates in 0..1000 and text up to 80 characters.",
-                    ));
-                }
-                return Ok(());
-            }
-            (CaptureTarget::Annotations, _) | (_, Some(_)) => {
-                return Err(Error::Invalid("Invalid annotation action."));
-            }
-            _ => {}
-        }
         if (self.target == CaptureTarget::Window) != self.window_id.is_some_and(|n| n > 0) {
             return Err(Error::Invalid(
                 "A window target requires its positive window ID; other targets take no window ID.",
@@ -82,7 +36,7 @@ impl NativeAction {
         Ok(())
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NativeRequest {
     pub id: String,
@@ -102,7 +56,6 @@ pub use crate::core::WindowInfo as NativeWindow;
 pub enum NativePayload {
     Windows { windows: Vec<NativeWindow> },
     Image { base64: String },
-    Annotated,
     Failed,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -325,9 +278,7 @@ impl NativeHub {
                 s.approved.remove(&session);
             }
             s.windows.retain(|(frontend, _), _| frontend != id);
-            s.cancel_where(|request| {
-                request.frontend_id == id && request.action.target != CaptureTarget::Annotations
-            });
+            s.cancel_where(|request| request.frontend_id == id);
         }
         Ok(())
     }
@@ -435,11 +386,9 @@ impl NativeHub {
             "Native request expired or was already answered.",
         ))?;
         if pending.request != reply.request
-            || s.frontends.get(&reply.request.frontend_id).is_none_or(|f| {
-                reply.request.action.target != CaptureTarget::Annotations
-                    && !f.os_permission
-                    && !matches!(reply.result, NativePayload::Failed)
-            })
+            || s.frontends
+                .get(&reply.request.frontend_id)
+                .is_none_or(|f| !f.os_permission && !matches!(reply.result, NativePayload::Failed))
             || s.permissions.get(&reply.request.conversation_id) != Some(&reply.request.frontend_id)
         {
             return Err(Error::Invalid(
@@ -462,7 +411,6 @@ impl NativeHub {
             }
             (CaptureTarget::Desktop | CaptureTarget::Window, NativePayload::Image { base64 })
                 if base64.len() <= 12 * 1024 * 1024 => {}
-            (CaptureTarget::Annotations, NativePayload::Annotated) => {}
             (_, NativePayload::Failed) => {}
             _ => return Err(Error::Invalid("Unexpected native response type.")),
         }
@@ -542,7 +490,7 @@ impl NativeHub {
             hub: self,
             id: request.id.clone(),
         };
-        let result = tokio::select! {biased;_=context.cancel.cancelled()=>Err(Error::Cancelled),r=tokio::time::timeout(Duration::from_secs(60),rx)=>r.map_err(|_|Error::Invalid("Native request timed out.")).and_then(|r|r.map_err(|_|Error::Invalid("Native frontend disconnected or permission was withdrawn.")))};
+        let result = tokio::select! {biased;_=context.cancel.cancelled()=>Err(Error::Cancelled),r=tokio::time::timeout(Duration::from_secs(60),rx)=>r.map_err(|_|Error::Invalid("Native capture timed out.")).and_then(|r|r.map_err(|_|Error::Invalid("Native frontend disconnected or permission was withdrawn.")))};
         result
     }
 }
@@ -648,7 +596,6 @@ mod tests {
                     NativeAction {
                         target: CaptureTarget::ListWindows,
                         window_id: None,
-                        annotations: None,
                     },
                     &c,
                 )
@@ -710,7 +657,6 @@ mod tests {
                         NativeAction {
                             target: CaptureTarget::Desktop,
                             window_id: None,
-                            annotations: None,
                         },
                         &c,
                     )

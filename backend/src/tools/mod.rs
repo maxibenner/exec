@@ -1,5 +1,3 @@
-mod annotations;
-pub(crate) use annotations::create_annotation_tool;
 mod delegation;
 pub(crate) use delegation::create_delegate_tool;
 mod edit_diff;

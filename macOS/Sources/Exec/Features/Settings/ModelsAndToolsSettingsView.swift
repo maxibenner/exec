@@ -13,7 +13,6 @@ struct ModelsAndToolsSettingsView: View {
                     .tint(AppColors.systemAccent).accentColor(AppColors.systemAccent)
             }
             providerSettings
-            QuickAssistSettingsSection()
         }
         .formStyle(.grouped)
     }
