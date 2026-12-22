@@ -52,6 +52,8 @@ private final class QuickSessionWindow: NSWindow {
         window.delegate = self
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
+        window.isOpaque = false
+        window.backgroundColor = .clear
         window.tabbingMode = .disallowed
         window.isRestorable = false
         let accessory = NSTitlebarAccessoryViewController()
@@ -185,6 +187,18 @@ private final class QuickSessionWindow: NSWindow {
     }
 }
 
+private struct QuickAssistFrost: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .hudWindow
+        view.blendingMode = .behindWindow
+        view.state = .active
+        return view
+    }
+
+    func updateNSView(_ view: NSVisualEffectView, context: Context) {}
+}
+
 private struct QuickTranscript: View {
     let library: ChatLibrary
     let session: ChatStore
@@ -195,6 +209,12 @@ private struct QuickTranscript: View {
 
     var body: some View {
         ConversationView(library: library, conversation: session, presentation: presentation, focused: $focused)
+            .background {
+                QuickAssistFrost()
+                    .overlay(Color(nsColor: .windowBackgroundColor).opacity(0.38))
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+            }
             .onChange(of: !session.messages.isEmpty || session.isSending || session.error != nil, initial: true) { _, needsRoom in
                 guard needsRoom, !expanded else { return }
                 expanded = true
