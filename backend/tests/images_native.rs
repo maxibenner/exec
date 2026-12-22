@@ -300,14 +300,10 @@ async fn uploaded_and_generated_images_survive_restart_and_last_fork_owns_deleti
         .await
         .unwrap();
     assert_eq!(
-        std::fs::metadata(
-            root.path()
-                .join("images")
-                .join(format!("{}.image", image.id))
-        )
-        .unwrap()
-        .permissions()
-        .mode()
+        std::fs::metadata(root.path().join("images").join(format!("{}.png", image.id)))
+            .unwrap()
+            .permissions()
+            .mode()
             & 0o777,
         0o600
     );
@@ -400,18 +396,49 @@ async fn uploaded_and_generated_images_survive_restart_and_last_fork_owns_deleti
         !root
             .path()
             .join("images")
-            .join(format!("{}.image", generated.id))
+            .join(format!("{}.png", generated.id))
             .exists()
     );
     assert!(
         !root
             .path()
             .join("images")
-            .join(format!("{}.image", image.id))
+            .join(format!("{}.png", image.id))
             .exists()
     );
     service.close().await.unwrap();
 }
+#[tokio::test]
+async fn managed_image_extension_follows_decoded_bytes_and_preserves_uuid_ownership() {
+    let root = support::directory();
+    let directory = root.path().join("images");
+    let store = ImageStore::open(directory.clone()).await.unwrap();
+    let id = new_id();
+    let mut jpeg = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+        .unwrap();
+    let image = store
+        .put(id.clone(), "misleading.png".into(), jpeg.into_inner())
+        .await
+        .unwrap();
+    let jpg = directory.join(format!("{id}.jpg"));
+    let png_path = directory.join(format!("{id}.png"));
+    assert!(jpg.is_file() && !png_path.exists());
+    assert!(
+        store
+            .put(id.clone(), "new.png".into(), png())
+            .await
+            .is_err()
+    );
+    assert!(store.load(&image).await.is_ok());
+    std::fs::rename(&jpg, &png_path).unwrap();
+    assert!(store.read(&id).await.is_err());
+    std::fs::rename(&png_path, &jpg).unwrap();
+    store.delete(vec![id]).await.unwrap();
+    assert!(!jpg.exists());
+}
+
 #[tokio::test]
 async fn image_store_rejects_bad_data_tampering_and_symlinks_without_overwrite() {
     let root = support::directory();
@@ -433,7 +460,7 @@ async fn image_store_rejects_bad_data_tampering_and_symlinks_without_overwrite()
     let mut changed = image.clone();
     changed.sha256 = "0".repeat(64);
     assert!(store.load(&changed).await.is_err());
-    let path = root.path().join("images").join(format!("{id}.image"));
+    let path = root.path().join("images").join(format!("{id}.png"));
     std::fs::remove_file(&path).unwrap();
     symlink("missing", &path).unwrap();
     assert!(store.read(&id).await.is_err());
@@ -689,7 +716,7 @@ async fn releasing_unused_uploads_is_durable_and_preserves_other_fork_references
         !root
             .path()
             .join("images")
-            .join(format!("{}.image", image.id))
+            .join(format!("{}.png", image.id))
             .exists()
     );
     service.close().await.unwrap();

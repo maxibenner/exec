@@ -549,7 +549,7 @@ mod tests {
         );
 
         // The replacement is a valid PNG of the same dimensions, but is not the selected version.
-        std::fs::write(root.join(format!("{}.image", image.id)), png(2)).unwrap();
+        std::fs::write(root.join(format!("{}.png", image.id)), png(2)).unwrap();
         assert!(tool.prepare(args, context).await.is_err());
     }
 }

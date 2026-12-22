@@ -42,7 +42,7 @@ async fn assets(profile: &std::path::Path, session: &str) -> (Vec<ResourceRef>, 
     drop(logs.writer(&log_id).await.unwrap());
     let paths = vec![
         PathBuf::from(file.path),
-        profile.join("images").join(format!("{}.image", image.id)),
+        profile.join("images").join(format!("{}.png", image.id)),
         logs.path(&log_id).unwrap(),
     ];
     (

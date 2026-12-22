@@ -3,7 +3,7 @@ import SwiftUI
 
 extension ChatImagePreview {
     init(attachment: ImageAttachment, image: NSImage, label: String) {
-        self.init(image: image, label: label, data: attachment.data, filename: attachment.name)
+        self.init(image: image, label: label, data: attachment.data, filename: attachment.name, attachmentID: attachment.id)
     }
 }
 

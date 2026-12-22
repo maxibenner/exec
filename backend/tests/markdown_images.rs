@@ -208,7 +208,7 @@ async fn deleting_chat_preserves_rendered_workspace_png_but_removes_uploaded_ima
     let managed_file = profile
         .path()
         .join("images")
-        .join(format!("{}.image", upload.id));
+        .join(format!("{}.jpg", upload.id));
     client
         .submit_images(&chat.id, "Show the workspace plot", &[upload])
         .await

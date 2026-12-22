@@ -335,9 +335,40 @@ private actor SuspendedMarkdownImageTransport: AgentTransport {
         try await Task.sleep(for: .milliseconds(10))
         let finalRequests = try await requestedSources()
         try expect(finalRequests == [workspace, online, failed], "Redraw and popup activation must not repeat requests")
-        let files = try PreviewFiles(images: [0: (popup.data, popup.filename)], selection: 0)
+        let files = try PreviewFiles(images: [0: (popup.data, popup.filename, popup.attachmentID)], selection: 0, profile: nil)
         let previewBytes = try Data(contentsOf: files.selected)
         try expect(previewBytes == popup.data)
+    }
+
+    func quickLookReusesManagedImages() throws {
+        let manager = FileManager.default
+        let profile = manager.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        let folder = profile.appendingPathComponent("images")
+        try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: profile) }
+        let pngBytes = try png(width: 64, height: 32)
+        let bitmap = try unwrap(NSBitmapImageRep(data: pngBytes), "Invalid fixture")
+        let jpgBytes = try unwrap(bitmap.representation(using: .jpeg, properties: [:]), "Missing JPEG")
+        let first = ImageAttachment(name: "wrong.jpg", mediaType: "image/png", data: pngBytes)
+        let second = ImageAttachment(name: "second.jpeg", mediaType: "image/jpeg", data: jpgBytes)
+        let firstURL = folder.appendingPathComponent("\(first.id.uuidString.lowercased()).png")
+        let secondURL = folder.appendingPathComponent("\(second.id.uuidString.lowercased()).jpg")
+        try pngBytes.write(to: firstURL)
+        try jpgBytes.write(to: secondURL)
+        let state = TranscriptState()
+        let image = try unwrap(NSImage(data: pngBytes), "Missing preview image")
+        state.showImage(.init(attachment: first, image: image, label: "First"), origin: .attachments([first, second], index: 0))
+        let images = try unwrap(state.preview, "Missing gallery").availableImages()
+        do {
+            let files = try PreviewFiles(images: images, selection: 0, profile: profile)
+            try expect(files.selected == firstURL)
+            try expect(try files.prepare(1) == secondURL)
+        }
+        try expect(manager.fileExists(atPath: firstURL.path) && manager.fileExists(atPath: secondURL.path))
+        // A replaced file must not become the preview of the cached attachment.
+        try jpgBytes.write(to: firstURL)
+        let fallback = try PreviewFiles(images: images, selection: 0, profile: profile)
+        try expect(fallback.selected != firstURL && (try Data(contentsOf: fallback.selected)) == pngBytes)
     }
 
     func galleryStaysInItsSourceAndUsesTranscriptOrder() throws {

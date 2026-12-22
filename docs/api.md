@@ -154,7 +154,7 @@ service.close().await?;
 profile/                    owned private directory, mode 0700
   credentials.json          optional private JSON-backed plaintext credentials, mode 0600
   metadata.json             optional account-scoped model/usage/balance cache, mode 0600
-  images/                   immutable UUID.image PNG/JPEG assets, mode 0700/0600
+  images/                   immutable UUID.png / UUID.jpg assets, mode 0700/0600
   shell-logs/               retained shell output, mode 0700/0600
   conversations/
     .lock/                  exclusive store ownership
@@ -1578,7 +1578,7 @@ image size and dimension limits above. Workspace and HTTPS responses are not per
 
 ### Image storage and generation
 
-Assets live at private `PROFILE/images/UUID.image`. Publication uses synced private staging,
+Assets live at private `PROFILE/images/UUID.png` or `PROFILE/images/UUID.jpg`. The decoded format, not the supplied filename, determines the extension. Publication uses synced private staging,
 exclusive no-overwrite linking and directory sync. The runner reserves generated and captured
 resource IDs with execution intent before effects. Upload reservations are durably attached
 before bytes are published. Failed/interrupted work can therefore leave reservations

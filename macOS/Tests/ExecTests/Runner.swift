@@ -397,6 +397,7 @@ import Foundation
             ("Markdown selection across blocks and streaming updates", { try MarkdownSelectionTests().selectsAndCopiesAcrossBlocksWithoutLosingFormatting() }),
             ("Markdown blocks and streaming code", { try MarkdownTests().preservesBlocksAndStreamingCode() }),
             ("Markdown link and image safety", { try MarkdownTests().stripsActiveContentAndUnsafeLinks() }),
+            ("Quick Look reuses verified PNG and JPEG assets", { try MarkdownImageTests().quickLookReusesManagedImages() }),
             ("Image gallery stays in its source and keeps transcript order", { try MarkdownImageTests().galleryStaysInItsSourceAndUsesTranscriptOrder() }),
             ("Image gallery loads only the selected direct image", { try await MarkdownImageTests().galleryOnlyLoadsTheDirectImageItSelects() }),
             ("Markdown online images show the native spinner only for slow loads", { try await MarkdownImageTests().onlinePlaceholdersShowNativeSpinnerOnlyForSlowLoads() }),

@@ -15,7 +15,10 @@ struct ChatImagePreview {
     let label: String
     let data: Data
     let filename: String
+    var attachmentID: UUID?
 }
+
+typealias PreviewImage = (data: Data, filename: String, attachmentID: UUID?)
 
 extension ChatImagePreview {
     init(direct image: NSImage, label: String, data: Data) {
@@ -93,19 +96,19 @@ enum ChatImageOrigin {
     }
 
     // Never initiate network or workspace reads to populate Quick Look.
-    func availableImages() -> [Int: (Data, String)] {
-        var images: [Int: (Data, String)] = [:]
+    func availableImages() -> [Int: PreviewImage] {
+        var images: [Int: PreviewImage] = [:]
         if let gallery {
             for (i, item) in gallery.items.enumerated() {
                 switch item {
                 case let .attachment(attachment, _, _, _):
-                    images[i] = (attachment.data, attachment.name)
+                    images[i] = (attachment.data, attachment.name, attachment.id)
                 case let .direct(source, _, loader, _, _):
-                    if case let .loaded(_, data) = loader.state(for: source) { images[i] = (data, "Image") }
+                    if case let .loaded(_, data) = loader.state(for: source) { images[i] = (data, "Image", nil) }
                 }
             }
         }
-        if let content { images[index] = (content.data, content.filename) }
+        if let content { images[index] = (content.data, content.filename, content.attachmentID) }
         return images
     }
 
@@ -202,17 +205,31 @@ struct ChatMediaDownloadFile {
         self.filename = "\(boundedStem.isEmpty ? "Image" : boundedStem).\(suffix)"
     }
 
+    // A draft can also have a UUID. Only hand Quick Look the managed file if it
+    // contains exactly the pixels' source bytes already approved for this preview.
+    func managedURL(id: UUID, profile: URL) -> URL? {
+        let ext = type == .png ? "png" : "jpg"
+        let url = profile.appendingPathComponent("images", isDirectory: true)
+            .appendingPathComponent("\(id.uuidString.lowercased()).\(ext)", isDirectory: false)
+        guard url.resolvingSymlinksInPath().path == url.path,
+              let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              info.isRegularFile == true, info.fileSize == data.count,
+              let stored = try? Data(contentsOf: url, options: .mappedIfSafe), stored == data else { return nil }
+        return url
+    }
+
     func write(to url: URL) throws {
         try data.write(to: url, options: .atomic)
     }
 }
 
-// Videos already have file URLs. Only image previews own temporary files.
+// Only in-memory previews need temporary files. Managed images and videos are borrowed.
 final class PreviewFiles: Sendable {
     private let directory: URL?
+    private let profile: URL?
     let indices: [Int]
     let selected: URL
-    private let images: [Int: (Data, String)]
+    private let images: [Int: PreviewImage]
 
     init(video: FileAttachment, profile: URL?) throws {
         try FileAttachment.validate([video])
@@ -233,22 +250,22 @@ final class PreviewFiles: Sendable {
             throw CocoaError(.fileReadNoPermission)
         }
         directory = nil
+        self.profile = nil
         selected = source
         indices = [0]
         images = [:]
     }
 
-    init(images: [Int: (Data, String)], selection: Int) throws {
-        let manager = FileManager.default
-        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try manager.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    init(images: [Int: PreviewImage], selection: Int, profile: URL?) throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         do {
             self.images = images
+            self.profile = profile
             indices = images.keys.sorted()
             directory = root
-            selected = try Self.write(images[selection], at: selection, in: root)
+            selected = try Self.resolve(images[selection], at: selection, profile: profile, in: root)
         } catch {
-            try? manager.removeItem(at: root)
+            try? FileManager.default.removeItem(at: root)
             throw error
         }
     }
@@ -256,16 +273,19 @@ final class PreviewFiles: Sendable {
     func prepare(_ position: Int) throws -> URL {
         guard let directory else { return selected }
         let index = indices[position]
-        return try Self.write(images[index], at: index, in: directory)
+        return try Self.resolve(images[index], at: index, profile: profile, in: directory)
     }
 
-    private static func write(_ image: (Data, String)?, at index: Int, in directory: URL) throws -> URL {
+    private static func resolve(_ image: PreviewImage?, at index: Int, profile: URL?, in directory: URL) throws -> URL {
         try Task.checkCancellation()
-        guard let image, let file = ChatMediaDownloadFile(data: image.0, filename: image.1) else {
+        guard let image, let file = ChatMediaDownloadFile(data: image.data, filename: image.filename) else {
             throw CocoaError(.fileReadCorruptFile)
         }
+        if let id = image.attachmentID, let profile, let url = file.managedURL(id: id, profile: profile) {
+            return url
+        }
         let folder = directory.appendingPathComponent(String(index), isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let url = folder.appendingPathComponent(file.filename)
         try file.write(to: url)
         return url
@@ -308,12 +328,12 @@ struct ImageQuickLook: NSViewRepresentable {
             guard let item else { return }
             preview = item
             let images = item.availableImages(), index = item.index, video = item.video
-            let profile = video == nil ? nil : AgentService.profile
+            let profile = AgentService.profile
             preparation = Task { [weak self] in
                 do {
                     let task = Task.detached(priority: .userInitiated) {
                         if let video { return try PreviewFiles(video: video, profile: profile) }
-                        return try PreviewFiles(images: images, selection: index)
+                        return try PreviewFiles(images: images, selection: index, profile: profile)
                     }
                     let result = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
                     guard let self, !Task.isCancelled, item.isPresented else { return }

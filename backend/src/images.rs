@@ -128,11 +128,44 @@ impl ImageStore {
         }
         Ok(())
     }
-    fn path(&self, id: &str) -> Result<PathBuf> {
+    // A UUID owns only one filename, even if two writers submit different formats.
+    fn lock_directory(&self) -> Result<File> {
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&self.root)?;
+        directory.lock()?;
+        self.check()?;
+        Ok(directory)
+    }
+    fn existing_path(&self, id: &str) -> Result<Option<PathBuf>> {
         if !valid_id(id) {
             return Err(failure());
         }
-        Ok(self.root.join(format!("{id}.image")))
+        let mut found = None;
+        for extension in ["png", "jpg"] {
+            let path = self.root.join(format!("{id}.{extension}"));
+            match fs::symlink_metadata(&path) {
+                Ok(info)
+                    if found.is_none()
+                        && info.is_file()
+                        && info.uid() == unsafe { libc::getuid() } =>
+                {
+                    found = Some(path);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err(failure()),
+            }
+        }
+        Ok(found)
+    }
+    fn asset_path(&self, image: &ImageRef) -> Result<PathBuf> {
+        let extension = match image.media_type.as_str() {
+            "image/png" => "png",
+            "image/jpeg" => "jpg",
+            _ => return Err(failure()),
+        };
+        Ok(self.root.join(format!("{}.{extension}", image.id)))
     }
     pub(crate) async fn prepare(
         &self,
@@ -173,7 +206,7 @@ impl ImageStore {
         tokio::task::spawn_blocking(move || -> Result<ImageRef> {
             let PreparedImage { image, bytes } = prepared;
             store.check()?;
-            let path = store.path(&image.id)?;
+            let path = store.asset_path(&image)?;
             // Publish only a fully synced immutable file. Interrupted staging is never promoted.
             let temp = store.root.join(format!(".{}.tmp", new_id()));
             let mut file = OpenOptions::new()
@@ -184,9 +217,12 @@ impl ImageStore {
             let result = (|| {
                 file.write_all(&bytes)?;
                 file.sync_all()?;
-                store.check()?;
+                let directory = store.lock_directory()?;
+                if store.existing_path(&image.id)?.is_some() {
+                    return Err(failure());
+                }
                 fs::hard_link(&temp, &path)?;
-                File::open(&store.root)?.sync_all()?;
+                directory.sync_all()?;
                 Ok(image)
             })();
             let _ = fs::remove_file(temp);
@@ -205,15 +241,16 @@ impl ImageStore {
             .await
             .map_err(|_| failure())?;
         let store = self.clone();
-        let path = self.path(id)?;
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            store.check()?;
+            let directory = store.lock_directory()?;
+            let path = store.existing_path(&id)?.ok_or_else(failure)?;
             let file = OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(path)?;
+                .open(&path)?;
+            drop(directory);
             let before = file.metadata()?;
             if !before.is_file()
                 || before.mode() & 0o077 != 0
@@ -230,6 +267,9 @@ impl ImageStore {
                 return Err(failure());
             }
             let image = describe(id, "Image".into(), &bytes, ImageUse::Message)?;
+            if store.asset_path(&image)? != path {
+                return Err(failure());
+            }
             Ok(ImageData {
                 image,
                 base64: B64.encode(bytes),
@@ -241,18 +281,13 @@ impl ImageStore {
     pub async fn delete(&self, ids: Vec<String>) -> Result<()> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
-            store.check()?;
+            let directory = store.lock_directory()?;
             for id in ids {
-                let path = store.path(&id)?;
-                match fs::symlink_metadata(&path) {
-                    Ok(info) if info.is_file() && info.uid() == unsafe { libc::getuid() } => {
-                        fs::remove_file(path)?
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    _ => return Err(failure()),
+                if let Some(path) = store.existing_path(&id)? {
+                    fs::remove_file(path)?;
                 }
             }
-            File::open(&store.root)?.sync_all()?;
+            directory.sync_all()?;
             Ok(())
         })
         .await
