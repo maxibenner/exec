@@ -50,7 +50,7 @@ struct ConversationView: View {
                 }
             }
         }
-        .frame(minWidth: 400, minHeight: panel.current.isTemporary ? 100 : 480)
+        .frame(minWidth: 0, minHeight: panel.current.isTemporary ? 100 : 480)
         // Both presenters use the detail's safe area, not the scrolled content,
         // window, or sidebar. Images sit above (and never replace) an open answer.
         .mediaPopup(item: { investigations.presentation }, dismiss: dismissPopup) { item, size in

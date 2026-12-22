@@ -14,7 +14,7 @@ import SwiftUI
         }
         fields["messages"] = .array((0..<40).map { index in
             .object(["id": .string(UUID().uuidString), "role": .string("assistant"),
-                     "text": .string("Synthetic transcript row \(index)\nSecond line."), "status": .string("complete")])
+                     "text": .string("Synthetic transcript row \(index) with enough ordinary words to wrap across several lines in a narrow pane."), "status": .string("complete")])
         })
         try library.current.apply(AgentJSON.object(fields).decoded(AgentSnapshot.self))
         let state = TranscriptState()
@@ -56,6 +56,19 @@ import SwiftUI
                         throw CheckFailure(description: "Clipped scroller style=\(style.rawValue), window=\(width), sidebar=\(sidebarWidth): knob=\(knob), visible=\(visible), transcript=\(frame), window=\(content.bounds)")
                     }
                 }
+            }
+            split.setPosition(240, ofDividerAt: 0)
+            try await Task.sleep(for: .milliseconds(100))
+            let wideHeight = state.layout.heights.last!
+            window.setContentSize(NSSize(width: SidebarLayoutMetrics.minimumSessionWidth, height: 600))
+            try await Task.sleep(for: .milliseconds(250))
+            content.layoutSubtreeIfNeeded()
+            let sidebar = split.arrangedSubviews[0]
+            let left = sidebar.convert(sidebar.bounds, to: content)
+            let right = transcript.convert(transcript.bounds, to: content)
+            guard left.minX >= -1, abs(left.width - 240) <= 1, right.maxX <= content.bounds.maxX + 1,
+                  state.layout.heights.last! > wideHeight else {
+                throw CheckFailure(description: "Narrow window: sidebar=\(left), transcript=\(right), bounds=\(content.bounds), heights=\(wideHeight) -> \(state.layout.heights.last!)")
             }
             // The native toggle must not leave an oversized detail surface behind.
             for _ in 0..<2 {

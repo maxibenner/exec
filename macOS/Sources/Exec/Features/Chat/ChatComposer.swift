@@ -244,35 +244,49 @@ struct ChatComposer: View {
     }
 
     private var footerControls: some View {
-        HStack(spacing: 6) {
-            let prompt = store.modelPickerPrompt
-            let needsProvider = !store.library.hasConnectedProvider
-            footerButton(modelName, label: prompt ?? "Model: \(modelName)", enabled: needsProvider ? store.canNavigate : canSelectModel) {
-                if needsProvider {
-                    store.library.settingsTab = .accounts
-                    openSettings()
-                } else {
-                    open(.model)
-                }
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                modelControls
+                usageControls
             }
-            .foregroundStyle(prompt == nil ? Color.secondary : AppColors.unavailableRed)
-            if prompt == nil && !efforts.isEmpty {
-                let name = activeEffort?.name
-                footerButton(name ?? "Reasoning", label: name.map { "Reasoning: \($0)" } ?? "Reasoning", enabled: canSelectEffort) {
-                    open(.effort)
-                }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) { modelControls }
+                HStack(spacing: 6) { usageControls }
             }
-            let autoLabel = store.autoApproveTools ? "Auto on" : "Auto off"
-            footerButton(autoLabel, label: autoLabel, enabled: canApprove, action: toggleAutoMode)
-                .buttonStyle(ComposerButtonStyle())
-                .foregroundStyle(store.autoApproveTools ? AppColors.systemAccent : Color.secondary)
-                .layoutPriority(1)
-            Spacer(minLength: 8)
-            contextUsage
         }
         .buttonStyle(.plain)
         .font(.caption).foregroundStyle(.secondary)
         .lineLimit(1)
+    }
+
+    @ViewBuilder private var modelControls: some View {
+        let prompt = store.modelPickerPrompt
+        let needsProvider = !store.library.hasConnectedProvider
+        footerButton(modelName, label: prompt ?? "Model: \(modelName)", enabled: needsProvider ? store.canNavigate : canSelectModel) {
+            if needsProvider {
+                store.library.settingsTab = .accounts
+                openSettings()
+            } else {
+                open(.model)
+            }
+        }
+        .foregroundStyle(prompt == nil ? Color.secondary : AppColors.unavailableRed)
+        if prompt == nil && !efforts.isEmpty {
+            let name = activeEffort?.name
+            footerButton(name ?? "Reasoning", label: name.map { "Reasoning: \($0)" } ?? "Reasoning", enabled: canSelectEffort) {
+                open(.effort)
+            }
+        }
+    }
+
+    @ViewBuilder private var usageControls: some View {
+        let autoLabel = store.autoApproveTools ? "Auto on" : "Auto off"
+        footerButton(autoLabel, label: autoLabel, enabled: canApprove, action: toggleAutoMode)
+            .buttonStyle(ComposerButtonStyle())
+            .foregroundStyle(store.autoApproveTools ? AppColors.systemAccent : Color.secondary)
+            .layoutPriority(1)
+        Spacer(minLength: 8)
+        contextUsage
     }
 
     private func footerButton(_ title: String, label: String, enabled: Bool, action: @escaping () -> Void) -> some View {
