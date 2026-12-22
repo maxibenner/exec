@@ -21,8 +21,7 @@ import Foundation
         }
         Task { @MainActor in
             let allChecks: [(String, @MainActor () async throws -> Void)] = [
-                ("Image gallery arrow keys stay inside the popup and Escape restores focus", { try await MediaPopupPaneTests().galleryAcceptsArrowKeysAndRestoresFocus() }),
-                ("Media preview stops below the header and leaves the sidebar interactive", { try await MediaPopupPaneTests().previewStaysInDetail() }),
+                ("Quick Look opens the selected image and restores focus", { try await MediaPopupPaneTests().quickLookGallery() }),
                 ("Investigation card follows the mounted conversation on switch", { try await InvestigationIntegrationTests().cardFollowsMountedConversation() }),
                 ("Investigation selection menu and native text interaction", { try await LinkedTextInvestigationTests().selectionMenuAndNativeInteraction() }),
                 ("Live illustration stays active during image expansion", { try await LiveIllustrationTests().liveChartSurvivesPopup(investigate: false) }),
@@ -350,8 +349,6 @@ import Foundation
             ("Stale remote polls cannot replace toggle acknowledgements", { try await RemoteAccessSettingsCacheTests().stalePollDoesNotReplaceToggleAcknowledgement() }),
             ("Remote toggles use acknowledgements and reconcile without replay", { try await RemoteAccessSettingsCacheTests().toggleUsesAcknowledgementAndReconcilesWithoutRetry() }),
             ("Pairing QR prepares stable scan and copy content", { try RemoteAccessSettingsTests().pairingQRCodePreparesStableScanAndCopyContent() }),
-            ("Image preview anchors pinch zoom and bounds two-finger panning", { try ChatImageViewportTests().anchoredZoomAndBoundedPan() }),
-            ("Image preview clips the zoomed crop and resets on selection", { try ChatImageViewportTests().clippedRenderingAndSelectionReset() }),
             ("Media popup dismissal immediately releases backdrop and card hit targets", { try MediaPopupHitTestingTests().dismissalImmediatelyReleasesPane() }),
             ("Pairing popup keeps a white QR container and stable clipboard content in both appearances", { try PairingQRCodePopupTests().readableCodeAndStableCopyInBothAppearances() }),
             ("Remote settings commit once and disable with an invalid draft", { try await RemoteAccessSettingsTests().savesOnCommitAndDisablesWithInvalidDraft() }),

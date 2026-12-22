@@ -1,6 +1,7 @@
 import AppKit
 import ExecTranscript
 import ImageIO
+import Quartz
 import Observation
 import SwiftUI
 import UniformTypeIdentifiers
@@ -89,12 +90,21 @@ enum ChatImageOrigin {
         return .unavailable
     }
 
-    fileprivate var placeholderSize: CGSize {
-        let ratio: CGFloat? = switch gallery?.items[index] {
-        case let .attachment(_, _, _, ratio), let .direct(_, _, _, _, ratio): ratio
-        case nil: nil
+    // Never initiate network or workspace reads to populate Quick Look.
+    func availableImages() -> [Int: (Data, String)] {
+        var images: [Int: (Data, String)] = [:]
+        if let gallery {
+            for (i, item) in gallery.items.enumerated() {
+                switch item {
+                case let .attachment(attachment, _, _, _):
+                    images[i] = (attachment.data, attachment.name)
+                case let .direct(source, _, loader, _, _):
+                    if case let .loaded(_, data) = loader.state(for: source) { images[i] = (data, "Image") }
+                }
+            }
         }
-        return CGSize(width: ratio ?? MarkdownImageLayout.fallbackAspectRatio, height: 1)
+        if let content { images[index] = (content.data, content.filename) }
+        return images
     }
 
     var hasNavigation: Bool { gallery != nil }
@@ -156,246 +166,6 @@ extension EnvironmentValues {
     }
 }
 
-struct ChatMediaOverlay: View {
-    private static let galleryFooterHeight: CGFloat = 36
-    private static let unavailableSymbol: String = {
-        let symbol = "photo.badge.exclamationmark"
-        return NSImage(systemSymbolName: symbol, accessibilityDescription: nil) == nil ? "photo" : symbol
-    }()
-
-    let preview: ChatMediaPreview
-    /// Full presenter viewport. The outer margin is a fit constraint, not part of the card.
-    let availableSize: CGSize
-    @FocusState private var cancelFocused: Bool
-    @State private var download = ChatMediaDownload()
-    @State private var galleryKeys = GalleryArrowKeys()
-
-    var body: some View {
-        let inset: CGFloat = 16
-        let margin: CGFloat = 24
-        let spacing = MediaPopupAppearance.actionGap
-        let footerHeight = preview.hasNavigation ? Self.galleryFooterHeight : PreviewActionStyle.height
-        let area = CGRect(x: 0, y: 0, width: max(0, availableSize.width - 2 * (margin + inset)),
-                          height: max(0, availableSize.height - 2 * (margin + inset) - spacing - footerHeight))
-        let state = preview.imageState
-        let imageSize = if case let .ready(image) = state {
-            image.image.size
-        } else {
-            preview.placeholderSize
-        }
-        let size = NSImage.imageRect(fitting: imageSize, in: area).size
-
-        VStack(spacing: spacing) {
-            imageBody(state, size: size)
-            if preview.hasNavigation {
-                galleryActions
-                    .frame(minWidth: size.width)
-                    .frame(height: footerHeight)
-            } else {
-                actions.fixedSize()
-                    .frame(minWidth: size.width, alignment: .trailing)
-            }
-        }
-        .fixedSize() // The card fits the image or its wider controls.
-        .padding(inset)
-        .background { MediaPopupAppearance.background }
-        .contentShape(MediaPopupAppearance.shape)
-        // If the card is in a sheet, attach Download to that sheet, not its occupied parent.
-        .background(WindowReference { window in
-            download.setWindow(window)
-            if preview.hasNavigation {
-                galleryKeys.attach(to: window) { [weak preview, weak download] offset in
-                    guard let preview, preview.isPresented, let download,
-                          !download.isPresenting, download.error == nil else { return false }
-                    preview.move(offset)
-                    return true
-                }
-            }
-        })
-        .onAppear { cancelFocused = true }
-        .onDisappear {
-            galleryKeys.stop()
-            download.cancel()
-            preview.owner?.previewDidDisappear(preview)
-        }
-        .onChange(of: download.isPresenting) { _, isPresenting in
-            if !isPresenting { cancelFocused = true }
-        }
-        .alert("Couldn't Download Image", isPresented: Binding(
-            get: { download.error != nil },
-            set: { if !$0 { download.error = nil } }
-        ), presenting: download.error) { _ in
-            Button("OK", role: .cancel) { cancelFocused = true }
-        } message: { error in
-            Text(verbatim: error)
-        }
-    }
-
-    @ViewBuilder private func imageBody(_ state: ChatMediaPreview.ImageState, size: CGSize) -> some View {
-        switch state {
-        case let .ready(image):
-            ChatImageViewport(preview: image, index: preview.index)
-                .frame(width: size.width, height: size.height)
-        case .loading, .unavailable:
-            RoundedRectangle(cornerRadius: ChatImageAppearance.cornerRadius)
-                .fill(Color(nsColor: .quaternarySystemFill))
-                .frame(width: size.width, height: size.height)
-                .overlay {
-                    if case .unavailable = state {
-                        let iconSize = min(24, min(size.width, size.height) / 2)
-                        Image(systemName: Self.unavailableSymbol).resizable().scaledToFit()
-                            .frame(width: iconSize, height: iconSize)
-                            .foregroundStyle(.secondary)
-                            .accessibilityLabel("Image Unavailable")
-                    }
-                }
-        }
-    }
-
-    private var galleryActions: some View {
-        HStack(spacing: 8) {
-            navigationButton("Previous Image", symbol: "chevron.backward", offset: -1)
-                .disabled(!preview.canGoPrevious)
-            navigationButton("Next Image", symbol: "chevron.forward", offset: 1)
-                .disabled(!preview.canGoNext)
-            Spacer(minLength: MediaPopupAppearance.actionGap)
-            actions.fixedSize()
-        }
-    }
-
-    private func navigationButton(_ title: LocalizedStringKey, symbol: String, offset: Int) -> some View {
-        let button = Button { preview.move(offset) } label: {
-            Label(title, systemImage: symbol)
-                .labelStyle(.iconOnly)
-                .frame(width: 20, height: 20)
-        }
-        return Group {
-            if #available(macOS 26.0, *) {
-                button.buttonStyle(.glass)
-            } else {
-                button.buttonStyle(.bordered)
-            }
-        }
-        .buttonBorderShape(.circle)
-        .controlSize(.regular)
-        .help(title)
-    }
-
-    private var actions: some View {
-        HStack(spacing: 8) {
-            Button("Cancel", role: .cancel) {
-                // Finish releasing the button before starting the whole-card transition.
-                DispatchQueue.main.async { preview.dismiss() }
-            }
-            .buttonStyle(PreviewActionStyle(prominent: false))
-            .keyboardShortcut(.cancelAction)
-            .focused($cancelFocused)
-            Button("Download") {
-                if let image = preview.content { download.begin(image) }
-            }
-            .buttonStyle(PreviewActionStyle(prominent: true))
-            .keyboardShortcut(.defaultAction)
-            .disabled(download.isPresenting || preview.content == nil)
-        }
-    }
-}
-
-/// A preview can be open without a focused SwiftUI button (for example with
-/// keyboard navigation off). Handle arrows in its key window, not in other panes.
-@MainActor private final class GalleryArrowKeys {
-    private var monitor: Any?
-
-    func attach(to window: NSWindow?, move: @escaping (Int) -> Bool) {
-        stop()
-        guard let window else { return }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak window] event in
-            guard let window, window.isKeyWindow, event.window === window, window.attachedSheet == nil,
-                  event.modifierFlags.intersection([.command, .option, .shift, .control]).isEmpty,
-                  let character = event.charactersIgnoringModifiers?.utf16.first else { return event }
-            let offset: Int
-            switch Int(character) {
-            case NSLeftArrowFunctionKey: offset = -1
-            case NSRightArrowFunctionKey: offset = 1
-            default: return event
-            }
-            return move(offset) ? nil : event
-        }
-    }
-
-    func stop() {
-        if let monitor { NSEvent.removeMonitor(monitor) }
-        monitor = nil
-    }
-}
-
-private struct PreviewActionStyle: ButtonStyle {
-    static let height: CGFloat = 26
-    let prominent: Bool
-    @Environment(\.isEnabled) private var isEnabled
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: NSFont.systemFontSize))
-            .foregroundStyle(prominent ? .white : .primary)
-            .padding(.horizontal, 12)
-            .frame(height: Self.height)
-            .background(prominent ? AppColors.systemAccent : Color.primary.opacity(0.08), in: .rect(cornerRadius: 6))
-            .opacity(!isEnabled ? 0.45 : (configuration.isPressed ? 0.75 : 1))
-    }
-}
-
-@MainActor @Observable
-private final class ChatMediaDownload {
-    @ObservationIgnored private weak var window: NSWindow?
-    private var panel: NSSavePanel?
-    var error: String?
-    var isPresenting: Bool { panel != nil }
-
-    func setWindow(_ window: NSWindow?) {
-        if self.window !== window { cancel() }
-        self.window = window
-    }
-
-    func begin(_ image: ChatImagePreview) {
-        guard panel == nil else { return }
-        guard let file = ChatMediaDownloadFile(data: image.data, filename: image.filename) else {
-            error = "The original image is not a PNG or JPEG."
-            return
-        }
-        guard let window, window.attachedSheet == nil else {
-            error = "The save dialog couldn't open in this window."
-            return
-        }
-
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [file.type]
-        panel.allowsOtherFileTypes = false
-        panel.canCreateDirectories = true
-        panel.nameFieldStringValue = file.filename
-        self.panel = panel
-        panel.beginSheetModal(for: window) { [weak self, weak panel] response in
-            guard let self, let panel, self.panel === panel else { return }
-            self.panel = nil
-            guard response == .OK else { return }
-            guard let url = panel.url else {
-                self.error = "The save dialog did not return a destination."
-                return
-            }
-            do {
-                try file.write(to: url)
-            } catch {
-                self.error = error.localizedDescription
-            }
-        }
-    }
-
-    func cancel() {
-        guard let panel else { return }
-        self.panel = nil // Ignore the completion from a disappearing preview.
-        panel.cancel(nil)
-    }
-}
-
 struct ChatMediaDownloadFile {
     private let data: Data
     let type: UTType
@@ -423,5 +193,116 @@ struct ChatMediaDownloadFile {
 
     func write(to url: URL) throws {
         try data.write(to: url, options: .atomic)
+    }
+}
+
+// Quick Look needs file URLs. Keep its editable copies separate from immutable agent assets.
+final class PreviewFiles: Sendable {
+    private let directory: URL
+    let urls: [URL]
+    let selected: URL
+
+    init(images: [Int: (Data, String)], selection: Int) throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try manager.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        do {
+            var items: [URL] = []
+            var positions: [URL: Int] = [:]
+            for (i, image) in images.sorted(by: { $0.key < $1.key }) {
+                try Task.checkCancellation()
+                guard let file = ChatMediaDownloadFile(data: image.0, filename: image.1) else { continue }
+                let folder = root.appendingPathComponent(String(i), isDirectory: true)
+                try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+                let url = folder.appendingPathComponent(file.filename)
+                try file.write(to: url)
+                items.append(url)
+                positions[url] = i
+            }
+            guard let current = items.first(where: { positions[$0] == selection }) else { throw CocoaError(.fileReadCorruptFile) }
+            directory = root
+            urls = items
+            selected = current
+        } catch {
+            try? manager.removeItem(at: root)
+            throw error
+        }
+    }
+
+    deinit { try? FileManager.default.removeItem(at: directory) }
+}
+
+struct ImageQuickLook: NSViewRepresentable {
+    let preview: ChatMediaPreview?
+
+    func makeNSView(context: Context) -> Presenter { Presenter() }
+    func updateNSView(_ view: Presenter, context: Context) { view.show(preview) }
+    static func dismantleNSView(_ view: Presenter, coordinator: ()) { view.show(nil) }
+
+    final class Presenter: NSView, @preconcurrency QLPreviewPanelDataSource, QLPreviewPanelDelegate {
+        private var preview: ChatMediaPreview?
+        private var files: PreviewFiles?
+        private var preparation: Task<Void, Never>?
+        private weak var panel: QLPreviewPanel?
+        override var acceptsFirstResponder: Bool { preview != nil }
+
+        func show(_ item: ChatMediaPreview?) {
+            guard preview !== item else { return }
+            preparation?.cancel()
+            let previous = preview
+            preview = nil
+            panel?.orderOut(nil)
+            files = nil
+            if let previous { previous.owner?.previewDidDisappear(previous) }
+            guard let item else { return }
+            preview = item
+            let images = item.availableImages(), index = item.index
+            preparation = Task { [weak self] in
+                do {
+                    let task = Task.detached(priority: .userInitiated) { try PreviewFiles(images: images, selection: index) }
+                    let result = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+                    guard let self, !Task.isCancelled, item.isPresented else { return }
+                    files = result
+                    guard window?.makeFirstResponder(self) == true, let panel = QLPreviewPanel.shared() else {
+                        item.dismiss()
+                        return
+                    }
+                    panel.updateController()
+                    panel.makeKeyAndOrderFront(nil)
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    item.dismiss()
+                    NSApp.presentError(error)
+                }
+            }
+        }
+
+        override nonisolated func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
+            MainActor.assumeIsolated { files != nil }
+        }
+        override nonisolated func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
+            MainActor.assumeIsolated {
+                guard let files else { return }
+                self.panel = panel
+                panel.dataSource = self
+                panel.delegate = self
+                panel.reloadData()
+                panel.currentPreviewItemIndex = files.urls.firstIndex(of: files.selected) ?? 0
+            }
+        }
+        override nonisolated func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
+            MainActor.assumeIsolated {
+                panel.delegate = nil
+                panel.dataSource = nil
+                self.panel = nil
+                preview?.dismiss()
+            }
+        }
+        func windowWillClose(_ notification: Notification) { preview?.dismiss() }
+        func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int { files?.urls.count ?? 0 }
+        func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> (any QLPreviewItem)! {
+            guard let files, files.urls.indices.contains(index) else { return nil }
+            return files.urls[index] as NSURL
+        }
     }
 }
