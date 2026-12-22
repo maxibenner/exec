@@ -10,7 +10,7 @@ mod html;
 mod inspect_html;
 mod media;
 mod media_decode;
-pub(crate) use media::{create_media_tool,video_metadata};
+pub(crate) use media::{create_media_tool, video_metadata};
 mod provider_search;
 mod shell;
 pub use inspect_html::create_inspect_file_tool;

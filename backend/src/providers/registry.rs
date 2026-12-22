@@ -383,10 +383,10 @@ impl ProviderRegistry {
                 let registered = self.registered.read().unwrap();
                 contexts
                     .contexts
-                    .retain(|id, _| !account_kind(id).is_some() || registered.contains_key(id));
+                    .retain(|id, _| account_kind(id).is_none() || registered.contains_key(id));
                 contexts
                     .summaries
-                    .retain(|id, _| !account_kind(id).is_some() || registered.contains_key(id));
+                    .retain(|id, _| account_kind(id).is_none() || registered.contains_key(id));
                 for summary in contexts.summaries.values() {
                     summary.validate()?;
                 }

@@ -201,7 +201,10 @@ async fn retry_after_restart_clears_membership_even_if_a_library_write_was_uncer
             .unwrap();
         let mut library = manager.library_configuration().unwrap();
         if lost_add_ack {
-            assert_eq!(library.folders[0].sessions, [session.id.clone()]);
+            assert_eq!(
+                library.folders[0].sessions.as_slice(),
+                std::slice::from_ref(&session.id)
+            );
         } else {
             assert!(library.folders[0].sessions.is_empty());
         }

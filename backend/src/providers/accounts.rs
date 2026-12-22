@@ -32,10 +32,11 @@ impl AccountSlot {
     }
 
     pub fn credential(&self, mut entry: Value) -> Option<Value> {
-        if let Some(object) = entry.as_object_mut() {
-            if object.remove("displayName").is_some() && object.is_empty() {
-                return None;
-            }
+        if let Some(object) = entry.as_object_mut()
+            && object.remove("displayName").is_some()
+            && object.is_empty()
+        {
+            return None;
         }
         Some(entry)
     }

@@ -67,8 +67,13 @@ async fn workspace_edits_keep_their_field_and_approval_byte_limits() {
     let root = directory();
     // The second input fits the field but exceeds 64 KiB when quoted for approval.
     for value in ["x".repeat(32769), "\"".repeat(32768)] {
-        let args = json!({"path":"draft.html","expected_revision":"new","old_text":"","new_text":value});
-        assert!(prepare(root.path(), "edit_file", args, CancellationToken::new()).await.is_err());
+        let args =
+            json!({"path":"draft.html","expected_revision":"new","old_text":"","new_text":value});
+        assert!(
+            prepare(root.path(), "edit_file", args, CancellationToken::new())
+                .await
+                .is_err()
+        );
     }
 }
 #[tokio::test]

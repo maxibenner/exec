@@ -388,8 +388,8 @@ async fn investigate_disconnect_and_shutdown_release_uncooperative_streams() {
     let provider = FakeProvider::new(
         entered
             .iter()
-            .cloned()
             .map(|started| {
+                let started = started.clone();
                 script(move |_| {
                     started.cancel();
                     Box::pin(futures_util::stream::pending())
