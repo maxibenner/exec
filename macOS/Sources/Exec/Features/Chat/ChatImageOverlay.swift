@@ -44,6 +44,7 @@ enum ChatImageOrigin {
         case ready(ChatImagePreview), loading, unavailable
     }
 
+    let video: FileAttachment?
     private let gallery: ChatImageGallery?
     fileprivate private(set) var index: Int
     private var localPreview: ChatImagePreview?
@@ -53,7 +54,8 @@ enum ChatImageOrigin {
     @ObservationIgnored private weak var previousFocus: NSView?
     private let focusedRow: UUID?
 
-    init(_ content: ChatImagePreview, owner: TranscriptState, gallery: ChatImageGallery? = nil) {
+    init(_ content: ChatImagePreview?, owner: TranscriptState, gallery: ChatImageGallery? = nil, video: FileAttachment? = nil) {
+        self.video = video
         let gallery = gallery.flatMap { $0.items.count > 1 && $0.items.indices.contains($0.index) ? $0 : nil }
         let index = gallery?.index ?? 0
         self.gallery = gallery
@@ -154,7 +156,16 @@ private struct ShowChatImageKey: EnvironmentKey {
     static let defaultValue: (@MainActor (ChatImagePreview, ChatImageOrigin) -> Void)? = nil
 }
 
+private struct ShowVideoKey: EnvironmentKey {
+    static let defaultValue: (@MainActor (FileAttachment) -> Void)? = nil
+}
+
 extension EnvironmentValues {
+    var showVideo: (@MainActor (FileAttachment) -> Void)? {
+        get { self[ShowVideoKey.self] }
+        set { self[ShowVideoKey.self] = newValue }
+    }
+
     var conversationImages: ConversationImages? {
         get { self[ConversationImagesKey.self] }
         set { self[ConversationImagesKey.self] = newValue }
@@ -196,12 +207,36 @@ struct ChatMediaDownloadFile {
     }
 }
 
-// Quick Look needs file URLs. Keep its editable copies separate from immutable agent assets.
+// Videos already have file URLs. Only image previews own temporary files.
 final class PreviewFiles: Sendable {
-    private let directory: URL
+    private let directory: URL?
     let indices: [Int]
     let selected: URL
     private let images: [Int: (Data, String)]
+
+    init(video: FileAttachment, profile: URL?) throws {
+        try FileAttachment.validate([video])
+        guard FileAttachment.isVideo(video.name) else { throw CocoaError(.fileReadUnsupportedScheme) }
+        let source: URL
+        if let staged = video.video {
+            source = staged.url
+        } else {
+            guard let profile, let session = video.previewSessionID else { throw ExecError("Video attachment unavailable.") }
+            source = profile.appendingPathComponent("session-files").appendingPathComponent(session.uuidString.lowercased())
+                .appendingPathComponent(video.id.uuidString.lowercased()).appendingPathComponent(video.name)
+            guard source.path == video.path, source.resolvingSymlinksInPath().path == source.path else {
+                throw CocoaError(.fileReadNoPermission)
+            }
+        }
+        let attributes = try source.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard attributes.isRegularFile == true, attributes.isSymbolicLink != true else {
+            throw CocoaError(.fileReadNoPermission)
+        }
+        directory = nil
+        selected = source
+        indices = [0]
+        images = [:]
+    }
 
     init(images: [Int: (Data, String)], selection: Int) throws {
         let manager = FileManager.default
@@ -219,6 +254,7 @@ final class PreviewFiles: Sendable {
     }
 
     func prepare(_ position: Int) throws -> URL {
+        guard let directory else { return selected }
         let index = indices[position]
         return try Self.write(images[index], at: index, in: directory)
     }
@@ -235,7 +271,7 @@ final class PreviewFiles: Sendable {
         return url
     }
 
-    deinit { try? FileManager.default.removeItem(at: directory) }
+    deinit { if let directory { try? FileManager.default.removeItem(at: directory) } }
 }
 
 struct ImageQuickLook: NSViewRepresentable {
@@ -271,10 +307,14 @@ struct ImageQuickLook: NSViewRepresentable {
             if let previous { previous.owner?.previewDidDisappear(previous) }
             guard let item else { return }
             preview = item
-            let images = item.availableImages(), index = item.index
+            let images = item.availableImages(), index = item.index, video = item.video
+            let profile = video == nil ? nil : AgentService.profile
             preparation = Task { [weak self] in
                 do {
-                    let task = Task.detached(priority: .userInitiated) { try PreviewFiles(images: images, selection: index) }
+                    let task = Task.detached(priority: .userInitiated) {
+                        if let video { return try PreviewFiles(video: video, profile: profile) }
+                        return try PreviewFiles(images: images, selection: index)
+                    }
                     let result = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
                     guard let self, !Task.isCancelled, item.isPresented else { return }
                     files = result

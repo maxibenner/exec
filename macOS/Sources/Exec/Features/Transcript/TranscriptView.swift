@@ -81,6 +81,14 @@ import ExecTranscript
         }
     }
 
+    func showVideo(_ video: FileAttachment) {
+        guard preview == nil, FileAttachment.isVideo(video.name) else { return }
+        pendingFocusReturn = nil
+        let media = ChatMediaPreview(nil, owner: self, video: video)
+        scrollView?.window?.makeFirstResponder(nil)
+        preview = media
+    }
+
     func showImage(_ image: ChatImagePreview) {
         showImage(image, origin: .standalone)
     }
@@ -1060,6 +1068,7 @@ private struct TranscriptRow: View {
         .environment(\.investigationScope, investigationScope)
         .environment(\.allowsDirectMarkdownImageReads, state.surface == .conversation)
         .environment(\.conversationImages, images)
+        .environment(\.showVideo, state.showVideo)
         .environment(\.showChatImage, { [rowID = item?.id, state] image, origin in
             state.showImage(image, origin: origin, rowID: rowID)
         })

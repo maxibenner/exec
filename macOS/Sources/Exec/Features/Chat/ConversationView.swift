@@ -152,6 +152,7 @@ struct ConversationView: View {
                     controller.fitComposer(height: height)
                 }
                 .padding(.trailing, presentation.trailingInset)
+                .environment(\.showVideo, presentation.showVideo)
                 .environment(\.showChatImage, { presentation.showImage($0, origin: $1) })
             }
             .ignoresSafeArea(.container, edges: quick ? [] : .top)

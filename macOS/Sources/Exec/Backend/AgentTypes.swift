@@ -543,7 +543,11 @@ extension AgentSnapshot {
     private func userMessage(_ message: AgentMessage, images: [UUID: ImageAttachment]) -> Message {
         Message(id: message.id, role: .user, text: message.text,
                 images: (message.images ?? []).compactMap { images[$0.id] },
-                files: (message.files ?? []).map { FileAttachment(id: $0.id, name: $0.name, path: $0.path) },
+                files: (message.files ?? []).map {
+                    var file = FileAttachment(id: $0.id, name: $0.name, path: $0.path)
+                    if FileAttachment.isVideo(file.name) { file.previewSessionID = id }
+                    return file
+                },
                 pasteRanges: message.pasteRanges ?? [])
     }
 

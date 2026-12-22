@@ -8,6 +8,8 @@ struct FileAttachment: Identifiable, Codable, Sendable, Equatable {
     var path: String?
     // Only the live draft owns a local snapshot. Never encode or restore a local upload URL.
     var video: StagedVideo?
+    // Set only by a live, owned snapshot. Never trust a decoded attachment path alone.
+    var previewSessionID: UUID?
     private enum CodingKeys: String, CodingKey { case id, name, data, path }
 
     init(id: UUID = UUID(), name: String, data: Data = Data(), path: String? = nil) {

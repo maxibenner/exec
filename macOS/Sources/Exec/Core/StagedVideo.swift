@@ -20,7 +20,7 @@ final class StagedVideo: Sendable, Equatable {
         }
         let length = Int(info.st_size)
 
-        let destination = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let destination = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension(source.pathExtension)
         let outputFD = open(destination.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
         guard outputFD >= 0 else { throw ExecError("Could not create a temporary video attachment.") }
         let output = FileHandle(fileDescriptor: outputFD, closeOnDealloc: true)
