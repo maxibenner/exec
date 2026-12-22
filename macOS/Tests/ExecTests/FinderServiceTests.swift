@@ -52,6 +52,11 @@ import AppKit
         snapshot["id"] = .string(id.uuidString)
         try current.apply(AgentJSON.object(snapshot).decoded(AgentSnapshot.self))
         try await SessionLifecycleTests.wait("Quick Session expansion") { abs(window.frame.height - 380) < 1 }
+        try await SessionLifecycleTests.wait("Transcript scrolls under composer but clears title bar") {
+            guard let scroll = fixture.windows.presentation(for: current).scrollView else { return false }
+            let viewport = scroll.convert(scroll.bounds, to: nil)
+            return viewport.height > 0 && viewport.maxY <= window.contentLayoutRect.maxY + 1 && abs(viewport.minY) <= 1
+        }
         current.draft = "Unsent follow-up"
         var prompted = false
         controller.confirmDiscard = { _, _ in prompted = true; return false }

@@ -134,11 +134,12 @@ struct TranscriptView: View {
     var showsThinkingIndicator = false
     var activityLabel: String?
     var immediateSendID: UUID?
+    var extendsUnderTitlebar = true
     var body: some View {
         VirtualTranscript(messages: messages, state: state, images: images, jumpRequest: state.jumpRequest,
                           bottomInset: bottomInset, showsThinkingIndicator: showsThinkingIndicator,
                           activityLabel: activityLabel, immediateSendID: immediateSendID)
-            .ignoresSafeArea(.container, edges: .top)
+            .ignoresSafeArea(.container, edges: extendsUnderTitlebar ? .top : [])
             .focusedSceneValue(\.transcriptNavigation, messages.contains { $0.role == .user } ? state : nil)
     }
 }

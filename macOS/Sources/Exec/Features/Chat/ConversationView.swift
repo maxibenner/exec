@@ -122,12 +122,12 @@ struct ConversationView: View {
     }
 
     private var conversation: some View {
-        // The transcript determines the viewport. A tall queue grows above the
-        // composer without making the viewport bigger than the window.
-        TranscriptView(messages: panel.current.messages, state: presentation, images: panel.current.conversationImages,
+        // Keep the transcript behind the glass composer, but not behind Quick Assist's clear title bar.
+        let quick = panel.current.isTemporary
+        return TranscriptView(messages: panel.current.messages, state: presentation, images: panel.current.conversationImages,
                        bottomInset: composerHeight + composerAccessoryHeight,
                        showsThinkingIndicator: panel.current.showsThinkingIndicator, activityLabel: panel.current.toolActivityLabel,
-                       immediateSendID: panel.current.latestImmediateSendID)
+                       immediateSendID: panel.current.latestImmediateSendID, extendsUnderTitlebar: !quick)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onChange(of: panel.workspace?.root, initial: true) { _, root in
                 presentation.workspaceRoot = root
@@ -154,7 +154,7 @@ struct ConversationView: View {
                 .padding(.trailing, presentation.trailingInset)
                 .environment(\.showChatImage, { presentation.showImage($0, origin: $1) })
             }
-            .ignoresSafeArea(.container, edges: .top)
+            .ignoresSafeArea(.container, edges: quick ? [] : .top)
             .investigationLoupe(transcript: presentation)
     }
 

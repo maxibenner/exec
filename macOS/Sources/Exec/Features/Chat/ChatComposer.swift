@@ -302,9 +302,7 @@ struct ChatComposer: View {
     }
 
     @ViewBuilder private var composerBackground: some View {
-        if store.current.isTemporary {
-            Color.clear
-        } else if #available(macOS 26.0, *) {
+        if #available(macOS 26.0, *) {
             Color.clear.glassEffect(.regular.interactive(), in: composerShape)
         } else {
             composerShape.fill(.regularMaterial)
