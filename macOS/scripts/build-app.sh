@@ -80,6 +80,8 @@ EXEC_HTML_INSPECT_SHA256="$inspector_digest" MACOSX_DEPLOYMENT_TARGET="$minimum_
     "$cargo" build --manifest-path ../backend/Cargo.toml --locked --release --bin exec-agent
 cp "$agent_target/release/exec-agent" "$built/Contents/MacOS/exec-agent"
 codesign "${options[@]}" --sign "$identity" --identifier "$helper_id" "$built/Contents/MacOS/exec-agent"
+bash Tools/QuickAssist/build.sh "$built/Contents/Library/LoginItems/QuickAssist.app" "$bundle_id.QuickAssist" \
+    "$minimum_macos" "$identity" "${options[@]}"
 cp Resources/InvestigateHint.png "$built/Contents/Resources/"
 cp Resources/Info.plist "$built/Contents/Info.plist"
 if [[ "$dev" == 1 ]]; then

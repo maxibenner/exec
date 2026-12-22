@@ -5,7 +5,7 @@ struct SessionToolCatalogTests {
         try expect(SessionTool.names == [
             "list_files", "read_file", "inspect_media", "search_text", "edit_file", "shell",
             "web_search", "fetch_content", "generate_image", "create_illustration", "show_file",
-            "take_screenshot", "delegate", "wait"
+            "take_screenshot", "annotate_screen", "delegate", "wait"
         ])
         try expect(Set(SessionTool.all.map(\.id)).count == SessionTool.names.count)
         try expect(SessionTool.Group.allCases == [.inspect, .modify, .execute])
@@ -14,7 +14,7 @@ struct SessionToolCatalogTests {
             "show_file", "take_screenshot"
         ])
         try expect(SessionTool.all.filter { $0.group == .modify }.map(\.name) == [
-            "edit_file", "generate_image", "create_illustration"
+            "edit_file", "generate_image", "create_illustration", "annotate_screen"
         ])
         try expect(SessionTool.all.filter { $0.group == .execute }.map(\.name) == [
             "shell"
@@ -28,7 +28,7 @@ struct SessionToolCatalogTests {
         try expect(visible.map(\.name) == [
             "list_files", "read_file", "inspect_media", "search_text", "web_search", "fetch_content",
             "show_file", "take_screenshot",
-            "edit_file", "generate_image", "create_illustration", "shell"
+            "edit_file", "generate_image", "create_illustration", "annotate_screen", "shell"
         ])
         try expect(visible.map(\.name) == RemoteSessionCreation.tools.map(\.id))
         try expect(SessionTool.names == ToolDisplayMetadata.all.map(\.id))

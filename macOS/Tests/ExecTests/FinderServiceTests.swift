@@ -38,6 +38,9 @@ import AppKit
         try await library.refreshSharedState()
         try expect(current !== original && original.draft == "Keep this draft" && mainOpens == 0)
         try expect(library.sessionList.map(\.id) == history && library.current === original)
+        try expect(window.contentLayoutRect.width == 440)
+        let proposed = NSSize(width: 320, height: 300)
+        try expect(window.delegate?.windowWillResize?(window, to: proposed) == NSSize(width: 440, height: 300))
         try expect(window.titleVisibility == .hidden && window.title.isEmpty && window.contentLayoutRect.height < 400)
         try expect(ChatPanel(library: library, conversation: current).canNavigate)
         guard let id = current.currentSessionID else { throw CheckFailure(description: "Missing Quick Session ID") }

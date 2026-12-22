@@ -12,7 +12,7 @@ public enum RemoteSessionCreation {
     public static let tools: [Tool] = [
         "list_files", "read_file", "inspect_media", "search_text", "web_search", "fetch_content",
         "show_file", "take_screenshot",
-        "edit_file", "generate_image", "create_illustration", "shell"
+        "edit_file", "generate_image", "create_illustration", "annotate_screen", "shell"
     ].map { ToolDisplayMetadata(name: $0) }
 
     /// The prospective configuration actually sent by `body`, with no provider

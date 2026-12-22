@@ -1017,7 +1017,7 @@ impl AgentManager {
             .filter(|tool| {
                 !matches!(
                     tool.definition().name.as_str(),
-                    "delegate" | "generate_image" | "take_screenshot"
+                    "delegate" | "generate_image" | "take_screenshot" | "annotate_screen"
                 )
             })
             .collect()

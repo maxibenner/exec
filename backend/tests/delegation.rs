@@ -27,6 +27,7 @@ fn image_tools() -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(ManagedImageTool("generate_image")),
         Arc::new(ManagedImageTool("take_screenshot")),
+        Arc::new(ManagedImageTool("annotate_screen")),
     ]
 }
 fn forbidden_image_call() -> ProviderEvent {
@@ -58,7 +59,7 @@ async fn delegated_children_cannot_execute_managed_image_tools_even_if_the_model
         OperationState::Completed
     );
     let requests = provider.requests.lock().unwrap();
-    for name in ["generate_image", "take_screenshot"] {
+    for name in ["generate_image", "take_screenshot", "annotate_screen"] {
         assert!(requests[0].tools.iter().any(|tool| tool.name == name));
         assert!(requests[1].tools.iter().all(|tool| tool.name != name));
     }

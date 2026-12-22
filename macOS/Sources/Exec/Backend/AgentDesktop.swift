@@ -3,6 +3,7 @@ import Observation
 
 /// Independently authorized HTTP native channel. No reconnect or capture retry. Conversation consent is enforced by the tool runner.
 @MainActor @Observable final class AgentDesktop {
+    let annotations = ScreenAnnotations()
     private let api: AgentAPI
     private let preflight: () -> Bool
     private let requestPermission: () -> Bool
@@ -101,6 +102,7 @@ import Observation
         defer { changing.remove(conversation) }
         guard let frontendID else { throw ExecError(error ?? "Screenshot access is unavailable. Restart Exec to establish its trusted channel.") }
         if !grant {
+            annotations.dismiss(conversation)
             enabled.remove(conversation)
             cancelCaptures()
         }
@@ -115,6 +117,21 @@ import Observation
 
     private func receive(_ request: AgentJSON) {
         guard let id = request["id"].string, captures[id] == nil else { return }
+        if request["action"]["target"].string == "annotations" {
+            // Apply synchronously in channel order, independently of capture permissions.
+            let applied: Bool
+            if let frontendID, request["frontendID"].string == frontendID,
+               let conversation = request["conversationID"].string.flatMap(UUID.init(uuidString:)),
+               enabled.contains(conversation),
+               let items = try? request["action"]["annotations"].decoded([ScreenAnnotation].self) {
+                applied = annotations.replace(items, for: conversation)
+            } else { applied = false }
+            let result = AgentJSON.object(["type": .string(applied ? "annotated" : "failed")])
+            Task { [api] in
+                _ = try? await api.request("POST", "/v1/native/results", .object(["request": request, "result": result]))
+            }
+            return
+        }
         captures[id] = Task { [weak self] in
             guard let self else { return }
             defer { captures[id] = nil }
@@ -138,6 +155,7 @@ import Observation
                 guard preflight(), enabled.contains(conversation), request["frontendID"].string == frontendID else {
                     throw ExecError("Screenshot permission was revoked.")
                 }
+                if target != .listWindows { annotations.invalidate() }
                 let output = try await capture(.init(target: target, window_id: UInt32(number)))
                 try Task.checkCancellation()
                 guard preflight(), enabled.contains(conversation), request["frontendID"].string == frontendID else {
@@ -159,6 +177,7 @@ import Observation
 
     private func cancelCaptures() { captures.values.forEach { $0.cancel() }; captures.removeAll() }
     func stop() {
+        annotations.invalidate()
         channel?.cancel(); channel = nil
         cancelCaptures()
         frontendID = nil

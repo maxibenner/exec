@@ -12,14 +12,17 @@ struct ScreenshotProvider {
 impl ChatProvider for ScreenshotProvider {
     fn stream(&self, request: ProviderRequest) -> BoxStream<'static, Result<ProviderEvent>> {
         let mut requests = self.requests.lock().unwrap();
+        let annotate = request.model == "annotate";
         requests.push(request);
         // Also request the tool when unavailable, to prove the executor enforces policy.
         let events = if requests.len() == 1 {
             vec![
                 ProviderEvent::ToolCall(ToolCall {
                     id: "capture".into(),
-                    name: "take_screenshot".into(),
-                    arguments: json!({"target":"desktop","window_id":0})
+                    name: if annotate { "annotate_screen" } else { "take_screenshot" }.into(),
+                    arguments: if annotate {
+                        json!({"annotations":[{"type":"marker","x":0.5,"y":1000,"x2":0,"y2":0,"text":""}]})
+                    } else { json!({"target":"desktop","window_id":0}) }
                         .as_object()
                         .unwrap()
                         .clone(),
@@ -60,7 +63,10 @@ impl Fixture {
             options: ServiceOptions {
                 manager,
                 provider: provider.clone(),
-                tools: vec![crate::tools::create_screenshot_tool(native.clone(), images)],
+                tools: vec![
+                    crate::tools::create_screenshot_tool(native.clone(), images),
+                    crate::tools::create_annotation_tool(native.clone()),
+                ],
                 address: "127.0.0.1:0".parse().unwrap(),
                 access: HttpAccess::externally_secured(None).unwrap(),
             },
@@ -381,5 +387,131 @@ async fn remote_devices_cannot_register_native_frontends_or_grant_desktop_access
     assert!(!fixture.native.permission(&id).enabled);
     assert!(fixture.provider.requests.lock().unwrap().is_empty());
     assert!(frontend.requests.try_recv().is_err());
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn annotations_use_the_session_adapter_without_capture_consent() {
+    let mut fixture = Fixture::new().await;
+    let token = "a".repeat(64);
+    let capability = "b".repeat(64);
+    Arc::get_mut(&mut fixture.host).unwrap().options.access =
+        HttpAccess::bearer(&token, Some(&capability)).unwrap();
+    let mut frontend = fixture.native.register(false, false).unwrap();
+    let mut other = fixture.native.register(true, true).unwrap();
+    let post = async |path: &str, body: serde_json::Value, status: u16| {
+        let request = Request::post(path)
+            .extension(LoopbackPeer)
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {token}"))
+            .header("x-exec-native-token", &capability)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = dispatch(fixture.host.clone(), request, CancellationToken::new()).await;
+        assert_eq!(response.status(), status, "{path}");
+        serde_json::from_slice::<serde_json::Value>(
+            &to_bytes(response.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap()
+    };
+    let create = "/v1/conversations";
+    let preview = post(
+        "/v1/tools/availability",
+        json!({
+            "model":"test", "names":["annotate_screen"], "captureFrontendID":frontend.id
+        }),
+        200,
+    )
+    .await;
+    assert_eq!(preview["annotate_screen"]["available"], true);
+    post(
+        create,
+        json!({"model":"test","workspace":null,"disabledTools":["annotate_screen"]}),
+        201,
+    )
+    .await;
+    let bound = post(create, json!({"model":"annotate","workspace":null}), 201).await;
+    let id = bound["id"].as_str().unwrap();
+    fixture
+        .native
+        .set_permission(
+            id,
+            crate::native::DesktopPermission {
+                enabled: true,
+                frontend_id: Some(frontend.id.clone()),
+            },
+        )
+        .unwrap();
+    post(
+        &format!("{create}/{id}/turns"),
+        json!({"text":"annotate"}),
+        202,
+    )
+    .await;
+    let NativeEvent::Request { request } = next_native(&mut frontend).await else {
+        panic!("expected annotation request")
+    };
+    assert_eq!(request.frontend_id, frontend.id);
+    assert_eq!(request.conversation_id, id);
+    assert_eq!(
+        serde_json::to_value(&request.action).unwrap(),
+        json!({"target":"annotations","annotations":[{"type":"marker","x":0.5,"y":1000.0,"x2":0.0,"y2":0.0,"text":""}]})
+    );
+    assert!(other.requests.try_recv().is_err());
+    assert_eq!(fixture.provider.requests.lock().unwrap().len(), 1);
+    fixture
+        .native
+        .update_os_permission(&frontend.id, false)
+        .unwrap();
+    let reply = json!({"request":request,"result":{"type":"annotated"}});
+    let mut mismatch = reply.clone();
+    mismatch["request"]["action"]["annotations"] = json!([]);
+    post("/v1/native/results", mismatch, 409).await;
+    post("/v1/native/results", reply.clone(), 200).await;
+    post("/v1/native/results", reply, 409).await;
+    fixture
+        .wait_for(id, |s| {
+            s.operation.as_ref().is_some_and(|op| !op.state.active())
+        })
+        .await;
+    assert!(!fixture.native.approved(id));
+    // An empty set is an ordinary replacement. Unbinding must interrupt it.
+    let tool = crate::tools::create_annotation_tool(fixture.native.clone());
+    let clear = tool
+        .prepare(
+            json!({"annotations":[]}).as_object().unwrap().clone(),
+            ToolContext::idle(id.into(), "test".into(), None, String::new(), None),
+        )
+        .await
+        .unwrap();
+    let pending = tokio::spawn(clear.execute());
+    let NativeEvent::Request { request } = next_native(&mut frontend).await else {
+        panic!("expected clear request")
+    };
+    assert_eq!(
+        serde_json::to_value(&request.action).unwrap(),
+        json!({"target":"annotations","annotations":[]})
+    );
+    fixture
+        .native
+        .set_permission(
+            id,
+            crate::native::DesktopPermission {
+                enabled: false,
+                frontend_id: None,
+            },
+        )
+        .unwrap();
+    assert!(
+        matches!(next_native(&mut frontend).await, NativeEvent::Cancelled {request: cancelled} if cancelled == request)
+    );
+    assert!(pending.await.unwrap().is_err());
+    post(
+        "/v1/native/results",
+        json!({"request":request,"result":{"type":"annotated"}}),
+        409,
+    )
+    .await;
+
     fixture.close().await;
 }
