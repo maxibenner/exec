@@ -116,7 +116,7 @@ private final class QuickSessionWindow: NSWindow {
         fitsDraft = false
         guard let window, !window.styleMask.contains(.fullScreen) else { return }
         var frame = window.frame
-        let target = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: window.frame.width, height: 500)).height
+        let target: CGFloat = 380 // Total conversation height, including the title bar.
         guard frame.height < target else { return }
         frame.origin.y -= target - frame.height
         frame.size.height = target
