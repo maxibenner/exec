@@ -1010,6 +1010,7 @@ private struct ThinkingFooter: View {
         HStack(spacing: 7) {
             WorkingIndicator().frame(width: 28, height: 16)
             Text(verbatim: title).font(.body).foregroundStyle(.secondary).lineLimit(1)
+                .help(Text(verbatim: title))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .ignore)
