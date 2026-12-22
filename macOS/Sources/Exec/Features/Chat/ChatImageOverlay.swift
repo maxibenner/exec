@@ -15,7 +15,6 @@ struct ChatImagePreview {
     let label: String
     let data: Data
     let filename: String
-    var sourceFrame: CGRect = .zero
 }
 
 extension ChatImagePreview {
@@ -45,7 +44,6 @@ enum ChatImageOrigin {
         case ready(ChatImagePreview), loading, unavailable
     }
 
-    let sourceFrame: CGRect
     private let gallery: ChatImageGallery?
     fileprivate private(set) var index: Int
     private var localPreview: ChatImagePreview?
@@ -58,7 +56,6 @@ enum ChatImageOrigin {
     init(_ content: ChatImagePreview, owner: TranscriptState, gallery: ChatImageGallery? = nil) {
         let gallery = gallery.flatMap { $0.items.count > 1 && $0.items.indices.contains($0.index) ? $0 : nil }
         let index = gallery?.index ?? 0
-        sourceFrame = content.sourceFrame
         self.gallery = gallery
         self.index = index
         if case .direct = gallery?.items[index] {
@@ -202,34 +199,40 @@ struct ChatMediaDownloadFile {
 // Quick Look needs file URLs. Keep its editable copies separate from immutable agent assets.
 final class PreviewFiles: Sendable {
     private let directory: URL
-    let urls: [URL]
+    let indices: [Int]
     let selected: URL
+    private let images: [Int: (Data, String)]
 
     init(images: [Int: (Data, String)], selection: Int) throws {
         let manager = FileManager.default
         let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try manager.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         do {
-            var items: [URL] = []
-            var positions: [URL: Int] = [:]
-            for (i, image) in images.sorted(by: { $0.key < $1.key }) {
-                try Task.checkCancellation()
-                guard let file = ChatMediaDownloadFile(data: image.0, filename: image.1) else { continue }
-                let folder = root.appendingPathComponent(String(i), isDirectory: true)
-                try manager.createDirectory(at: folder, withIntermediateDirectories: false)
-                let url = folder.appendingPathComponent(file.filename)
-                try file.write(to: url)
-                items.append(url)
-                positions[url] = i
-            }
-            guard let current = items.first(where: { positions[$0] == selection }) else { throw CocoaError(.fileReadCorruptFile) }
+            self.images = images
+            indices = images.keys.sorted()
             directory = root
-            urls = items
-            selected = current
+            selected = try Self.write(images[selection], at: selection, in: root)
         } catch {
             try? manager.removeItem(at: root)
             throw error
         }
+    }
+
+    func prepare(_ position: Int) throws -> URL {
+        let index = indices[position]
+        return try Self.write(images[index], at: index, in: directory)
+    }
+
+    private static func write(_ image: (Data, String)?, at index: Int, in directory: URL) throws -> URL {
+        try Task.checkCancellation()
+        guard let image, let file = ChatMediaDownloadFile(data: image.0, filename: image.1) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let folder = directory.appendingPathComponent(String(index), isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let url = folder.appendingPathComponent(file.filename)
+        try file.write(to: url)
+        return url
     }
 
     deinit { try? FileManager.default.removeItem(at: directory) }
@@ -242,8 +245,16 @@ struct ImageQuickLook: NSViewRepresentable {
     func updateNSView(_ view: Presenter, context: Context) { view.show(preview) }
     static func dismantleNSView(_ view: Presenter, coordinator: ()) { view.show(nil) }
 
+    // A nil URL is Quick Look's loading state. Prepare only items the panel requests.
+    final class GalleryItem: NSObject, QLPreviewItem {
+        var previewItemURL: URL?
+        var preparation: Task<Void, Never>?
+        deinit { preparation?.cancel() }
+    }
+
     final class Presenter: NSView, @preconcurrency QLPreviewPanelDataSource, @preconcurrency QLPreviewPanelDelegate {
         private var preview: ChatMediaPreview?
+        private var items: [Int: GalleryItem] = [:]
         private var files: PreviewFiles?
         private var preparation: Task<Void, Never>?
         private weak var panel: QLPreviewPanel?
@@ -255,6 +266,7 @@ struct ImageQuickLook: NSViewRepresentable {
             let previous = preview
             preview = nil
             panel?.orderOut(nil)
+            items.removeAll()
             files = nil
             if let previous { previous.owner?.previewDidDisappear(previous) }
             guard let item else { return }
@@ -271,6 +283,16 @@ struct ImageQuickLook: NSViewRepresentable {
                         return
                     }
                     panel.updateController()
+                    // Don't reuse the previous item's shape while Quick Look loads the new file.
+                    if !panel.isVisible, !panel.styleMask.contains(.fullScreen), let screen = window?.screen,
+                       let size = item.content?.image.size, size.width > 0, size.height > 0 {
+                        let area = screen.visibleFrame
+                        let scale = min(1, area.width * 0.9 / size.width, area.height * 0.85 / size.height)
+                        let content = NSRect(x: 0, y: 0, width: size.width * scale, height: size.height * scale)
+                        var frame = panel.frameRect(forContentRect: content)
+                        frame.origin = NSPoint(x: area.midX - frame.width / 2, y: area.midY - frame.height / 2)
+                        panel.setFrame(frame.integral, display: false, animate: false)
+                    }
                     panel.makeKeyAndOrderFront(nil)
                 } catch {
                     guard !Task.isCancelled else { return }
@@ -289,7 +311,7 @@ struct ImageQuickLook: NSViewRepresentable {
                 self.panel = panel
                 panel.dataSource = self
                 panel.delegate = self
-                panel.currentPreviewItemIndex = files.urls.firstIndex(of: files.selected) ?? 0
+                panel.currentPreviewItemIndex = files.indices.firstIndex(of: preview?.index ?? 0) ?? 0
             }
         }
         override nonisolated func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
@@ -302,9 +324,9 @@ struct ImageQuickLook: NSViewRepresentable {
         }
         // Quick Look forwards navigation keys it doesn't handle to the owning app.
         func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
-            guard event.type == .keyDown, let files, files.urls.count > 1,
+            guard event.type == .keyDown, let files, files.indices.count > 1,
                   event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
-                  files.urls.indices.contains(panel.currentPreviewItemIndex) else { return false }
+                  files.indices.indices.contains(panel.currentPreviewItemIndex) else { return false }
             let step: Int
             switch event.keyCode {
             case 123, 126: step = -1
@@ -312,28 +334,36 @@ struct ImageQuickLook: NSViewRepresentable {
             default: return false
             }
             let next = panel.currentPreviewItemIndex + step
-            if files.urls.indices.contains(next) { panel.currentPreviewItemIndex = next }
+            if files.indices.indices.contains(next) { panel.currentPreviewItemIndex = next }
             return true
         }
 
-        // Give the native zoom animation real pixels instead of a generic file placeholder.
+        // A cropped thumbnail is not a reliable zoom origin. A zero rect requests Quick Look's fade.
         func previewPanel(_ panel: QLPreviewPanel!, sourceFrameOnScreenFor item: (any QLPreviewItem)!) -> NSRect {
-            guard item.previewItemURL == files?.selected, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return .zero }
-            return preview?.sourceFrame ?? .zero
-        }
-
-        func previewPanel(_ panel: QLPreviewPanel!, transitionImageFor item: (any QLPreviewItem)!,
-                          contentRect: UnsafeMutablePointer<NSRect>!) -> Any! {
-            guard item.previewItemURL == files?.selected, let image = preview?.content?.image else { return nil }
-            contentRect?.pointee = NSRect(origin: .zero, size: image.size)
-            return image
+            .zero
         }
 
         func windowWillClose(_ notification: Notification) { preview?.dismiss() }
-        func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int { files?.urls.count ?? 0 }
+        func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int { files?.indices.count ?? 0 }
         func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> (any QLPreviewItem)! {
-            guard let files, files.urls.indices.contains(index) else { return nil }
-            return files.urls[index] as NSURL
+            guard let files, files.indices.indices.contains(index) else { return nil }
+            if files.indices[index] == preview?.index { return files.selected as NSURL }
+            if let item = items[index] { return item }
+            let item = GalleryItem()
+            items[index] = item
+            item.preparation = Task { [weak self, weak item, weak panel] in
+                let task = Task.detached(priority: .userInitiated) { try files.prepare(index) }
+                do {
+                    let url = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+                    guard let item, let panel, self?.files === files else { return }
+                    item.previewItemURL = url
+                    if panel.currentPreviewItemIndex == index { panel.refreshCurrentPreviewItem() }
+                } catch {
+                    guard !Task.isCancelled, self?.files === files, panel?.currentPreviewItemIndex == index else { return }
+                    NSApp.presentError(error)
+                }
+            }
+            return item
         }
     }
 }
