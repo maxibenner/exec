@@ -15,6 +15,7 @@ struct ChatImagePreview {
     let label: String
     let data: Data
     let filename: String
+    var sourceFrame: CGRect = .zero
 }
 
 extension ChatImagePreview {
@@ -44,6 +45,7 @@ enum ChatImageOrigin {
         case ready(ChatImagePreview), loading, unavailable
     }
 
+    let sourceFrame: CGRect
     private let gallery: ChatImageGallery?
     fileprivate private(set) var index: Int
     private var localPreview: ChatImagePreview?
@@ -56,6 +58,7 @@ enum ChatImageOrigin {
     init(_ content: ChatImagePreview, owner: TranscriptState, gallery: ChatImageGallery? = nil) {
         let gallery = gallery.flatMap { $0.items.count > 1 && $0.items.indices.contains($0.index) ? $0 : nil }
         let index = gallery?.index ?? 0
+        sourceFrame = content.sourceFrame
         self.gallery = gallery
         self.index = index
         if case .direct = gallery?.items[index] {
@@ -239,7 +242,7 @@ struct ImageQuickLook: NSViewRepresentable {
     func updateNSView(_ view: Presenter, context: Context) { view.show(preview) }
     static func dismantleNSView(_ view: Presenter, coordinator: ()) { view.show(nil) }
 
-    final class Presenter: NSView, @preconcurrency QLPreviewPanelDataSource, QLPreviewPanelDelegate {
+    final class Presenter: NSView, @preconcurrency QLPreviewPanelDataSource, @preconcurrency QLPreviewPanelDelegate {
         private var preview: ChatMediaPreview?
         private var files: PreviewFiles?
         private var preparation: Task<Void, Never>?
@@ -286,7 +289,6 @@ struct ImageQuickLook: NSViewRepresentable {
                 self.panel = panel
                 panel.dataSource = self
                 panel.delegate = self
-                panel.reloadData()
                 panel.currentPreviewItemIndex = files.urls.firstIndex(of: files.selected) ?? 0
             }
         }
@@ -298,6 +300,35 @@ struct ImageQuickLook: NSViewRepresentable {
                 preview?.dismiss()
             }
         }
+        // Quick Look forwards navigation keys it doesn't handle to the owning app.
+        func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
+            guard event.type == .keyDown, let files, files.urls.count > 1,
+                  event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+                  files.urls.indices.contains(panel.currentPreviewItemIndex) else { return false }
+            let step: Int
+            switch event.keyCode {
+            case 123, 126: step = -1
+            case 124, 125: step = 1
+            default: return false
+            }
+            let next = panel.currentPreviewItemIndex + step
+            if files.urls.indices.contains(next) { panel.currentPreviewItemIndex = next }
+            return true
+        }
+
+        // Give the native zoom animation real pixels instead of a generic file placeholder.
+        func previewPanel(_ panel: QLPreviewPanel!, sourceFrameOnScreenFor item: (any QLPreviewItem)!) -> NSRect {
+            guard item.previewItemURL == files?.selected, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return .zero }
+            return preview?.sourceFrame ?? .zero
+        }
+
+        func previewPanel(_ panel: QLPreviewPanel!, transitionImageFor item: (any QLPreviewItem)!,
+                          contentRect: UnsafeMutablePointer<NSRect>!) -> Any! {
+            guard item.previewItemURL == files?.selected, let image = preview?.content?.image else { return nil }
+            contentRect?.pointee = NSRect(origin: .zero, size: image.size)
+            return image
+        }
+
         func windowWillClose(_ notification: Notification) { preview?.dismiss() }
         func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int { files?.urls.count ?? 0 }
         func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> (any QLPreviewItem)! {

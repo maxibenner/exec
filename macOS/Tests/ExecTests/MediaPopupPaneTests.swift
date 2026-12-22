@@ -42,7 +42,18 @@ import SwiftUI
         }
         guard let panel = QLPreviewPanel.shared() else { throw CheckFailure(description: "Missing Quick Look panel") }
         try await wait("selected image") { panel.currentPreviewItemIndex == 1 }
-        panel.currentPreviewItemIndex = 2
+        func arrow(_ code: UInt16, _ character: String) throws {
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.numericPad, .function],
+                                               timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                                               context: nil, characters: character, charactersIgnoringModifiers: character,
+                                               isARepeat: false, keyCode: code) else { throw CheckFailure(description: "Missing arrow") }
+            NSApp.sendEvent(event)
+        }
+        try arrow(123, "\u{f702}")
+        try await wait("previous image") { panel.currentPreviewItem?.previewItemURL?.lastPathComponent == "First.png" }
+        try arrow(124, "\u{f703}")
+        try await wait("middle image") { panel.currentPreviewItemIndex == 1 }
+        try arrow(124, "\u{f703}")
         try await wait("next image") { panel.currentPreviewItem?.previewItemURL?.lastPathComponent == "Third.png" }
         panel.close()
         try await wait("restore focus") { state.preview == nil && window.firstResponder === editor }

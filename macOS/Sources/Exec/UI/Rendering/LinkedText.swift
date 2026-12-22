@@ -462,17 +462,19 @@ struct LinkedText: NSViewRepresentable {
             presentImage != nil && markdownImage(source) != nil
         }
 
-        func activateMarkdownImage(_ reference: MarkdownImageReference, index: Int? = nil) {
+        func activateMarkdownImage(_ reference: MarkdownImageReference, index: Int? = nil, sourceFrame: CGRect = .zero) {
             guard let presentImage else { return }
             let origin: ChatImageOrigin = index.map { .markdown(index: $0) } ?? .standalone
+            var preview: ChatImagePreview
             let source = reference.source
             if case let .asset(id) = source, let image = decodedImages[id], let attachment = imageAttachments[id] {
                 let label = reference.alt.isEmpty ? attachment.name : reference.alt
-                presentImage(ChatImagePreview(attachment: attachment, image: image, label: label), origin)
+                preview = ChatImagePreview(attachment: attachment, image: image, label: label)
             } else if case let .loaded(image, bytes) = directImages[source] {
-                presentImage(ChatImagePreview(direct: image, label: reference.alt.isEmpty ? "Image" : reference.alt,
-                                              data: bytes), origin)
-            }
+                preview = ChatImagePreview(direct: image, label: reference.alt.isEmpty ? "Image" : reference.alt, data: bytes)
+            } else { return }
+            preview.sourceFrame = sourceFrame
+            presentImage(preview, origin)
         }
 
         func updateImageAttachments(_ attachments: [UUID: ImageAttachment]) {
