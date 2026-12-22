@@ -15,6 +15,17 @@ import SwiftUI
         }
     }
 
+    static func fixtureImage() throws -> (NSImage, Data) {
+        let image = NSImage(size: .init(width: 64, height: 32), flipped: false) { rect in
+            NSColor.systemBlue.setFill(); rect.fill(); return true
+        }
+        guard let tiff = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff),
+              let png = bitmap.representation(using: .png, properties: [:]) else {
+            throw CheckFailure(description: "Could not make a fixture image")
+        }
+        return (image, png)
+    }
+
     func quickLookGallery() async throws {
         let state = TranscriptState(), editor = NSTextView()
         let host = NSHostingController(rootView: VStack(spacing: 0) {
@@ -28,13 +39,7 @@ import SwiftUI
         try await wait("window ready") { state.scrollView?.window === window && window.isKeyWindow }
         try expect(window.makeFirstResponder(editor))
 
-        let image = NSImage(size: .init(width: 64, height: 32), flipped: false) { rect in
-            NSColor.systemBlue.setFill(); rect.fill(); return true
-        }
-        guard let tiff = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff),
-              let png = bitmap.representation(using: .png, properties: [:]) else {
-            throw CheckFailure(description: "Could not make a fixture image")
-        }
+        let (image, png) = try Self.fixtureImage()
         let images = ["First.png", "Second.png", "Third.png"].map { ImageAttachment(name: $0, mediaType: "image/png", data: png) }
         state.showImage(.init(attachment: images[1], image: image, label: "Middle"), origin: .attachments(images, index: 1))
         try await wait("native Quick Look gallery") {

@@ -24,7 +24,7 @@ import Foundation
                 ("Quick Look opens the selected image and restores focus", { try await MediaPopupPaneTests().quickLookGallery() }),
                 ("Investigation card follows the mounted conversation on switch", { try await InvestigationIntegrationTests().cardFollowsMountedConversation() }),
                 ("Investigation selection menu and native text interaction", { try await LinkedTextInvestigationTests().selectionMenuAndNativeInteraction() }),
-                ("Live illustration stays active during image expansion", { try await LiveIllustrationTests().liveChartSurvivesPopup(investigate: false) }),
+                ("Live illustration respects focus across Quick Look", { try await LiveIllustrationTests().liveChartSurvivesPopup(investigate: false) }),
                 ("Live illustration stays active during Investigate", { try await LiveIllustrationTests().liveChartSurvivesPopup(investigate: true) }),
                 ("Live illustration focused session and viewport control execution", { try await LiveIllustrationTests().nativeFocusAndViewport() }),
                 ("Live illustration only runs in the selected owned row", { try await LiveIllustrationTests().nativeRowOwnership() }),

@@ -1,4 +1,5 @@
 import AppKit
+import Quartz
 import SwiftUI
 import WebKit
 
@@ -168,14 +169,33 @@ import WebKit
         if investigate {
             state.investigations.begin(.init(messageID: rowID, surface: "body", range: NSRange(location: 0, length: 5), quote: "Chart"))
         } else {
-            state.showImage(.init(image: NSImage(size: .init(width: 160, height: 90)), label: "Fixture", data: Data(), filename: "fixture.png"))
+            let (image, png) = try MediaPopupPaneTests.fixtureImage()
+            state.showImage(.init(image: image, label: "Fixture", data: png, filename: "fixture.png"))
+            try await SessionLifecycleTests.wait("Quick Look presents the image") {
+                QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared()?.isVisible == true
+            }
+            guard let panel = QLPreviewPanel.shared() else { throw CheckFailure(description: "Missing Quick Look panel") }
+            defer { if panel.isVisible { panel.close() } }
+            try await SessionLifecycleTests.wait("unfocused chart suspends behind Quick Look") {
+                !main.isKeyWindow && guest.window == nil
+            }
+            probe.finish()
+            panel.close()
+            try await SessionLifecycleTests.wait("chart retries cancelled source after Quick Look") {
+                main.isKeyWindow && probe.cancelled == [true] && probe.waiting
+            }
+            probe.finish()
+            try await SessionLifecycleTests.wait("chart renders after closing Quick Look") {
+                state.preview == nil && main.isKeyWindow && rendered(slot, height: 196)
+            }
+            return
         }
         func paneBlocksPointer() -> Bool {
             scroll.cursorExclusionsInWindow.contains { $0.contains(slot.convert(slot.bounds, to: nil)) }
         }
         try await SessionLifecycleTests.wait("popup owns input in the same key window") {
             paneBlocksPointer() && NSApp.keyWindow === main && main.attachedSheet == nil &&
-                (investigate ? (main.firstResponder as? NSTextView)?.isFieldEditor == true : state.preview != nil)
+                (main.firstResponder as? NSTextView)?.isFieldEditor == true
         }
         probe.finish()
         try await SessionLifecycleTests.wait("original WebKit guest installs the in-flight source behind the popup") {
@@ -193,7 +213,7 @@ import WebKit
         main.makeKeyAndOrderFront(nil)
         try await SessionLifecycleTests.wait("focused popup window resumes the chart") { paneBlocksPointer() && rendered(slot, height: 196) }
         let resumed = find(WKWebView.self, in: slot)
-        if investigate { state.investigations.dismiss() } else { state.preview?.dismiss() }
+        state.investigations.dismiss()
         try await SessionLifecycleTests.wait("dismissing the popup preserves the resumed guest") {
             !paneBlocksPointer() && resumed?.window === main && rendered(slot, height: 196)
         }
