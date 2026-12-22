@@ -51,7 +51,7 @@ import AppKit
         ]) else { throw CheckFailure(description: "Missing snapshot") }
         snapshot["id"] = .string(id.uuidString)
         try current.apply(AgentJSON.object(snapshot).decoded(AgentSnapshot.self))
-        try await SessionLifecycleTests.wait("Quick Session expansion") { window.contentLayoutRect.height >= 490 }
+        try await SessionLifecycleTests.wait("Quick Session expansion") { abs(window.frame.height - 380) < 1 }
         current.draft = "Unsent follow-up"
         var prompted = false
         controller.confirmDiscard = { _, _ in prompted = true; return false }

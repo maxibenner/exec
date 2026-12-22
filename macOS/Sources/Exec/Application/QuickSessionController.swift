@@ -45,13 +45,14 @@ private final class QuickSessionWindow: NSWindow {
         assistScreen = screen
         let openingSize = NSSize(width: minimumWidth, height: 180)
         let window = QuickSessionWindow(contentRect: NSRect(origin: .zero, size: openingSize),
-                                        styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                                        styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                                         backing: .buffered, defer: false)
         super.init(window: window)
         window.sessions = windows
         window.delegate = self
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
         window.isOpaque = false
         window.backgroundColor = .clear
         window.tabbingMode = .disallowed
