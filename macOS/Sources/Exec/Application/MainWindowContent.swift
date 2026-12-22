@@ -16,7 +16,7 @@ struct MainWindowContent<Chat: View>: View {
             chat()
         } else {
             // macOS 14 can show the window before provider restoration has finished.
-            Color.clear.frame(minWidth: 720, minHeight: 480)
+            Color.clear.frame(minWidth: SidebarLayoutMetrics.minimumSessionWidth, minHeight: 480)
         }
     }
 }

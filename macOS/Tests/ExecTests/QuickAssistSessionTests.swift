@@ -37,7 +37,7 @@ import ServiceManagement
         defer { fixture.close() }
         let windows = fixture.windows, library = fixture.library, original = library.current
         guard let screen = NSScreen.screens.last else { throw CheckFailure(description: "Missing screen") }
-        try windows.openQuickAssist(image: image, screen: screen)
+        try windows.openQuickAssist(screen: screen)
         guard let session = library.quickSessions.first, let window = windows.quickWindows[session.id]?.window,
               let button = window.titlebarAccessoryViewControllers.last?.view.subviews.first as? NSButton else {
             throw CheckFailure(description: "Missing Quick Assist window")
@@ -47,7 +47,8 @@ import ServiceManagement
         try expect(window.delegate?.windowWillResize?(window, to: proposed) == NSSize(width: 440, height: 300))
         try expect(window.isVisible && window.level == .floating && window.screen == screen)
         try expect(library.current === original && session.isTemporary && session.workspace == nil)
-        try expect(session.draft.isEmpty && session.draftImages == [image])
+        try expect(session.draft.isEmpty && session.draftImages.isEmpty)
+        session.draftImages = [image]
         try await fixture.waitForCreation()
         let workspace = await fixture.transport.requestedWorkspace
         let temporary = await fixture.transport.requestedTemporary
@@ -70,10 +71,9 @@ import ServiceManagement
         let fixture = try await SidebarCreationFixture()
         defer { fixture.close() }
         guard let screen = NSScreen.main else { throw CheckFailure(description: "Missing screen") }
-        try fixture.windows.openQuickAssist(image: image, screen: screen)
+        try fixture.windows.openQuickAssist(screen: screen)
         guard let session = fixture.library.quickSessions.first, let controller = fixture.windows.quickWindows[session.id],
               let window = controller.window else { throw CheckFailure(description: "Missing Quick Assist window") }
-        session.draftImages.removeAll { $0.id == image.id }
         try await fixture.waitForCreation()
         try await fixture.transport.finishCreation(SidebarCreationFixture.snapshot(workspace: nil))
         await session.waitForPendingSave()
@@ -81,13 +81,13 @@ import ServiceManagement
         try expect(session.draftImages.isEmpty)
         var prompts = 0
         controller.confirmDiscard = { _, _ in prompts += 1; return false }
-        session.draftImages = [ImageAttachment(name: image.name, mediaType: image.mediaType, data: image.data)]
-        try expect(!controller.windowShouldClose(window))
-        try await SessionLifecycleTests.wait("Protect replacement image") { prompts == 1 }
-        try expect(window.isVisible)
         session.draftImages = [image]
         try expect(!controller.windowShouldClose(window))
-        try await SessionLifecycleTests.wait("Discard initial capture") { fixture.windows.quickWindows.isEmpty }
+        try await SessionLifecycleTests.wait("Protect attached image") { prompts == 1 }
+        try expect(window.isVisible)
+        session.draftImages.removeAll()
+        try expect(!controller.windowShouldClose(window))
+        try await SessionLifecycleTests.wait("Discard empty draft") { fixture.windows.quickWindows.isEmpty }
         let deleted = await fixture.transport.responses.requests.last { $0.method == "DELETE" }?.path
         try expect(prompts == 1 && deleted == AgentAPI.path(id, "/temporary") && fixture.library.quickSessions.isEmpty)
     }

@@ -48,8 +48,8 @@ import Observation
         showQuickSession(try library.newQuickSession(workspace: workspace, draft: draft))
     }
 
-    func openQuickAssist(image: ImageAttachment, screen: NSScreen) throws {
-        showQuickSession(try library.newQuickSession(workspace: nil, draft: "", image: image), screen: screen)
+    func openQuickAssist(screen: NSScreen) throws {
+        showQuickSession(try library.newQuickSession(workspace: nil, draft: ""), screen: screen)
     }
 
     private func showQuickSession(_ session: ChatStore, screen: NSScreen? = nil) {

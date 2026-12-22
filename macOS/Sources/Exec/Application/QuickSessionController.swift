@@ -17,7 +17,7 @@ private final class QuickSessionWindow: NSWindow {
 }
 
 @MainActor final class QuickSessionController: NSWindowController, NSWindowDelegate {
-    private let minimumWidth: CGFloat = 440
+    private let minimumWidth = SidebarLayoutMetrics.minimumSessionWidth
     private let library: ChatLibrary
     private let session: ChatStore
     private let initialDraft: String
@@ -32,20 +32,19 @@ private final class QuickSessionWindow: NSWindow {
         await SessionDeletionConfirmation.present(alert, in: window) == .alertSecondButtonReturn
     }
 
-    private let initialImageID: UUID?
-    private let captureScreen: NSScreen?
+    private let assistScreen: NSScreen?
 
     func annotationScreen(for id: UUID) -> NSScreen? {
-        session.currentSessionID == id ? captureScreen : nil
+        session.currentSessionID == id ? assistScreen : nil
     }
 
     init(windows: SessionWindows, session: ChatStore, presentation: TranscriptState, screen: NSScreen? = nil) {
         self.library = windows.library
         self.session = session
         initialDraft = session.draft
-        captureScreen = screen
-        initialImageID = session.draftImages.first?.id
-        let window = QuickSessionWindow(contentRect: NSRect(x: 0, y: 0, width: minimumWidth, height: 180),
+        assistScreen = screen
+        let openingSize = NSSize(width: minimumWidth, height: 180)
+        let window = QuickSessionWindow(contentRect: NSRect(origin: .zero, size: openingSize),
                                         styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                         backing: .buffered, defer: false)
         super.init(window: window)
@@ -73,6 +72,8 @@ private final class QuickSessionWindow: NSWindow {
         host.sizingOptions = [] // The controller sizes the window, not the draft’s ideal width.
         window.contentView = host
         window.contentMinSize = NSSize(width: minimumWidth, height: 100)
+        // Apply the opening size after installing the host and titlebar accessory.
+        window.setContentSize(openingSize)
         if let screen {
             window.level = .floating
             window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
@@ -155,7 +156,7 @@ private final class QuickSessionWindow: NSWindow {
         Task {
             defer { closing = nil }
             let edited = session.hasUnsentDraft && (session.draft != initialDraft || session.isImportingAttachments ||
-                !session.draftFiles.isEmpty || session.draftImages.contains { $0.id != initialImageID })
+                !session.draftFiles.isEmpty || !session.draftImages.isEmpty)
             if session.busy || edited {
                 let alert = NSAlert()
                 alert.messageText = session.busy ? "Stop work and discard this Quick Session?" : "Discard the unsent draft?"
