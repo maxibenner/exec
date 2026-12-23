@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Same length, single changing tail; isolate the native path *before* AppKit layout.
@@ -35,7 +36,7 @@ import Foundation
                 wire.append(row("assistant", "Response", streaming: i == count/4 - 1))
             }
             let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
-            let proof = FilePublication.digest(try encoder.encode(wire.dropLast()))
+            let proof = SHA256.hash(data: try encoder.encode(wire.dropLast())).map { String(format: "%02x", $0) }.joined()
             snapshot.messages = try AgentJSON.array(wire).decoded([AgentMessage].self)
             let initial = try AgentTranscriptState.initial(.init(snapshot: snapshot, offset: 0, total: count, reset: true, prefix: proof))
             let terminal = snapshot.messages[count - 1]

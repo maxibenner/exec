@@ -14,32 +14,17 @@ import ExecTranscript
         followsLatest = surface == .conversation
     }
 
-    var followsLatest: Bool {
-        didSet {
-            // Releasing the bottom pin (e.g. opening a tool disclosure) is a
-            // native reading action even when the clip has not moved yet.
-            if oldValue, !followsLatest { sourceReadAnchor = anchor }
-        }
-    }
+    var followsLatest: Bool
     var jumpRequest = 0
     var trailingInset: CGFloat = 0
     var workspaceRoot: URL?
     private(set) var preview: ChatMediaPreview?
     var imagePreview: ChatImagePreview? { preview?.content }
-    @ObservationIgnored var readIllustrationSource: LiveIllustration.Reader?
-    @ObservationIgnored var streamIllustrationSource: LiveIllustration.StreamReader?
-    // A standalone transcript (including a measurement host) is not a session window.
-    @ObservationIgnored var isSelectedSession: ((NSWindow) -> Bool)?
-    @ObservationIgnored private let visualRows = NSMapTable<NSUUID, TranscriptVisual>.strongToWeakObjects()
-    // Session-local geometry survives row recycling and switching away. Eviction
-    // only costs a cold measurement, not the live owner of a mounted WebKit view.
-    @ObservationIgnored private let visualFits = NSCache<NSUUID, VisualWidgetSurface.RowFit>()
+    @ObservationIgnored var sessionID: (@MainActor () -> UUID?)?
+    @ObservationIgnored var siteURL: (@MainActor (SitePublication) async throws -> URL)?
     @ObservationIgnored private weak var pendingFocusReturn: ChatMediaPreview?
     @ObservationIgnored weak var scrollView: TranscriptScrollView?
     @ObservationIgnored var anchor: TranscriptLayout.Anchor?
-    // Unlike the reading anchor above, never recapture this during DOM fit or
-    // pin restoration. Only native reader movement/navigation chooses it.
-    @ObservationIgnored fileprivate var sourceReadAnchor: TranscriptLayout.Anchor?
     // Keep a consumed receipt from retriggering a jump on updates or remounts.
     @ObservationIgnored var handledImmediateSendID: UUID?
     // Reserve a viewport for a newly sent turn, including across view remounts.
@@ -51,35 +36,6 @@ import ExecTranscript
     @ObservationIgnored let markdown = MarkdownCache()
     @ObservationIgnored let composerEditingState = ComposerEditingState()
     func jumpToLatest() { followsLatest = true; jumpRequest += 1 }
-
-    // A weak index lets mounted rows share an owner without caching offscreen web views.
-    func visual(for messageID: UUID, widget: VisualWidget) -> TranscriptVisual {
-        let key = messageID as NSUUID
-        if let existing = visualRows.object(forKey: key), existing.widget == widget { return existing }
-        let fit = visualFits.object(forKey: key) ?? VisualWidgetSurface.RowFit()
-        visualFits.setObject(fit, forKey: key)
-        let visual = TranscriptVisual(widget: widget, fit: fit, sessionManaged: isSelectedSession != nil)
-        visual.streamReader = streamIllustrationSource
-        visual.readerForSlot = { [weak self, weak visual] slot in
-            guard let self, visualRows.object(forKey: key) === visual,
-                  let scrollView, scrollView.owns(slot, inRow: messageID) else { return nil }
-            return readIllustrationSource
-        }
-        visual.inlineFitDidChange = { [weak self, weak visual] in
-            guard let self, visualRows.object(forKey: key) === visual else { return }
-            scrollView?.invalidateVisualHeight(for: messageID)
-        }
-        visualRows.setObject(visual, forKey: key)
-        return visual
-    }
-
-    // Session selection can change without moving or laying out a native row.
-    func illustrationVisibilityChanged() {
-        guard let rows = visualRows.objectEnumerator() else { return }
-        for case let visual as TranscriptVisual in rows {
-            visual.sessionVisibilityChanged()
-        }
-    }
 
     func showVideo(_ video: FileAttachment) {
         guard preview == nil, FileAttachment.isVideo(video.name) else { return }
@@ -223,9 +179,6 @@ private struct VirtualTranscript: NSViewRepresentable {
     }
     private let readerScrollAction = ReaderScrollAction()
     private let content = DocumentView()
-    // A pane popup blocks all pointer interaction, but its dimmed transcript is
-    // still visible. Only ordinary overlays (e.g. the composer) clip exposure.
-    private(set) var illustrationExclusionsInWindow: [CGRect] = []
     var cursorExclusionsInWindow: [CGRect] { content.excludedCursorRectsInWindow }
     private weak var overlayRegionSource: NSView?
     private var cursorExclusionRefreshScheduled = false
@@ -307,12 +260,6 @@ private struct VirtualTranscript: NSViewRepresentable {
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    fileprivate func invalidateVisualHeight(for id: UUID) {
-        // Same batched fittingSize/anchor pass as disclosure and width reflow.
-        // Only mounted rows need a measurement pass.
-        rows[id]?.invalidateMeasurement()
-    }
-
     func updateHeaderInset(_ inset: CGFloat) {
         topInset = max(0, inset)
         if scrollerInsets.top != topInset { scrollerInsets.top = topInset }
@@ -322,9 +269,8 @@ private struct VirtualTranscript: NSViewRepresentable {
         guard !detached else { return }
         overlayRegionSource = source
         let cursorRects = modalPane.map { [$0] } ?? regions
-        guard cursorRects != cursorExclusionsInWindow || regions != illustrationExclusionsInWindow else { return }
+        guard cursorRects != cursorExclusionsInWindow else { return }
         content.excludedCursorRectsInWindow = cursorRects
-        illustrationExclusionsInWindow = regions
         scheduleCursorExclusionRefresh()
     }
 
@@ -371,7 +317,6 @@ private struct VirtualTranscript: NSViewRepresentable {
             state.sentMessageID = id
             state.followsLatest = false
             navigationAnchor = TranscriptLayout.Anchor(id: id, offset: -Self.navigationPadding)
-            state.sourceReadAnchor = navigationAnchor
             requestedScroll = true
         }
         if let id = state.sentMessageID, !items.contains(where: { $0.id == id }) {
@@ -382,7 +327,6 @@ private struct VirtualTranscript: NSViewRepresentable {
             cancelGrowthMotion()
             state.sentMessageID = nil
             state.followsLatest = true
-            state.sourceReadAnchor = nil
             self.jumpRequest = jumpRequest
             requestedScroll = true
         }
@@ -406,7 +350,7 @@ private struct VirtualTranscript: NSViewRepresentable {
             // Keep any *earlier* pending structural change through elastic/zero-size passes.
             if !layoutNeedsUpdate, oldSuffix.count == 1, newSuffix.count == 1,
                let a = oldSuffix.first, let b = newSuffix.first {
-                layoutNeedsUpdate = a.id != b.id || a.spacingAfter != b.spacingAfter || a.readHeightHint != b.readHeightHint
+                layoutNeedsUpdate = a.id != b.id || a.spacingAfter != b.spacingAfter
             } else {
                 layoutNeedsUpdate = true
             }
@@ -519,39 +463,9 @@ private struct VirtualTranscript: NSViewRepresentable {
         }
         navigationAnchor = target.map { TranscriptLayout.Anchor(id: items[$0].id, offset: -Self.navigationPadding) }
         state.followsLatest = target == nil
-        state.sourceReadAnchor = navigationAnchor
         if target == nil { state.sentMessageID = nil }
         requestedScroll = true
         refresh()
-    }
-
-    fileprivate func owns(_ slot: TranscriptVisualMount.Slot, inRow id: UUID) -> Bool {
-        guard !detached, slot.enclosingScrollView === self, let row = rows[id] else { return false }
-        return slot.isDescendant(of: row)
-    }
-
-    // Where the original fixed-height publication would be in the viewport,
-    // using the reader's explicit anchor or the native bottom pin. Never derive
-    // this origin from the first visible row after a WebKit-driven layout pass.
-    func sourceReadFootprint(for id: UUID, in slot: NSView) -> CGRect? {
-        let layout = state.layout
-        guard let top = layout.readOffset(for: id), let height = layout.readHeights[id] else { return nil }
-        let origin: CGFloat
-        if state.followsLatest {
-            let footer: CGFloat = showsThinkingIndicator ? 40 : 0
-            origin = max(0, layout.readTotalHeight + footer + bottomInset + topInset - contentSize.height)
-        } else if let anchor = state.sourceReadAnchor {
-            guard let start = layout.readOffset(for: anchor.id) else { return nil }
-            // Do not clamp a reading offset inside an expanded row back into
-            // its short read footprint when only the extension is visible.
-            origin = max(0, start + anchor.offset)
-        } else {
-            origin = 0
-        }
-        var rect = slot.convert(slot.bounds, to: content)
-        rect.origin.y = contentView.bounds.minY + topInset + top - origin
-        rect.size.height = height
-        return slot.convert(rect, from: content)
     }
 
     func imageGallery(rowID: UUID, origin: ChatImageOrigin) -> ChatImageGallery? {
@@ -625,7 +539,6 @@ private struct VirtualTranscript: NSViewRepresentable {
             state.followsLatest = true
             state.sentMessageID = nil
         }
-        state.sourceReadAnchor = state.followsLatest ? nil : state.layout.anchor(at: contentView.bounds.minY)
         rememberAnchor()
         scheduleRefresh()
     }
@@ -894,7 +807,15 @@ private struct VirtualTranscript: NSViewRepresentable {
             refreshNeeded = false
             passes += 1
             let range = viewportRows(overscan: overscan)
-            let wanted = Set(range.map { items[$0].id })
+            // Recycle ordinary rows, not live browsers. Never load a site just
+            // because it exists in the history above the current viewport.
+            var mounted = IndexSet(integersIn: range)
+            for (id, row) in rows where row.rootView.item?.visibleMessage?.toolResult?.site != nil {
+                if let index = state.layout.index(for: id), items[index].visibleMessage?.toolResult?.site != nil {
+                    mounted.insert(index)
+                }
+            }
+            let wanted = Set(mounted.map { items[$0].id })
             for id in Array(rows.keys) where !wanted.contains(id) {
                 if let row = rows.removeValue(forKey: id) {
                     row.didInvalidateSize = nil
@@ -905,7 +826,7 @@ private struct VirtualTranscript: NSViewRepresentable {
                 }
             }
             var measurements: [(id: UUID, height: CGFloat)] = []
-            for index in range {
+            for index in mounted {
                 let item = items[index]
                 let row: MessageHost
                 if let existing = rows[item.id] { row = existing }
@@ -928,7 +849,7 @@ private struct VirtualTranscript: NSViewRepresentable {
                 if !canAnimateGrowth { cancelGrowthMotion() }
                 setDocumentSize()
             }
-            for index in range {
+            for index in mounted {
                 let frame = CGRect(x: (size.width - width) / 2, y: state.layout.offsets[index] + topInset,
                                    width: width, height: state.layout.heights[index])
                 if rows[items[index].id]?.frame != frame { rows[items[index].id]?.frame = frame }
@@ -1171,7 +1092,7 @@ private struct MessageView: View, Equatable {
 
     var body: some View {
         if let output = message.transcriptToolOutput {
-            ToolMessageView(output: output, state: state, message: message)
+            ToolMessageView(output: output, state: state)
         } else if message.role == .user {
             UserMessageBubble(message: message)
         } else {

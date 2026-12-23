@@ -24,8 +24,7 @@ struct ToolHistoryCard: View {
         let path: String?
         switch call.name {
         case "read_file":
-            // Successful reads contain the revision envelope followed by numbered lines.
-            guard let read = ReadFileSummary(result), read.lines != nil else { return nil }
+            guard let read = ReadFileSummary(result), result.outcome == "completed" || read.lines != nil else { return nil }
             path = read.path
         case "edit_file":
             path = result.edit?.path
@@ -56,7 +55,7 @@ struct ToolHistoryCard: View {
 
     var body: some View {
         let presentation = ToolPresentation(call: call, result: result)
-        let isFileRead = call.name == "read_file" && presentation.output.hasPrefix("Revision: ")
+        let isFileRead = call.name == "read_file" && (result?.outcome == "completed" || presentation.output.hasPrefix("Revision: "))
         let showsCode = result?.edit != nil || isFileRead
         return ToolCard(presentation: presentation, isExpanded: Binding(get: { isExpanded }, set: { value in
             state.followsLatest = false

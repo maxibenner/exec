@@ -17,17 +17,6 @@ struct TranscriptLayout {
     private var measured: [UUID: CGFloat] = [:]
     private var indices: [UUID: Int] = [:]
     private var gaps: [CGFloat] = []
-    // A second set of offsets only for transcripts with verified sources. For
-    // read authorization, *every* such row always occupies its published hint:
-    // fitting one dashboard must not move its neighbour's read footprint either.
-    private(set) var readHeights: [UUID: CGFloat] = [:]
-    private var readOffsets: [CGFloat] = []
-    private(set) var readTotalHeight: CGFloat = 40
-
-    func readOffset(for id: UUID) -> CGFloat? {
-        guard !readOffsets.isEmpty, let index = indices[id] else { return nil }
-        return readOffsets[index]
-    }
 
     static let spacing: CGFloat = 24
 
@@ -39,10 +28,7 @@ struct TranscriptLayout {
 
     mutating func update(items: some Collection<TranscriptItem>, width: CGFloat) {
         let ids = items.map(\.id), gaps = items.map(\.spacingAfter)
-        let hints = items.reduce(into: [UUID: CGFloat]()) { hints, item in
-            if let hint = item.readHeightHint { hints[item.id] = hint }
-        }
-        guard self.ids != ids || self.gaps != gaps || readHeights != hints else {
+        guard self.ids != ids || self.gaps != gaps else {
             resize(to: width)
             return
         }
@@ -54,7 +40,6 @@ struct TranscriptLayout {
         self.width = width
         self.ids = ids
         self.gaps = gaps
-        readHeights = hints
         indices = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($0.element, $0.offset) })
         measured = measured.filter { indices[$0.key] != nil }
         rebuildOffsets()
@@ -90,10 +75,7 @@ struct TranscriptLayout {
         }
         guard firstChanged < heights.endIndex else { return false }
         if firstChanged == heights.count - 1 {
-            // No later row starts move. A fitted publication still occupies only
-            // its published footprint in the separate read-authorization geometry.
             totalHeight = offsets[firstChanged] + heights[firstChanged] + 32
-            readTotalHeight = readOffsets.last.map { $0 + (readHeights[ids[firstChanged]] ?? heights[firstChanged]) + 32 } ?? totalHeight
         } else {
             rebuildOffsets()
         }
@@ -118,6 +100,8 @@ struct TranscriptLayout {
         return first..<min(ids.count, last + 1)
     }
 
+    func index(for id: UUID) -> Int? { indices[id] }
+
     private func index(at y: CGFloat) -> Int {
         var low = 0
         var high = offsets.count
@@ -136,21 +120,11 @@ struct TranscriptLayout {
             return y
         }
         totalHeight = ids.isEmpty ? 40 : y - (gaps.last ?? 0) + 32
-        var adjustment: CGFloat = 0
-        readOffsets = readHeights.isEmpty ? [] : offsets.indices.map { index in
-            let start = offsets[index] + adjustment
-            if let hint = readHeights[ids[index]] { adjustment += hint - heights[index] }
-            return start
-        }
-        readTotalHeight = totalHeight + adjustment
     }
 
     private static func estimate(_ message: Message, width: CGFloat) -> CGFloat {
-        // Use the initial HTML height estimate, rather than mounting a screenful of
-        // short estimated tool rows just to discover that most are offscreen.
-        if message.status == .complete, let result = message.toolResult, result.outcome == "completed", let visual = result.visual {
-            return CGFloat(visual.preferredHeight)
-        }
+        // Avoid mounting a screenful of browsers based on the short tool row estimate.
+        if case .site(let site) = message.transcriptToolOutput { return site.viewportHeight + 32 }
         if message.toolResult != nil || message.pendingTool != nil { return 80 }
         // Match the bubble's 40pt spacer, 600pt cap and 24pt horizontal padding.
         // Count graphemes rather than UTF-8 bytes, and never cap explicit lines.
@@ -211,7 +185,7 @@ struct TranscriptLayout {
 
 extension Message {
     enum ToolOutput {
-        case visual(VisualWidget), shown(ToolResult.ShownImage)
+        case site(SitePublication)
         case generated(ImageAttachment)
     }
 
@@ -222,9 +196,7 @@ extension Message {
         guard status == .complete, pendingTool == nil, let result = toolResult,
               result.outcome == "completed" else { return nil }
         switch result.call.name {
-        case "show_file", "show_html", "show_visual":
-            if let visual = result.visual { return .visual(visual) }
-            return result.shownImage.map(ToolOutput.shown)
+        case "show_file": return result.site.map(ToolOutput.site)
         case "generate_image": return result.generatedImage.map(ToolOutput.generated)
         default: return nil
         }

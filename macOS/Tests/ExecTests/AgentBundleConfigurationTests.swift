@@ -80,7 +80,7 @@ import Foundation
         let directory = profile.appendingPathComponent("conversations", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let id = UUID().uuidString.lowercased()
-        let data = try JSONSerialization.data(withJSONObject: ["version": 1, "id": id])
+        let data = try JSONSerialization.data(withJSONObject: ["version": 13, "id": id])
         try data.write(to: directory.appendingPathComponent("\(id).json"))
     }
 }

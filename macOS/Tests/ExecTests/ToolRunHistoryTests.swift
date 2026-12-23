@@ -51,7 +51,7 @@ import SwiftUI
         history = [plan, readResult, result(show)] // No typed publication: keep its result inspectable.
         try expect(rows() == [.run(id: id, count: 2, expanded: false)])
         var publication = ToolResult(call: show, text: "Published", outcome: "completed")
-        publication.shownImage = .init(title: "Chart", summary: "Published", preferredHeight: 320, attachment: nil)
+        publication.site = .init(messageID: UUID(), path: "$SESSION/chart.html", root: nil, preferredHeight: 320)
         let artifact = Message(role: .tool, text: "Published", toolResult: publication)
         let compact = call("compaction:summary", "compact")
         history = [plan, readResult, Message(role: .assistant, text: "", toolCalls: [compact]),

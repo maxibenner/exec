@@ -1,5 +1,4 @@
 #if DEBUG && targetEnvironment(simulator)
-import CryptoKit
 import Foundation
 import ExecRemote
 
@@ -13,18 +12,10 @@ import ExecRemote
     }
     private static let imageID = "00000000-0000-4000-8000-000000000002"
     private static let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPgEpEDAABoAD1UCKP3AAAAAElFTkSuQmCC"
-    private static let lightboxMessages: [RemoteJSON] = {
-        let html = "<!doctype html><img alt='Illustration tile' width='96' height='64' src='data:image/png;base64,\(png)'>"
-        let revision = SHA256.hash(data: Data(html.utf8)).map { String(format: "%02x", $0) }.joined()
-        let args: RemoteJSON = .object(["path": .string("tile.html"), "revision": .string(revision), "summary": .string("Illustration fixture")])
-        return [.object(["id": .string("photo"), "role": .string("user"), "text": .string("Lightbox fixture"),
-                         "images": .array([.object(["id": .string(imageID), "name": .string("Transcript tile"), "width": .number(1), "height": .number(1)])])]),
-                .object(["id": .string("plan"), "role": .string("assistant"), "status": .string("completed"),
-                         "calls": .array([.object(["id": .string("show"), "name": .string("show_file"), "arguments": args])])]),
-                .object(["id": .string("board"), "role": .string("tool"), "callID": .string("show"), "outcome": .string("completed"),
-                         "text": args["summary"], "details": .object(["type": .string("html"), "version": .number(1), "name": args["path"],
-                                                                  "revision": args["revision"], "source": .string(html)])])]
-    }()
+    private static let lightboxMessages: [RemoteJSON] = [
+        .object(["id": .string("photo"), "role": .string("user"), "text": .string("Lightbox fixture"),
+                 "images": .array([.object(["id": .string(imageID), "name": .string("Transcript tile"), "width": .number(1), "height": .number(1)])])])
+    ]
 
     private struct Turn {
         let text: String

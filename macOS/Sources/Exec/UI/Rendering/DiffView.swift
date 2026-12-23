@@ -78,6 +78,15 @@ struct DiffView: View {
         convenience init(fileRead output: String) {
             var rows = output.components(separatedBy: "\n")
             if rows.last == "" { rows.removeLast() }
+            // A byte page starts with its range and encoding. The remaining
+            // lines are literal: a leading "1: " or diff marker is file data.
+            if rows.first?.hasPrefix("offset: ") == true {
+                let lines = rows.enumerated().map { index, text in
+                    DiffDocument.Line(text: text, kind: index == 0 ? .note : .context, number: nil)
+                }
+                self.init(lines: lines, isFileRead: true)
+                return
+            }
             let hasRevision = rows.first?.hasPrefix("Revision: ") == true
             var previous: Int?
             var readingNumberedRows = hasRevision

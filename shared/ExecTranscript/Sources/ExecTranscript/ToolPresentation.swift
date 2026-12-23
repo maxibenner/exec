@@ -129,12 +129,6 @@ public struct ToolPresentation: Sendable {
             outputTitle = nil
             // References and background options remain in the request, not the card.
             if let prompt = arguments?.prompt { inputs.append(Field(title: "Prompt", text: prompt)) }
-        case "create_illustration":
-            // Drafting is activity only. Neither partial arguments nor a result are a publication.
-            output = ""
-            outputTitle = nil
-            showsOutput = false
-            allowsRawArguments = false
         case "inspect_file", "show_file":
             allowsRawArguments = false
             summary = arguments?.path
@@ -143,28 +137,6 @@ public struct ToolPresentation: Sendable {
             if name == "inspect_file", let result {
                 output = result.outcome == "completed" ? "File inspected privately." : "No preview was published."
             }
-        case "write_html", "read_html", "inspect_html", "show_html":
-            // Drafts can carry an entire document. Decode only display fields;
-            // malformed, oversized and pending calls never fall back to raw JSON.
-            struct Draft: Decodable {
-                let name: String?
-                let title: String?
-                let summary: String?
-            }
-            allowsRawArguments = false
-            // A 24 KiB document can grow sixfold when encoded as JSON.
-            let draft = rawArguments.utf8.count <= 160 * 1024
-                ? try? JSONDecoder().decode(Draft.self, from: Data(rawArguments.utf8)) : nil
-            summary = [draft?.title, draft?.name].compactMap { $0 }.joined(separator: " · ")
-            if summary?.isEmpty == true { summary = nil }
-            if result == nil, let fallback = draft?.summary {
-                inputs = [Field(title: "Summary", text: fallback)]
-            }
-            outputTitle = name == "read_html" ? "Draft source" : nil
-        case "show_visual":
-            allowsRawArguments = false
-            summary = arguments?.title
-            outputTitle = nil
         case "take_screenshot":
             summary = Self.screenshotSummary(rawArguments)
             outputTitle = nil

@@ -11,6 +11,7 @@ struct ToolFileTargetTests {
         let document = root.appendingPathComponent("notes.txt")
         try "notes".write(to: document, atomically: true, encoding: .utf8)
         try files.setAttributes([.posixPermissions: 0o644], ofItemAtPath: document.path)
+        try expect(ToolFileTarget(path: "$SESSION/notes.txt") == nil)
         let target = ToolFileTarget(path: document.lastPathComponent)
         try expect(target?.openAction(in: root) == .defaultApp(document))
         try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: document.path)

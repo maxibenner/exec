@@ -439,7 +439,7 @@ struct ConversationScreen: View {
     @State private var presentation: ConversationPresentation
     private struct TranscriptIdentity: Hashable {
         let empty: Bool
-        let imageGeneration: UUID
+        let siteGeneration: UUID
     }
     private let bottomOverlayInset: CGFloat = 12
 
@@ -458,7 +458,7 @@ struct ConversationScreen: View {
 
     var body: some View {
         let current = currentPresentation
-        let imageGeneration = store.illustrationGeneration
+        let siteGeneration = store.siteGeneration
         let queued = store.queuedMessages(for: conversationID)
         let isLoading = current.snapshot == .null && store.selected == conversationID
             && store.loadingConversations.contains(conversationID)
@@ -471,13 +471,13 @@ struct ConversationScreen: View {
                              bottomPadding: bottomOverlayHeight, hasEarlier: store.connected && store.selected == conversationID && store.hasEarlierMessages,
                              loadEarlier: { if store.selected == conversationID { await store.loadEarlier() } },
                              imageData: store.imageData, imageRatio: store.imageRatio, localImage: store.localImage,
-                             illustrationImage: { cid, publication, name, cacheOnly in
-                                 guard store.illustrationGeneration == imageGeneration else { throw CancellationError() }
-                                 return try await store.illustrationImage(cid, publication, name, cacheOnly)
+                             siteRead: { cid, messageID, path, offset, length in
+                                 guard store.siteGeneration == siteGeneration else { throw CancellationError() }
+                                 return try await store.siteRead(cid, messageID, path, offset, length)
                              })
-                // A cold history or revoked image owner needs a fresh transcript,
+                // A cold history or revoked site owner needs a fresh transcript,
                 // but must not replace the composer's focus-owning overlay.
-                .id(TranscriptIdentity(empty: current.snapshot == .null, imageGeneration: imageGeneration))
+                .id(TranscriptIdentity(empty: current.snapshot == .null, siteGeneration: siteGeneration))
             if isLoading && showsLoadingSpinner {
                 ProgressView()
                     .tint(.secondary)

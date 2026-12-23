@@ -6,13 +6,13 @@ import Network
 protocol AgentTransport: Sendable {
     func request(_ method: String, _ path: String, body: Data?) async throws -> Data
     func request(_ method: String, _ path: String, body: Data?, responseLimit: Int) async throws -> Data
-    func uploadVideo(_ path: String, name: String, fromFile url: URL) async throws -> Data
+    func uploadFile(_ path: String, name: String, fromFile url: URL) async throws -> Data
     func events(_ method: String, _ path: String, body: Data?) -> AsyncThrowingStream<Data, Error>
 }
 
 extension AgentTransport {
-    func uploadVideo(_ path: String, name: String, fromFile url: URL) async throws -> Data {
-        throw ExecError("This transport does not support video uploads.")
+    func uploadFile(_ path: String, name: String, fromFile url: URL) async throws -> Data {
+        throw ExecError("This transport does not support file uploads.")
     }
 
     func request(_ method: String, _ path: String, body: Data?, responseLimit: Int) async throws -> Data {
@@ -62,7 +62,7 @@ struct HTTPAgentTransport: AgentTransport {
         } onCancel: { connection.cancel() }
     }
 
-    func videoUploadRequest(_ path: String, name: String) throws -> URLRequest {
+    func fileUploadRequest(_ path: String, name: String) throws -> URLRequest {
         var components = URLComponents()
         components.scheme = usesTLS ? "https" : "http"
         components.host = host.contains(":") ? "[\(host)]" : host
@@ -72,9 +72,9 @@ struct HTTPAgentTransport: AgentTransport {
         let unreserved = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
         guard path.hasPrefix("/v1/conversations/"), path.hasSuffix("/files"),
               let encoded = name.addingPercentEncoding(withAllowedCharacters: unreserved) else {
-            throw ExecError("Invalid video upload request.")
+            throw ExecError("Invalid file upload request.")
         }
-        components.percentEncodedQuery = "video=\(encoded)"
+        components.percentEncodedQuery = "name=\(encoded)"
         guard let url = components.url else { throw ExecError("Invalid backend request.") }
         var request = URLRequest(url: url, timeoutInterval: 120)
         request.httpMethod = "POST"
@@ -85,8 +85,8 @@ struct HTTPAgentTransport: AgentTransport {
         return request
     }
 
-    func uploadVideo(_ path: String, name: String, fromFile url: URL) async throws -> Data {
-        let request = try videoUploadRequest(path, name: name)
+    func uploadFile(_ path: String, name: String, fromFile url: URL) async throws -> Data {
+        let request = try fileUploadRequest(path, name: name)
         let configuration = URLSessionConfiguration.ephemeral
         configuration.connectionProxyDictionary = [:]
         configuration.urlCredentialStorage = nil

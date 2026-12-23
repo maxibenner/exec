@@ -22,8 +22,6 @@ final class TranscriptImageLightbox: UIViewController, UIScrollViewDelegate, UIG
         self.onDismiss = onDismiss
         super.init(nibName: nil, bundle: nil)
         self.title = title
-        // A DOM image only supplies a rect inside a WKWebView, not an individual
-        // source view. Never zoom the whole illustration as if it were the image.
         if #available(iOS 18, *), source()?.0 is UIImageView, !UIAccessibility.isReduceMotionEnabled {
             modalPresentationStyle = .overFullScreen
             let options = UIViewController.Transition.ZoomOptions()

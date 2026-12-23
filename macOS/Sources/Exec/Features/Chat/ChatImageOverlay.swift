@@ -34,7 +34,7 @@ struct ChatImageGallery {
 }
 
 enum ChatImageGalleryItem {
-    case attachment(ImageAttachment, label: String, published: Bool = false, aspectRatio: CGFloat? = nil)
+    case attachment(ImageAttachment, label: String, aspectRatio: CGFloat? = nil)
     case direct(MarkdownImageSource, label: String, loader: DirectMarkdownImages, allowsRead: Bool, aspectRatio: CGFloat? = nil)
 }
 
@@ -101,7 +101,7 @@ enum ChatImageOrigin {
         if let gallery {
             for (i, item) in gallery.items.enumerated() {
                 switch item {
-                case let .attachment(attachment, _, _, _):
+                case let .attachment(attachment, _, _):
                     images[i] = (attachment.data, attachment.name, attachment.id)
                 case let .direct(source, _, loader, _, _):
                     if case let .loaded(_, data) = loader.state(for: source) { images[i] = (data, "Image", nil) }
@@ -122,13 +122,9 @@ enum ChatImageOrigin {
         guard !overflow, gallery.items.indices.contains(target) else { return }
         index = target
         switch gallery.items[target] {
-        case let .attachment(attachment, label, published, _):
-            if published {
-                localPreview = ChatImagePreview(published: attachment, label: label)
-            } else {
-                localPreview = NSImage(data: attachment.data).map {
-                    ChatImagePreview(attachment: attachment, image: $0, label: label)
-                }
+        case let .attachment(attachment, label, _):
+            localPreview = NSImage(data: attachment.data).map {
+                ChatImagePreview(attachment: attachment, image: $0, label: label)
             }
         case let .direct(source, _, loader, allowsRead, _):
             localPreview = nil
@@ -207,9 +203,9 @@ struct ChatMediaDownloadFile {
 
     // A draft can also have a UUID. Only hand Quick Look the managed file if it
     // contains exactly the pixels' source bytes already approved for this preview.
-    func managedURL(id: UUID, profile: URL) -> URL? {
+    func managedURL(id: UUID, session: URL) -> URL? {
         let ext = type == .png ? "png" : "jpg"
-        let url = profile.appendingPathComponent("images", isDirectory: true)
+        let url = session.appendingPathComponent("images", isDirectory: true)
             .appendingPathComponent("\(id.uuidString.lowercased()).\(ext)", isDirectory: false)
         guard url.resolvingSymlinksInPath().path == url.path,
               let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
@@ -226,7 +222,7 @@ struct ChatMediaDownloadFile {
 // Only in-memory previews need temporary files. Managed images and videos are borrowed.
 final class PreviewFiles: Sendable {
     private let directory: URL?
-    private let profile: URL?
+    private let session: URL?
     let indices: [Int]
     let selected: URL
     private let images: [Int: PreviewImage]
@@ -235,13 +231,17 @@ final class PreviewFiles: Sendable {
         try FileAttachment.validate([video])
         guard FileAttachment.isVideo(video.name) else { throw CocoaError(.fileReadUnsupportedScheme) }
         let source: URL
-        if let staged = video.video {
+        if let staged = video.staged {
             source = staged.url
         } else {
             guard let profile, let session = video.previewSessionID else { throw ExecError("Video attachment unavailable.") }
-            source = profile.appendingPathComponent("session-files").appendingPathComponent(session.uuidString.lowercased())
-                .appendingPathComponent(video.id.uuidString.lowercased()).appendingPathComponent(video.name)
-            guard source.path == video.path, source.resolvingSymlinksInPath().path == source.path else {
+            let prefix = "$SESSION/inputs/"
+            guard let path = video.path, path.hasPrefix(prefix) else { throw CocoaError(.fileReadNoPermission) }
+            let name = String(path.dropFirst(prefix.count))
+            guard !name.isEmpty, !name.contains("/"), name != "..", name != "." else { throw CocoaError(.fileReadNoPermission) }
+            source = profile.appendingPathComponent("sessions").appendingPathComponent(session.uuidString.lowercased())
+                .appendingPathComponent("inputs").appendingPathComponent(name)
+            guard source.resolvingSymlinksInPath().path == source.path else {
                 throw CocoaError(.fileReadNoPermission)
             }
         }
@@ -250,20 +250,20 @@ final class PreviewFiles: Sendable {
             throw CocoaError(.fileReadNoPermission)
         }
         directory = nil
-        self.profile = nil
+        self.session = nil
         selected = source
         indices = [0]
         images = [:]
     }
 
-    init(images: [Int: PreviewImage], selection: Int, profile: URL?) throws {
+    init(images: [Int: PreviewImage], selection: Int, session: URL?) throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         do {
             self.images = images
-            self.profile = profile
+            self.session = session
             indices = images.keys.sorted()
             directory = root
-            selected = try Self.resolve(images[selection], at: selection, profile: profile, in: root)
+            selected = try Self.resolve(images[selection], at: selection, session: session, in: root)
         } catch {
             try? FileManager.default.removeItem(at: root)
             throw error
@@ -273,15 +273,15 @@ final class PreviewFiles: Sendable {
     func prepare(_ position: Int) throws -> URL {
         guard let directory else { return selected }
         let index = indices[position]
-        return try Self.resolve(images[index], at: index, profile: profile, in: directory)
+        return try Self.resolve(images[index], at: index, session: session, in: directory)
     }
 
-    private static func resolve(_ image: PreviewImage?, at index: Int, profile: URL?, in directory: URL) throws -> URL {
+    private static func resolve(_ image: PreviewImage?, at index: Int, session: URL?, in directory: URL) throws -> URL {
         try Task.checkCancellation()
         guard let image, let file = ChatMediaDownloadFile(data: image.data, filename: image.filename) else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        if let id = image.attachmentID, let profile, let url = file.managedURL(id: id, profile: profile) {
+        if let id = image.attachmentID, let session, let url = file.managedURL(id: id, session: session) {
             return url
         }
         let folder = directory.appendingPathComponent(String(index), isDirectory: true)
@@ -329,11 +329,14 @@ struct ImageQuickLook: NSViewRepresentable {
             preview = item
             let images = item.availableImages(), index = item.index, video = item.video
             let profile = AgentService.profile
+            let session = item.owner?.sessionID?().flatMap {
+                profile?.appendingPathComponent("sessions").appendingPathComponent($0.uuidString.lowercased())
+            }
             preparation = Task { [weak self] in
                 do {
                     let task = Task.detached(priority: .userInitiated) {
                         if let video { return try PreviewFiles(video: video, profile: profile) }
-                        return try PreviewFiles(images: images, selection: index, profile: profile)
+                        return try PreviewFiles(images: images, selection: index, session: session)
                     }
                     let result = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
                     guard let self, !Task.isCancelled, item.isPresented else { return }

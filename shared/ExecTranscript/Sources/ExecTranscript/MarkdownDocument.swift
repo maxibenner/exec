@@ -122,24 +122,24 @@ public enum MarkdownDocument {
         guard components.scheme == nil, components.host == nil,
               components.percentEncodedQuery == nil, components.percentEncodedFragment == nil,
               let decoded = components.percentEncodedPath.removingPercentEncoding else { return nil }
-        // Decode once before validating, so escapes cannot hide traversal, an absolute path, or a scheme.
+        // A literal leading slash is a Mac path, not a file URL. The helper,
+        // never the Markdown renderer, resolves it or a $SESSION path.
+        let absolute = components.percentEncodedPath.hasPrefix("/")
         let scalars = decoded.unicodeScalars
         let path = scalars.starts(with: "./".unicodeScalars) ? String(scalars.dropFirst(2)) : decoded
         guard !path.isEmpty, path.unicodeScalars.first != "~",
               path.rangeOfCharacter(from: unsafeWorkspaceCharacters) == nil else { return nil }
         // Split on literal filesystem separators, even when a combining mark follows one.
-        for part in path.unicodeScalars.split(separator: "/", omittingEmptySubsequences: false) {
+        let parts = path.unicodeScalars.dropFirst(absolute ? 1 : 0)
+        for part in parts.split(separator: "/", omittingEmptySubsequences: false) {
             if part.isEmpty || part.elementsEqual(".".unicodeScalars) || part.elementsEqual("..".unicodeScalars) { return nil }
         }
         return .workspace(path)
     }
 
     private static func imageParagraphs(in parsed: AttributedString) -> [Int: [MarkdownImageReference]] {
-        // Bound native preview work even for replies with thousands of repeated references.
-        var remaining = 64
         var result: [Int: [MarkdownImageReference]] = [:]
         paragraphs: for (intent, range) in parsed.runs[\.presentationIntent] {
-            guard remaining > 0 else { break }
             guard let paragraph = intent?.components.first, paragraph.kind == .paragraph else { continue }
             var references: [MarkdownImageReference] = []
             var separated = true
@@ -149,8 +149,7 @@ public enum MarkdownDocument {
                 let inline = run.inlinePresentationIntent ?? []
                 let characters = parsed[run.range].characters
                 if let url = run.imageURL {
-                    guard separated, inline.isEmpty, references.count < remaining,
-                          let source = imageSource(url) else { continue paragraphs }
+                    guard separated, inline.isEmpty, let source = imageSource(url) else { continue paragraphs }
                     let plain = String(characters)
                     // Adjacent empty labels can coalesce into a single native run.
                     let alt = imageAlt(plain)
@@ -163,10 +162,7 @@ public enum MarkdownDocument {
                     separated = true
                 }
             }
-            if !references.isEmpty {
-                result[paragraph.identity] = references
-                remaining -= references.count
-            }
+            if !references.isEmpty { result[paragraph.identity] = references }
         }
         return result
     }

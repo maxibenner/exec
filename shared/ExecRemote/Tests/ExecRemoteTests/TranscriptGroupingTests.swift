@@ -75,7 +75,7 @@ final class TranscriptProjectionTests: XCTestCase {
     }
 
     func testUnsuccessfulResultsStayInTheRunAndKeepTheirDetails() throws {
-        let quiet = ["list_files", "inspect_file", "create_illustration", "wait"]
+        let quiet = ["list_files", "inspect_file", "wait"]
         for name in quiet + ["show_file", "generate_image", "take_screenshot", "shell"] {
             let assistant = plan("c", tool: name)
             if quiet.contains(name) {
@@ -107,9 +107,8 @@ final class TranscriptProjectionTests: XCTestCase {
     }
 
     func testPublicationsStayAtTheirResultPositionOnceWithoutAnActionRow() {
-        for (name, kind, expected) in [("show_file", "html", "Title\nSummary"), ("show_file", "svg", "Title\nSummary"),
-                                        ("show_file", "shown_image", "Title\nSummary"), ("show_html", "html", "Title\nSummary"),
-                                        ("show_visual", "visual", "Title\nSummary"), ("generate_image", "image", "Generated image: Diagram")] {
+        for (name, kind, expected) in [("show_file", "invalid", "Preview unavailable"),
+                                        ("generate_image", "image", "Generated image: Diagram")] {
             let assistant = plan("output", tool: name, arguments: .object(["title": .string("Title")]))
             let details: RemoteJSON = .object(["type": .string(kind), "image": .object(["name": .string("Diagram")]),
                                                "origin": .string("generated"), "source": .string("private source")])
@@ -121,27 +120,6 @@ final class TranscriptProjectionTests: XCTestCase {
             XCTAssertEqual(projected.map(\.id), ["plan-a", "tool-run:result-a", "tool:result-a", "result-output", "tool-run:result-b"], name)
             XCTAssertEqual(rows(messages, state: "running").map(\.id), ["plan-a", "tool-run:result-a", "result-output", "tool-run:result-b"], name)
             XCTAssertEqual(projected.first { $0.id == "result-output" }?.message["text"].string, expected, name)
-        }
-    }
-
-    func testInlineHTMLRequiresTheMatchingCompletedPublicationAndExactBytes() {
-        let source = "<p>Exact bytes.</p>\n", revision = "7b22ff7ff281599b995d4808497d7cbc1baa822a22dc60332b621172256b9676"
-        let payload: [String: RemoteJSON] = ["type": .string("html"), "version": .number(1), "name": .string("chart.html"),
-                                              "revision": .string(revision), "source": .string(source)]
-        let args: RemoteJSON = .object(["path": .string("chart.html"), "revision": .string(revision),
-                                        "title": .string("Chart"), "summary": .string("Summary")])
-        let show = plan("s", tool: "show_file", arguments: args), shown = result("s", details: .object(payload))
-        XCTAssertEqual(rows([show, shown]).map(\.content), [.illustration(source: source, revision: revision, caption: "Chart\nSummary")])
-        for (key, value): (String, RemoteJSON) in [("type", .string("file_inspection")), ("version", .number(2)),
-                ("name", .string("other.html")), ("revision", .string(String(repeating: "a", count: 64))),
-                ("source", .string(source.trimmingCharacters(in: .newlines))), ("source", .null)] {
-            var malformed = payload; malformed[key] = value
-            XCTAssertNotNil(rows([show, result("s", details: .object(malformed))]).first?.message["text"].string, key)
-        }
-        for messages in [[show, result("s", outcome: "failed", details: .object(payload))],
-                         [show, plan("other", tool: "inspect_file"), shown],
-                         [plan("s", tool: "create_illustration", arguments: args), shown], [shown]] {
-            XCTAssertFalse(rows(messages).contains { if case .illustration = $0.content { true } else { false } })
         }
     }
 
@@ -178,10 +156,10 @@ final class TranscriptProjectionTests: XCTestCase {
                         plan("mismatch", tool: "show_file", arguments: args), result("mismatch", details: details(other, "shown_image")),
                         plan("reply", tool: "shell", text: md)]
         let projected = rows(messages)
-        XCTAssertEqual(projected.first { $0.id == "result-show" }?.message["text"].string, "Summary")
+        XCTAssertEqual(projected.first { $0.id == "result-show" }?.message["text"].string, "Preview unavailable")
         let images = projected.map(\.images)
-        XCTAssertEqual(images.map { $0.map(\.id) }, [[uploaded], [generated], [shown], [], []])
-        XCTAssertEqual(images.flatMap { $0 }.map(\.aspectRatio), [2, 2, 2])
+        XCTAssertEqual(images.map { $0.map(\.id) }, [[uploaded], [generated], [], [], []])
+        XCTAssertEqual(images.flatMap { $0 }.map(\.aspectRatio), [2, 2])
     }
 
     func testScreenshotListingsAreActivityOnlyAndCapturesStayInToolCards() {

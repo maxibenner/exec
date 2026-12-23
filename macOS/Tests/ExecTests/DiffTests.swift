@@ -26,6 +26,9 @@ struct DiffTests {
                                                   .context, .removed, .note, .note])
 
         let cache = DiffView.RenderCache()
+        let page = "offset: 5; bytes: 11; size: 16; encoding: utf8; next_offset: 16; eof: true\n1: data\n+ok"
+        let read = cache.value(for: page, isFileRead: true)
+        try expect(read.text.string == page && read.gutter.isEmpty && !read.showsChangeMarkers)
         let rendered = cache.value(for: source)
         try expect(cache.value(for: source) === rendered)
         try expect(rendered.text.string == " context\n  let value = \"👩🏾‍💻old\"\n  let value = \"👩🏾‍💻new\"\n"

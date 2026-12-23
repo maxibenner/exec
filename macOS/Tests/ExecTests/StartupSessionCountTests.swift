@@ -1,7 +1,7 @@
 import Foundation
 
 @MainActor struct StartupSessionCountTests {
-    private func fixture(_ id: UUID, metadata: [String: Any]? = nil, version: Int = 1) throws -> Data {
+    private func fixture(_ id: UUID, metadata: [String: Any]? = nil, version: Int = 13) throws -> Data {
         var record: [String: Any] = [
             "version": version, "id": id.uuidString.lowercased(),
             "model": "fixture-model", "workspace": "/fixture", "maxSteps": 10,
@@ -37,7 +37,7 @@ import Foundation
         let rootFile = directory.appendingPathComponent("\(root.uuidString.lowercased()).json")
         try data.write(to: rootFile)
         let child = UUID()
-        try fixture(child, metadata: ["parent": ["sessionId": root.uuidString.lowercased()]], version: 9)
+        try fixture(child, metadata: ["parent": ["sessionId": root.uuidString.lowercased()]], version: 13)
             .write(to: directory.appendingPathComponent("\(child.uuidString.lowercased()).json"))
         try data.write(to: directory.appendingPathComponent("library.json"))
         try data.write(to: directory.appendingPathComponent("\(UUID().uuidString).json")) // mismatched ID

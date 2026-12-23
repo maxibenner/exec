@@ -89,7 +89,7 @@ import SwiftUI
             try expect(presentation.summary == "Run shell command" && presentation.detail == nil)
             try expect(presentation.output == text && presentation.outputTitle == "Result")
         }
-        let denied = ToolPresentation(result("edit_file", #"{"path":"file","expected_revision":"new","old_text":"","new_text":"new"}"#,
+        let denied = ToolPresentation(result("edit_file", #"{"path":"file","new_text":"new"}"#,
                                               "User denied this edit. Nothing was written."))
         try expect(denied.title == "Edit" && denied.detail == "Denied")
         try expect(denied.inputs.isEmpty && denied.outputTitle == nil)

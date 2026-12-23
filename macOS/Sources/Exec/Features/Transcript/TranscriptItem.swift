@@ -28,12 +28,6 @@ enum TranscriptItem: Equatable {
         }
     }
 
-    var readHeightHint: CGFloat? {
-        guard let widget = visibleMessage?.toolResult?.visual, widget.publicationID == id,
-              !widget.liveSources.isEmpty else { return nil }
-        return CGFloat(widget.preferredHeight)
-    }
-
     static func == (lhs: Self, rhs: Self) -> Bool {
         switch (lhs, rhs) {
         case let (.message(a), .message(b)): a.hasSameRowContent(as: b)

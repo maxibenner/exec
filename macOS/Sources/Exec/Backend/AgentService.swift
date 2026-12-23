@@ -30,7 +30,7 @@ import Darwin
                   let size = values.fileSize, size <= 16 * 1024 * 1024,
                   let data = try? Data(contentsOf: file),
                   let header = try? decoder.decode(SavedSessionHeader.self, from: data),
-                  header.id == id, (1...10).contains(header.version),
+                  header.id == id, header.version == 13,
                   header.metadata?.parent == nil else { return }
             count += 1
         }

@@ -23,16 +23,9 @@ struct RemoteImageCache: Sendable {
 
     struct Key: Hashable, Sendable {
         fileprivate let filename: String
-        fileprivate let illustration: Bool
         fileprivate let limit: Int
 
-        init(publication: RemoteTranscriptRow.IllustrationImages, name: String) {
-            illustration = true
-            limit = 2 * 1024 * 1024
-            filename = "illustration-" + RemoteImageCache.digest([publication.publicationID.uuidString, publication.revision, name])
-        }
         init(messageID: String, source: MarkdownImageSource) {
-            illustration = false
             if case .asset = source { limit = RemoteImageCache.imageLimit } else { limit = 8 * 1024 * 1024 }
             switch source {
             case let .asset(id): filename = id.uuidString // Preserve existing downloads.
@@ -81,34 +74,15 @@ struct RemoteImageCache: Sendable {
 
     private static func mime(_ type: UTType) -> String { type == .png ? "image/png" : "image/jpeg" }
 
-    private static func dimensions(_ data: Data, type: UTType, illustration: Bool = false) -> (Int, Int)? {
+    private static func dimensions(_ data: Data, type: UTType) -> (Int, Int)? {
         guard let image = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               CGImageSourceGetType(image) as String? == type.identifier,
               CGImageSourceGetStatus(image) == .statusComplete, CGImageSourceGetCount(image) == 1,
               let properties = CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [CFString: Any],
               let w = properties[kCGImagePropertyPixelWidth] as? Int, (1...8192).contains(w),
-              let h = properties[kCGImagePropertyPixelHeight] as? Int, (1...8192).contains(h), (!illustration || w * h <= 32_000_000)
+              let h = properties[kCGImagePropertyPixelHeight] as? Int, (1...8192).contains(h)
         else { return nil }
         return (w, h)
-    }
-
-    private static func mediaType(_ data: Data, for key: Key) -> String? {
-        guard let type = imageType(data), !key.illustration || dimensions(data, type: type, illustration: true) != nil else { return nil }
-        return mime(type)
-    }
-
-    private static func payload(_ response: RemoteJSON, for key: Key) -> (String, Substring)? {
-        if key.illustration {
-            guard let url = response["value"].string,
-                  url.utf8.count <= ((key.limit + 2) / 3) * 4 + "data:image/jpeg;base64,".utf8.count else { return nil }
-            for type in ["image/png", "image/jpeg"] {
-                let prefix = "data:\(type);base64,"
-                if url.hasPrefix(prefix) { return (type, url.dropFirst(prefix.count)) }
-            }
-            return nil
-        }
-        guard let type = response["mediaType"].string, let data = response["data"].string else { return nil }
-        return (type, data[...])
     }
 
     private func file(_ host: Namespace, _ conversation: UUID, _ image: Key) -> URL {
@@ -126,7 +100,7 @@ struct RemoteImageCache: Sendable {
                       info.isRegularFile == true else { continuation.resume(returning: nil); return }
                 guard let size = info.fileSize, size <= image.limit,
                       let data = try? Data(contentsOf: url), data.count == size,
-                      let type = Self.mediaType(data, for: image) else {
+                      let type = Self.imageType(data).map(Self.mime) else {
                     try? fm.removeItem(at: url)
                     continuation.resume(returning: nil); return
                 }
@@ -140,8 +114,9 @@ struct RemoteImageCache: Sendable {
         let url = file(host, conversation, image)
         return try await withCheckedThrowingContinuation { continuation in
             Self.io.async {
-                guard let (type, encoded) = Self.payload(response, for: image), encoded.utf8.count <= ((image.limit + 2) / 3) * 4,
-                      let data = Data(base64Encoded: String(encoded)),
+                guard let type = response["mediaType"].string, let encoded = response["data"].string,
+                      encoded.utf8.count <= ((image.limit + 2) / 3) * 4,
+                      let data = Data(base64Encoded: encoded),
                       let payload = store(data, type: type, for: image, at: url) else {
                     continuation.resume(throwing: RemoteFailure("Invalid or oversized image response.")); return
                 }
@@ -158,7 +133,7 @@ struct RemoteImageCache: Sendable {
     }
 
     private func store(_ data: Data, type: String, for image: Key, at url: URL) -> (Data, String)? {
-        guard data.count <= image.limit, Self.mediaType(data, for: image) == type else { return nil }
+        guard data.count <= image.limit, Self.imageType(data).map(Self.mime) == type else { return nil }
         // A full or unwritable cache must not prevent viewing valid bytes.
         try? write(data, to: url)
         return (data, type)

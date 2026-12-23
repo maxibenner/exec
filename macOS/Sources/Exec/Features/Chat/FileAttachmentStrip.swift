@@ -11,7 +11,7 @@ struct FileAttachmentStrip: View {
         AttachmentStripScrollView(scrollsWithTranscript: scrollsWithTranscript) {
             HStack(spacing: 10) {
                 ForEach(files) { file in
-                    let video = FileAttachment.isVideo(file.name) && (file.video != nil || file.previewSessionID != nil)
+                    let video = FileAttachment.isVideo(file.name) && (file.staged != nil || file.previewSessionID != nil)
                     let tile = HStack(spacing: 8) {
                         Image(systemName: video ? "film" : "doc").font(.title2).foregroundStyle(.secondary)
                         Text(file.name).font(.callout).lineLimit(2).frame(maxWidth: 160, alignment: .leading)

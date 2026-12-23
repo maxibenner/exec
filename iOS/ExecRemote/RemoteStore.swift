@@ -36,6 +36,8 @@ protocol RemoteTransport: Sendable {
     func disconnect() async
     func changes() async throws -> AsyncThrowingStream<RemoteChangeNotification, Error>?
     func stopChanges() async
+    func siteRead(_ conversation: UUID, messageID: UUID, path: String?, offset: UInt64, length: UInt32) async throws -> Data
+    func uploadFile(_ conversationID: String, name: String, file: RemoteUploadFile) async throws -> RemoteJSON
     /// Command errors should carry RemoteFailure.kind when the transport can
     /// prove non-dispatch or API rejection. Unknown/cancelled delivery is uncertain.
     func request(_ method: String, _ path: String, body: RemoteJSON?) async throws -> RemoteJSON
@@ -44,6 +46,12 @@ extension RemoteTransport {
     // Legacy/test transports explicitly opt out. Errors must never imply fallback.
     func changes() async throws -> AsyncThrowingStream<RemoteChangeNotification, Error>? { nil }
     func stopChanges() async {}
+    func uploadFile(_ conversationID: String, name: String, file: RemoteUploadFile) async throws -> RemoteJSON {
+        throw RemoteFailure("File uploads are unavailable.", kind: .notDispatched)
+    }
+    func siteRead(_ conversation: UUID, messageID: UUID, path: String?, offset: UInt64, length: UInt32) async throws -> Data {
+        throw RemoteFailure("Site reads are unavailable.")
+    }
     func request(_ method: String, _ path: String) async throws -> RemoteJSON {
         try await request(method, path, body: nil)
     }
@@ -119,6 +127,7 @@ struct PairingUpdate {
         let kind: Kind
         let name: String
         let data: Data
+        let file: RemoteUploadFile?
         let preview: Data?
         fileprivate let photo: RemoteImageCache.PhotoMetadata?
         fileprivate var uploaded: RemoteJSON?
@@ -126,6 +135,12 @@ struct PairingUpdate {
         init(kind: Kind, name: String, data: Data, preview: Data? = nil) {
             self.kind = kind; self.name = name; self.data = data; self.preview = preview
             photo = kind == .photo ? RemoteImageCache.PhotoMetadata(data) : nil
+            file = kind == .file ? RemoteUploadFile(data: data) : nil
+        }
+
+        init(name: String, file: RemoteUploadFile) {
+            kind = .file; self.name = name; self.file = file
+            data = Data(); preview = nil; photo = nil
         }
 
         fileprivate var provisionalImage: RemoteJSON? {
@@ -157,17 +172,13 @@ struct PairingUpdate {
     func addAttachments(_ items: [DraftAttachment], to target: AttachmentTarget, error importError: String? = nil) {
         guard target == attachmentTarget, canAttach else { return }
         var attachments = draftAttachments
-        var totalBytes = attachments.reduce(0) { $0 + $1.data.count }
         var problem = importError
         for item in items {
-            let sameKind = attachments.filter { $0.kind == item.kind }
-            guard item.data.count <= MessageAttachmentLimits.bytes - totalBytes else {
-                problem = "Attached files and photos must fit together within 32 MiB."; continue
-            }
-            if item.kind == .file, sameKind.count >= 4 {
-                problem = "You can attach up to four files per message."; continue
-            }
             if item.kind == .photo {
+                let sameKind = attachments.filter { $0.kind == .photo }
+                guard item.data.count <= MessageImageLimits.bytes - sameKind.reduce(0, { $0 + $1.data.count }) else {
+                    problem = "Attached photos must fit together within 32 MiB."; continue
+                }
                 let count = sameKind.count + 1
                 guard count <= MessageImageLimits.count else {
                     problem = "You can attach up to 600 photos per message."; continue
@@ -180,7 +191,6 @@ struct PairingUpdate {
                     problem = "Each photo must be a valid image with sides of at most \(side) pixels for this group."; continue
                 }
             }
-            totalBytes += item.data.count
             attachments.append(item)
         }
         attachmentDrafts[target.conversation] = attachments
@@ -229,7 +239,7 @@ struct PairingUpdate {
         didSet {
             guard selected != oldValue else { return }
             attachmentSelection = UUID()
-            illustrationGeneration = UUID()
+            siteGeneration = UUID()
             immediateSend = nil
             if pendingMessage?.conversationID != selected { cancelPendingMessage() }
             snapshot = selected.flatMap { recentConversations.visit($0) } ?? .null
@@ -241,9 +251,9 @@ struct PairingUpdate {
     var snapshot: RemoteJSON = .null {
         didSet {
             if snapshot.id != oldValue.id || snapshot["metadata"]["disabledTools"] != oldValue["metadata"]["disabledTools"] {
-                illustrationGeneration = UUID()
+                siteGeneration = UUID()
             }
-            illustrationPublications = nil
+            sitePublications = nil
             recentConversations.update(snapshot)
             updateThinking(snapshot)
         }
@@ -390,21 +400,10 @@ struct PairingUpdate {
     private(set) var reconnectDelay = 1.5
     private let sleep: @Sendable (Double) async throws -> Void
     private enum ImageMode: Hashable { case cacheOnly, download, metadata }
-    private enum ImageSource {
-        case message(MarkdownImageSource)
-        case illustration(RemoteTranscriptRow.IllustrationImages, name: String)
-
-        func key(messageID: String) -> RemoteImageCache.Key {
-            switch self {
-            case let .message(source): .init(messageID: messageID, source: source)
-            case let .illustration(publication, name): .init(publication: publication, name: name)
-            }
-        }
-    }
-    // Lazily verified from the current selected snapshot, never the UI's retained
-    // navigation presentation. Streaming snapshot updates invalidate this index.
-    @ObservationIgnored private var illustrationPublications: Set<RemoteTranscriptRow.IllustrationImages>?
-    private(set) var illustrationGeneration = UUID()
+    // Never serve a publication from a retained navigation snapshot after a
+    // session switch, revocation or host replacement. Recheck after each read.
+    @ObservationIgnored private var sitePublications: Set<UUID>?
+    private(set) var siteGeneration = UUID()
     private struct ImageID: Hashable {
         let conversation: UUID
         let messageID: String
@@ -413,7 +412,6 @@ struct PairingUpdate {
     private struct ImageRequest: Hashable {
         let image: ImageID
         let mode: ImageMode
-        let illustrationOwner: UUID?
     }
     private struct ImageResult: Sendable {
         var bytes: (Data, String)?
@@ -647,19 +645,35 @@ struct PairingUpdate {
 
     func imageData(_ conversationID: String, _ messageID: String, _ source: MarkdownImageSource,
                    _ cacheOnly: Bool) async throws -> (Data, String)? {
-        try await resolveImage(conversationID, messageID, .message(source), cacheOnly ? .cacheOnly : .download).bytes
+        try await resolveImage(conversationID, messageID, source, cacheOnly ? .cacheOnly : .download).bytes
     }
 
     func imageRatio(_ conversationID: String, _ messageID: String, _ source: MarkdownImageSource) async -> CGFloat? {
-        try? await resolveImage(conversationID, messageID, .message(source), .metadata).ratio
+        try? await resolveImage(conversationID, messageID, source, .metadata).ratio
     }
 
-    func illustrationImage(_ conversationID: String, _ publication: RemoteTranscriptRow.IllustrationImages,
-                           _ name: String, _ cacheOnly: Bool) async throws -> String? {
-        let result = try await resolveImage(conversationID, publication.publicationID.uuidString.lowercased(),
-                                            .illustration(publication, name: name), cacheOnly ? .cacheOnly : .download)
-        guard let (data, type) = result.bytes else { return nil }
-        return "data:\(type);base64," + data.base64EncodedString()
+    func siteRead(_ conversationID: String, _ messageID: UUID, _ path: String?, _ offset: UInt64, _ length: UInt32) async throws -> Data {
+        let owner = siteGeneration, connection = connectionGeneration
+        guard let cid = UUID(uuidString: conversationID) else { throw RemoteFailure("Invalid conversation identifier.") }
+        func checkCurrent() throws {
+            try Task.checkCancellation()
+            guard hostIsActive, let host, host.invitation.secret == nil, connected else {
+                throw RemoteFailure(Self.hostConnectionRequiredMessage)
+            }
+            guard siteGeneration == owner, connectionGeneration == connection,
+                  selected == conversationID, snapshot.id == conversationID else { throw CancellationError() }
+            if sitePublications == nil {
+                sitePublications = Set(RemoteTranscriptRow.project(snapshot).compactMap { row -> UUID? in
+                    guard case let .site(site) = row.content, site.onlineURL == nil else { return nil }
+                    return site.messageID
+                })
+            }
+            guard sitePublications?.contains(messageID) == true else { throw CancellationError() }
+        }
+        try checkCurrent()
+        let bytes = try await client.siteRead(cid, messageID: messageID, path: path, offset: offset, length: length)
+        try checkCurrent()
+        return bytes
     }
 
     private func rememberRatio(_ ratio: CGFloat?, for id: ImageID) {
@@ -671,7 +685,7 @@ struct PairingUpdate {
         imageRatios.updateValue(ratio, forKey: id)
     }
 
-    private func resolveImage(_ conversationID: String, _ messageID: String, _ source: ImageSource,
+    private func resolveImage(_ conversationID: String, _ messageID: String, _ source: MarkdownImageSource,
                               _ mode: ImageMode) async throws -> ImageResult {
         guard conversationID.utf8.count == 36, let cid = UUID(uuidString: conversationID) else {
             throw RemoteFailure("Invalid conversation identifier.")
@@ -683,39 +697,28 @@ struct PairingUpdate {
             throw RemoteFailure("Conversation is no longer available.")
         }
         let namespace = RemoteImageCache.Namespace(host), connection = connectionGeneration, token = UUID()
-        let owner: UUID? = if case .illustration = source { illustrationGeneration } else { nil }
         imageReads[token] = cid
         defer { imageReads.removeValue(forKey: token) }
         func checkCurrent() throws {
             try Task.checkCancellation()
             guard hostIsActive, imageReads[token] == cid, connection == connectionGeneration,
                   self.host.map(RemoteImageCache.Namespace.init) == namespace else { throw CancellationError() }
-            if case let .illustration(publication, name) = source {
-                guard owner == illustrationGeneration, selected == conversationID,
-                      snapshot.id == conversationID, publication.names.contains(name) else {
-                    throw CancellationError()
-                }
-                if illustrationPublications == nil {
-                    illustrationPublications = Set(RemoteTranscriptRow.project(snapshot).compactMap(\.illustrationImages))
-                }
-                guard illustrationPublications?.contains(publication) == true else { throw CancellationError() }
-            }
         }
         try checkCurrent()
-        if case let .message(.asset(asset)) = source,
+        if case let .asset(asset) = source,
            let item = localAttachment(conversationID, messageID, asset, in: cid), let photo = item.photo {
             let ratio = CGFloat(photo.width) / CGFloat(photo.height)
             if mode == .metadata { return ImageResult(ratio: ratio) }
             return ImageResult(bytes: (item.data, photo.mediaType), ratio: ratio)
         }
-        let id = ImageID(conversation: cid, messageID: messageID, key: source.key(messageID: messageID))
+        let id = ImageID(conversation: cid, messageID: messageID, key: .init(messageID: messageID, source: source))
         if mode == .metadata {
             if let memo = imageRatios[id] { return ImageResult(ratio: memo) }
             // A remote URL would require downloading bytes just to measure it.
-            if case .message(.https) = source { return ImageResult() }
+            if case .https = source { return ImageResult() }
             guard connected else { return ImageResult() }
         }
-        let request = ImageRequest(image: id, mode: mode, illustrationOwner: owner)
+        let request = ImageRequest(image: id, mode: mode)
         let task: Task<ImageResult, Error>
         if let flight = imageFlights[request], flight.connection == connection, imageReads[flight.owner] == cid {
             task = flight.task
@@ -768,22 +771,18 @@ struct PairingUpdate {
         return ratio.isFinite && ratio > 0 ? ratio : nil
     }
 
-    private func requestImage(_ id: ImageID, source: ImageSource, metadataOnly: Bool) async throws -> RemoteJSON {
+    private func requestImage(_ id: ImageID, source: MarkdownImageSource, metadataOnly: Bool) async throws -> RemoteJSON {
         let base = "/v1/conversations/\(id.conversation.uuidString.lowercased())"
         let value: String
         switch source {
-        case let .illustration(publication, name):
-            return try await client.request("POST", "\(base)/illustration-image", body: .object([
-                "publicationID": .string(publication.publicationID.uuidString.lowercased()), "name": .string(name)
-            ]))
-        case let .message(.asset(asset)):
+        case let .asset(asset):
             let uuid = asset.uuidString.lowercased()
             if !metadataOnly { return try await client.request("GET", "\(base)/images/\(uuid)") }
             value = "asset:" + uuid
-        case let .message(.workspace(path)):
+        case let .workspace(path):
             guard !path.contains("://") else { throw RemoteFailure("Invalid workspace image path.") }
             value = path
-        case let .message(.https(url)):
+        case let .https(url):
             guard url.prefix(8).lowercased() == "https://" else { throw RemoteFailure("Invalid HTTPS image URL.") }
             value = url
         }
@@ -800,7 +799,7 @@ struct PairingUpdate {
 
     /// Call on the discarded store after the saved-host directory commits a forget.
     func purgeCachedImages() {
-        illustrationGeneration = UUID()
+        siteGeneration = UUID()
         imageReads.removeAll(); imageRatios.removeAll(); imageCatalog = nil
         recentUploadedPhotos.removeAll()
         if let host { imageCache.purge(.init(host)) }
@@ -1710,12 +1709,15 @@ struct PairingUpdate {
                 for index in attachments.indices {
                     guard canDispatch(), selected == id, attachmentSelection == selection else { restoreUnsent(); return }
                     let item = attachments[index], photo = item.kind == .photo
-                    let route = photo ? "images" : "files"
                     let reference: RemoteJSON
                     if let uploaded = item.uploaded { reference = uploaded }
                     else {
-                        reference = try await client.request("POST", "/v1/conversations/\(id)/\(route)", body: .object([
-                            "name": .string(item.name), "base64": .string(item.data.base64EncodedString())]))
+                        if let file = item.file {
+                            reference = try await client.uploadFile(id, name: item.name, file: file)
+                        } else {
+                            reference = try await client.request("POST", "/v1/conversations/\(id)/images", body: .object([
+                                "name": .string(item.name), "base64": .string(item.data.base64EncodedString())]))
+                        }
                         guard UUID(uuidString: reference.id) != nil else {
                             throw RemoteFailure("The host returned an invalid attachment reference.", kind: .notDispatched)
                         }

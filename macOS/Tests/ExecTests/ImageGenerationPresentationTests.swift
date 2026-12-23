@@ -3,8 +3,8 @@ import SwiftUI
 
 @MainActor struct ImageGenerationPresentationTests {
     func showsOnlyPromptInputsWithoutChangingTheHeader() throws {
-        let references = ["", ",\"input_image_ids\":null", ",\"input_image_ids\":[]",
-                          ",\"input_image_ids\":[\"\(UUID())\"]"]
+        let references = ["", ",\"input_images\":null", ",\"input_images\":[]",
+                          ",\"input_images\":[\"$SESSION/source.png\"]"]
         for reference in references {
             for transparent in [false, true] {
                 let arguments = "{\"prompt\":\"Draw a tree\",\"transparent_background\":\(transparent)\(reference)}"
@@ -29,7 +29,7 @@ import SwiftUI
             let message = Message(role: .tool, text: result.text, toolResult: result)
             try expect(message.isVisibleInTranscript == (outcome == "completed"))
             if let output = message.transcriptToolOutput {
-                let host = NSHostingView(rootView: ToolMessageView(output: output, state: TranscriptState(), message: message))
+                let host = NSHostingView(rootView: ToolMessageView(output: output, state: TranscriptState()))
                 host.layoutSubtreeIfNeeded()
                 try expect(host.fittingSize.height > 0)
             }

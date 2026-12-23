@@ -111,37 +111,6 @@ import SwiftUI
         try expect(layout.visibleRange(y: 0, height: 600, overscan: 300).isEmpty && layout.anchor(at: 0) == nil)
     }
 
-    func fittedIllustrationsPreserveNativeReadGeometry() throws {
-        let (upperWidget, upper) = LiveIllustrationTests.publication()
-        let (lowerWidget, lower) = LiveIllustrationTests.publication()
-        let text = Message(role: .assistant, text: "Between illustrations")
-        var layout = TranscriptLayout()
-        layout.update(messages: [upper, text, lower], width: 700)
-        let initial = layout
-        let upperHint = CGFloat(upperWidget.preferredHeight), lowerHint = CGFloat(lowerWidget.preferredHeight)
-
-        layout.measure([(upper.id, upperHint + 240), (lower.id, lowerHint - 40)])
-        try expect(layout.heights[0] == upperHint + 240 && layout.heights[2] == lowerHint - 40)
-        try expect(layout.offsets[2] == initial.offsets[2] + 240 && layout.totalHeight == initial.totalHeight + 200)
-
-        // Native reads use the published hints, including the total used when pinned to the bottom.
-        try expect(layout.readHeights[upper.id] == upperHint && layout.readHeights[lower.id] == lowerHint)
-        try expect(layout.readOffset(for: upper.id) == initial.offsets[0])
-        try expect(layout.readOffset(for: lower.id) == initial.offsets[2])
-        try expect(layout.readTotalHeight == initial.totalHeight)
-
-        layout.measure(text.id, height: initial.heights[1] + 60)
-        try expect(layout.readOffset(for: upper.id) == initial.offsets[0])
-        try expect(layout.readOffset(for: lower.id) == initial.offsets[2] + 60)
-        try expect(layout.readTotalHeight == initial.totalHeight + 60)
-
-        let beforeTailFit = layout
-        layout.measure(lower.id, height: lowerHint + 90)
-        try expect(layout.offsets == beforeTailFit.offsets && layout.totalHeight == beforeTailFit.totalHeight + 130)
-        try expect(layout.readOffset(for: lower.id) == beforeTailFit.readOffset(for: lower.id))
-        try expect(layout.readTotalHeight == beforeTailFit.readTotalHeight)
-    }
-
     func batchedMeasurementsPreserveGeometryAcrossResizeAndEdits() throws {
         var messages = (0..<100).map {
             Message(role: $0.isMultiple(of: 2) ? .user : .assistant,

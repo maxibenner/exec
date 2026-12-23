@@ -17,6 +17,9 @@ private struct AttachmentTransport: RemoteTransport {
     var isConnected: Bool { get async { await base.isConnected } }
     func connect(_ host: PairedHost) async throws -> RemoteHostType? { try await base.connect(host) }
     func disconnect() async { await base.disconnect() }
+    func uploadFile(_ conversationID: String, name: String, file: RemoteUploadFile) async throws -> RemoteJSON {
+        try await request("POST", "/v1/conversations/\(conversationID)/files", body: .object(["name": .string(name), "size": .number(Double(file.size))]))
+    }
     func request(_ method: String, _ path: String, body: RemoteJSON?) async throws -> RemoteJSON {
         let value = try await base.request(method, path, body: body)
         if method == "GET", path == "/v1/conversations" {
@@ -58,23 +61,21 @@ private struct AttachmentTransport: RemoteTransport {
         return store
     }
 
-    func testFullSizePhotoLeavesNoRoomForFiles() async throws {
+    func testPhotoBudgetDoesNotCountFiles() async throws {
         let store = try await makeStore(AttachmentTransport()), target = try XCTUnwrap(store.attachmentTarget)
         var bytes = photo.data
         bytes.append(Data(repeating: 0, count: MessageImageLimits.bytes - bytes.count))
         let large = RemoteStore.DraftAttachment(kind: .photo, name: "Large.png", data: bytes)
-        store.addAttachments([large, photo, .init(kind: .file, name: "Too large.bin", data: bytes), file], to: target)
-        XCTAssertEqual(store.draftAttachments.map(\.id), [large.id])
+        store.addAttachments([large, photo, file], to: target)
+        XCTAssertEqual(store.draftAttachments.map(\.id), [large.id, file.id])
     }
 
-    func testFilesShare32MiBBudgetRegardlessOfExtension() async throws {
+    func testMultipleFilesMayExceedFormerCountAndSizeLimits() async throws {
         let store = try await makeStore(AttachmentTransport()), target = try XCTUnwrap(store.attachmentTarget)
-        let half = Data(repeating: 0, count: 16 * 1024 * 1024)
-        let audio = RemoteStore.DraftAttachment(kind: .file, name: "clip.M4A", data: half)
-        let ordinary = RemoteStore.DraftAttachment(kind: .file, name: "archive.bin", data: half)
-        store.addAttachments([audio], to: target)
-        store.addAttachments([ordinary, file, photo], to: target)
-        XCTAssertEqual(store.draftAttachments.map(\.id), [audio.id, ordinary.id])
+        let bytes = Data(repeating: 0, count: MessageImageLimits.bytes + 1)
+        let items = (0..<5).map { RemoteStore.DraftAttachment(kind: .file, name: "file-\($0)", data: bytes) }
+        store.addAttachments(items + [photo], to: target)
+        XCTAssertEqual(store.draftAttachments.map(\.id), (items + [photo]).map(\.id))
     }
 
     func testPhotoCountAndSideLimitsIncludeEarlierPicks() async throws {
@@ -108,7 +109,7 @@ private struct AttachmentTransport: RemoteTransport {
         await store.send()
         let commands = await transport.base.commands
         XCTAssertEqual(commands.map(\.path), [route + "/files", route + "/images", route + "/turns"])
-        XCTAssertEqual(commands.first?.body?["base64"].string, file.data.base64EncodedString())
+        XCTAssertEqual(commands.first?.body?["size"].number, Double(file.data.count))
         let turn = try XCTUnwrap(commands.last?.body)
         XCTAssertEqual(turn["text"].string, "")
         XCTAssertEqual(turn["files"].array, [.string(transport.fileID)])

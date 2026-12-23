@@ -13,10 +13,12 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>$minimum</string>
 <key>LSUIElement</key><true/>
+<key>NSAppTransportSecurity</key><dict>
+    <key>NSAllowsArbitraryLoadsInWebContent</key><true/>
+</dict>
 </dict></plist>
 PLIST
-renderer=Sources/Exec/UI/Rendering
 xcrun --sdk macosx swiftc -swift-version 6 -parse-as-library -O -target "$(uname -m)-apple-macosx$minimum" \
-    Tools/HTMLInspect/Inspect.swift "$renderer"/VisualWidget{,Document,Surface}.swift \
+    Tools/HTMLInspect/Inspect.swift \
     -o "$app/Contents/MacOS/exec-html-inspect"
 codesign "$@" --sign "$identity" --entitlements Tools/HTMLInspect/Sandbox.entitlements "$app"

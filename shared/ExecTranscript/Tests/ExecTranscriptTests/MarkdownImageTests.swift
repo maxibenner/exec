@@ -54,7 +54,7 @@ struct MarkdownImageParsingTests {
         let uuid = first.uuidString.lowercased()
         for destination in [
             "http://example.org/image.png", "file:///tmp/image.png", "data:image/png;base64,eA==", "//example.org/image.png",
-            "/tmp/image.png", "%2Ftmp/image.png", "~/image.png", "../image.png", "docs/../image.png",
+            "/tmp/../image.png", "%2Ftmp/image.png", "~/image.png", "../image.png", "docs/../image.png",
             "docs/%2e%2E/image.png", "docs%2f..%2fimage.png", "docs/%252e%252e/image.png", "docs/../%CC%81image.png",
             "%2F%CC%81image.png", "C:/image.png", "C%3A/image.png", "path%5Cimage.png", "path%00image.png",
             "path%0Aimage.png", "path%zzimage.png", "path%FFimage.png", "docs/", "docs//image.png",
@@ -75,17 +75,13 @@ struct MarkdownImageParsingTests {
         }
     }
 
-    @Test func previewBudgetIsSharedAcrossSourcesAndDoesNotSplitParagraphs() {
-        let direct = "![Local](docs/image.png) ![Remote](https://example.org/image.png)"
-        let pair = "\(image("Stored", first)) ![Local](docs/image.png)"
-        let source = Array(repeating: pair, count: 31).joined(separator: "\n\n")
-            + "\n\n\(pair) \(direct)\n\n\(direct)\n\n\(image("Late", second))"
+    @Test func sessionAndAbsolutePathsWorkBeyondTheFirst64References() {
+        let source = (1...150).map { "![Slide]($SESSION/deck/\($0).png)" }.joined(separator: " ")
+            + "\n\n![Local](/Users/me/Application%20Support/Session/Caf%C3%A9.png)"
         let blocks = MarkdownDocument.parse(source)
-        #expect(blocks.flatMap(\.imageReferences).count == 64)
-        #expect(blocks.dropFirst(31).map { $0.imageReferences.map(\.source) } == [
-            [], [.workspace("docs/image.png"), .https("https://example.org/image.png")], [],
-        ])
-        #expect(blocks.dropFirst(31).first?.text.characters.isEmpty == false)
+        #expect(blocks.first?.imageReferences.count == 150)
+        #expect(blocks.first?.imageReferences.last?.source == .workspace("$SESSION/deck/150.png"))
+        #expect(blocks.last?.imageReferences.first?.source == .workspace("/Users/me/Application Support/Session/Café.png"))
     }
 
     @Test func mixedOrNonParagraphContentNeverQualifies() {

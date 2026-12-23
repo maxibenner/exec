@@ -3,17 +3,12 @@ import SwiftUI
 struct ToolMessageView: View {
     let output: Message.ToolOutput
     let state: TranscriptState
-    let message: Message
 
     var body: some View {
         switch output {
-        case .visual(let widget):
-            TranscriptVisualMount(visual: state.visual(for: message.id, widget: widget))
-        case .shown(let shown):
-            if let attachment = shown.attachment, let preview = ChatImagePreview(published: attachment, label: shown.title) {
-                ToolImageView(preview: preview, maxHeight: CGFloat(shown.preferredHeight), cornerRadius: 0)
-                    .accessibilityHint(Text(verbatim: shown.summary))
-            }
+        case .site(let site):
+            TranscriptSiteView(site: site, state: state)
+                .id(site.messageID)
         case .generated(let attachment):
             GeneratedImageView(attachment: attachment)
         }

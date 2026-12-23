@@ -31,10 +31,10 @@ import Foundation
         try expect(AgentLibraryConfiguration().defaultDisabledTools == ["shell"])
         try expect(library.defaultDisabledTools == ["shell"] && library.current.disabledTools == ["shell"])
         let legacy = try configuration()
-        let successors = ["create_illustration", "edit_file", "read_file", "show_file"]
-        let optOut = try configuration(["show_visual", "read_html"])
+        let successors = ["show_file"]
+        let optOut = try configuration(["inspect_file"])
         try expect(try optOut.decoded(AgentLibraryConfiguration.self).defaultDisabledTools == successors)
-        let metadata: AgentJSON = .object(["disabledTools": .array([.string("show_visual")]),
+        let metadata: AgentJSON = .object(["disabledTools": .array([.string("inspect_file")]),
                                            "manuallyNamed": .bool(false), "activityAt": .number(0)])
         try expect(try metadata.decoded(AgentMetadata.self).disabledTools == successors)
         try expect(try legacy.decoded(AgentLibraryConfiguration.self).defaultDisabledTools == ["shell"])
@@ -95,9 +95,9 @@ import Foundation
         try expect(reopened.pendingNewConversation?.disabledTools.isEmpty == true)
 
         for (name, enabled, disabled) in [
-            ("create_illustration", false, ["create_illustration"]),
-            ("show_file", false, ["create_illustration", "show_file"]),
-            ("create_illustration", true, ["show_file"]),
+            ("edit_file", false, ["edit_file"]),
+            ("show_file", false, ["edit_file", "show_file"]),
+            ("edit_file", true, ["show_file"]),
             ("inspect_media", false, ["inspect_media", "show_file"]),
             ("inspect_media", true, ["show_file"])
         ] {
@@ -113,10 +113,10 @@ import Foundation
             try expect(reopened.pendingNewConversation?.disabledTools == Set(disabled))
         }
         let session = reopened.pendingNewConversation!
-        session.setToolEnabled("create_illustration", false)
+        session.setToolEnabled("edit_file", false)
         session.setToolEnabled("show_file", true)
         await session.waitForPendingSave()
-        try expect(session.disabledTools == ["create_illustration"] && reopened.defaultDisabledTools == ["show_file"])
+        try expect(session.disabledTools == ["edit_file"] && reopened.defaultDisabledTools == ["show_file"])
         try expect(reopened.current.disabledTools.isEmpty) // Existing session selection is independent.
     }
 

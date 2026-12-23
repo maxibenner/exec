@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 @MainActor struct AgentProjectionReuseTests {
@@ -135,7 +136,7 @@ import Foundation
         var f = try Fixture()
         let image = UUID(), path = "/v1/images/\(image.uuidString.lowercased())", bytes = Data("synthetic pixels".utf8)
         let ref: AgentJSON = .object(["id": .string(image.uuidString), "name": .string("fixture.png"), "mediaType": .string("image/png"),
-                                       "width": .number(1), "height": .number(1), "byteCount": .number(Double(bytes.count)), "sha256": .string(FilePublication.digest(bytes))])
+                                       "width": .number(1), "height": .number(1), "byteCount": .number(Double(bytes.count)), "sha256": .string(SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined())])
         let original = f.history[0]
         guard case .object(var user) = original else { throw CheckFailure(description: "Missing user") }
         user["images"] = .array([ref]); f.history[0] = .object(user)

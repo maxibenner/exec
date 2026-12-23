@@ -34,9 +34,11 @@ import Observation
         if kind == .shell {
             // Rust already prepared/validated the exact action. Interpret only its display fields.
             content = approval.call.arguments["command"].string ?? approval.description
-            timeout = approval.call.arguments["timeout_seconds"].number.map(Int.init) ?? 120
+            timeout = approval.call.arguments["timeout_seconds"].number.flatMap(Int.init(exactly:))
         } else if kind == .edit {
-            content = approval.details?["diff"].string ?? approval.description
+            // A paged review includes the full diff path in the prepared description.
+            content = approval.details?["truncated"].bool == true ? approval.description
+                : approval.details?["diff"].string ?? approval.description
             filePath = approval.details?["path"].string ?? approval.call.arguments["path"].string
         } else {
             content = approval.description

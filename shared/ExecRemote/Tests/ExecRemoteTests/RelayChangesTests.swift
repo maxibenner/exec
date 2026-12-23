@@ -126,7 +126,10 @@ private actor FakeHost {
         return await withCheckedContinuation { waiter = $0 }
     }
     func frame(_ value: RemoteJSON, initial: Bool = false, direct: Bool = false) throws {
-        let ciphertext = try sender!.seal(JSONEncoder().encode(value))
+        try sendBytes(JSONEncoder().encode(value), initial: initial, direct: direct)
+    }
+    private func sendBytes(_ data: Data, initial: Bool = false, direct: Bool) throws {
+        let ciphertext = try sender!.seal(data)
         var packet: [String: RemoteJSON] = ["ciphertext": .string(ciphertext.base64EncodedString())]
         if initial { packet["encapsulatedKey"] = .string(sender!.encapsulatedKey.base64EncodedString()) }
         let text = String(decoding: try JSONEncoder().encode(RemoteJSON.object(packet)), as: UTF8.self)
@@ -136,8 +139,13 @@ private actor FakeHost {
     func reply(_ command: RemoteJSON, _ value: RemoteJSON = .object(["ok": .bool(true)]), status: Int = 200) throws {
         try chunk(command, JSONEncoder().encode(value), status: status)
     }
-    func chunk(_ command: RemoteJSON, _ bytes: Data, status: Int = 200, done: Bool = true) throws {
-        try frame(.object(["id": command["id"], "status": .number(Double(status)), "body": .string(bytes.base64EncodedString()), "done": .bool(done)]))
+    func chunk(_ command: RemoteJSON, _ bytes: Data, status: Int = 200, done: Bool = true, direct: Bool = false) throws {
+        if status == 200, command["path"].string?.hasSuffix("/site-read") == true {
+            var data = Data([0]); data.append(contentsOf: command["id"].string!.utf8)
+            data.append(done ? 1 : 0); data.append(bytes)
+            return try sendBytes(data, direct: direct)
+        }
+        try frame(.object(["id": command["id"], "status": .number(Double(status)), "body": .string(bytes.base64EncodedString()), "done": .bool(done)]), direct: direct)
     }
     static func change(_ revision: String) -> RemoteJSON {
         .object(["epoch": .string("epoch"), "catalog": .string(revision), "conversations": .object(["session": .string(revision)])])
@@ -248,6 +256,48 @@ final class RelayChangesTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testSiteReadsCarryBytesAndDrainCancelledChunksOverBothTransports() async throws {
+        let cid = UUID(), mid = UUID(), path = "/one%20slide.webp"
+        for direct in [false, true] {
+            let host = try FakeHost(readyFields: ["directWebRTC": .bool(direct)])
+            let client = RelayClient(prepareOffer: {
+                RelayPeerOffer(socket: FakeDirectSocket(host: host), sdp: "offer", accept: { _ in })
+            }, makeSocket: { _ in FakeSocket(host) })
+            let connect = Task { try await client.connect(host.paired) }
+            if direct {
+                _ = await host.nextCommand()
+                try await host.frame(.object(["transportAnswer": .string("answer")]))
+                _ = await host.nextCommand()
+            }
+            _ = try await connect.value
+            let start = Task { try await client.siteRead(cid, messageID: mid, path: nil, offset: 0, length: 0) }
+            let entry = await host.nextCommand()
+            XCTAssertEqual(entry["method"].string, "POST")
+            XCTAssertEqual(entry["path"].string, "/v1/conversations/\(cid.uuidString.lowercased())/site-read")
+            XCTAssertEqual(entry["body"], .object(["path": .null, "messageId": .string(mid.uuidString.lowercased()),
+                                                   "offset": .number(0), "length": .number(0)]))
+            let pending = (0..<70).map { _ in Task { try await client.siteRead(cid, messageID: mid, path: path, offset: 3, length: 5) } }
+            try await until { await client.queuedRequestCount == 70 }
+            start.cancel()
+            for task in pending.dropFirst() { task.cancel() }
+            try await until { await client.queuedRequestCount == 1 }
+            do { _ = try await start.value; XCTFail("Expected cancellation") } catch is CancellationError {}
+            try await host.chunk(entry, Data(), direct: direct)
+            let read = await host.nextCommand()
+            XCTAssertEqual(read["body"]["path"].string, path)
+            XCTAssertEqual(read["body"]["offset"].number, 3)
+            let bytes = Data([255, 0, 10, 128, 42])
+            try await host.chunk(read, bytes.prefix(2), done: false, direct: direct)
+            try await host.chunk(read, bytes.suffix(3), direct: direct)
+            let received = try await pending[0].value
+            XCTAssertEqual(received, bytes)
+            let missing = Task { try await client.siteRead(cid, messageID: mid, path: path, offset: 0, length: 0) }
+            try await host.chunk(await host.nextCommand(), Data(), status: 404, direct: direct)
+            do { _ = try await missing.value; XCTFail("Expected 404") } catch let error as RemoteFailure { XCTAssertEqual(error.statusCode, 404) }
+            await client.disconnect()
+        }
+    }
+
     func testOfferPreparationFailureSkipsSignaling() async throws {
         let host = try FakeHost(readyFields: ["directWebRTC": .bool(true)])
         let client = RelayClient(prepareOffer: { throw RemoteFailure("Unavailable") }, makeSocket: { _ in FakeSocket(host) })
@@ -282,6 +332,40 @@ final class RelayChangesTests: XCTestCase, @unchecked Sendable {
     private static let uploadPath = "/v1/conversations/12345678-1234-1234-1234-123456789abc/files"
     private static func uploadBody(_ base64: String, name: String = "asset.bin") -> RemoteJSON {
         .object(["name": .string(name), "base64": .string(base64)])
+    }
+
+    func testStreamedFilesUseBoundedRawOffsetsAndAbortOnCancellation() async throws {
+        let (client, host) = try await connected(readyFields: ["streamedFileUploads": .bool(true)])
+        let cid = UUID().uuidString.lowercased(), name = "A + β.bin", chunk = 96 * 1024
+        let input = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: input) }
+        let bytes = Data(repeating: 255, count: chunk) + Data([0, 10, 128, 33])
+        try bytes.write(to: input)
+        let file = try RemoteUploadFile(copying: input)
+        try FileManager.default.removeItem(at: input)
+        let upload = Task { try await client.uploadFile(cid, name: name, file: file) }
+        let start = await host.nextCommand()
+        XCTAssertEqual(start["filePath"].string, "/v1/conversations/\(cid)/files")
+        XCTAssertEqual(start["size"].number, Double(bytes.count))
+        XCTAssertEqual(start["name"].string, name)
+        for offset in [0, chunk] {
+            try await host.frame(.object(["id": start["id"], "uploadAck": .number(Double(offset))]))
+            let part = await host.nextCommand()
+            XCTAssertEqual(part["offset"].number, Double(offset))
+            XCTAssertEqual(part["uploadData"].string, bytes.dropFirst(offset).prefix(chunk).base64EncodedString())
+        }
+        try await host.reply(start, status: 201)
+        _ = try await upload.value
+        let cancelled = Task { try await client.uploadFile(cid, name: name, file: file) }
+        let next = await host.nextCommand()
+        cancelled.cancel()
+        do { _ = try await cancelled.value; XCTFail("Expected cancellation") } catch is CancellationError {}
+        try await host.frame(.object(["id": next["id"], "uploadAck": .number(0)]))
+        let abort = await host.nextCommand()
+        XCTAssertEqual(abort, .object(["abortUpload": next["id"]]))
+        try await host.reply(next, status: 408)
+        try await health(client, host)
+        await client.disconnect()
     }
 
     func testLegacyHostDoesNotReceiveUploadsAndCanStillServeRequests() async throws {

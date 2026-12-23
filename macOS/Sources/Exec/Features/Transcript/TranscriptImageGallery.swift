@@ -98,10 +98,6 @@ import ExecTranscript
         switch output {
         case .generated(let attachment) where !attachment.data.isEmpty:
             return .attachment(attachment, label: GeneratedImageView.previewLabel)
-        case .shown(let shown):
-            guard let attachment = shown.attachment, !attachment.data.isEmpty,
-                  attachment.mediaType == "image/png" || attachment.mediaType == "image/jpeg" else { return nil }
-            return .attachment(attachment, label: shown.title, published: true)
         default: return nil
         }
     }

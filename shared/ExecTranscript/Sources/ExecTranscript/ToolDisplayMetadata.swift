@@ -12,9 +12,9 @@ public struct ToolDisplayMetadata: Equatable, Identifiable, Sendable {
     /// Successful calls only. Failure and approval visibility never depend on this style.
     public func transcriptStyle(target: String?, resultType: String? = nil) -> TranscriptStyle {
         switch name {
-        case "annotate_screen", "list_files", "inspect_file", "inspect_html", "create_illustration", "wait": .activityOnly
+        case "annotate_screen", "list_files", "inspect_file", "wait": .activityOnly
         case "take_screenshot" where target == "list_windows" || resultType == "windows": .activityOnly
-        case "show_file", "show_html", "show_visual", "generate_image": .publication
+        case "show_file", "generate_image": .publication
         default: .action
         }
     }
@@ -30,12 +30,7 @@ public struct ToolDisplayMetadata: Equatable, Identifiable, Sendable {
     private static let nonselectable: [Self] = [
         .init(name: "compact", label: "Compact history", icon: "arrow.down.right.and.arrow.up.left"),
         .init(name: "inspect_file", label: "Inspect File", icon: "magnifyingglass"),
-        .init(name: "write_html", label: "Write HTML draft", icon: "square.and.pencil"),
-        .init(name: "read_html", label: "Read HTML draft", icon: "doc.text"),
-        .init(name: "inspect_html", label: "Inspect HTML preview", icon: "magnifyingglass"),
-        .init(name: "show_html", label: "Show HTML", icon: "rectangle.on.rectangle"),
         .init(name: "attach_image", label: "Attach image", icon: "photo"),
-        .init(name: "show_visual", label: "Show visualization", icon: "chart.xyaxis.line", transcriptTitle: "Visualization")
     ]
 
     private init(name: String, label: String, icon: String, transcriptTitle: String? = nil) {
@@ -56,7 +51,6 @@ public struct ToolDisplayMetadata: Equatable, Identifiable, Sendable {
         .init(name: "web_search", label: "Search the web", icon: "globe", transcriptTitle: "Web search"),
         .init(name: "fetch_content", label: "Fetch web page", icon: "doc.text", transcriptTitle: "Fetch page"),
         .init(name: "generate_image", label: "Generate image", icon: "photo"),
-        .init(name: "create_illustration", label: "Create Illustration", icon: "chart.xyaxis.line"),
         .init(name: "show_file", label: "Show File", icon: "rectangle.on.rectangle"),
         .init(name: "take_screenshot", label: "Take screenshot", icon: "camera", transcriptTitle: "Screenshot"),
         .init(name: "annotate_screen", label: "Annotate screen", icon: "pencil.tip"),

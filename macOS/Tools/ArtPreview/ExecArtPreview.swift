@@ -8,6 +8,7 @@ import WebKit
     static let title = "Dating Zünd’s Oak Forest"
     let library: ChatLibrary
     let windows: SessionWindows
+    private let site: HTTPTestPeer
 
     init() async throws {
         let run = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
@@ -39,11 +40,13 @@ import WebKit
         }
         let htmlFile = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("oak-forest.html")
         let html = try String(contentsOf: htmlFile, encoding: .utf8)
-        let revision: AgentJSON = .string(FilePublication.digest(Data(html.utf8)))
+        site = try HTTPTestPeer { _ in HTTPTestPeer.reply(html) }
+        let address = "http://127.0.0.1:\(try await site.port())/oak-forest.html"
+        try await transport.reply(AgentAPI.path(id(1).decoded(UUID.self), "/site"), .object(["url": .string(address)]))
         let summary: AgentJSON = .string("Two collection records for Zünd’s oak forest paintings, with an illustrative landscape key.")
         let name: AgentJSON = .string("oak-forest.html")
         let call: AgentJSON = .object(["id": .string("records"), "name": .string("show_file"), "arguments": .object([
-            "path": name, "title": .string("Oak forest collection records"), "summary": summary, "preferred_height": .number(220), "revision": revision])])
+            "path": name, "preferred_height": .number(220)])])
         // Completed fixture calls exercise the same collapsed history row as a live turn.
         let reads: [(String, String, String)] = [
             ("lucerne", "lucerne-record.md", "Eichwald, 1859. Kunstmuseum Luzern, M 87x."),
@@ -56,7 +59,7 @@ import WebKit
             "outcome": .string("completed"), "text": .string(record.2)]) }
         let plan: AgentJSON = .object(["id": id(200), "role": .string("assistant"), "status": .string("completed"), "text": .string(""), "calls": .array(readCalls + [call])])
         let result: AgentJSON = .object(["id": id(201), "role": .string("tool"), "callID": .string("records"), "outcome": .string("completed"), "text": summary,
-            "details": .object(["type": .string("html"), "version": .number(1), "name": name, "revision": revision, "source": .string(html)])])
+            "details": .object(["type": .string("site"), "path": name, "root": .null, "preferredHeight": .number(220)])])
         var catalog: [AgentJSON] = []
         for (i, (title, question, answer)) in pairs.enumerated() {
             var messages = [message(100 + i*2, "user", question), message(101 + i*2, "assistant", answer)]
@@ -78,7 +81,7 @@ import WebKit
         try library.current.apply(catalog[0].decoded(AgentSnapshot.self))
         try await library.refreshSharedState()
         library.organizer.setExpanded(true, for: studies.id)
-        guard library.sidebarSessions.count == 5, library.current.messages.last?.toolResult?.visual?.authoredDocument != nil else { throw ExecError("Fixture projection failed") }
+        guard library.sidebarSessions.count == 5, library.current.messages.last?.toolResult?.site != nil else { throw ExecError("Fixture projection failed") }
     }
 }
 
@@ -134,12 +137,11 @@ import WebKit
             stageBackdrop(behind: window, on: screen)
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
-            // No pixels: the production renderer reveals after the sealed guest
-            // has fitted. Check real window-local rectangles, not a second render.
+            // Check the real site viewport in the window, not a second render.
             for _ in 0..<120 {
                 try? await Task.sleep(for: .milliseconds(100))
-                guard let root = window.contentView, let surface = find(VisualWidgetSurface.self, in: root),
-                      let fit = surface.measuredContentSize, let web = find(WKWebView.self, in: surface), !web.isLoading,
+                guard let root = window.contentView, let web = find(WKWebView.self, in: root),
+                      web.url?.lastPathComponent == "oak-forest.html", !web.isLoading,
                       !web.isHiddenOrHasHiddenAncestor, web.visibleRect == web.bounds,
                       let scroll = web.enclosingScrollView as? TranscriptScrollView ?? find(TranscriptScrollView.self, in: root),
                       let editor = ForkComposerEventWindow.editors(in: root).first, !editor.visibleRect.isEmpty,
@@ -156,7 +158,7 @@ import WebKit
                 guard abs(window.frame.midX - desktop.midX) <= 0.5, abs(window.frame.midY - desktop.midY) <= 0.5,
                       toolRun.minY >= palette.maxY, reasoning.maxY <= palette.minY, reasoning.minY > input.maxY,
                       prompt.maxY <= window.contentLayoutRect.maxY + 1, palette.minY > input.maxY,
-                      abs(fit.height - palette.height) < 2 else { continue }
+                      abs(palette.height - 220) < 2 else { continue }
                 let info: [String: Any] = ["title": window.title, "pid": ProcessInfo.processInfo.processIdentifier,
                     "windowNumber": window.windowNumber, "frame": NSStringFromRect(window.frame), "scale": window.backingScaleFactor,
                     "appearance": window.effectiveAppearance.name.rawValue, "prompt": NSStringFromRect(prompt),

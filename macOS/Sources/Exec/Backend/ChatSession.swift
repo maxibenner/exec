@@ -38,7 +38,7 @@ import CryptoKit
     var draftImages: [ImageAttachment] = []
     var draftFiles: [FileAttachment] = []
     private var uploadedFiles: [UUID: (session: UUID, file: AgentFile)] = [:]
-    @ObservationIgnored private var uploadingVideo = false
+    @ObservationIgnored private var uploadingFile = false
     private(set) var isImportingAttachments = false
     var hasUnsentDraft: Bool { !composerDraft.parts.isEmpty || !draftImages.isEmpty || !draftFiles.isEmpty || isImportingAttachments || (!deletedRemotely && snapshot?.pendingInput.isEmpty == false) }
     var error: String?
@@ -136,7 +136,7 @@ import CryptoKit
     }
     func cancelPendingCommands() {
         commandsClosed = true
-        if uploadingVideo { task?.cancel() }
+        if uploadingFile { task?.cancel() }
         pendingCommands.removeAll()
         commandTask?.cancel()
     }
@@ -282,67 +282,22 @@ import CryptoKit
         controller.bind(sessionID: nil) { _, _ in throw CancellationError() }
     }
 
-    private struct IllustrationInput: Encodable { let publicationID, name: String }
-    private struct IllustrationRecord: Decodable { let value: String }
-
-    private func checkIllustrationSession(_ id: UUID) throws {
+    /// Only this lookup uses the authenticated transport. WebKit gets a URL,
+    /// never the helper request, headers, or session credentials.
+    func siteURL(for site: SitePublication) async throws -> URL {
+        try Task.checkCancellation()
+        guard let id = currentSessionID, !commandsClosed, !deletedRemotely else { throw CancellationError() }
+        if site.root == nil, let online = SitePublication.webURL(site.path) { return online }
+        let response = try await api.request("POST", AgentAPI.path(id, "/site"),
+                                             .object(["messageId": .string(site.messageID.uuidString.lowercased())]))
         try Task.checkCancellation()
         guard currentSessionID == id, !commandsClosed, !deletedRemotely else { throw CancellationError() }
-    }
-
-    /// Local desktop broker only. The client sends an immutable publication ID and a
-    /// declared name, not a URL, a filesystem path, or any data supplied by the page.
-    func readIllustrationSource(_ publicationID: UUID, source: VisualWidget.LiveSource) async throws -> String {
-        guard let id = currentSessionID else { throw CancellationError() }
-        try checkIllustrationSession(id)
-        let input = IllustrationInput(publicationID: publicationID.uuidString.lowercased(), name: source.name)
-        let data = try await api.transport.request("POST", AgentAPI.path(id, "/illustration-source"),
-                                                   body: JSONEncoder().encode(input), responseLimit: source.responseByteLimit)
-        try checkIllustrationSession(id)
-        return try JSONDecoder().decode(IllustrationRecord.self, from: data).value
-    }
-
-    func streamIllustrationSource(_ publicationID: UUID, name: String, stillEligible: @MainActor () -> Bool, yield: @escaping @MainActor (String) -> Void) async throws {
-        try await streamIllustrationSource(publicationID, name: name, now: { .now }, stillEligible: stillEligible, yield: yield)
-    }
-
-    func streamIllustrationSource(_ publicationID: UUID, name: String, now: () -> ContinuousClock.Instant,
-                                  stillEligible: @MainActor () -> Bool = { true }, yield: @escaping @MainActor (String) -> Void) async throws {
-        guard let id = currentSessionID else { throw CancellationError() }
-        let input = IllustrationInput(publicationID: publicationID.uuidString.lowercased(), name: name)
-        let body = try JSONEncoder().encode(input), path = AgentAPI.path(id, "/illustration-stream")
-        let limit = VisualWidget.LiveSource.maxStreamValueBytes, decoder = JSONDecoder()
-        // Allow a little scheduling skew around the broker's five-minute slice.
-        let renewalWindow: ClosedRange<Duration> = .seconds(295) ... .seconds(310)
-        lease: while true {
-            try checkIllustrationSession(id)
-            guard stillEligible() else { throw CancellationError() }
-            let start = now()
-            var receivedValue = false
-            // Pull on the owning task so cancellation reaches the in-flight socket read.
-            for try await data in api.transport.events("POST", path, body: body) {
-                try checkIllustrationSession(id)
-                guard data.count <= limit * 6 + 1024 else { throw ExecError("Illustration stream record is too large.") }
-                let record = try decoder.decode([String: String].self, from: data)
-                guard record.count == 1 else { throw ExecError("Invalid illustration stream record.") }
-                if let value = record["value"] {
-                    guard value.utf8.count <= limit else { throw ExecError("Illustration stream value is too large.") }
-                    receivedValue = true
-                    yield(value)
-                    try checkIllustrationSession(id)
-                } else if record["control"] == "end" {
-                    return // Do not read past the terminal marker into generic transport EOF.
-                } else if record["control"] == "renew", receivedValue,
-                          renewalWindow.contains(start.duration(to: now())) {
-                    continue lease // Fresh request and authorization, never a transport retry.
-                } else {
-                    throw ExecError("Invalid illustration stream record.")
-                }
-            }
-            try checkIllustrationSession(id)
-            throw ExecError("Illustration stream ended without a terminal record.")
+        guard let url = response["url"].string.flatMap(SitePublication.webURL) else {
+            throw ExecError("The backend returned an invalid site URL.")
         }
+        return url
     }
+
     private var failedImageIDs: Set<UUID> = []
     private var imageTask: Task<Void, Never>?
     private let sleepPrevention: SessionSleepPrevention
@@ -829,14 +784,13 @@ import CryptoKit
         let ref: AgentFile
         let byteCount: Int
         let digest: String
-        if FileAttachment.isVideo(file.name) {
-            guard let video = file.video else { throw ExecError("Attach the video again before sending.") }
-            uploadingVideo = true
-            defer { uploadingVideo = false }
-            let response = try await api.transport.uploadVideo(path, name: file.name, fromFile: video.url)
+        if let staged = file.staged {
+            uploadingFile = true
+            defer { uploadingFile = false }
+            let response = try await api.transport.uploadFile(path, name: file.name, fromFile: staged.url)
             ref = try JSONDecoder().decode(AgentFile.self, from: response)
-            byteCount = video.byteCount
-            digest = video.sha256
+            byteCount = staged.byteCount
+            digest = staged.sha256
         } else {
             let value = try await api.request("POST", path, .object([
                 "name": .string(file.name), "base64": .string(file.data.base64EncodedString())]))
@@ -924,6 +878,7 @@ import CryptoKit
                 }
                 var files: [String] = []
                 var audio: [String] = []
+                var nativeBytes = inputImages.reduce(0) { $0 + $1.data.count }
                 for file in inputFiles {
                     let ref: AgentFile
                     if let uploaded = uploadedFiles[file.id], uploaded.session == id {
@@ -935,10 +890,10 @@ import CryptoKit
                     }
                     let managedID = ref.id.uuidString.lowercased()
                     files.append(managedID)
-                    if FileAttachment.isAudio(ref.name) { audio.append(managedID) }
+                    if FileAttachment.isAudio(ref.name) { audio.append(managedID); nativeBytes += ref.byteCount }
                 }
                 guard canPrepareSubmission else { return }
-                let includeAudio = !audio.isEmpty && confirmsAudioTarget(modelAtSend, sessionID: id, operationID: steeringOperationID)
+                let includeAudio = !audio.isEmpty && audio.count <= 4 && nativeBytes <= ImageAttachment.maximumTotalBytes && confirmsAudioTarget(modelAtSend, sessionID: id, operationID: steeringOperationID)
                 struct Input: Encodable {
                     let operationID: String?
                     let text: String
@@ -1069,7 +1024,7 @@ import CryptoKit
         pendingCommands.removeAll()
         commandTask?.cancel()
         // A video can take arbitrarily long. Cancel only during preparation, never after dispatch.
-        if uploadingVideo { task?.cancel() }
+        if uploadingFile { task?.cancel() }
         // A submit may still be awaiting its receipt. Wait for its single request,
         // then target the operation actually accepted; never cancel by session alone.
         let pending = task

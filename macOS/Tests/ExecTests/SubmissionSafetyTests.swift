@@ -17,7 +17,7 @@ private actor SubmissionSafetyTransport: AgentTransport {
         return try await responses.request(method, path, body: body)
     }
     private(set) var cancelledVideo = false
-    func uploadVideo(_ path: String, name: String, fromFile url: URL) async throws -> Data {
+    func uploadFile(_ path: String, name: String, fromFile url: URL) async throws -> Data {
         let response = try await request("POST", path, body: nil)
         cancelledVideo = Task.isCancelled
         try Task.checkCancellation()
@@ -60,7 +60,7 @@ private actor SubmissionSafetyTransport: AgentTransport {
                 "byteCount": .number(1), "sha256": .string(String(repeating: "0", count: 64))]))
             store.draftFiles = files
             store.send()
-            try await SessionLifecycleTests.wait("held video upload") { await transport.waiting }
+            try await SessionLifecycleTests.wait("held file upload") { await transport.waiting }
             if stop { store.stop() }
             await transport.finish()
             await store.waitUntilIdle()

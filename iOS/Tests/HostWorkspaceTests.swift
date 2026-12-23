@@ -241,7 +241,16 @@ private func checkpoint(catalog: String = "1", session: String = "1", epoch: Str
         try await until { store.lastChangeNotification == updated }
         XCTAssertTrue(store.canModifyHost)
         XCTAssertEqual(store.conversations.first?["title"].string, "Now running")
-        XCTAssertFalse(store.canDeleteConversation(try XCTUnwrap(store.conversations.first)))
+        // A current, running session can be deleted after confirmation. The
+        // earlier stale attempt must not be replayed as part of catching up.
+        let current = try XCTUnwrap(store.conversations.first)
+        XCTAssertEqual(current["operation"]["state"].string, "running")
+        XCTAssertTrue(store.canDeleteConversation(current))
+        let caughtUp = await a.base.requests
+        XCTAssertFalse(caughtUp.contains("DELETE /v1/conversations/session"))
+        await store.deleteConversation(current.id)
+        let confirmed = await a.base.requests
+        XCTAssertEqual(confirmed.filter { $0 == "DELETE /v1/conversations/session" }.count, 1)
     }
 
     func testColdTranscriptOpenedDuringWarmReconnectLoadsEvenForUnchangedNotice() async throws {

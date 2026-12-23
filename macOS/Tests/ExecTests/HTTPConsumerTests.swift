@@ -2,34 +2,29 @@ import AppKit
 import Network
 
 @MainActor struct HTTPConsumerTests {
-    func liveImageResponseBoundary() async throws {
-        typealias Source = VisualWidget.LiveSource
-        let image = Source(name: "map", kind: .image, source: "map.jpg")
-        let jpeg = "data:image/jpeg;base64,", png = "data:image/png;base64,"
-        let encodedCount = 89_478_488 // Padded base64 of exactly 64 MiB.
-        let length = #"{"value":""}"#.utf8.count + jpeg.utf8.count + encodedCount
-        var response = Data("HTTP/1.1 200 OK\r\nContent-Length: \(length)\r\n\r\n".utf8)
-        response.append(contentsOf: (#"{"value":""# + jpeg).utf8)
-        response.append(Data(repeating: 65, count: encodedCount - 2))
-        response.append(contentsOf: #"=="}"#.utf8)
-        let peer = try HTTPTestPeer(redirect: false, response: response)
-        defer { peer.close() }
-        let port = try await peer.port()
-        let transport: any AgentTransport = HTTPAgentTransport(port: port)
-        let path = AgentAPI.path(UUID(), "/illustration-source")
-        let data = try await transport.request("POST", path, body: Data("{}".utf8), responseLimit: image.responseByteLimit)
-        let record = try JSONDecoder().decode([String: String].self, from: data)
-        guard var value = record["value"] else { throw CheckFailure(description: "Missing image") }
-        try expect(Source.acceptsImageURL(value))
-        value.removeLast(2)
-        value.append("A=") // One raw byte over, but still the same base64 length.
-        try expect(!Source.acceptsImageURL(value))
-        try expect(Source.acceptsImageURL(png + "AA=="))
-        try expect(!Source.acceptsImageURL("data:image/svg+xml;base64,AA=="))
-        for kind in [Source.Kind.text, .script] {
-            let source = Source(name: "other", kind: kind, source: "other")
-            try expect(source.responseByteLimit == #"{"value":""}"#.utf8.count + 4 * 1024 * 1024 * (kind == .text ? 2 : 6))
+    func siteLookup() async throws {
+        let address = "http://127.0.0.1:49152/deck/Slide%201.html?mode=large#intro"
+        let peer = try HTTPTestPeer { _ in
+            HTTPTestPeer.reply(#"{"url":"\#(address)"}"#, type: "application/json")
         }
+        defer { peer.close() }
+        let transport = HTTPAgentTransport(port: try await peer.port(), token: AgentIntegrationTests.apiToken,
+                                           nativeToken: AgentIntegrationTests.nativeToken)
+        let store = ChatStore(provider: AgentAccounts(api: AgentAPI(transport: transport)))
+        defer { store.closePresentation() }
+        let snapshot = try AgentIntegrationTests.fixture(state: "completed", result: true).decoded(AgentSnapshot.self)
+        try store.apply(snapshot)
+        let site = SitePublication(messageID: UUID(), path: "$SESSION/deck/Slide 1.html", root: "$SESSION", preferredHeight: 420)
+        let url = try await store.siteURL(for: site)
+        try expect(url.absoluteString == address && peer.requests.count == 1)
+        let request = peer.requests[0]
+        try expect(request.hasPrefix("POST /v1/conversations/\(snapshot.id.uuidString.lowercased())/site HTTP/1.1"))
+        try expect(request.contains("Authorization: Bearer \(AgentIntegrationTests.apiToken)"))
+        try expect(!request.contains("X-Exec-Native-Token"))
+        let body = request.components(separatedBy: "\r\n\r\n").last ?? ""
+        try expect(try JSONDecoder().decode([String: String].self, from: Data(body.utf8)) == [
+            "messageId": site.messageID.uuidString.lowercased()
+        ])
     }
 
     func redirectsAndInterruptedMutationsAreNotReplayed() async throws {
@@ -105,9 +100,8 @@ import Network
     }
 }
 
-/// Tiny TCP fixture, not a second API implementation. Reads one bounded synthetic request,
-/// then drops it after acceptance or sends a redirect. Never contacts a provider.
-@MainActor private final class HTTPTestPeer {
+/// Loopback only. Synthetic tool API and site responses never contact a provider.
+@MainActor final class HTTPTestPeer {
     private let listener: NWListener
     private var connections: [NWConnection] = []
     private(set) var requests: [String] = []
@@ -115,8 +109,13 @@ import Network
     private var failed = false
     private var cancelled = false
     private let redirect: Bool
-    private let response: Data?
-    init(redirect: Bool, response: Data? = nil) throws {
+    private let response: ((String) -> Data)?
+
+    static func reply(_ body: String, type: String = "text/html", status: String = "200 OK") -> Data {
+        Data("HTTP/1.1 \(status)\r\nContent-Type: \(type); charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)".utf8)
+    }
+
+    init(redirect: Bool = false, response: ((String) -> Data)? = nil) throws {
         self.response = response
         self.redirect = redirect
         let parameters = NWParameters.tcp
@@ -154,10 +153,17 @@ import Network
                 var data = data
                 if let bytes { data.append(bytes) }
                 guard data.count <= 8192 else { connection.cancel(); return }
-                if let boundary = data.range(of: Data("\r\n\r\n".utf8)), data.count >= boundary.upperBound + 2 {
-                    self.requests.append(String(decoding: data, as: UTF8.self))
+                if let boundary = data.range(of: Data("\r\n\r\n".utf8)) {
+                    let request = String(decoding: data, as: UTF8.self)
+                    let length = request.components(separatedBy: "\r\n").first { $0.hasPrefix("Content-Length: ") }
+                        .flatMap { Int($0.dropFirst("Content-Length: ".count)) } ?? 0
+                    guard data.count - boundary.upperBound >= length else {
+                        if !ended { self.receive(connection, data: data) } else { connection.cancel() }
+                        return
+                    }
+                    self.requests.append(request)
                     if let response = self.response {
-                        connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
+                        connection.send(content: response(request), completion: .contentProcessed { _ in connection.cancel() })
                     } else if self.redirect, let port = self.listener.port?.rawValue {
                         let response = Data("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:\(port)/v1/stolen\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
                         connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })

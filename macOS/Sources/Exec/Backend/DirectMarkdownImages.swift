@@ -13,7 +13,6 @@ import UniformTypeIdentifiers
 
     private typealias Preview = (raster: CGImage, original: Data)
 
-    private static let sourceLimit = 64
     // Shared by the decoded thumbnails and their original compressed bytes.
     private static let cacheByteLimit = 480 * 1024 * 1024
     private var conversationID: UUID?
@@ -22,6 +21,7 @@ import UniformTypeIdentifiers
     @ObservationIgnored private var queue: [(MarkdownImageSource, String)] = []
     @ObservationIgnored private var worker: Task<Void, Never>?
     @ObservationIgnored private var cachedBytes = 0
+    @ObservationIgnored private var cached: [(source: MarkdownImageSource, bytes: Int)] = []
 
     func connect(_ id: UUID, transport: any AgentTransport) {
         guard conversationID != id else { return }
@@ -39,6 +39,7 @@ import UniformTypeIdentifiers
     func clear() {
         stopWorker()
         states.removeAll()
+        cached.removeAll()
         cachedBytes = 0
     }
 
@@ -56,7 +57,7 @@ import UniformTypeIdentifiers
 
     func state(for source: MarkdownImageSource) -> State {
         if let state = states[source] { return state }
-        return conversationID != nil && states.count < Self.sourceLimit ? .available : .unavailable
+        return conversationID != nil ? .available : .unavailable
     }
 
     /// Enqueue a direct image when visible in the transcript or selected in its gallery.
@@ -95,15 +96,18 @@ import UniformTypeIdentifiers
     }
 
     private func finish(_ source: MarkdownImageSource, preview: Preview?) {
-        if let preview {
-            let bytes = preview.raster.bytesPerRow * preview.raster.height + preview.original.count
-            if bytes <= Self.cacheByteLimit - cachedBytes {
-                cachedBytes += bytes
-                states[source] = .loaded(NSImage(cgImage: preview.raster, size: .zero), preview.original)
-                return
-            }
+        guard let preview else { states[source] = .unavailable; return }
+        let bytes = preview.raster.bytesPerRow * preview.raster.height + preview.original.count
+        // The budget bounds retained data, not the number of images a conversation
+        // can display. An evicted image can load again when drawn.
+        while cachedBytes + bytes > Self.cacheByteLimit, !cached.isEmpty {
+            let oldest = cached.removeFirst()
+            states[oldest.source] = nil
+            cachedBytes -= oldest.bytes
         }
-        states[source] = .unavailable
+        cached.append((source, bytes))
+        cachedBytes += bytes
+        states[source] = .loaded(NSImage(cgImage: preview.raster, size: .zero), preview.original)
     }
 
     private nonisolated static func fetch(_ source: String, endpoint: String, transport: any AgentTransport) async throws -> Preview {

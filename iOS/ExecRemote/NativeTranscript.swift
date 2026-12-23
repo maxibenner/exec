@@ -21,14 +21,14 @@ struct NativeTranscript: UIViewControllerRepresentable {
     let hasEarlier: Bool
     let loadEarlier: @MainActor () async -> Void
     typealias ImageData = @MainActor (String, String, MarkdownImageSource, Bool) async throws -> (Data, String)?
-    typealias IllustrationImage = @MainActor (String, RemoteTranscriptRow.IllustrationImages, String, Bool) async throws -> String?
+    typealias SiteRead = @MainActor @Sendable (String, UUID, String?, UInt64, UInt32) async throws -> Data
     typealias ImageRatio = @MainActor (String, String, MarkdownImageSource) async -> CGFloat?
     typealias LocalPhoto = (id: UUID, data: Data, mime: String, preview: Data?)
     typealias LocalImage = @MainActor (String, String, UUID) -> LocalPhoto?
     var imageData: ImageData = { _, _, _, _ in nil }
     var imageRatio: ImageRatio = { _, _, _ in nil }
     var localImage: LocalImage = { _, _, _ in nil }
-    var illustrationImage: IllustrationImage = { _, _, _, _ in nil }
+    var siteRead: SiteRead = { _, _, _, _, _ in throw CancellationError() }
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeUIViewController(context: Context) -> UITableViewController {
         let controller = TranscriptViewController(style: .plain)
@@ -57,7 +57,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
         context.coordinator.imageData = imageData
         context.coordinator.imageRatio = imageRatio
         context.coordinator.localImage = localImage
-        context.coordinator.illustrationImage = illustrationImage
+        context.coordinator.siteRead = siteRead
         table.contentInset.bottom = bottomPadding + 12
         table.verticalScrollIndicatorInsets.bottom = bottomPadding
         table.configureEarlierHistory(conversationID: conversationID, hasEarlier: hasEarlier, loadEarlier: loadEarlier)
@@ -83,11 +83,12 @@ struct NativeTranscript: UIViewControllerRepresentable {
         var imageData: ImageData = { _, _, _, _ in nil }
         var imageRatio: ImageRatio = { _, _, _ in nil }
         var localImage: LocalImage = { _, _, _ in nil }
-        var illustrationImage: IllustrationImage = { _, _, _, _ in nil }
+        var siteRead: SiteRead = { _, _, _, _, _ in throw CancellationError() }
         var photoSaver = TranscriptPhotoSaver()
         fileprivate let imagePresenter = TranscriptImagePresenter()
         private var source: UITableViewDiffableDataSource<Int, String>?
         private var items: [String: RemoteTranscriptRow] = [:]
+        private var browsers: [String: MobileSiteBrowser] = [:]
         private var expanded: Set<String> = []
         private var imageAspectRatios: [UUID: CGFloat] = [:]
         private var measuredHeights: [String: CGFloat] = [:]
@@ -165,42 +166,18 @@ struct NativeTranscript: UIViewControllerRepresentable {
                         self.configure(tile, source: source, label: label, ratio: ratio, messageID: id, scope: scope)
                     }
                     return cell
-                case let .illustration(html, revision, caption):
+                case let .site(site):
                     let cell = table.dequeueReusableCell(withIdentifier: "tool", for: path)
-                    let scope = self.currentUpdate?.imageScope, publication = item.illustrationImages
-                    let cid = self.imagePresenter.conversationID
-                    cell.accessibilityIdentifier = "transcript-illustration-\(id)"
-                    let load: IllustrationImageLoader = { [weak self, weak cell] name, cacheOnly in
-                        guard let self, let cid, let scope, let publication, publication.names.contains(name) else { return nil }
-                        @MainActor func current() -> Bool {
-                            !Task.isCancelled && self.imagePresenter.scope == scope && self.items[id]?.illustrationImages == publication
-                                && cell?.accessibilityIdentifier == "transcript-illustration-\(id)"
-                        }
-                        guard current() else { throw CancellationError() }
-                        let url = try await self.illustrationImage(cid, publication, name, cacheOnly)
-                        guard current() else { throw CancellationError() }
-                        return url
+                    let scope = self.currentUpdate?.imageScope, cid = self.imagePresenter.conversationID
+                    let read = self.siteRead
+                    cell.accessibilityIdentifier = "transcript-site-\(id)"
+                    let browser = self.browsers[id] ?? MobileSiteBrowser(site: site) { path, offset, length in
+                        guard let cid else { throw CancellationError() }
+                        return try await read(cid, site.messageID, path, offset, length)
                     }
-                    let openImage: IllustrationImageOpener = { [weak self, weak cell] data, label, web, rect in
-                        guard let self, let scope, cell?.window != nil,
-                              cell?.accessibilityIdentifier == "transcript-illustration-\(id)",
-                              case let .illustration(_, current, _)? = self.items[id]?.content, current == revision else { return }
-                        let source: TranscriptImagePresenter.Source = { [weak self, weak web, weak cell, bounds = web.bounds] in
-                            guard let self, self.imagePresenter.scope == scope,
-                                  case let .illustration(_, current, _)? = self.items[id]?.content, current == revision,
-                                  let web, web.bounds == bounds, let cell, web.isDescendant(of: cell),
-                                  cell.accessibilityIdentifier == "transcript-illustration-\(id)" else { return nil }
-                            return (web, rect)
-                        }
-                        self.imagePresenter.show(data, mime: data.first == 0x89 ? "image/png" : "image/jpeg",
-                                                 action: .preview(label, source), in: scope)
-                    }
+                    self.browsers[id] = browser
                     cell.contentConfiguration = UIHostingConfiguration {
-                        VStack(alignment: .leading, spacing: 8) {
-                            MobileIllustration(source: html, imageNames: publication?.names ?? [], loadImage: load, onOpenImage: openImage)
-                                .id(revision).id(id).id(scope)
-                            Text(verbatim: caption).font(.footnote).foregroundStyle(.secondary).textSelection(.enabled)
-                        }
+                        MobileSite(site: site, browser: browser).id(site).id(scope)
                     }.margins(.horizontal, TranscriptMessageStyle.rowInset)
                     return cell
                 case let .toolRun(count, open):
@@ -377,11 +354,14 @@ struct NativeTranscript: UIViewControllerRepresentable {
                 }
             }
             let changed = projected.filter {
-                previousIDs.contains($0.id) && (scopeChanged || $0 != items[$0.id] || changedImageRows.contains($0.id))
+                previousIDs.contains($0.id) && (scopeChanged || (initial && browsers[$0.id] != nil) || $0 != items[$0.id] || changedImageRows.contains($0.id))
             }.map(\.id)
             // UIKit cannot reconfigure a MessageCell into a hosting cell (or vice versa)
             // when the same result transitions between metadata and a verified preview.
             let replacements = Set(changed.filter { (items[$0]?.message == .null) != (next[$0]?.message == .null) })
+            for id in Array(browsers.keys) where initial || scopeChanged || items[id] != next[id] {
+                browsers.removeValue(forKey: id)?.stop()
+            }
             items = next
             if validSnapshot {
                 presentation?.toolRunIDs = Set(projected.compactMap { row in
@@ -420,7 +400,7 @@ struct NativeTranscript: UIViewControllerRepresentable {
         private func resetVisibleImages(_ table: TranscriptTableView) {
             for cell in table.visibleCells {
                 if let message = cell as? MessageCell { message.resetImages() }
-                else if cell.accessibilityIdentifier?.hasPrefix("transcript-illustration-") == true {
+                else if cell.accessibilityIdentifier?.hasPrefix("transcript-site-") == true {
                     cell.contentConfiguration = nil
                 }
             }
@@ -429,6 +409,8 @@ struct NativeTranscript: UIViewControllerRepresentable {
             savePresentation(table)
             imagePresenter.setOwner(nil, generation: nil)
             resetVisibleImages(table)
+            browsers.values.forEach { $0.stop() }
+            browsers.removeAll()
             attached = false
             pendingUpdate = nil; currentUpdate = nil; source = nil; saveViewState = nil
             table.stopEarlierHistory()

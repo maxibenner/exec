@@ -13,7 +13,7 @@
 <key>NSPhotoLibraryAddUsageDescription</key><string>Save transcript images you choose to your photo library.</string>
 <key>NSCameraUsageDescription</key><string>Scan a pairing QR code or take a photo to attach to a message.</string>
 <key>NSLocalNetworkUsageDescription</key><string>Connect directly to your Exec agent or development relay on the local network.</string>
-<key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
+<key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/><key>NSAllowsArbitraryLoadsInWebContent</key><true/></dict>
 <key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
 <key>UILaunchScreen</key><dict/>
 <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string></array>

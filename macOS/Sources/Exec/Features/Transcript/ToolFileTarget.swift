@@ -8,7 +8,8 @@ struct ToolFileTarget {
     private let components: [Substring]
 
     init?(path: String) {
-        guard !path.hasPrefix("/"), path.utf8.count <= 4096, !path.contains("\\"),
+        guard !path.hasPrefix("/"), !path.hasPrefix("$SESSION/"), !path.hasPrefix("$WORKSPACE/"),
+              path.utf8.count <= 4096, !path.contains("\\"),
               path.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
         let components = path.split(separator: "/")
         guard let last = components.last, last != ".", !components.contains(".."),

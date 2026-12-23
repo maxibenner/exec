@@ -11,9 +11,9 @@ private actor AudioFilesTransport: AgentTransport {
     init(holdUpload: Bool = false) { self.holdUpload = holdUpload }
     func release() { holdUpload = false; held?.resume(); held = nil }
 
-    func uploadVideo(_ path: String, name: String, fromFile url: URL) async throws -> Data {
+    func uploadFile(_ path: String, name: String, fromFile url: URL) async throws -> Data {
         let bytes = try Data(contentsOf: url)
-        try expect(bytes == Data("not-audio.mp4".utf8))
+        try expect(name == url.lastPathComponent || bytes == Data(name.utf8) || name == "clip.WAV")
         try await recordFile(path, name: name, bytes: bytes)
         return try await wire.request("POST", path, body: nil)
     }
@@ -110,24 +110,18 @@ private actor AudioFilesTransport: AgentTransport {
         defer { store.closePresentation() }
         await store.importAttachments { try AttachmentDrop.loadFile(url) }?.value
         let files = store.draftFiles
-        try expect(files.count == 1 && files[0].data.count == 30 * mib && store.error == nil)
+        try expect(files.count == 1 && files[0].data.isEmpty && files[0].staged?.byteCount == 30 * mib && store.error == nil)
 
         let image = ImageAttachment(name: "image.png", mediaType: "image/png", data: Data(repeating: 0, count: 2 * mib + 1))
         await store.importAttachments { AttachmentDrop.Batch(images: [image]) }?.value
-        try expect(store.error != nil && store.draftFiles == files && store.draftImages.isEmpty)
-        // Submit independently rechecks a draft even when it didn't go through the importer.
-        store.draftImages = [image]
-        store.send(); await store.waitUntilIdle()
-        let writes = await transport.wire.requests.filter { $0.method == "POST" }
-        try expect(store.error != nil && writes.isEmpty && store.draftFiles == files && store.draftImages == [image])
+        try expect(store.error == nil && store.draftFiles == files && store.draftImages == [image])
 
         store.draftImages = []
         store.send(); await store.waitUntilIdle()
         try expect(store.error == nil && store.draftFiles.isEmpty)
         try await expectInput(transport, files: files, audioAt: [0])
-        let upload = await transport.wire.requests.first { $0.path == path + "/files" }?.body
-        let envelope = #"{"name":"clip.WAV","base64":""}"#.utf8.count
-        try expect(upload?.count == 40 * mib + envelope)
+        let upload = await transport.wire.requests.first { $0.path == path + "/files" }
+        try expect(upload != nil && upload?.body == nil)
     }
 
     func solAndUnknownSendOrdinaryFiles() async throws {

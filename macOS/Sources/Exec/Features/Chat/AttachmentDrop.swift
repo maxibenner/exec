@@ -8,9 +8,7 @@ enum AttachmentDrop {
         var files: [FileAttachment] = []
     }
     @MainActor static func load(_ providers: [NSItemProvider], existingImages: Int) async throws -> Batch {
-        guard !providers.isEmpty, providers.count <= ImageAttachment.maximumCount + FileAttachment.maximumCount else {
-            throw ExecError("Drop up to 600 images and four files.")
-        }
+        guard !providers.isEmpty else { return Batch() }
         // Resolve URL types before decoding: ordinary files do not lower image resolution.
         var urls: [Int: URL] = [:]
         var imageCount = existingImages
@@ -50,22 +48,12 @@ enum AttachmentDrop {
             throw ExecError("Attach regular files, not folders, packages, or symbolic links.")
         }
         let name = url.lastPathComponent
-        if FileAttachment.isVideo(name) {
+        if FileAttachment.isVideo(name) || values.contentType?.conforms(to: .image) != true || (values.fileSize ?? 0) > ImageAttachment.maximumTotalBytes {
             var attachment = FileAttachment(name: name)
             try FileAttachment.validate([attachment])
-            attachment.video = try StagedVideo(copying: url)
+            attachment.staged = try StagedFile(copying: url)
             return Batch(files: [attachment])
         }
-        if values.contentType?.conforms(to: .image) == true {
-            return Batch(images: [try ImageDrop.loadFile(url, maximumSide: maximumSide)])
-        }
-        let limit = ImageAttachment.maximumTotalBytes
-        guard (values.fileSize ?? Int.max) <= limit else { throw ExecError(FileAttachment.sizeLimitMessage) }
-        let file = try FileHandle(forReadingFrom: url)
-        defer { try? file.close() }
-        let data = try file.read(upToCount: limit + 1) ?? Data()
-        let attachment = FileAttachment(name: name, data: data)
-        try FileAttachment.validate([attachment])
-        return Batch(files: [attachment])
+        return Batch(images: [try ImageDrop.loadFile(url, maximumSide: maximumSide)])
     }
 }

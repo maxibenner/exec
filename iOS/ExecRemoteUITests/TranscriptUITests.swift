@@ -108,9 +108,6 @@ import XCTest
         XCTAssertTrue(app.buttons["Save Image to Files"].exists)
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.1)).tap() // Dismiss without writing to Photos.
         checkPreview(tapping: tile, exerciseGestures: true)
-        if #available(iOS 18.4, *) { // Earlier renderers deliberately disable illustration interaction.
-            checkPreview(tapping: table.cells["transcript-illustration-board"].webViews.images["Illustration tile"])
-        }
     }
 
     func testSentAndQueuedPasteBadgesOpenOriginalText() {

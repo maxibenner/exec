@@ -1,0 +1,114 @@
+import ExecTranscript
+import WebKit
+
+@MainActor struct SiteTests {
+    func resultProjection() throws {
+        let pendingID = UUID(), resultID = UUID(), path = "$SESSION/展示 deck/index.html"
+        let details: AgentJSON = .object(["type": .string("site"), "path": .string(path),
+                                          "root": .string("$SESSION"), "preferredHeight": .number(730)])
+        func row(_ marker: AgentJSON, name: String = "show_file", outcome: String = "completed") throws -> Message {
+            var snapshot = try AgentIntegrationTests.fixture(state: "completed", result: true).decoded(AgentSnapshot.self)
+            let plan: AgentJSON = .object([
+                "id": .string(UUID().uuidString), "role": .string("assistant"), "text": .string(""), "status": .string("completed"),
+                "calls": .array([.object(["id": .string("show"), "name": .string(name), "arguments": .object(["path": .string(path)])])])
+            ])
+            let result: AgentJSON = .object([
+                "id": .string(resultID.uuidString), "role": .string("tool"), "callID": .string("show"),
+                "text": .string("Tool output"), "outcome": .string(outcome), "details": marker
+            ])
+            snapshot.messages = try AgentJSON.array([plan, result]).decoded([AgentMessage].self)
+            var pendingIDs = ["show": pendingID]
+            let messages = try snapshot.transcript(images: [:], pendingIDs: &pendingIDs)
+            try expect(snapshot.imageReferences.isEmpty)
+            return messages[1]
+        }
+        let message = try row(details)
+        guard case let .site(site) = message.transcriptToolOutput else { throw CheckFailure(description: "Missing site") }
+        try expect(message.id == pendingID && site.messageID == resultID)
+        try expect(site.path == path && site.root == "$SESSION" && site.preferredHeight == 730)
+        var layout = TranscriptLayout()
+        layout.update(messages: [message], width: 640)
+        try expect(layout.heights[0] >= 730)
+        let minimal = try row(.object(["type": .string("site"), "path": .string("/tmp/plot.png"),
+                                       "root": .null, "preferredHeight": .null]))
+        try expect(minimal.isVisibleInTranscript && minimal.toolResult?.site?.preferredHeight == nil)
+        for outcome in ["running", "failed", "interrupted", "denied"] {
+            try expect(try !row(details, outcome: outcome).isVisibleInTranscript)
+        }
+        try expect(try !row(.object(["type": .string("site")])).isVisibleInTranscript)
+        try expect(try !row(.object(["type": .string("html"), "path": .string(path)])).isVisibleInTranscript)
+        let inspection = try row(details, name: "inspect_file")
+        try expect(!inspection.isVisibleInTranscript && !inspection.text.contains("Tool output"))
+    }
+
+    func resolveSite() async throws {
+        let transport = FakeAgentTransport()
+        let store = ChatStore(provider: AgentAccounts(api: AgentAPI(transport: transport)))
+        defer { store.closePresentation() }
+        let snapshot = try AgentIntegrationTests.fixture(state: "completed", result: true).decoded(AgentSnapshot.self)
+        try store.apply(snapshot)
+        let endpoint = AgentAPI.path(snapshot.id, "/site")
+        let online = SitePublication(messageID: UUID(), path: "https://example.invalid/deck?v=1#slide", root: nil, preferredHeight: nil)
+        let direct = try await store.siteURL(for: online)
+        let requests = await transport.requests
+        try expect(direct.absoluteString == online.path && requests.isEmpty)
+        let local = SitePublication(messageID: UUID(), path: "deck.html", root: nil, preferredHeight: nil)
+        for address in ["file:///tmp/index.html", "javascript:void(0)", "https://user:pass@example.invalid", "relative.html"] {
+            try await transport.reply(endpoint, .object(["url": .string(address)]))
+            do {
+                _ = try await store.siteURL(for: local)
+                throw CheckFailure(description: "An invalid site URL reached the browser")
+            } catch is ExecError {}
+        }
+    }
+
+    func markdownPaths() async throws {
+        let transport = FakeAgentTransport(), images = DirectMarkdownImages(), id = UUID()
+        images.connect(id, transport: transport)
+        defer { images.disconnect() }
+        let pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPgEpEDAABoAD1UCKP3AAAAAElFTkSuQmCC"
+        try await transport.reply(AgentAPI.path(id, "/markdown-image"), .object(["base64": .string(pixel)]))
+        let paths = (1...149).map { "$SESSION/slides/\($0).png" } + ["/Users/me/Application Support/session/Föhn.png"]
+        let markdown = paths.map { "![Slide](<\($0)>)" }.joined(separator: " ")
+        let sources = MarkdownDocument.parse(markdown).flatMap(\.imageReferences).map(\.source)
+        try expect(sources == paths.map(MarkdownImageSource.workspace))
+        for source in sources { images.display(source) }
+        try await SessionLifecycleTests.wait("Last Markdown image") {
+            if case .loaded = images.state(for: sources[149]) { true } else { false }
+        }
+        let requests = await transport.requests
+        try expect(try requests.map { try JSONDecoder().decode(AgentJSON.self, from: $0.body ?? Data())["source"].string } == paths)
+    }
+
+    /// Run with the UI checks. No external site, credentials, or live backend.
+    func browserLoadsSite() async throws {
+        let peer = try HTTPTestPeer { request in
+            if request.hasPrefix("GET /deck/ ") {
+                return HTTPTestPeer.reply("<style>body{height:4000px}</style><script type=module src='./app.js'></script>")
+            }
+            if request.hasPrefix("GET /deck/app.js ") {
+                return HTTPTestPeer.reply("""
+                    const data = await (await fetch('./data.json')).json();
+                    if (top === self && !window.webkit?.messageHandlers?.exec) document.title = data.title;
+                    """, type: "text/javascript")
+            }
+            if request.hasPrefix("GET /deck/data.json ") { return HTTPTestPeer.reply(#"{"title":"Loaded"}"#, type: "application/json") }
+            return HTTPTestPeer.reply("Not found", status: "404 Not Found")
+        }
+        defer { peer.close() }
+        let url = URL(string: "http://127.0.0.1:\(try await peer.port())/deck/")!
+        let browser = SiteBrowser(), web = browser.webView
+        web.frame = NSRect(x: 0, y: 0, width: 500, height: 300)
+        try expect(!web.configuration.websiteDataStore.isPersistent && web.configuration.userContentController.userScripts.isEmpty)
+        await browser.open { url }
+        try await SessionLifecycleTests.wait("WebKit module and fetch") { web.title == "Loaded" }
+        try expect(browser.error == nil && web.url == url)
+        try expect(peer.requests.allSatisfy { !$0.lowercased().contains("authorization:") && !$0.lowercased().contains("x-exec-native-token:") })
+        let scrolled = try await web.evaluateJavaScript("scrollTo(0, 400); scrollY > 0")
+        try expect(scrolled as? Bool == true)
+        await browser.open { url.appendingPathComponent("missing") }
+        try await SessionLifecycleTests.wait("HTTP error") { browser.error?.contains("404") == true }
+        await browser.open { url }
+        try await SessionLifecycleTests.wait("Reload") { web.title == "Loaded" && browser.error == nil && web.url == url }
+    }
+}

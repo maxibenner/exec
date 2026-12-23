@@ -20,7 +20,6 @@ final class ToolDisplayMetadataTests: XCTestCase {
             ("web_search", "Search the web", "globe", "Web search"),
             ("fetch_content", "Fetch web page", "doc.text", "Fetch page"),
             ("generate_image", "Generate image", "photo", "Generate image"),
-            ("create_illustration", "Create Illustration", "chart.xyaxis.line", "Create Illustration"),
             ("show_file", "Show File", "rectangle.on.rectangle", "Show File"),
             ("take_screenshot", "Take screenshot", "camera", "Screenshot"),
             ("annotate_screen", "Annotate screen", "pencil.tip", "Annotate screen"),
@@ -58,50 +57,12 @@ final class ToolDisplayMetadataTests: XCTestCase {
         XCTAssertEqual(shell.inputs, [.init(title: "Command", text: "swift test")])
     }
 
-    func testIllustrationNeverFallsBackToDraftArgumentsOrResultText() {
-        for arguments in [#"{"path":"chart.html","expected_revision":"new","html":"<output>draft</output>"}"#, #"{"html":"<output>"#] {
-            for outcome in [nil, "running", "completed", "failed"] as [String?] {
-                let result = outcome.map { ToolDisplayResult(text: "Tool error: <output>draft</output>", outcome: $0) }
-                let draft = ToolPresentation(name: "create_illustration", arguments: arguments, result: result)
-                XCTAssertNil(draft.summary)
-                XCTAssertTrue(draft.inputs.isEmpty)
-                XCTAssertFalse(draft.showsOutput)
-                XCTAssertEqual(draft.output, "")
-            }
-        }
-    }
-
-    func testHTMLDraftAndPublicationShowMetadataInsteadOfRawArguments() {
-        let write = #"{"name":"chart.html","expected_revision":"new","html":"<script>draw()</script>"}"#
-        let publish = #"{"name":"chart.html","title":"Trend","summary":"Sales increased."}"#
-        for outcome in [nil, "running", "completed", "failed"] as [String?] {
-            let result = outcome.map { ToolDisplayResult(text: "Result", outcome: $0) }
-            let draft = ToolPresentation(name: "write_html", arguments: write, result: result)
-            XCTAssertEqual(draft.summary, "chart.html")
-            XCTAssertTrue(draft.inputs.isEmpty)
-            let show = ToolPresentation(name: "show_html", arguments: publish, result: result)
-            XCTAssertEqual(show.summary, "Trend · chart.html")
-            XCTAssertEqual(show.inputs, result == nil ? [.init(title: "Summary", text: "Sales increased.")] : [])
-            for name in ["write_html", "read_html", "inspect_html", "show_html", "show_visual"] {
-                XCTAssertTrue(ToolPresentation(name: name, arguments: "{<script>", result: result).inputs.isEmpty)
-            }
-        }
-        let source = "<body>Chart</body>"
-        let read = ToolPresentation(name: "read_html", arguments: #"{"name":"chart.html"}"#, result: .init(text: source))
-        XCTAssertEqual(read.summary, "chart.html")
-        XCTAssertEqual(read.output, source)
-        XCTAssertEqual(read.outputTitle, "Draft source")
-        let inspect = ToolPresentation(name: "inspect_html", arguments: #"{"name":"chart.html"}"#, result: .init(text: "No diagnostics"))
-        XCTAssertEqual(inspect.summary, "chart.html")
-        XCTAssertEqual(inspect.output, "No diagnostics")
-    }
-
-    func testHistoricalVisualizationStillHasMetadataButIsNotSelectable() {
-        let legacy = ToolPresentation(name: "show_visual", arguments: #"{"title":"Chart","html":"<svg/>"}"#)
-        XCTAssertEqual(legacy.title, "Visualization")
-        XCTAssertEqual(legacy.summary, "Chart")
-        XCTAssertTrue(legacy.inputs.isEmpty)
-        XCTAssertFalse(ToolDisplayMetadata.all.contains { $0.name == "show_visual" })
+    func testPrivateInspectionDoesNotPublishTheSample() {
+        let result = ToolDisplayResult(text: "private page text", outcome: "completed")
+        let card = ToolPresentation(name: "inspect_file", arguments: #"{"path":"deck/index.html"}"#, result: result)
+        XCTAssertEqual(card.summary, "deck/index.html")
+        XCTAssertTrue(card.inputs.isEmpty)
+        XCTAssertFalse(card.output.contains(result.text))
     }
 
     func testUnknownToolFallbackKeepsRawNameArgumentsAndResult() {

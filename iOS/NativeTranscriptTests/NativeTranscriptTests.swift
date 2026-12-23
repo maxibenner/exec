@@ -1,4 +1,3 @@
-import CryptoKit
 import Photos
 import XCTest
 import UIKit
@@ -14,7 +13,7 @@ import ExecTranscript
 }
 
 /// Logic-test runner only: this target compiles the transcript, not the app,
-/// RemoteStore or DeviceStore. No account, network, user defaults or screenshots.
+/// RemoteStore or DeviceStore. No account, external network, user defaults or screenshots.
 @MainActor final class NativeTranscriptTests: XCTestCase {
     private let toolID = "tool:result-second"
     private func snapshot(lines: Int = 50) -> RemoteJSON {
@@ -97,48 +96,52 @@ import ExecTranscript
         XCTAssertEqual(footer.frame.height, height, accuracy: 0.5, "A long status must remain on one line")
     }
 
-    func testTallHTMLIllustrationFillsTranscriptRowWithoutNestedScrolling() async throws {
+    func testScrollableSiteLoadsRelativeModuleAndManyAssetsFromLoopback() async throws {
         let (window, table, coordinator) = mount()
         defer { coordinator.detach(table); window.isHidden = true }
-        let height = 6000
-        let html = "<!doctype html><body style='margin:0'><main style='height:\(height)px'>Tall illustration</main></body>"
-        let revision = SHA256.hash(data: Data(html.utf8)).map { String(format: "%02x", $0) }.joined()
-        let args: RemoteJSON = .object(["path": .string("tall.html"), "revision": .string(revision),
-                                        "title": .string("Tall illustration"), "summary": .string("Full height")])
-        let call: RemoteJSON = .object(["id": .string("show"), "name": .string("show_file"), "arguments": args])
-        let details: RemoteJSON = .object(["type": .string("html"), "version": .number(1), "name": .string("tall.html"),
-                                           "revision": .string(revision), "source": .string(html)])
+        let mid = UUID(), entry = "/deck%20one/index.html"
+        let html = """
+            <!doctype html><meta name="viewport" content="width=device-width">
+            <main style="height:6000px"></main><!--\(String(repeating: " ", count: 300_000))-->
+            <script type="module" src="./load.js"></script>
+            """
+        let js = """
+            const assets = await Promise.all(Array.from({length:150}, (_, i) => fetch(`./${i}.txt?v=2`).then(r => r.text())));
+            document.title = assets[149];
+            """
+        coordinator.siteRead = { cid, message, path, offset, length in
+            XCTAssertEqual(cid, "fixture")
+            XCTAssertEqual(message, mid)
+            let url = path ?? entry
+            let type = url == entry ? "text/html" : url.hasSuffix(".js") ? "text/javascript" : "text/plain"
+            let data = Data((url == entry ? html : url.hasSuffix(".js") ? js : url).utf8)
+            let header = "{\"size\":\(data.count),\"mime\":\"\(type)\",\"path\":\"\(url)\"}\n"
+            return Data(header.utf8) + data.dropFirst(Int(offset)).prefix(Int(length))
+        }
+        let call: RemoteJSON = .object(["id": .string("show"), "name": .string("show_file"),
+                                        "arguments": .object(["path": .string("index.html")])])
+        let details: RemoteJSON = .object(["type": .string("site"), "path": .string("/host/deck one/index.html"),
+                                          "root": .string("/host"), "preferredHeight": .number(310)])
         let messages: [RemoteJSON] = [
-            .object(["id": .string("plan"), "role": .string("assistant"), "calls": .array([call])]),
-            .object(["id": .string("result"), "role": .string("tool"), "callID": .string("show"),
-                     "outcome": .string("completed"), "text": .string("Full height"), "details": details])
+            .object(["id": .string("plan"), "role": .string("assistant"), "status": .string("completed"), "calls": .array([call])]),
+            .object(["id": .string(mid.uuidString), "role": .string("tool"), "callID": .string("show"),
+                     "outcome": .string("completed"), "details": details])
         ]
         coordinator.update(conversationID: "fixture", snapshot: .object(["id": .string("fixture"), "messages": .array(messages)]),
                            showsThinkingIndicator: false, viewState: TranscriptViewState(generation: 0), table: table)
-
-        // WebKit measures asynchronously; the table then has to remeasure its hosted row.
-        let path = IndexPath(row: 0, section: 0), expected = CGFloat(height)
-        let deadline = ContinuousClock.now + .seconds(10)
-        repeat {
+        let deadline = ContinuousClock.now + .seconds(20)
+        while ContinuousClock.now < deadline, webView(in: table)?.title != "/deck%20one/149.txt" {
             table.layoutIfNeeded()
-            if let cell = table.cellForRow(at: path), let web = webView(in: cell),
-               web.bounds.height >= expected, table.rectForRow(at: path).height >= expected { break }
             try await Task.sleep(for: .milliseconds(50))
-        } while ContinuousClock.now < deadline
-        let cell = try XCTUnwrap(table.cellForRow(at: path))
-        let web = try XCTUnwrap(webView(in: cell), "Expected a rendered show_file publication")
-        XCTAssertEqual(web.bounds.height, expected, accuracy: 1)
-        let frame = web.convert(web.bounds, to: table), row = table.rectForRow(at: path)
-        XCTAssertGreaterThanOrEqual(frame.minY, row.minY - 1)
-        XCTAssertLessThanOrEqual(frame.maxY, row.maxY + 1, "The transcript must allocate room for the entire illustration")
-
-        XCTAssertFalse(web.scrollView.isScrollEnabled)
-        var ancestor = web.superview
-        while let view = ancestor, view !== table {
-            if let scroll = view as? UIScrollView { XCTAssertFalse(scroll.isScrollEnabled, "Only the transcript should scroll") }
-            ancestor = view.superview
         }
-        XCTAssertTrue(ancestor === table && table.isScrollEnabled)
+        let web = try XCTUnwrap(webView(in: table))
+        XCTAssertEqual(web.url?.host, "127.0.0.1")
+        XCTAssertEqual(web.url?.path(percentEncoded: true), entry)
+        XCTAssertEqual(web.title, "/deck%20one/149.txt")
+        XCTAssertEqual(web.bounds.height, 310, accuracy: 1)
+        XCTAssertTrue(web.scrollView.isScrollEnabled)
+        XCTAssertGreaterThan(web.scrollView.contentSize.height, web.bounds.height)
+        XCTAssertFalse(web.configuration.websiteDataStore.isPersistent)
     }
 
     func testLargeVideoAttachmentOnlyShowsFilenameWithoutDownload() async throws {
@@ -664,278 +667,5 @@ import ExecTranscript
         update(coordinator, table, thinking: false)
         try await settle(table)
         XCTAssertTrue(table.tableFooterView.map { dots($0).isEmpty } ?? true)
-    }
-}
-
-@MainActor final class MobileIllustrationTests: XCTestCase {
-    private let pixel = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPgEpEDAABoAD1UCKP3AAAAAElFTkSuQmCC"
-
-    // Hostless UIWindow has no UIWindowScene; drive scene transitions explicitly.
-    private struct TestScene: View {
-        var board: MobileIllustration
-        var phase: ScenePhase = .active
-        var body: some View { board.environment(\.scenePhase, phase) }
-    }
-
-    private func mount(_ source: String, names: [String] = [], phase: ScenePhase = .active,
-                       load: @escaping IllustrationImageLoader = { _, _ in nil }) throws -> UIWindow {
-        try mount(MobileIllustration(source: source, imageNames: names, loadImage: load), phase: phase)
-    }
-
-    private func mount(_ board: MobileIllustration, phase: ScenePhase = .active) throws -> UIWindow {
-        guard #available(iOS 18.4, *) else { throw XCTSkip("Earlier iOS versions use the read-only preview") }
-        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
-        window.rootViewController = UIHostingController(rootView: TestScene(board: board, phase: phase))
-        window.makeKeyAndVisible()
-        return window
-    }
-
-    private func waitForText(_ text: String, in window: UIWindow) async throws -> WKWebView {
-        var observed = "No loaded WebKit view"
-        let deadline = ContinuousClock.now + .seconds(10)
-        repeat {
-            window.layoutIfNeeded()
-            if let web = webView(in: window), !web.isLoading, let url = web.url {
-                guard web.configuration.defaultWebpagePreferences.allowsContentJavaScript else {
-                    observed = "Renderer selected the read-only preview at \(url)"
-                    break
-                }
-                // Find searches the rendered guest without same-origin access or a native bridge.
-                if try await web.find(text, configuration: WKFindConfiguration()).matchFound { return web }
-                observed = "No match in \(url)"
-            }
-            try await Task.sleep(for: .milliseconds(50))
-        } while ContinuousClock.now < deadline
-        return try XCTUnwrap(nil as WKWebView?, "Expected '\(text)'; \(observed)")
-    }
-
-    func testOpenDataAcceptsOnlyPublishedOrDeliveredValidatedRasterBytes() async throws {
-        let expected = try XCTUnwrap(Data(base64Encoded: String(pixel.dropFirst("data:image/png;base64,".count))))
-        let embedded = await IllustrationRaster.openData(pixel, source: "<img src='\(pixel)'>", delivered: [:])
-        let delivered = await IllustrationRaster.openData(pixel, source: "<img>", delivered: ["tile": pixel])
-        let unknown = await IllustrationRaster.openData(pixel, source: "<img>", delivered: [:])
-        let spoof = pixel.replacingOccurrences(of: "image/png", with: "image/jpeg")
-        let invalid = await IllustrationRaster.openData(spoof, source: spoof, delivered: [:])
-        XCTAssertEqual(embedded, expected)
-        XCTAssertEqual(delivered, expected)
-        XCTAssertNil(unknown)
-        XCTAssertNil(invalid)
-    }
-
-    func testSyntheticImageTapCannotOpenOrCauseAnotherRead() async throws {
-        let opened = expectation(description: "Guest cannot open the native viewer")
-        opened.isInverted = true
-        var reads: [Bool] = []
-        let window = try mount(MobileIllustration(source: """
-            <!doctype html><img data-exec-source="tile" width="40" height="40"><output></output><script>
-              const img = document.querySelector('img');
-              img.onload = () => {
-                const rect = img.getBoundingClientRect();
-                img.dispatchEvent(new MouseEvent('click', {bubbles:true, detail:1, button:0, clientX:rect.x+1, clientY:rect.y+1}));
-                if (!window.webkit?.messageHandlers?.openImage) document.querySelector('output').textContent = 'Attempted tap';
-              };
-            </script>
-            """, imageNames: ["tile"], loadImage: { [pixel] _, cacheOnly in
-                reads.append(cacheOnly); return pixel
-            }, onOpenImage: { _, _, _, _ in opened.fulfill() }))
-        defer { window.isHidden = true }
-        _ = try await waitForText("Attempted tap", in: window)
-        await fulfillment(of: [opened], timeout: 0.3)
-        XCTAssertEqual(reads, [true])
-    }
-
-    func testAuditBoardDeliversCacheHitsAndAutomaticallyFetchesOnlyTheMissOnce() async throws {
-        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 1, height: 1))
-        let jpeg = "data:image/jpeg;base64," + renderer.jpegData(withCompressionQuality: 1) { context in
-            UIColor.black.setFill(); context.fill(CGRect(x: 0, y: 0, width: 1, height: 1))
-        }.base64EncodedString()
-        var calls: [String] = []
-        let window = try mount("""
-            <!doctype html><label>Group <select><option>Cached</option><option>Requested</option></select></label>
-            <img id="legend" src="\(pixel)"><img id="tile" data-exec-source="requested">
-            <canvas width="1" height="1"></canvas><output>Board ready</output>
-            <script>
-              const groups = {}, counts = {}, picker = document.querySelector('select');
-              const ctx = document.querySelector('canvas').getContext('2d');
-              function draw() {
-                const key = picker.value.toLowerCase(), image = groups[key];
-                if (!image || !legend.naturalWidth || (key === 'requested' && !tile.naturalWidth)) return;
-                ctx.drawImage(key === 'requested' ? tile : image, 0, 0);
-                document.querySelector('output').textContent = [key, counts[key], ...ctx.getImageData(0,0,1,1).data].join('/');
-              }
-              tile.onload = draw; picker.onchange = draw;
-              addEventListener('load', () => addEventListener('exec-source', ({detail:{name,kind,value}}) => {
-                if (kind !== 'image' || !value) return;
-                counts[name] = (counts[name] || 0) + 1;
-                const img = new Image(); img.onload = () => { groups[name] = img; draw() }; img.src = value;
-              }));
-              addEventListener('message', e => {
-                if (e.data === 'select requested') { picker.selectedIndex = 1; picker.dispatchEvent(new Event('change')) }
-              });
-            </script>
-            """, names: ["requested", "cached"]) { [pixel] name, cacheOnly in
-                calls.append("\(name):\(cacheOnly)")
-                return name == "cached" ? pixel : (cacheOnly ? nil : jpeg)
-            }
-        defer { window.isHidden = true }
-        let web = try await waitForText("cached/1/10/20/30/255", in: window)
-        _ = try await web.evaluateJavaScript("frames[0].postMessage('select requested', '*'); true")
-        _ = try await waitForText("requested/1/0/0/0/255", in: window)
-        XCTAssertEqual(calls, ["requested:true", "cached:true", "requested:false"])
-    }
-
-    func testInvalidSourcesDeliverNullAndRemoveThePlaceholderOnAutomaticLoad() async throws {
-        let values = ["network": "https://example.invalid/image.png", "mismatch": pixel.replacingOccurrences(of: "image/png", with: "image/jpeg"),
-                      "invalid": "data:image/png;base64,bm90LWFuLWltYWdl", "oversized": "data:image/png;base64," + String(repeating: "A", count: 2_800_000)]
-        let window = try mount("""
-            <!doctype html><img data-exec-source="invalid" src="\(pixel)"><output>Empty</output><script>
-              const failed = new Set();
-              addEventListener('exec-source', ({detail}) => {
-                if (detail.kind === 'image' && detail.value === null) failed.add(detail.name);
-                if (failed.size === 4 && !document.querySelector('img').hasAttribute('src'))
-                  document.querySelector('output').textContent = 'Sources unavailable';
-              });
-            </script>
-            """, names: values.keys.sorted()) { name, cacheOnly in cacheOnly ? nil : values[name] }
-        defer { window.isHidden = true }
-        _ = try await waitForText("Sources unavailable", in: window)
-    }
-
-    func testRetainedOffscreenBoardWaitsForVisibilityAndUsesOnlyCache() async throws {
-        var calls: [Bool] = []
-        let window = try mount("""
-            <!doctype html><output>Board ready</output><script>
-              let count = 0;
-              addEventListener('exec-source', () => document.querySelector('output').textContent = 'Events: ' + ++count);
-            </script>
-            """, names: ["tile"]) { [pixel] _, cacheOnly in calls.append(cacheOnly); return pixel }
-        defer { window.isHidden = true }
-        let host = try XCTUnwrap(window.rootViewController)
-        let root = UIViewController(), table = UITableView(frame: window.bounds)
-        root.view = table; window.rootViewController = root
-        root.addChild(host)
-        table.tableHeaderView = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 1600))
-        host.view.frame = CGRect(x: 0, y: 1100, width: 390, height: 180)
-        table.addSubview(host.view); host.didMove(toParent: root)
-        _ = try await waitForText("Board ready", in: window)
-        XCTAssertEqual(calls, [])
-        table.setContentOffset(CGPoint(x: 0, y: 720), animated: false)
-        _ = try await waitForText("Events: 1", in: window)
-        table.setContentOffset(.zero, animated: false)
-        table.setContentOffset(CGPoint(x: 0, y: 720), animated: false)
-        _ = try await waitForText("Events: 1", in: window)
-        XCTAssertEqual(calls, [true])
-    }
-
-    func testInactiveSceneCancelsReadAndDoesNotReplayItOnActivation() async throws {
-        let started = expectation(description: "Miss requested"), cancelled = expectation(description: "Read cancelled")
-        var pending: CheckedContinuation<String?, Never>?
-        var calls: [Bool] = []
-        let window = try mount("""
-            <!doctype html><output>Ready</output><script>
-              let count = 0; addEventListener('exec-source', () => ++count);
-              addEventListener('message', () => document.querySelector('output').textContent = 'Delivered: ' + count);
-            </script>
-            """, names: ["tile"], phase: .inactive) { _, cacheOnly in
-                calls.append(cacheOnly)
-                if cacheOnly { return nil }
-                return await withTaskCancellationHandler {
-                    await withCheckedContinuation { pending = $0; started.fulfill() }
-                } onCancel: { cancelled.fulfill() }
-            }
-        defer { window.isHidden = true; pending?.resume(returning: nil) }
-        let host = try XCTUnwrap(window.rootViewController as? UIHostingController<TestScene>)
-        let web = try await waitForText("Ready", in: window)
-        XCTAssertTrue(calls.isEmpty)
-        host.rootView.phase = .active
-        await fulfillment(of: [started], timeout: 5)
-        host.rootView.phase = .inactive
-        await fulfillment(of: [cancelled], timeout: 5)
-        host.rootView.phase = .active
-        try XCTUnwrap(pending).resume(returning: pixel); pending = nil
-        _ = try await web.evaluateJavaScript("frames[0].postMessage('report', '*'); true")
-        _ = try await waitForText("Delivered: 0", in: window)
-        XCTAssertEqual(calls, [true, false])
-    }
-
-    func testReplacingPublicationCancelsAnInFlightAutomaticRead() async throws {
-        var pending: CheckedContinuation<String?, Never>?
-        var cancelled: Bool?
-        var requested: [String] = []
-        let window = try mount("<!doctype html><p>First publication</p>", names: ["first", "second"]) { name, cacheOnly in
-            if cacheOnly { return nil }
-            requested.append(name)
-            let value = await withCheckedContinuation { pending = $0 }
-            cancelled = Task.isCancelled
-            return value
-        }
-        defer { window.isHidden = true; pending?.resume(returning: nil) }
-        let deadline = ContinuousClock.now + .seconds(5)
-        while pending == nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
-        let host = try XCTUnwrap(window.rootViewController as? UIHostingController<TestScene>)
-        host.rootView.board = MobileIllustration(source: "<!doctype html><p>Replacement publication</p>")
-        _ = try await waitForText("Replacement publication", in: window)
-        try XCTUnwrap(pending).resume(returning: pixel); pending = nil
-        let resumed = ContinuousClock.now + .seconds(2)
-        while cancelled == nil && ContinuousClock.now < resumed { try await Task.sleep(for: .milliseconds(20)) }
-        XCTAssertEqual(cancelled, true)
-        XCTAssertEqual(requested, ["first"])
-    }
-
-    func testAuthoredScriptUpdatesButtonAndClickChangesItsLabel() async throws {
-        let window = try mount("""
-            <!doctype html><button style="position:fixed;inset:0">Loading</button>
-            <script>
-              const button = document.querySelector('button');
-              button.textContent = 'Counter ready';
-              button.addEventListener('click', () => button.textContent = 'Count is one');
-              addEventListener('message', e => { if (e.data === 'press') button.click() });
-            </script>
-            """)
-        defer { window.isHidden = true }
-        let web = try await waitForText("Counter ready", in: window)
-        // A DOM click alone would pass with UIKit interaction disabled or SwiftUI
-        // swallowing touches. The button fills the guest; hit-test at its center.
-        let center = web.convert(CGPoint(x: web.bounds.midX, y: web.bounds.midY), to: window)
-        let hit = try XCTUnwrap(window.hitTest(center, with: nil))
-        XCTAssertTrue(hit.isDescendant(of: web), "Expected WebKit to receive touches over the button")
-        _ = try await web.evaluateJavaScript("frames[0].postMessage('press', '*'); true")
-        _ = try await waitForText("Count is one", in: window)
-    }
-
-    func testGuestIsIsolatedAndRemainsUsableAfterBlockedNavigation() async throws {
-        let window = try mount("""
-            <!doctype html><output></output><a href="about:blank">Leave</a>
-            <script>
-              const status = document.querySelector('output');
-              const probe = 'https://127.0.0.1:0/offline-test';
-              let noParentAccess = false;
-              try { void parent.document } catch (e) { noParentAccess = e.name === 'SecurityError' }
-              const violation = new Promise(resolve => {
-                document.addEventListener('securitypolicyviolation', e => {
-                  if (e.effectiveDirective === 'connect-src') resolve();
-                });
-              });
-              Promise.all([violation, fetch(probe).then(() => false, () => true)]).then(([, rejected]) => {
-                const noDirectTransport = [typeof RTCPeerConnection, typeof webkitRTCPeerConnection, typeof WebTransport]
-                    .every(type => type === 'undefined');
-                if (self !== top && self.origin === 'null' && noParentAccess && !window.webkit?.messageHandlers &&
-                    noDirectTransport && rejected) status.textContent = 'Isolated and offline';
-              });
-              addEventListener('message', e => {
-                if (e.data === 'navigate') {
-                  document.querySelector('a').click();
-                  setTimeout(() => status.textContent = 'Still in original guest', 200);
-                }
-              });
-            </script>
-            """)
-        defer { window.isHidden = true }
-        let web = try await waitForText("Isolated and offline", in: window)
-        let shell = try XCTUnwrap(web.url)
-        _ = try await web.evaluateJavaScript("frames[0].postMessage('navigate', '*'); true")
-        let remaining = try await waitForText("Still in original guest", in: window)
-        XCTAssertTrue(remaining === web)
-        XCTAssertEqual(remaining.url, shell)
     }
 }

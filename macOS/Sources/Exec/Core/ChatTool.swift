@@ -11,30 +11,29 @@ struct ToolResult: Codable, Sendable, Equatable {
         let path: String
         let diff: String
     }
-    struct ShownImage: Codable, Sendable, Equatable {
-        let title, summary: String
-        let preferredHeight: Int
-        let attachment: ImageAttachment?
-    }
     let call: ToolCall
     let text: String
     var edit: AppliedEdit?
     var webSearch: WebSearchResult?
     var screenshot: ImageAttachment?
     var generatedImage: ImageAttachment?
-    var shownImage: ShownImage?
-    var visual: VisualWidget?
+    var site: SitePublication?
     var outcome: String?
     var pageText: String?
 }
 
-extension VisualWidget {
-    static func completed(call: ToolCall, outcome: String?, version: Double?) -> Self? {
-        guard call.name == "show_visual", outcome == "completed", version == 1,
-              let visual = try? CodingTools.decode(Self.self, call), visual.authoredDocument == nil,
-              (180...520).contains(visual.preferredHeight)
-        else { return nil }
-        return visual
+/// The persisted result ID can differ from the pending row ID retained by the transcript.
+struct SitePublication: Codable, Sendable, Equatable {
+    let messageID: UUID
+    let path: String
+    let root: String?
+    let preferredHeight: Int?
+
+    static func webURL(_ address: String) -> URL? {
+        guard let url = URL(string: address), let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https", url.host?.isEmpty == false,
+              url.user == nil, url.password == nil else { return nil }
+        return url
     }
 }
 

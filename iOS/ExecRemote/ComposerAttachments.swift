@@ -37,7 +37,7 @@ struct ComposerAttachments: View {
             guard let target else { return }
             switch result {
             case let .success(urls):
-                importItems(urls, for: target, limit: 4) { url in
+                importItems(urls, for: target, limit: urls.count) { url in
                     try await Task.detached(priority: .userInitiated) { try AttachmentImport.file(url) }.value
                 }
             case let .failure(error):
@@ -149,12 +149,11 @@ struct ComposerAttachmentStrip: View {
 }
 
 private enum AttachmentImport: LocalizedError {
-    case tooLarge, photoTooLarge, unreadable
+    case photoTooLarge, unreadable
 
     var errorDescription: String? {
         switch self {
         case .photoTooLarge: "Photos must be 32 MiB or smaller."
-        case .tooLarge: "Files must be 32 MiB or smaller."
         case .unreadable: "This attachment could not be opened."
         }
     }
@@ -163,25 +162,13 @@ private enum AttachmentImport: LocalizedError {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let name = url.lastPathComponent
-        let max = MessageAttachmentLimits.bytes
         var coordinationError: NSError?
-        var result: Result<Data, Error> = .failure(AttachmentImport.unreadable)
+        var result: Result<RemoteUploadFile, Error> = .failure(AttachmentImport.unreadable)
         NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { readable in
-            result = Result {
-                guard try readable.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { throw unreadable }
-                let handle = try FileHandle(forReadingFrom: readable)
-                defer { try? handle.close() }
-                var bytes = Data()
-                while bytes.count <= max {
-                    guard let chunk = try handle.read(upToCount: min(64 * 1024, max + 1 - bytes.count)), !chunk.isEmpty else { break }
-                    bytes.append(chunk)
-                }
-                guard bytes.count <= max else { throw tooLarge }
-                return bytes
-            }
+            result = Result { try RemoteUploadFile(copying: readable) }
         }
         if let coordinationError { throw coordinationError }
-        return .init(kind: .file, name: name, data: try result.get())
+        return .init(name: name, file: try result.get())
     }
 
     static func photo(_ data: Data, name: String, side: Int) throws -> RemoteStore.DraftAttachment {

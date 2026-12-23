@@ -45,7 +45,6 @@ import AppKit
             return !snapshot.showsThinkingIndicator && snapshot.toolActivityLabel == nil
         }
         fields["generatingToolArguments"] = .bool(true)
-        fields["generatingIllustration"] = .bool(true)
         fields["approval"] = approval
         try expect(suppressed())
         fields["approval"] = .null
@@ -90,7 +89,7 @@ import AppKit
         try expect(store.messages == prose && store.toolActivityLabel == nil)
 
         let call = AgentJSON.object(["id": .string("edit"), "name": .string("edit_file"), "arguments": .object([
-            "path": .string("guide.md"), "expected_revision": .string("new"), "old_text": .string(""), "new_text": .string("Atlantis")])])
+            "path": .string("guide.md"), "new_text": .string("Atlantis")])])
         assistant["status"] = .string("completed")
         assistant["calls"] = .array([call])
         fields["messages"] = .array([.object(assistant)])
@@ -131,21 +130,19 @@ import AppKit
         try expect(!store.showsThinkingIndicator) // No delayed flash after the brief phase ends.
     }
 
-    func illustrationIsOnlyLiveActivity() async throws {
+    func siteActivity() async throws {
         guard case .object(var fields) = try snapshotJSON(text: "I'll draw a chart.") else {
-            throw CheckFailure(description: "Invalid illustration fixture")
+            throw CheckFailure(description: "Invalid site fixture")
         }
         let store = ChatStore(provider: AgentAccounts(api: AgentAPI(transport: FakeAgentTransport())))
         defer { store.closePresentation() }
         func apply() throws { try store.apply(AgentJSON.object(fields).decoded(AgentSnapshot.self)) }
 
-        fields["activeToolName"] = .string("create_illustration")
-        fields["generatingIllustration"] = .bool(true)
+        fields["activeToolName"] = .string("show_file")
         try apply()
         try expect(!store.showsThinkingIndicator && store.toolActivityLabel == nil)
         let prose = store.messages
         // The paragraph is still marked streaming. Only a provider phase change starts this gap.
-        fields["generatingIllustration"] = nil
         fields["responseGap"] = .bool(true)
         try apply()
         try expect(!store.showsThinkingIndicator)
@@ -155,24 +152,22 @@ import AppKit
         // The function item starts before its argument bytes (or an executable call) arrive.
         fields["responseGap"] = nil
         fields["generatingToolArguments"] = .bool(true)
-        fields["generatingIllustration"] = .bool(true)
         try apply()
-        try expect(store.showsThinkingIndicator && store.toolActivityLabel == "Creating illustration" && store.messages == prose)
+        try expect(store.showsThinkingIndicator && store.toolActivityLabel == nil && store.messages == prose)
         fields["activeToolCallID"] = .string("show")
         fields["activeToolName"] = .string("show_file") // Entered call outside the loaded page wins.
         try apply()
         try expect(store.toolActivityLabel == "Showing file")
 
         fields["generatingToolArguments"] = nil
-        fields["generatingIllustration"] = nil
         fields["activeToolCallID"] = .string("draw")
         fields["activeToolName"] = nil
-        let call: AgentJSON = .object(["id": .string("draw"), "name": .string("create_illustration"), "arguments": .object([
-            "path": .string("chart.html"), "expected_revision": .string("new"), "html": .string("<output>draft</output>")])])
+        let call: AgentJSON = .object(["id": .string("draw"), "name": .string("show_file"), "arguments": .object([
+            "path": .string("$SESSION/chart.html")])])
         fields["messages"] = .array([.object(["id": .string(AgentIntegrationTests.assistantID.uuidString), "role": .string("assistant"),
                                              "text": .string(""), "calls": .array([call])])])
         try apply()
-        try expect(store.showsThinkingIndicator && store.toolActivityLabel == "Creating illustration")
+        try expect(store.showsThinkingIndicator && store.toolActivityLabel == "Showing file")
         try expect(!store.messages.contains(where: \.isVisibleInTranscript)) // No call-only assistant or pending tool row.
     }
 

@@ -1,3 +1,4 @@
+import CryptoKit
 import AppKit
 import SwiftUI
 
@@ -60,7 +61,7 @@ import SwiftUI
             }
             return .object(fields)
         }
-        let rows = ids.indices.map { row($0) }, proof = FilePublication.digest(try encoder.encode(rows.dropLast()))
+        let rows = ids.indices.map { row($0) }, proof = SHA256.hash(data: try encoder.encode(rows.dropLast())).map { String(format: "%02x", $0) }.joined()
         func page(_ slice: [AgentJSON], _ offset: Int, reset: Bool) throws -> Data {
             var snapshot = header; snapshot["messages"] = .array(slice)
             return try encoder.encode(AgentJSON.object(["snapshot": .object(snapshot), "offset": .number(Double(offset)), "total": .number(Double(count)),
