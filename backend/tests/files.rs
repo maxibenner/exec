@@ -315,3 +315,67 @@ async fn session_tree_survives_fork_relocation_and_independent_deletion() {
     );
     service.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn inline_styles_are_seeded_once_and_follow_session_files() {
+    let profile = support::directory();
+    let provider = FakeProvider::new(vec![support::answer(), support::answer()]);
+    let start = || {
+        start_persistent_service(
+            profile.path(),
+            provider.clone(),
+            false,
+            "127.0.0.1:0".parse().unwrap(),
+            support::http_access(),
+        )
+    };
+    let service = start().await.unwrap();
+    let client = AgentClient::new(service.address).unwrap();
+    let mut library = client.library().await.unwrap();
+    library.automatic_titles = false;
+    client.update_library(library).await.unwrap();
+    let owner: ConversationSnapshot = serde_json::from_value(
+        client
+            .call(
+                "POST",
+                "/v1/conversations",
+                Some(json!({"model":"fake","workspace":null})),
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let css = |id: &str| profile.path().join("sessions").join(id).join("exec.css");
+    let path = css(&owner.id);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        include_str!("../src/exec.css")
+    );
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    client.submit(&owner.id, "Draw a chart").await.unwrap();
+    terminal(&client, &owner.id).await;
+    let prompt = provider.requests.lock().unwrap()[0].instructions.clone();
+    assert!(prompt.contains("$SESSION/exec.css") && prompt.contains(r#"href="./exec.css""#));
+    std::fs::write(&path, "body { color: red }").unwrap();
+    let fork = client.fork(&owner.id).await.unwrap();
+    std::fs::remove_file(&path).unwrap();
+    service.close().await.unwrap();
+    let service = start().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(css(&fork.id)).unwrap(),
+        "body { color: red }"
+    );
+    assert!(!path.exists());
+    let client = AgentClient::new(service.address).unwrap();
+    client.submit(&owner.id, "Hello").await.unwrap();
+    terminal(&client, &owner.id).await;
+    assert!(
+        !provider.requests.lock().unwrap()[1]
+            .instructions
+            .contains("exec.css")
+    );
+    service.close().await.unwrap();
+}

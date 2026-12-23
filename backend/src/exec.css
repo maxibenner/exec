@@ -1,0 +1,46 @@
+@layer exec-defaults {
+  :where(:root) {
+    color-scheme:light dark;
+    --exec-native-accent:#007aff;
+    --exec-accent:var(--exec-native-accent); --exec-label:CanvasText; --exec-secondary-label:GrayText; --exec-separator:#888;
+    --exec-series-1:#2879d0; --exec-series-2:#d87716; --exec-series-3:#a65ad2; --exec-series-4:#278657;
+    font:13px/1.4 -apple-system,system-ui,sans-serif; color:var(--exec-label); accent-color:var(--exec-accent);
+    /* Inherited by inline SVG; explicit SVG paint (including fill="none") still wins. */
+    fill:currentColor;
+  }
+  @supports (color:AccentColor) { :where(:root) { --exec-native-accent:AccentColor } }
+  @supports (color:-apple-system-control-accent) { :where(:root) { --exec-native-accent:-apple-system-control-accent } }
+  @supports (color:-apple-system-label) { :where(:root) {
+    --exec-label:-apple-system-label;
+    --exec-secondary-label:-apple-system-secondary-label; --exec-separator:-apple-system-separator;
+    --exec-series-1:-apple-system-blue; --exec-series-2:-apple-system-orange;
+    --exec-series-3:-apple-system-purple; --exec-series-4:-apple-system-green;
+  } }
+  *,*::before,*::after { box-sizing:border-box }
+  :where(html,body) { margin:0; padding:0; background:transparent }
+  :where(h1,h2,h3,h4,h5,h6) { margin:0 0 .4em; font-weight:600; line-height:1.2 }
+  :where(h1) { font-size:1.6em }
+  :where(h2) { font-size:1.35em }
+  :where(h3) { font-size:1.15em }
+  :where(h4,h5,h6) { font-size:1em }
+  :where(table) { border-collapse:collapse; font:inherit; color:inherit; font-variant-numeric:tabular-nums }
+  :where(th,td) { text-align:start; padding:.35em .65em; border-bottom:1px solid var(--exec-separator) }
+  :where(th) { font-weight:600 }
+  :where(caption,figcaption) { text-align:start; font-size:.92em; color:var(--exec-secondary-label) }
+  :where(caption) { padding-block-end:.4em }
+  /* Keep the native bezel, checked/disabled states and keyboard handling. */
+  :where(button,input,select,textarea) { font:inherit }
+  :where(button,input[type=button],input[type=submit],input[type=reset]) {
+    min-block-size:1.8em; padding-inline:.75em; font-weight:500;
+  }
+  :where(.exec-card) {
+    padding:1em; border:1px solid var(--exec-separator); border-radius:8px;
+    background:color-mix(in srgb,var(--exec-label) 4%,transparent);
+  }
+  :where(:focus-visible) { outline:2px solid var(--exec-accent); outline-offset:2px }
+  @media (prefers-contrast:more) { :where(:root) { --exec-secondary-label:var(--exec-label); --exec-separator:var(--exec-label) } }
+  @media (prefers-reduced-motion:reduce) {
+    *,*::before,*::after { animation-duration:0s !important; animation-iteration-count:1 !important;
+      transition-duration:0s !important; scroll-behavior:auto !important }
+  }
+}

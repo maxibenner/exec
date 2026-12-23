@@ -697,6 +697,17 @@ Edits check for conflicting changes at commit. If the review does not fit inline
 the preview points to a complete `.review-<id>.diff` under `$SESSION` for paged reading.
 No digest is required. Manual approval remains single-use.
 
+### Inline illustration styles
+
+New sessions include `$SESSION/exec.css`. It provides system typography, adaptive light and
+dark colors, `--exec-accent`, `--exec-label`, `--exec-secondary-label`, `--exec-separator`,
+`--exec-series-1` through `--exec-series-4`, `.exec-card` and accessible defaults for
+controls and tables. It is an ordinary editable file, not injected into every page.
+
+Link it from a sibling page with `<link rel="stylesheet" href="./exec.css">`. For a
+site in a subfolder, copy `exec.css` into the published folder instead of widening the
+site root. Forks preserve custom styles. Reopening does not overwrite or restore the file.
+
 ### Publish or inspect
 
 ```json

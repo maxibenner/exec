@@ -141,8 +141,9 @@ async fn local_images_load_decoded_paths_without_mutating_the_conversation_or_im
     assert_eq!(
         fs::read_dir(profile.path().join("sessions").join(&c.id))
             .unwrap()
-            .count(),
-        0
+            .map(|item| item.unwrap().file_name())
+            .collect::<Vec<_>>(),
+        ["exec.css"]
     );
     assert_eq!(provider.count(), 0);
     service.close().await.unwrap();

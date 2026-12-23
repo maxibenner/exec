@@ -12,6 +12,31 @@ use std::{
 };
 use tokio::io::AsyncWriteExt;
 
+pub(crate) const INLINE_STYLESHEET: &str = "exec.css";
+
+/// New sessions get an ordinary, editable file. A fork may have copied a
+/// customized stylesheet; never truncate it or follow a link at this name.
+pub(crate) async fn seed_stylesheet(session: &Path) -> Result<()> {
+    let path = session.join(INLINE_STYLESHEET);
+    let save = |error| Error::Tool(format!("Create {}: {error}", path.display()));
+    let mut css = match tokio::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .await
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(error) => return Err(save(error)),
+    };
+    css.write_all(include_bytes!("exec.css"))
+        .await
+        .map_err(save)?;
+    css.flush().await.map_err(save)?;
+    css.sync_all().await.map_err(save)
+}
+
 pub struct FileStore {
     temporary: bool,
     identity: fs::Metadata,

@@ -372,6 +372,7 @@ impl AgentManager {
                     conversation.attach_images(Arc::new(images.for_session(&conversation.id)));
                 }
             }
+            crate::files::seed_stylesheet(&conversation.session_dir()).await?;
             if let Some(store) = &self.store {
                 store.save(conversation.record()).await?;
             }

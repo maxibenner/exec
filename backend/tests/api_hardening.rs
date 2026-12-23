@@ -661,8 +661,9 @@ async fn invalid_uploads_do_not_checkpoint_ownership_or_create_assets() {
         assert_eq!(
             std::fs::read_dir(profile.path().join("sessions").join(&c.id))
                 .unwrap()
-                .count(),
-            0
+                .map(|item| item.unwrap().file_name())
+                .collect::<Vec<_>>(),
+            ["exec.css"]
         );
     }
     service.close().await.unwrap();
