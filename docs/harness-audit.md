@@ -4,7 +4,7 @@ Decision report · Exec `083b61ca` · Rust backend, bundled macOS app, paired iO
 
 ## Recommendation
 
-**Replace the file and presentation paths. Keep the runner.** In a session where the user has enabled Shell and chosen automatic execution, let the agent work like a person at a terminal. Give it a real session directory, the selected workspace, and a way to open the result inline. No extra prompts, per-command warnings, asset registration, or list of approved dependencies.
+**Replace the file and presentation paths. Keep the runner.** In a session where the user has enabled Shell and chosen automatic execution, let the agent work like a person at a terminal. Give it a real session directory, the selected workspace, and a way to open the result inline. No extra prompts, per-command warnings, asset registration (when a session gets forked, all session directory assets get copied into the new session directory, that way we can easily delete a session and all its contents without worrying about tracking for cleanup), or list of approved dependencies.
 
 The most important rule: **limit how much work is in flight, not how much work can be done.** A large file should take longer to read. A long result should arrive in pages. The 101st image should wait for a free connection. None should make the task invalid.
 
@@ -16,14 +16,14 @@ The provider, disk, browser and network weren't the limiting factors. Exec both 
 
 ### Decisions worth making now
 
-| Decision | My choice | What it costs |
-|---|---|---|
-| Patch the limits or replace the mechanism? | Replace the manifest with normal browser loading. Use paths for all file operations. | Change the backend and both clients together. |
-| What does reopening a presentation mean? | Reopen the **live file or URL**. If a durable copy matters, save the site in the session directory under a new name. | Reopening a changed or missing file is not a historical snapshot. |
-| How much compatibility? | New storage format for new sessions. Keep existing data untouched and readable in the old version or a separate reader. | Old sessions don't automatically resume in the new runtime. |
-| How much to rewrite? | Replace the end-to-end file, preview and error flows. Keep native UI, provider integrations, cancellation, recovery and sync. | Some old code stays until the new flows pass real workloads. |
+| Decision                                   | My choice                                                                                                                                                                                                                                                                                                                                                                     | What it costs                                                     |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| Patch the limits or replace the mechanism? | Replace the manifest with normal browser loading. Use paths for all file operations.                                                                                                                                                                                                                                                                                          | Change the backend and both clients together.                     |
+| What does reopening a presentation mean?   | Reopen the **live file or URL**. If a durable copy matters, save the site in the session directory under a new name. This can be done by the model if needed but editing exisitng file is totally part of the functionality. By the way, lets stop the function that stops the html view while the app is out of focus or scrolled away, inline html should just stay active. | Reopening a changed or missing file is not a historical snapshot. |
+| How much compatibility?                    | No backwards compatibility needed.                                                                                                                                                                                                                                                                                                                                            |                                                                   |
+| How much to rewrite?                       | Replace the end-to-end file, preview and error flows. Keep native UI, provider integrations, cancellation, recovery and sync.                                                                                                                                                                                                                                                 |                                                                   |
 
-**If only one change gets funded:** make a folder containing `index.html` open inline, with all its dependencies loaded by the browser. Do it from an existing workspace as well as a session. This delivers the largest visible improvement without waiting for a storage rewrite.
+
 
 ## 1. What the simpler harness should feel like
 
@@ -188,13 +188,3 @@ For scale, `backend/src` has 37,550 Rust lines; `backend/src/tools` accounts for
 4. **Delete superseded paths.** Switch the bundled app and paired client together. Keep the old profile untouched. Retire the duplicate readers, brokers, draft versions, legacy policy branches and their obsolete limit tests only after the new behavior is demonstrated. Do not ship two permanent implementations.
 
 **Stop there.** No new permissions framework, scheduler, storage service or general agent rewrite is needed to solve the reported failures.
-
-### Evidence and limits of this audit
-
-- Ran **20 existing Rust tests** offline across `tools`, `service`, `session_tools`, `deepseek`, `provider_failure_diagnostics` and `summary_compaction`. All passed. These verify current behavior, including restrictions, not the proposed replacement.
-- Ran **four temporary probes** using isolated directories, a local test service and fake providers. (1) Same HTML with 12 vs 13 valid text declarations: completed vs failed. (2) While a `.ts` edit awaited approval: one temporary file containing the draft, zero committed resources; denial removed it. A fake search `RateLimit` in that fixture reached the model as generic uncertainty. This fixture also supplied the byte counts. (3) One-step budget: a simulated action ran, then the operation failed. (4) Empty offered catalog: a newly available no-op tool ran. Fixtures were removed; no runtime code changed.
-- Other findings are source analysis. No live provider calls, user profile access, real screen capture, interactive WebKit, app build, device or relay performance test. Browser compatibility, throughput, disk use on forks, net deletion and cost savings still need measurement.
-
-### Later: tool calling and permissions
-
-Review these separately. A callable capability need not have its own checkbox. Screen annotation is a good candidate to be available whenever supported without a separate toggle; screen capture is a different action. Consider grouping user choices by **read, write and execute**, and combining overlapping calls where that simplifies the model's job. No need to decide that before fixing files and presentations.
