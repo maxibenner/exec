@@ -154,8 +154,11 @@ service.close().await?;
 profile/                    owned private directory, mode 0700
   credentials.json          optional private JSON-backed plaintext credentials, mode 0600
   metadata.json             optional account-scoped model/usage/balance cache, mode 0600
-  images/                   immutable UUID.png / UUID.jpg assets, mode 0700/0600
-  shell-logs/               retained shell output, mode 0700/0600
+  sessions/<conversation-id>/  private working directory per session
+    inputs/                 ordinary uploads, named for their originals
+    images/                 native image attachments, generations and captures
+    logs/                   combined shell output
+    delegates/              full child results retained by the parent
   conversations/
     .lock/                  exclusive store ownership
     <conversation-id>.json  versioned durable record, mode 0600
@@ -192,10 +195,11 @@ Provider failures retain their existing `reason` and may add a typed `detail`:
 
 OpenAI Responses requests carry an Exec-generated `client_request_id` (the
 `x-client-request-id` sent to OpenAI), which is kept with the failure when available.
-Each response attempt gets its own request ID, while automatic retries share the same
-message ID. The user sees an operation error only if the retry also fails. Older records
-remain readable. Diagnostics never copy provider headers, URLs, credentials, response
-bodies, or free-form exception messages.
+The chat runner does not silently resend a rejected or incomplete inference. For expected
+provider error envelopes, it keeps safe message, status, code, parameter and request ID
+fields when available. It does not forward arbitrary response bodies, headers, credentials,
+account details or login links. Without a usable message it reports the status or phase.
+Local tool failures carry the operation, path and cause back to the next model decision.
 
 Insecure/symlinked profile directories are refused, never silently made private.
 
@@ -274,7 +278,7 @@ on that host or explicitly tunnel that callback to the browser machine. Changing
 transport does not turn provider OAuth into a remote callback service. Native capture belongs
 to an explicitly authorized frontend's machine, not automatically the backend host.
 
-Bodies require `Content-Type: application/json` and reject unknown fields. Request bodies are bounded to 12 MiB by default (48 MiB for file- and image-upload JSON), text to 128 Ki UTF-16 code units with an additional 128 KiB UTF-8 turn bound, model IDs to 128 code units, and workspace paths to 4,096 code units. Workspaces must be existing absolute directories and are canonicalized. Approval/cancellation IDs are UUIDs. Errors are an HTTP status plus `{"error":"safe message"}`, never raw provider exceptions. Exact diagnostic wording is not a machine-readable error code; oversized/interrupted bodies can also reset the connection.
+Except for streamed file uploads, bodies require `Content-Type: application/json` and reject unknown fields. Request bodies are bounded to 12 MiB by default (48 MiB for file- and image-upload JSON), text to 128 Ki UTF-16 code units with an additional 128 KiB UTF-8 turn bound, model IDs to 128 code units, and workspace paths to 4,096 code units. Workspaces must be existing absolute directories and are canonicalized. Approval/cancellation IDs are UUIDs. Errors are an HTTP status plus `{"error":"safe message"}`, never raw provider exceptions. Exact diagnostic wording is not a machine-readable error code; oversized/interrupted bodies can also reset the connection.
 
 Proven pre-effect service gates (authorization/allowlist, admission, routing and request-body/field validation) may add `"delivery":"rejected"` to that same error object. This optional field proves only that **this request** had no effects; it does not imply an earlier request settled. Runtime errors omit it, even when their status is 400, 409 or 503: cancellation or durable/provider work may already have happened. In particular, 500 and storage-recovery 409 responses are not definite rejection evidence. Missing, malformed, unknown or legacy delivery metadata is an **uncertain outcome**, not permission to resubmit. Safe diagnostic messages remain actionable but must not be parsed for delivery evidence.
 
@@ -317,13 +321,13 @@ The server bounds TCP connections to 64 and separately admits at most 64 non-GET
 | PUT | `/v1/library` | Replace the full library configuration → saved configuration |
 | GET | `/v1/models` | Neutral model array: `id`, `name`, optional `contextWindow`, `maxOutputTokens`, `acceptsImages`, `acceptsAudio` and [effort metadata](#effort-provider-context-and-token-usage) |
 | POST | `/v1/tools/availability` | `{names:[string],conversationID?:string,captureFrontendID?:string|null,model:string,searchModel?:string|null}` → object keyed by requested names, each `{available:boolean,reason?:string}` |
-| GET | `/v1/conversations` | Non-temporary summaries, omitting `messages`, `approval`, `responseGap`, `generatingToolArguments`, and `generatingIllustration` |
+| GET | `/v1/conversations` | Non-temporary summaries, omitting `messages`, `approval`, `responseGap`, and `generatingToolArguments` |
 | POST | `/v1/conversations` | `{model,workspace,settings?,disabledTools?:[string],temporary?:boolean}` → `201 ConversationSnapshot`, after durable creation |
 | PATCH | `/v1/conversations/:id` | `{disabledTools:[string]}` → `200 ConversationSnapshot`, after durable idle-only replacement |
 | PUT | `/v1/conversations/:id/settings` | `{systemPrompt,autoApprove}` → `200 ConversationSnapshot`, after durable idle-only replacement |
 | PUT | `/v1/conversations/:id/auto-approve` | `{"autoApprove":boolean}` → `200 {"autoApprove":boolean}`; authenticated local only, works during a turn |
 | GET | `/v1/conversations/:id` | `ConversationSnapshot` |
-| GET | `/v1/conversations/:id/sync` | Latest 32 entries, older `?before=messageID`, or incremental `?after=messageID&prefix=proof` → `{snapshot,offset,total,reset,prefix}` |
+| GET | `/v1/conversations/:id/sync` | Latest ≤32 entries (8 MiB message target, at least one entry if available), older `?before=messageID`, or incremental `?after=messageID&prefix=proof` → `{snapshot,offset,total,reset,prefix}` |
 | PUT | `/v1/conversations/:id/title` | `{title}` → saved idle snapshot |
 | PUT | `/v1/conversations/:id/model` | `{model}` → saved idle snapshot |
 | PUT | `/v1/conversations/:id/workspace` | `{workspace}` → saved idle snapshot, only before the first accepted turn; otherwise 409 |
@@ -362,11 +366,11 @@ promoted into the transcript returns 409. The removal is checkpointed and publis
 snapshot before success is acknowledged. It does not stop the operation, resolve approvals,
 change the transcript, or release conversation-owned attachments.
 
-Image uploads are fully decoded and validated (PNG/JPEG, nonempty, at most 32 MiB, bounded dimensions/allocation) before reserving or checkpointing a resource. Invalid data or names return 400 without changing the conversation or creating assets. Upload admission is limited to two concurrent image requests before buffering their bodies (503 when full). Image preparation admits at most two validation workers and returns 409 instead of queueing excess work. File upload names, size and complete references are also validated before ownership is checkpointed. Once a prepared upload crosses the write boundary, a storage failure returns 500 and retains its reserved reference: a failed response does not prove that publication did not occur. Inspect state rather than automatically resubmitting the upload.
+Image uploads are fully decoded and validated (PNG/JPEG, nonempty, at most 32 MiB, bounded dimensions/allocation) before reserving or checkpointing a resource. Invalid data or names return 400 without changing the conversation or creating assets. Admission and validation use bounded concurrency. Ordinary uploads stream to disk. A failed acknowledgment does not prove that no file was created: inspect state before resubmitting.
 
 Missing conversations return 404; catalog reservations (including pending deletion), busy/storage-blocked submissions and stale approvals/cancellations return 409, not 404. Read-only snapshots, sync and events remain available during reservations until actual removal. A closed/stopping service returns 503; unexpected internal/storage failures return 500 unless a route explicitly reports a storage-recovery conflict. Invalid requests return 400. Approval decisions are single use, including races. Cancellation acceptance is not cleanup completion; the acknowledgement echoes the exact operation accepted for cancellation.
 
-A snapshot has `id`, `model`, `workspace`, `canChangeWorkspace`, `configuration`, `messages`, `pendingInput`, `metadata`, `usage`, `contextUsage`, `resources`, `operation`, `approval`, optional `responseGap`, `generatingToolArguments` and `generatingIllustration`, `activeToolCallID`, optional `activeToolName`, and `storageError`. Nullable fields are serialized explicitly as null, except `activeToolName`, which is omitted when no tool is executing. Operation states are `running`, `awaiting_approval`, `cancelling`, `completed`, `failed`, `interrupted`. Messages retain the original user/assistant/tool tagged JSON shapes, assistant completion status, finalized calls and paired tool outcomes. Rust declarations are in [`backend/src/core/types.rs`](../backend/src/core/types.rs); command validation is in [`backend/src/service.rs`](../backend/src/service.rs).
+A snapshot has `id`, `model`, `workspace`, `canChangeWorkspace`, `configuration`, `messages`, `pendingInput`, `metadata`, `usage`, `contextUsage`, `resources`, `operation`, `approval`, optional `responseGap`, `generatingToolArguments`, `activeToolCallID`, optional `activeToolName`, and `storageError`. Nullable fields are serialized explicitly as null, except `activeToolName`, which is omitted when no tool is executing. Operation states are `running`, `awaiting_approval`, `cancelling`, `completed`, `failed`, `interrupted`. Messages retain the original user/assistant/tool tagged JSON shapes, assistant completion status, finalized calls and paired tool outcomes. Rust declarations are in [`backend/src/core/types.rs`](../backend/src/core/types.rs); command validation is in [`backend/src/service.rs`](../backend/src/service.rs).
 
 `GET /v1/models` may partially refresh provider metadata before another provider stalls or fails. Discovery invalidates the catalog and all conversation revisions on completion, failure, disconnect or its 120-second timeout, including conversations created during discovery. Clients must re-read provider-derived snapshots after that invalidation; a failed discovery response does not imply the caches were unchanged. Discovery is not automatically retried.
 
@@ -383,11 +387,10 @@ The returned snapshot has `messages:[]`, `pendingInput:[]`, `resources:[]`, and 
 `operation`, `approval`, `activeToolCallID`, `usage`, `contextUsage`, and `storageError`.
 Opaque provider continuation state and persisted tool-execution state are cleared too.
 `model`, `workspace`, the entire `configuration` (system prompt, reasoning effort, search
-model, auto approval, and frozen project instructions), and metadata (title, manual naming,
-parent provenance, and disabled tools) are preserved; `metadata.activityAt` is refreshed.
-Frozen instructions stay frozen even with an empty transcript: clearing a used session
-never unlocks its workspace or reloads AGENTS.md. An unused, unfrozen session can still
-change workspace, as reported by advisory `canChangeWorkspace`.
+model and auto approval), and metadata (title, manual naming, parent provenance and
+selection) are preserved; `metadata.activityAt` is refreshed. Clearing a used session
+does not unlock its workspace. An unused session can still change workspace, as
+reported by advisory `canChangeWorkspace`.
 
 Clear immediately cancels active work in the session and its descendants, then waits for
 runners and tool cleanup to settle before saving the empty context. Descendants retain
@@ -402,11 +405,9 @@ previous (possibly now interrupted) transcript remains published with `storageEr
 and subsequent work/writes are blocked. Accepted cancellation, settlement and the clear
 save finish if the caller disconnects; do not automatically retry an uncertain command.
 
-Clear removes usable resource references from the snapshot, but retains a private, durable
-cleanup ledger in the session record. It does **not** immediately remove attachment,
-image, shell-log, or workspace files. Deleting the session later cleans up ledger assets
-only when no surviving session/fork owns them; unreadable records defer cleanup. A fork
-made after clear does not inherit that hidden cleanup ledger.
+Clear resets context and withdraws publications. It does **not** remove files from the
+session directory or workspace. A subsequent fork copies the directory, even after clear.
+Deleting the session removes its own directory, never the selected workspace.
 Observers receive a full `snapshot` frame after settlement. `/sync` with an old `after`
 anchor returns `reset:true`, `offset:0`, `total:0`, `prefix:null`, and the empty snapshot
 when cleared, including repeated requests with the same cursor. Clients must replace,
@@ -414,11 +415,12 @@ not append, on reset. A stale `before` anchor returns 409; refresh from `/sync` 
 A new transcript with the old message count still resets an old cursor because message
 IDs differ.
 
-Fork remains independent: an idle fork copies transcript, provider context, usage,
-configuration, settings, tool selection, workspace, and resource references, without
-inference or replay. It gets a new ID and fork title and is not owned by the source's
-parent delegation. Active forks omit pending input and unfinished work, and discard
-opaque provider state that could reference omitted calls; they do not resume that work.
+Fork copies the session directory, including non-transcript files and subdirectories,
+into a new independent directory. The working project remains shared, not copied. The
+fork has its own ID, title and lifetime. It inherits settings, tool selection and settled
+history. An active fork omits unfinished work, pending input and opaque continuation
+state. It does not start inference or replay a command. A conflicting tool execution or
+upload can return 409 rather than race the copy. A copy failure is not a successful fork.
 
 With `{}`, a fork inherits the source's current settings, not the library defaults.
 To apply pending edits on the first save of the fork, supply only the changed fields:
@@ -468,8 +470,8 @@ recovery. Inspect state rather than automatically retrying an uncertain write.
 `POST /v1/conversations` requires the `workspace` key. Send an absolute directory path
 or explicit `null` for a session without a host folder. An empty string is invalid.
 Snapshots, summaries and approvals report `workspace: null` for these sessions.
-Private files remain available with `scope: "session"` when permitted. Shell, workspace
-file access, local rendering sources and project `AGENTS.md` loading are unavailable.
+Without a workspace the working directory is `$SESSION`. File tools, site publication and
+an explicitly enabled Shell can still run there. There is no project guide or `$WORKSPACE`.
 
 For a Finder quick session, include `"temporary":true` in the create body (default
 `false`). Snapshots report `metadata.temporary:true` only for temporary sessions.
@@ -514,18 +516,16 @@ return 409. Existing clients can conservatively check `configuration.instruction
 `messages`, so prefer `canChangeWorkspace` rather than inferring eligibility from a summary.
 
 Snapshots include `configuration: {settings, instructionsFrozen, workspaceInstructions}`.
-The nullable workspace instructions are loaded by the manager from root AGENTS.md at the
-first accepted turn, not at session creation. Missing AGENTS.md is frozen as null. Invalid,
-linked, nonregular, oversized or non-UTF-8 files reject the turn before acceptance. Each
-instruction source is limited to 64 KiB and cannot contain NUL bytes. Instructions are saved
-before inference, reused across turns/restart, and never inserted as user transcript rows.
-The system prompt can be changed while idle; the project's frozen snapshot is not reloaded.
+The manager reads a regular UTF-8 `AGENTS.md` from the workspace root at turn boundaries,
+not at session creation. Missing files are optional. A guide over the inline instruction
+budget is identified by path with an omission notice instead of blocking the turn. Symlinks,
+nonregular files and invalid inline text are rejected. The workspace itself stays bound
+after the first accepted turn. The system prompt can be changed while idle.
 
 Settings mutations publish full snapshot frames after settlement, including storage-error
 snapshots on failed acknowledgements. A disconnected caller does not abort a settings write.
-The API has no client authentication; prompts/project instructions are exposed to reachable HTTP
-clients and the selected provider. Auto mode does not sandbox tools or enable any future
-desktop capture capability/OS permission.
+Prompts and project instructions are visible to authorized clients and the selected
+provider. Auto mode does not sandbox tools or grant desktop access or OS permissions.
 
 ## Runtime tool availability
 
@@ -632,30 +632,13 @@ tools are disabled. This is session policy, not a shared library default or appr
   set, rather than adding/removing individual names. Send `[]` to re-enable all tools.
   Success returns the saved snapshot. Updates are idle-only; active operations or a
   blocked storage state return 409. Unknown names and duplicate entries return 400.
-- Model and compaction requests include only the currently enabled tool definitions, in
-  stable name order: session selection intersected with runtime capabilities. The core
-  selects the definitions and trusted availability instruction from the same capability
-  snapshot for every request; adapters do not implement separate filters or provider-native
-  allowlists. All disabled/unavailable tools may yield an empty offered catalog.
-- Historical tool calls, results and opaque provider context remain intact when definitions
-  are removed or re-enabled. A catalog change never replays previous executions or resets
-  conversation state. The tool-safety instruction prefix stays unchanged. Changing offered
-  definitions can reduce provider prompt-cache reuse and increase input processing cost or
-  latency; cache hits and the extent/duration of a miss depend on the provider.
-- Trusted, provider-neutral runtime availability instructions specify the effective enabled
-  set (session selection intersected with runtime capabilities). Adapters encode these as
-  application instructions: OpenAI `developer`, DeepSeek `system`, never fake user messages
-  or unpaired tool results. They are absent from API transcripts, snapshots and UI events.
-- The runner checkpoints initial availability and subsequent net changes at model-request
-  boundaries, including compaction. Idle PATCH calls only save selection metadata; repeated
-  changes coalesce at the next request, and toggling back adds no history entry. Unchanged
-  requests reuse the same policy IDs and context prefix. A client may keep a desired set
-  locally during active work, then PATCH once idle before its next submission; the backend
-  does not queue active-turn selection mutations.
-- Disabled tools are rejected before preparation, approval or execution if called anyway;
-  runtime capability checks also run again before preparation. Re-enabling affects subsequent
-  work; it does not replay denied, interrupted or failed calls. An uncertain write must not
-  be retried automatically.
+- The runner sends the enabled, available tool schemas in stable name order. An empty set
+  is valid. It checks both the exact offer and current capability before preparing a call;
+  a tool that became available after inference cannot run on that response.
+- Tool definitions supply tool-specific instructions. The built-in prompt supplies user and
+  project instructions, directories and cross-cutting trust and interruption guidance.
+  There is no second enabled-tool catalog in new requests. Changing selection does not
+  erase existing calls, results, approvals or provider history.
 - Sub-agents inherit their parent's selection and cannot change it (PATCH returns 400).
   Forks copy the selection but can change it independently. Both survive save/reload.
   New macOS conversations copy the defaults from Settings → Tools, initially all enabled
@@ -669,20 +652,8 @@ choices; toggling back to the saved set requires no write. The current operation
 steered input and delegated work) keeps its original selection. Save failures remain visible
 and block further writes until reconciliation, rather than silently retrying.
 
-Availability history lives separately from the visible transcript in version-11 checkpoints;
-versions 1–10 remain readable. Each update has a stable ID and a validated transcript anchor
-outside tool-call/result batches. Restore preserves existing updates and records any changed
-capabilities at the next request; legacy sessions initialize there without rewriting prior
-history. Tool-free conversations with no previous availability need no policy entry.
-Children initialize from their inherited selection and their own catalog/capabilities.
-Forks copy availability history; clear removes it while retaining `disabledTools`, so the next
-request initializes fresh policy. OpenAI compaction explicitly replays the latest covered
-availability instruction alongside the opaque summary, then subsequent updates; policy is
-not delegated to summary text. These changes facilitate prefix caching but do not guarantee
-provider cache hits, particularly across catalog/model/configuration changes.
-
 The bundled app's tool names are `list_files`, `read_file`, `search_text`, `edit_file`,
-`shell`, `web_search`, `fetch_content`, `generate_image`, `create_illustration`, `inspect_file`, `inspect_media`, `show_file`, `take_screenshot`,
+`shell`, `web_search`, `fetch_content`, `generate_image`, `inspect_file`, `inspect_media`, `show_file`, `take_screenshot`,
 `delegate`, and `wait`.
 Names are exact and case-sensitive; a custom backend accepts only its registered tools.
 Enabling a tool does not install it, connect a provider, bypass approval, or grant screen
@@ -701,83 +672,69 @@ commands and direct edits, create with
 tools. Read `metadata.disabledTools` from the returned snapshot to display the saved choice.
 Auto/manual approval remains a separate setting.
 
-During tool execution, the chat indicator shows the current action instead of inserting a log entry for each call. Shell activity uses the call’s description, or “Running shell command” if none was supplied. If the provider signals a break after commentary or starts drafting a tool, **Reasoning** can reappear after the usual 500 ms delay. A recognized **Create Illustration** call uses **Creating illustration** while the draft is being written, without restarting an already visible indicator. Silence alone does not trigger it.
+During execution the chat indicator shows the current action. Shell activity uses the
+call’s description, or “Running shell command” when omitted. A provider response gap
+or a tool draft can return the indicator to **Reasoning** after the normal delay.
 
 Each run of visible actions starts behind a collapsed badge: **Ran 1 tool** for one action or **Ran N tools** for several. Open the badge to see the tool cards, then expand a card to inspect its result. Failed, denied, interrupted, and unexecuted calls stay inside the run, without a warning icon on the badge. Successful activity-only calls remain hidden. Published outputs appear separately and end the preceding run; their publishing calls are not counted again. The badge appears as soon as the first visible action finishes. It stays above the live activity indicator and counts each subsequent action only when its result is final. This is display-only: stored calls, results, approvals, and provider context are unchanged.
 
-## Session files: create an illustration, edit, inspect, and show
+## Session files and live sites
 
-`edit_file` and `read_file` accept `scope: "workspace" | "session"`. Omitting scope or sending `null` retains workspace behavior. Session scope addresses a private, conversation-owned UTF-8 file (up to 256 KiB) by a single ASCII basename, not an arbitrary path into the profile. It works even when workspace tools are off. Scope never falls back to the other location. Workspace `read_file` streams ranges from UTF-8 files up to 256 MiB and returns the full-file revision. Each call still returns at most 400 lines and 32 KiB; the 1 MiB edit and search file limits are unchanged. Editing uses the same approval policy and unique exact replacement as a workspace edit. For example:
+Exec gives the model the absolute working and session directories. A local `path` can
+be relative to the working directory or use `$SESSION/` or `$WORKSPACE/`. Keep generated
+work under `$SESSION` when it should follow the session across forks and profile moves.
+Use `$WORKSPACE` for edits to a shared project. With Shell off, access stays inside the
+session and any enabled workspace. Parent traversal and symlinks are not shortcuts out.
 
-```json
-{"scope":"session","path":"bindings.html","expected_revision":"new","old_text":"","new_text":"<!doctype html><h1>Bookbinding</h1>"}
-```
+| Tool | Example and continuation |
+|---|---|
+| `read_file` | `{"path":"$SESSION/logs/build.log","offset":100000,"length":4096}`. Continue at `next_offset` until `eof`. Use `encoding:"base64"` for binary data or `start_line` and `end_line` for inclusive one-based lines. |
+| `list_files` | `{"path":"$SESSION"}`. Pass `next_cursor` back as `cursor` for the next sorted page. |
+| `search_text` | `{"path":"src","query":"render"}`. Searches a file or directory tree, including hidden names. Returns offsets, continuation and skipped-path information. |
+| `edit_file` | `{"path":"$SESSION/deck/index.html","new_text":"<script type=module src='./app.js'></script>"}`. Creates parents. To modify existing bytes, specify a unique `old_text` or a zero-based `offset` with optional `delete_bytes`. Use `source_path` instead of `new_text` to stream from another file. |
 
-Subsequent edits supply the returned SHA-256 revision and a unique `old_text`. `read_file` with `scope:"session"` and the usual line range returns the current text and revision. Forks inherit the versions in their copied history and can edit independently; clearing or deleting a session releases its ownership. An edit does not publish the file.
+Edits check for conflicting changes at commit. If the review does not fit inline,
+the preview points to a complete `.review-<id>.diff` under `$SESSION` for paged reading.
+No digest is required. Manual approval remains single-use.
 
-**Create Illustration** (under **Modify**) and **Show File** (under **Inspect**) are independent switches in the macOS session menu and **Settings → Tools**. Global defaults apply to new sessions; existing sessions retain their selection. You can draft without permission to publish, or publish an existing file without permission to draft. **Show File** also controls `inspect_file`, which has no separate toggle. General file editing remains a separate permission.
-
-`create_illustration(path, expected_revision, html)` saves a complete, nonblank HTML document (up to 256 KiB of UTF-8) as a private session file. Use a single `.html` basename and `"new"` for a new file or the exact current SHA-256 to replace one. Manual mode requires approval. The result gives the path and revision, not a publication. The authoring tool supplies the native styling guidance when the model creates the drawing; the publishing tool does not.
-
-The macOS system accent (`var(--exec-accent)`) is the default recommendation for interactive marks and selections, not a required palette. HTML that uses the variable follows accent changes in place; a prompt can request other colors or styling, and authored overrides keep their colors.
-
-In the bundled catalog, old `inspect_html` or `show_html` opt-outs migrate to **Show File**, `read_html` to **Read File**, and `write_html` to both **Edit File** and **Create Illustration**. A legacy `show_visual` opt-out covers all four. An already-migrated `edit_file` setting remains edit-only; its original spelling is no longer available. Old publications remain readable.
-
-The publication `path` is always a conversation-owned file or image, not a URL or workspace path. Use the exact session file `revision`, or the `sha256` from the owned image’s metadata.
-
-- **`inspect_file(path, revision, width?, height?)`** inspects without publishing. For PNG/JPEG the model gets image metadata and, if it supports vision, the original pixels. For HTML/SVG the packaged macOS helper samples its own offline WebKit view and returns text, layout dimensions, observed error/policy-event counts and a viewport image for vision models. Width is 240–1,440 CSS pixels (default 640), height is 180–2,160 CSS pixels (default 360). There is no desktop or window capture. Turning off Show File stops private inspection pixels from being attached to later requests; it cannot retract content previously sent to a provider.
-- **`show_file(path, revision, title, summary, preferred_height?, sources?)`** publishes that immutable revision directly in the macOS transcript, not as executable Markdown. `summary` is the recorded plain-text takeaway and accessibility description, not a visual placeholder. `preferred_height` is 180–520 points (default 320). Later edits cannot alter a publication. Managed raster images reuse the original asset; SVG is rendered as an image, not active markup.
-
-HTML runs in a nonpersistent WebKit view **without direct file, network, or native tool access**. The viewer and private inspector apply Exec’s stylesheet before authored scripts run. Unpainted areas let the chat show through. Show File does not round published content’s corners. For HTML and SVG, with or without sources, `preferred_height` is an initial estimate. The row fits the document at the transcript width and resizes when content changes, between 48 and 32,768 points. Wheel and trackpad gestures scroll the transcript even at that ceiling; content beyond it is not given a taller row. Private inspection still uses the requested viewport above.
-
-### Libraries, images and live data in HTML illustrations (macOS)
-
-Write an offline fallback in `create_illustration`. To opt in to external inputs, declare up to 12 sources on the HTML publication’s `show_file.sources`. Omitted, `null` or `[]` keeps it offline. Each entry has a unique ASCII `name`, a `kind`, a fixed `source` and an explicit `refresh`:
-
-| `kind` | What the viewer delivers | When it reads |
-|---|---|---|
-| `text`, `image` | UTF-8 plain text/CSV/JSON (4 MiB), or a PNG/JPEG data URL (64 MiB of image bytes) | `refresh:false` loads a static asset once per mount. `refresh:true` reads initially and about every 30 seconds while eligible. |
-| `script` | A classic UMD/IIFE library (up to 4 MiB); workspace `.js` or HTTPS `application/javascript` / `text/javascript` | `refresh:false` only. Libraries normally load once per mount and are inserted in declaration order. |
-| `stream` | A string for each complete SSE `data` message | `refresh:false` only: one open feed, not polling. At most one stream per publication; it must be public HTTPS `text/event-stream`. Omit `sha256`. |
-
-To display a user attachment or generated PNG/JPEG without a workspace, use `<img data-exec-source="photo">` and declare `{"name":"photo","kind":"image","source":"asset:<UUID>","refresh":false}`. Use the ID of an image already available in this conversation. The viewer requires `show_file`, not `read_file` or `fetch_content`. The image is delivered as a data URL visible to all scripts in the document; direct `src="asset:..."` references do not work.
-
-Older manifests with omitted or `null` `refresh` still poll text and images, never scripts. For text and images, `exec-source` supplies `detail:{name,kind,value}`; `value` is `null` on read failure. `<pre data-exec-source="notes"></pre>` and `<img data-exec-source="photo" alt="Survey site">` need no listener. For libraries, listen for `exec-library` on `window` with `detail:{name,available}` and check the expected global: insertion does not guarantee successful execution. Only scripts accept an optional `sha256` pin (64 lowercase hex characters). A pin verifies bytes, not safety; an unpinned library can change even at a versioned URL.
-
-**Dashboard example.** Declare the fixed feed in `show_file` and install the matching listener in the published HTML. An upstream `data: 18.6 °C` followed by a blank line updates the temperature without waiting for a refresh:
+### Publish or inspect
 
 ```json
-{"sources":[{"name":"temperature","kind":"stream","source":"https://example.org/station/events","refresh":false}]}
+{"path":"$SESSION/deck/index.html"}
 ```
 
-```html
-<output id="temperature">No station reading available.</output>
-<script>
-window.addEventListener('exec-source', ({detail: {name, kind, value}}) => {
-  if (name === 'temperature' && kind === 'stream')
-    document.querySelector('#temperature').textContent = value ?? 'Station feed unavailable.';
-});
-</script>
-```
+Pass this to `show_file` to publish or to `inspect_file` to privately sample the same
+live target. These tools share the Show File permission. A directory selects `index.html`.
+A local `root` may name an enclosing directory when the project shares resources across
+folders. `show_file` also accepts `preferred_height`, an initial viewport hint. No title,
+summary, revision, source manifest, injected event listeners or separate draft tool is needed.
 
-**Access and privacy.** Only the authenticated loopback desktop can use these read-only POSTs. Both accept only the completed `show_file` **result message UUID** and declared name, e.g. `{"publicationID":"<result UUID>","name":"temperature"}`:
+**Publish a dedicated folder.** Its files are readable by the page, including any scripts
+it loads. Scripts may send that data over the network. The default root is the entry’s
+parent, not a list of referenced assets. A read-only loopback origin serves regular files
+without following symlinks, with MIME types, GET, HEAD and byte ranges. It has no agent
+credentials, admin routes or native command bridge. The browser requests dependencies
+as needed. CSS, fonts, modules, workers, `fetch`, scrolling and media use WebKit rules.
+For an HTTP(S) URL omit `root`; WebKit navigates directly, including normal redirects.
+Browser security policy, service availability, codecs and OS scheduling still apply.
 
-- `POST /v1/conversations/{id}/illustration-source` returns one `{"value":"…"}` for text, an image or a script.
-- `POST /v1/conversations/{id}/illustration-stream` opens one upstream GET and returns NDJSON `{"value":"…"}` records for the declared stream. The page receives named messages only; there is no `WebSocket`, `EventSource` or `fetch` bridge, or way to supply a URL, headers or request body upstream.
+The transcript stores `details:{type:"site",path,root,preferredHeight}`, not the document.
+A mounted browser is not discarded when its row scrolls away or the app loses focus.
+Expand or reload in place. Reopening reads current content; moved or deleted files can
+fail. Save a separate directory if an earlier version needs to survive edits.
 
-The backend verifies the publication and current **Show File** permission. HTTPS also requires **Fetch Content** and a fixed public URL on port 443; no redirects, proxies, cookies or credentials. Only non-stream sources can use a workspace-relative path; this requires workspace tools and **Read File** (no absolute paths, hidden components, traversal or symlinks). Authoring, publishing and private inspection do not read sources. A paired iOS client can request a declared image only: `POST /v1/conversations/{id}/illustration-image` takes `{publicationID,name}` and returns one validated PNG or JPEG as a data URL in `value`. Visible interactive illustrations load missing images automatically and reuse the conversation cache; the mobile endpoint cannot read text, scripts or streams. There are no per-read approval prompts. Disable the relevant permission before viewing to prevent reads; revocation cannot undo a disclosure. The server sees the URL (including path and query), IP and timing. Keep secrets out of URLs. Every script can read and display delivered workspace data; the reader does not send values to the model or append them to history.
-
-**Stream limits and endings.** The host admits two concurrent streams (503 when full) and rechecks permission while open. Per request: 10 s to open, 45 s without a data message, 2 MiB total, 8 KiB per line, 16 KiB per event, at most 1,024 messages and 8 messages per second. Only complete UTF-8 `data` messages are forwarded; SSE comments, IDs and retry hints are not. The Mac serializes delivery to the page and retains the newest 16 pending samples if a slow dashboard falls behind. Use it for current readings, not a lossless event log.
-
-- Clean upstream EOF discards any unfinished message and sends `{"control":"end"}`. The viewer keeps the last value (or fallback) and does not reconnect during that visibility period.
-- At 299 s, just before the 300 s hard deadline, a healthy lease can end with `{"control":"renew"}`. If the viewer received a value on that lease and is still eligible, it opens a newly authorized POST. Neither control record is a page event.
-- A limit, timeout, malformed stream or transport failure is not a renewal. A genuine failure while visible delivers `value:null`; no retry loop runs. A new visibility period can open a fresh stream.
-
-**Presentation lifecycle.** A verified publication with sources runs only while its row is exposed in the focused macOS transcript session and window, with the app active. Reads also require its **native read footprint** to be exposed. For that check the transcript uses the reader’s scroll anchor or bottom pin, counting every source-backed row at its published `preferred_height`, not its measured DOM height. A library can enlarge a chart for display, but cannot enlarge its read footprint or shift the footprint of a neighbouring publication. A visible chart can therefore keep displaying the last value while polling and streaming are stopped.
-
-For HTML with declared image sources, each new guest stays blank while its initial images are pending. It reveals the illustration after those results arrive and the page has had a chance to draw them, or lets the page show its own fallback if an image is unavailable. Later refreshes update the visible illustration in place. Text and stream sources do not hold up the first paint.
-
-When the row is offscreen or loses focus, the viewer cancels reads, closes the feed and discards the guest page without synthesizing source errors. When the same mounted slot becomes visible again, it rebuilds the page and replays the last native value for each source, including loaded libraries without refetching them. JavaScript-local state resets; a recycled row is a new mount and can load its sources anew when eligible.
+- Desktop: `POST /v1/conversations/:id/site` with `{"messageId":"…"}` returns `{url}`
+  for a completed local publication. Resolve again after backend restart. The origin is
+  separate from the authenticated control API and revoked with publication authority.
+- Paired: the phone serves its own loopback origin. Authenticated
+  `POST /v1/conversations/:id/site-read` takes `{messageId,path,offset,length}`. Use `null` for
+  the entry path. Each response is one JSON metadata line (`size`, `mime`, `path`), LF,
+  then up to 256 KiB of raw bytes. This is a chunk size, not a file limit. Device requests
+  use the published root, not arbitrary paths on the Mac.
+- Inspection: the bundled Mac helper loads the live page, including scripts and network
+  requests. Optional `width` and `height` set the viewport in CSS pixels. Text, layout,
+  resource errors and sampled local HTTP failures are observations, not proof the entire
+  page works. The screenshot is transient model input, not a chat publication.
 
 ## Wait tool
 
@@ -789,7 +746,10 @@ The service registers `wait` independently of `--workspace-tools`. Its required 
 
 `duration_seconds` is an integer from 1 to 86,400. `description` is nonempty single-line display metadata, at most 160 UTF-8 bytes. `wake_prompt` is nonempty text, at most 4,096 UTF-8 bytes. Unknown fields and NUL bytes are rejected. The wait itself needs no approval; subsequent actions retain their usual validation and approval rules.
 
-The call pauses the current operation and must be the only tool call in its response, with a model step remaining for continuation. Mixed batches and last-step waits fail before execution. Expiry returns `{"elapsed_seconds":60,"wake_prompt":"..."}` as ordinary tool output; the runner continues in the same operation. Rechecking may lead to another one-shot wait, subject to the normal step limit, never an unbounded recurring schedule. The prompt does not grant authorization or permit automatic retries of failed/interrupted actions.
+The call pauses the current operation and must be the only tool call in its response.
+Expiry returns `{"elapsed_seconds":60,"wake_prompt":"..."}` as ordinary tool output.
+A further wait requires another decision. Stop cancels the wait; restarting the service
+does not resume it.
 
 While waiting, `operation.state` remains `running`, `activeToolCallID` identifies the call, and `activeToolName` is `wait`. The latter is derived metadata, also included in catalog summaries; older clients may ignore it. Stop, deletion, and shutdown cancel the timer and await settlement. Restart marks unfinished waits interrupted, without resuming timers or inference. New steering input queues for the next model decision rather than waking early. Disconnecting an observer or closing a session window does not cancel backend work.
 
@@ -817,9 +777,10 @@ Runtime events always contain `conversationID` and `operationID`:
 | `tool_started` | `callID` |
 | `tool_finished` | `callID`, `messageID`, `outcome` |
 
-`responseGap` means the provider explicitly reported a break in visible output. OpenAI Responses signals this when an assistant commentary item completes or a reasoning item starts. `generatingToolArguments` means the provider started a function-call item or streamed argument bytes. The additional `generatingIllustration` flag identifies drafting an offered `create_illustration` call; other or unidentified calls stay generic.
-
-These display flags are present only while true on live transcript snapshots. Treat omission as false, including on older hosts. They carry no reasoning text, partial arguments, call ID or executable call. The phase clears on resumed visible text, retry, cancellation or response finalization; it is never restored from disk. A phase transition refreshes the existing assistant message, including for clients reading a paged transcript.
+`responseGap` signals explicit non-visible response work. `generatingToolArguments`
+means the provider started a function call or streamed argument bytes. These transient
+display hints expose neither partial arguments nor executable calls. Omission means
+false. Resumed visible output, cancellation or finalization clears the hint.
 
 `activeToolCallID` identifies live executor ownership, including cancellation cleanup. It is null while preparing, awaiting approval, saving intent, and after settlement. Resolve a non-null ID against finalized assistant calls. Null does not imply the whole operation is idle. This field is never restored from durable intent.
 
@@ -860,17 +821,16 @@ return 409. Ordinary turn submission still rejects a busy conversation. Accepted
 input is observable in `pendingInput` (up to 32 messages), checkpointed by the runner while
 streaming, awaiting approval or executing, and incorporated only after all finalized calls
 have outcomes. The `input` event contains `messageID`; later message events reconcile the
-same ID when incorporated. Steering is additive: the in-flight provider response and its
-tool-call batch finish normally, including preparation, pending approvals and execution.
-New input neither withdraws approval nor supersedes calls already requested by that response.
-The model receives the results and queued input together at its next decision. Use explicit
-denial or cancellation to stop an action; steering does not grant approval or cancel work.
+same ID when incorporated. Steering does not cancel an action whose preparation has
+started, approve a pending action or revoke an existing approval. The runner checks for
+new input before each subsequent call. It closes the rest of that batch in order as not
+executed and delivers the results and new input together at the next decision. Use Stop
+to interrupt running work.
 
 Like turn submission, 202 is in-memory acceptance, not a durable receipt. A crash before
 its checkpoint can lose newly accepted input. Checkpointed pending input survives restart
 but never starts inference itself; the next explicit turn incorporates it before new input.
-Cancellation or step-limit failure can retain pending input for that next explicit turn.
-Version-3 checkpoints retain pending input; older versions are read conservatively.
+Cancellation can retain pending input for that next explicit turn.
 
 ## Sub-agent delegation
 
@@ -891,8 +851,7 @@ task order; ordinary tool calls remain sequential. This reuses the existing agen
 - The child uses ordinary tools and the inherited approval policy. Approvals remain on
   the child's session and are resolved through its existing approval endpoint. The parent
   waits without requiring a frontend to remain attached. Child sessions do not expose
-  `delegate`. Each session has an independent 128-model-step budget; child steps do not
-  consume the parent or sibling budgets.
+  `delegate`. Each child has its own session directory and cancellation state.
 - Each task is nonempty and at most 16 KiB; batches contain one to eight task objects.
   Every task requires a nonempty, single-line `title` of at most 60 characters, with no
   control characters. All tasks and titles are validated before any children are created.
@@ -912,8 +871,9 @@ task order; ordinary tool calls remain sequential. This reuses the existing agen
   the parent model only after all children and their checkpoint/cleanup attempts settle**.
   Results stay in original task order. A failed child never retries or cancels siblings;
   single-child failure retains a failed tool outcome. Batch results report each child
-  separately. Combined text is at most 32 KiB UTF-8, including task headings, child IDs,
-  truncation markers and terminal notices, divided fairly among children.
+  separately. Full answers are written to `$SESSION/delegates/<child-id>.txt` in the
+  parent session before child cleanup. The bounded combined result includes excerpts
+  and paths to the full answers.
 - Stopping the parent cancels unfinished children and waits for executor cleanup,
   result checkpoints and child deletion. Completed answers remain saved; cancelled
   children are removed only after their interrupted results are saved in the parent.
@@ -930,10 +890,8 @@ task order; ordinary tool calls remain sequential. This reuses the existing agen
   Deleting a parent cancels the entire family and deletes its sub-agents in the same
   request, children first. Deletion remains pending until tool cleanup has settled.
   Storage failures stop the cascade without retrying, retaining
-  the parent for inspection. Managed files, images and shell logs use the existing
-  reference checks: assets referenced by independent sessions/forks are preserved,
-  and unreadable records conservatively block asset cleanup. Explicitly forking a
-  child creates an independent top-level session, outside the deletion cascade.
+  the parent for inspection. Each session owns its directory; an independent fork of a
+  child is a top-level session outside the deletion cascade.
 
 Children appear in ordinary catalog/snapshot endpoints while retained. Delegation tool
 cards show task inputs and results, not links to child sessions. macOS provides compact,
@@ -1028,8 +986,8 @@ completed tool results with their matching calls. Calls without results are omit
 than resumed or replayed. The fork has no live operation or approval; an active source
 operation is marked interrupted in the copy. Opaque provider context and usage are cleared
 for active forks so continuation is rebuilt from the retained transcript. Existing failed
-or interrupted transcript entries remain unchanged. Shell/image resource references are
-shared until the last referencing fork is deleted; transient native permissions are never forked.
+or interrupted transcript entries remain unchanged. Forks copy files. They do not inherit
+live processes, browser instances or transient native permissions.
 
 `GET /v1/library` returns `automaticTitles`, `defaultModel` (nullable), `defaultDisabledTools`,
 new-session `settings`, `order` (up to 10,000 unique conversation UUIDs) and `folders`.
@@ -1052,7 +1010,7 @@ until profile reload, even if the file was committed. Neither pending nor failed
 client write uncertainty. Existing conversations can still execute independently.
 Detaching is not cancellation and is not authorization to resubmit. A failed creation/fork
 acknowledgement may follow a committed write; its session remains catalogued but closed to
-new work until explicit deletion or reload, preserving potentially shared asset ownership.
+new work until explicit deletion or reload.
 
 ### Session folders
 
@@ -1089,24 +1047,11 @@ or remove folders, send the complete desired `folders` array in `PATCH /v1/libra
 
 ### Deletion recovery
 
-Before removing a transcript, the manager saves a private `conversations/.<id>.deleting`
-manifest containing only that session's known asset ownership and parent ID. The manifest
-survives until assets are removed or have another durable owner. Neither restart nor a
-failed acknowledgement automatically retries deletion. In particular, an explicit retry of
-DELETE can confirm an already-missing transcript **only** with owned deletion intent;
-ordinary missing records are not silently accepted.
-
-If asset storage is unavailable, another record is unreadable, a possible owner has an
-unacknowledged creation/fork write, or cleanup fails, the manifest remains recoverable.
-Uncertain in-memory ownership alone cannot retire durable cleanup intent. Pending cleanup
-IDs whose transcripts are gone appear in the existing
-`unreadable:true` catalog entries and reject ordinary reads/work. Inspect the profile, repair
-or explicitly delete blocking unreadable records, then explicitly DELETE the pending ID
-again. Deleting a parent also includes pending child manifests after restart. Do not delete
-manifests to dismiss these entries: doing so discards cleanup ownership. Corrupt or unsafe
-manifests fail startup without overwriting them. Explicit recovery tolerates partially
-committed asset unlinks, but never sweeps unreferenced assets, follows unsafe links, or
-guesses ownership from corrupt transcripts.
+Deletion is coordinated with the durable conversation record. The manager records deletion
+intent for the session, stops its work, and removes its own `sessions/<id>` tree without
+following symlinks to external data. An independent fork is never a reason to retain or
+remove files in another session. If cleanup or acknowledgment fails, inspect the catalog
+before explicitly repeating DELETE. Do not remove pending deletion records by hand.
 
 
 ## Credential lifecycle
@@ -1154,22 +1099,15 @@ tests use synthetic credentials and fake transports, not the live service.
 
 ## Public content fetching
 
-`POST /v1/fetch` accepts `{url}` and returns `{url,contentType,text,truncated}`. The same
-operation is registered as `fetch_content` in the standalone runner. No provider credentials, website credentials, cookies or ambient proxies are
-used. Public HTTPS port 443 only; all resolved addresses must be public, and the HTTP client
-is pinned to those addresses while retaining ordinary TLS hostname/certificate validation.
-The connected peer must match a validated address. This improves on Swift's DNS preflight,
-which resolved the hostname again at connection time.
+The model tool `fetch_content` takes `{url,path?,extract_text?}`. It streams the complete
+public HTTPS response to a new session file and returns its path. An optional destination
+is relative to `$SESSION`. When possible, a bounded text preview accompanies the download;
+set `extract_text:false` to omit it. A binary response is still a usable file. The separate
+`POST /v1/fetch` text-preview API accepts `{url}` and returns `{url,contentType,text,truncated}`.
 
-At most three redirects are followed with fresh URL/DNS validation. Ordinary HTTP redirects
-are upgraded to HTTPS before requesting them; nonstandard ports and credential-bearing URLs
-are rejected. There is a 30-second overall deadline, 1 MiB download bound, and 24,000-byte
-UTF-8 output bound. HTML is parsed by scraper/html5ever; script/style/template/head content
-is excluded. Plain text, JSON, XML and HTML are supported when UTF-8; invalid encodings,
-binary/PDF content, oversized bodies and empty extracted content fail explicitly. No
-JavaScript execution, browser sessions, login or automatic retries. Returned text is
-untrusted evidence, never a generated summary. Tests use fake DNS/transports; no live
-website compatibility or hostile-network sandbox guarantee is claimed.
+The downloader validates public destinations and TLS, pins resolved addresses and does not
+send provider credentials or browser cookies. Treat all downloaded content as untrusted.
+Browser navigation under Show File is separate and uses the browser's own networking rules.
 
 ## Effort, provider context and token usage
 
@@ -1195,17 +1133,11 @@ Opaque per-conversation provider state is stored in version-4 checkpoints, never
 snapshots or user/model transcript text. DeepSeek retains reasoning only as needed to echo
 completed assistant tool calls in later requests. Reasoning streams are bounded at 4 MiB;
 combined opaque state is bounded at 8 MiB. Partial/failed streams cannot commit staged
-provider state or measurements. Versions 1–13 remain readable. New records start at version 9
-and upgrade as needed for delegation progress (10), runtime tool availability (11), cleanup
-after clearing a session (12), or native audio selections (13).
-Thinking and non-thinking responses still require supported completion and `[DONE]`. The
-chat runner retries an invalid or incomplete response once using the same request, without
-committing partial output or rerunning prior tools. Separately, the OpenAI Responses and
-DeepSeek chat transports silently retry connection establishment up to twice before any
-request is sent. Cancellation and the original deadline still apply. HTTP errors, lost
-responses and broken response bodies are not grounds for reconnecting; the provider may
-already have processed the request. Token exchanges are never retried. Mock transport
-tests do not verify live model effort availability or service compatibility.
+provider state or measurements. New records use version 13. The runner does not repeat
+an incomplete or rejected model decision or replay a completed tool call. Ordinary work
+continues until a final answer, failure or Stop. An embedder may set a decision budget;
+the last decision then has no tools so it can answer without leaving an unobserved action.
+Tests use fake transports, not live model accounts.
 
 ## Provider routing
 
@@ -1228,57 +1160,33 @@ account identifiers are exposed. Disconnected providers are excluded. Account-sc
 
 ## Shell filesystem access
 
-Approved Bash commands start in the selected workspace and run with the
-backend process's normal OS or container permissions on macOS and Linux.
-Exec does not apply its own filesystem or network sandbox. Workspace selection
-is a starting directory for the shell, not a read or write boundary. The shell
-starts without user startup scripts and uses a cleared environment with a fixed
-`PATH` and the normal `HOME` and `TMPDIR` values. On macOS, a call that selects
-attachments uses temporary staging as `TMPDIR` for that call.
+`shell` runs noninteractive Bash with the backend user’s normal OS permissions. It is not
+a sandbox. It is disabled by default, independently of automatic approval. When enabled,
+Auto needs no per-command approval. Manual mode reviews the proposed command.
 
-The built-in read, list, search, and edit tools still stay in the selected
-workspace. Shell approval behavior is unchanged.
+The working directory is the selected `$WORKSPACE`, otherwise `$SESSION`. The command
+receives development paths and locale settings, not the agent’s provider or service tokens.
+Use session inputs directly by path. No per-command attachment staging or file IDs are needed.
 
-## Retained shell logs and resource references
-
-Managed workspace shells retain combined output in private `PROFILE/shell-logs/UUID.log`
-files (0600, parent 0700), up to 64 MiB per invocation. Output is still drained after the
-retention limit; truncation/write/drain failure is reported as a partial log, never a full
-one. A truncated tool result points to the retained file for a separate inspection rather
-than repeating the command. Managed logs are available through the authenticated log API.
-`description` is optional shell-call display metadata; it
-never changes the exact command or authorization. Embedders using `create_workspace_tools`
-without a log store keep bounded output only; standalone workspace tools use managed logs.
-
-Snapshots/checkpoints expose `resources:[{id,callID,kind:"shell_log"}]`. The runner reserves
-these references with execution intent before effects. A reference does not prove a file
-exists or the command started: cancellation/recovery may leave only a reservation.
-`POST /v1/logs/:id` with `{offset,maxBytes}` reads up to 32,768 bytes and returns
-`{text,offset,nextOffset,totalBytes,endOfFile}`. Offsets count raw bytes; text is UTF-8-lossy
-when a boundary splits a character. EOF is a point-in-time file observation, not proof that
-an active command or output capture completed. Unreferenced IDs return 404. Log output remains untrusted data.
-
-Forks retain shared references. Deleting a conversation durably removes its checkpoint,
-then removes logs only when no remaining conversation references them. Fork creation is
-excluded from deletion cleanup until its record settles. Unreadable sessions cause
-conservative retention because their references cannot be proven absent. Cleanup failures
-can occur after deletion took effect; inspect state, never automatically repeat deletion.
-Abrupt crashes can leave orphan files; they are not automatically promoted or replayed.
-Version-5 records retain resource references; earlier record versions remain readable.
+`shell({command,description?,timeout_seconds?})` has no default timeout. Stop or an explicit
+timeout interrupts the active group. Background descendants may outlive the invoking Bash;
+Exec tracks their process groups for session deletion and shutdown. Shell results include
+an exit status, excerpt and `$SESSION/logs/<id>.log` path. Standard output and standard
+error go to that file, not a fixed-size transcript field. Use `read_file`, `search_text` or
+another command to inspect it without repeating the original command.
 
 ## Typed tool details
 
 Tool transcript messages may include `details` on completed outcomes only:
 - `{type:"edit",path,diff,truncated}`: applied edit and a bounded contextual unified diff.
 - `{type:"search",result:{query,answer,sources}}`: source-bearing search evidence.
-- `{type:"page",content:{url,contentType,text,truncated}}`: directly fetched page text.
+- `{type:"site",path,root,preferredHeight}`: a live publication. Online sites have no local root.
 
 Pending edit approvals expose the same edit preview in `approval.details`; this is a
 proposal, not evidence of execution. Denied, failed, interrupted and not-executed results
-have no applied details. Diff previews over 64 KiB are explicitly truncated and must not
-be treated as complete patches. The exact prepared replacement/revision remains the
-authority for execution. Typed details are presentation data: provider context still sees
-neutral tool text/outcomes, not frontend rendering structures. Legacy text-only executors
+have no applied details. Truncated diffs are labeled; the prepared change and commit-time
+conflict checks, not the preview, govern execution. Typed details are presentation data;
+provider context sees neutral tool text/outcomes, not frontend rendering structures. Legacy text-only executors
 remain usable; richer executors produce text and typed details in one execution, never
 repeat a tool merely to obtain presentation metadata.
 
@@ -1404,13 +1312,13 @@ Strategies share this lifecycle:
   call/result batches stay intact. Automatic compaction starts at 80% of measured capacity
   to leave inference headroom, and requires known context-window metadata.
 
-Summary requests use conservative byte/framing budgets, reserving room for a rolling summary
-and output. Each request is capped at the smaller of the model window and 128 Ki tokens;
-unknown windows use that conservative cap for manual compaction. Oversized text histories
+Summary requests contain a short summary-only instruction and the selected history, not
+the entire interactive prompt and tool catalog. They budget rolling summaries and output
+separately from the next interactive request. Oversized text histories
 are serialized as untrusted fragments and summarized sequentially, with at most 32 inferences
 and no retries or silent truncation. An intermediate failure commits no partial summary.
-Oversized image-bearing prefixes, unbudgetable instructions/state, and histories exceeding
-these bounds fail closed. These budgets are not exact provider tokenization guarantees.
+Oversized image-bearing prefixes or histories exceeding these bounds fail explicitly.
+These budgets are not exact provider tokenization guarantees.
 Compaction loads media only from the selected prefix, not from already summarized history
 or the retained suffix. Text-summary compaction does not accept native audio input.
 
@@ -1418,8 +1326,7 @@ Text summaries are nonempty and at most 32 KiB. A complete terminal response is 
 tool calls, continuation requests, incomplete streams, and invalid output fail compaction.
 Summary-inference metadata and usage never overwrite live provider state. Both strategies
 are lossy. Summaries enter subsequent requests as untrusted historical context, never as
-system instructions; the latest covered runtime tool policy remains a separate trusted
-message, followed by any newer policy updates.
+system instructions. The runner computes the next request's tool offer independently.
 
 The replacement is checkpointed before further inference. Visible messages and stable IDs
 remain unchanged. Summary text/boundaries live separately from opaque state in per-provider
@@ -1437,46 +1344,27 @@ is presented as the replacement context's size.
 
 ## Local file attachments
 
-`POST /v1/conversations/:id/files` accepts `{name,base64}` and returns `201 FileRef`:
-`{id,name,path,byteCount,sha256,media?}`. The inline JSON transport is bounded. Non-video files
-and images share 32 MiB per message; unsafe filenames, directories and symlinks are not accepted by the native importer.
+Stream the original bytes with `POST /v1/conversations/:id/files?name=<percent-encoded-name>`
+and `Content-Type: application/octet-stream`. The authenticated agent returns `201 FileRef`
+with `{id,name,path,byteCount,sha256,media?}`. A small inline JSON input `{name,base64}` is
+also accepted. Use the streaming route for arbitrary files. The paired client uses
+acknowledged chunks. Import does not run OCR, media probes, or provider inference.
 
-For video, the Mac streams the original bytes with `POST /v1/conversations/:id/files?video=<percent-encoded filename>`
-and `Content-Type: application/octet-stream` to the authenticated agent, not the model provider. This direct upload
-has no file-size or aggregate video-byte cap; disk space, the four-file count and upload concurrency still apply.
-Supported filename extensions: mp4, m4v, mov, webm, mkv, avi, mpg, mpeg, 3gp, ts, mts, m2ts, ogv, flv, wmv.
-The paired iOS client can select the tool but does not stream or download video. Where available, the optional
-`media` manifest includes `durationSeconds`, `width`, `height`, `sourceFps` and `hasAudio`. Missing probe data
-never blocks an attachment.
-No PDF parser, OCR, provider upload or software installation runs during attachment import.
+Uploads become ordinary files under `$SESSION/inputs/`. Duplicate filenames receive unique
+paths instead of overwriting one another. Use the returned path. The file stays in the
+session through restarts and clear. Fork copies it and delete removes it with the session.
 
-New turns and steering accept optional `files:[assetID]`, at most four file IDs. IDs must
-belong to that conversation; clients cannot submit arbitrary local paths or forged file
-metadata. File-only messages are valid. User messages store `files:[FileRef]` separately
-from `text` (record v8 and later). For ordinary files the model receives a JSON manifest
-and shell usage instructions, not the contents. On macOS,
-Shell accepts up to four `file_ids` from consumed conversation messages and copies their
-verified bytes into `$TMPDIR/attachments/<id>/<name>` for that invocation. The manifest
-lists scratch-relative paths, not the originals. On Linux, the manifest still supplies
-managed absolute paths. The normal shell approval policy applies on both platforms. Parsing
-depends on installed utilities: report missing tools or extraction limits rather than installing
-software or executing the attachment. File contents and names remain untrusted data.
-
-Original copies live under private `PROFILE/session-files/SESSION/ASSET/FILENAME`, with a
-small `ASSET.json` lookup manifest alongside the session directories. These are session
-scratch assets, retained across restarts rather than placed in purgeable OS temporary
-storage. Originals are created read-only (0400); this is an accidental-write safeguard,
-not a sandbox against shell commands running as the same user. Working copies and outputs belong
-in the workspace. Files are retained until the last owning conversation/fork is deleted;
-unreadable sessions conservatively prevent cleanup. Upload ownership is checkpointed before
-storage. Failed/uncertain uploads are never automatically repeated; unused uploaded files
-remain owned until conversation deletion. Incomplete crash artifacts are not promoted.
+Turn and steering requests accept `files:[id]` with upload receipts scoped to that session.
+File-only messages are valid. Receipts are for client submission, **not** tool arguments.
+The model gets paths rather than encoded bodies or a staging manual. There is no four-file
+limit for ordinary inputs. Transport framing, disk space and the separate budgets for media
+actually sent to a provider still matter. Do not automatically replay uncertain uploads.
 
 ### Media inspection
 
-**Inspect media** (`inspect_media`) is enabled by default, independently of Shell. Specify one consumed
-attachment `file_id` or a safe workspace-relative `path`. Use only that source for PNG/JPEG images. For
-standalone audio and video, specify `start` and exclusive `end` in seconds. Only video requires `modalities`:
+`inspect_media` takes `path` (session, workspace or public HTTPS). For still images,
+specify just that path. For standalone audio and video, specify `start` and exclusive
+`end` in seconds. Only video requires `modalities`:
 `["frames"]`, `["audio"]`, or both. A positive `fps` (fractional allowed) is required only for frames.
 For example, `{"path":"demo.mp4","start":0,"end":30,"modalities":["frames"],"fps":0.5}` samples every two seconds.
 
@@ -1543,13 +1431,13 @@ does not send its pixels to the chat model. An explicit `generate_image` edit ca
 
 ### Show images in assistant Markdown
 
-Put images in their own Markdown paragraph. Use a workspace-relative file path, a public
-HTTPS image URL, or an existing conversation `asset:` reference:
+Put images in their own Markdown paragraph. Use a session or workspace path, or a public
+HTTPS URL without credentials. Percent-encode spaces or use angle brackets around the path.
 
 ```markdown
-![Chart](reports/chart.png) ![Example](https://example.com/example.jpg)
+![Chart]($SESSION/reports/chart.png) ![Project plot](figures/plot%20final.png)
 
-![Screenshot](asset:550e8400-e29b-41d4-a716-446655440000)
+![Example](https://example.com/example.jpg)
 ```
 
 On macOS, workspace and HTTPS images load when they come into view. HTTPS loading contacts
@@ -1562,50 +1450,24 @@ transcript images in reading order, the current composer attachments, or one mes
 attachments. Opening a gallery does not prefetch offscreen images; explicitly navigating to
 a direct reference can load it under the same rules as drawing it in the transcript. An
 investigation preview can navigate cached direct images but cannot start new direct reads.
-iOS shows placeholders without downloading image bytes.
-
-Direct references are read-only and may stop working if the source changes or disappears.
-They do not create managed assets, send image bytes to the model, or make the original file
-eligible for conversation cleanup. Existing `asset:` references, including those created by
-the retired `attach_image` tool, retain normal managed-image behavior.
-
-The desktop helper uses `POST /v1/conversations/:id/markdown-image` with `{source}` and gets
-`{base64}` in response. The route is loopback-only, requires the API bearer token, and is not
-available over the remote tunnel. Local reads require workspace tools and reject absolute
-paths, traversal, and symlinks. HTTPS requires a public address and `image/png` or `image/jpeg`,
-with no credentials in the URL. Both sources must be non-animated PNG or JPEG within the
-image size and dimension limits above. Workspace and HTTPS responses are not persisted.
+On iOS the user can request a supported Markdown image explicitly. Direct reads do not
+send pixels to the model. Changed or missing files can affect later loads. The Mac
+`POST /v1/conversations/:id/markdown-image` route requires local bearer access. Paired
+reads must match a reference in the conversation. Both use the same byte reader. Local
+paths must stay in the session or enabled workspace; HTTPS and image decoding limits apply.
 
 ### Image storage and generation
 
-Assets live at private `PROFILE/images/UUID.png` or `PROFILE/images/UUID.jpg`. The decoded format, not the supplied filename, determines the extension. Publication uses synced private staging,
-exclusive no-overwrite linking and directory sync. The runner reserves generated and captured
-resource IDs with execution intent before effects. Upload reservations are durably attached
-before bytes are published. Failed/interrupted work can therefore leave reservations
-without files, or a retained artifact without a completed tool result. Never regenerate to
-resolve that uncertainty. Uploaded images can be released only while unused by history;
-conversation deletion removes remaining references after its durable checkpoint deletion.
-Forks share immutable assets. Last-reference cleanup is excluded from live forks, and
-unreadable sessions cause conservative retention. Orphan files/staging are never replayed
-or promoted automatically. Version 7 adds images; versions 1–6 remain readable.
+Native images live under `PROFILE/sessions/<id>/images/`. Image metadata identifies
+provider-bound inputs and allows clients to hydrate a transcript without embedding
+image bodies. A fork owns its own copy. Refer to the file by path in tools.
 
-The `generate_image` tool accepts `{prompt,transparent_background,input_image_ids?}`:
-
-- `prompt` is a nonempty string, at most 16 KiB of UTF-8, without NUL bytes;
-  `transparent_background` is a required boolean.
-- Omitted, `null` or empty `input_image_ids` generates from text. A nonempty array selects
-  ordered, unique managed image IDs for editing or visual reference. Describe each image's
-  role in the prompt (image 1, image 2, etc.); paths, URLs and inline image data are not IDs.
-- IDs must be available in the current conversation's consumed history: user image
-  attachments or completed image tool results, including inherited fork history. Unused
-  uploads, pending input and cleanup-only reservations do not make an image available.
-- The selected image adapter determines the input-count limit: Exec's OpenAI adapter allows at most
-  **5 input images**; other providers default to no image-input support. Inputs retain the PNG/JPEG,
-  32 MiB per-image, 8192-pixel side and 32-million-pixel input limits, with **32 MiB combined** checked from reference
-  metadata before loading any source. Loaded bytes must match the source's integrity metadata.
-- Malformed, duplicate, unavailable, unsupported, over-limit or unreadable inputs fail before
-  provider generation; they are never silently discarded or converted to text-only generation.
-  Masks and mask-based editing are not supported.
+`generate_image` accepts `{prompt,transparent_background,input_images?}`. Omit the list
+for text-only generation. Otherwise supply ordered PNG/JPEG paths or public HTTPS URLs.
+Describe the role of each image in the prompt. The selected adapter determines its input
+count; the OpenAI adapter supports up to five. Decoding and provider budgets still apply,
+including 32 megapixels per input and 32 MiB combined. Validation failures do not silently
+fall back to text-only generation. A remote source is not downloaded before approval.
 
 The tool uses the one image-generation provider selected by composition (OpenAI in standalone),
 not a concrete wire model chosen by a frontend/tool. This routing is independent of the chat
@@ -1618,12 +1480,12 @@ account; local validation and mocked tests are not a live API guarantee.
 Generation/editing uses the same runner approval/cancellation/intent/result lifecycle as other
 tools. Only request it for an explicit user image or edit request. It consumes subscription quota,
 never writes directly into a workspace, and is never retried automatically, including after a
-failure or interruption. Every successful edit creates a **new immutable managed image**;
+failure or interruption. Every successful edit saves a **new image file**;
 original sources remain unchanged. Completed image results have
 `details:{type:"image",image:ImageRef,origin:"generated"|"screenshot"}`.
 The transcript displays a successful `generate_image` result directly. The assistant should
 not repeat it in Markdown unless the user asks for an embed or to see the image again.
-A managed source is read-only: copy it explicitly, never regenerate just to save it.
+Use a file copy, not another generation, to save an existing image elsewhere.
 OpenAI hosted search uses a separate Responses request and does not mutate chat state.
 
 Image rendering, draft attachment selection and file-save presentation stay in Swift.

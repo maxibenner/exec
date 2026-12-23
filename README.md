@@ -28,6 +28,8 @@ cd macOS
 
 On macOS, attach a WAV, MP3 or M4A as usual: Exec [sends the clip as audio](docs/api.md#native-audio-input) when the selected model advertises support and otherwise treats it as an ordinary file.
 
+Each conversation has a [session directory](docs/api.md#session-files-and-live-sites). Drop files there or build a site in a dedicated subfolder. Open its `index.html` inline to use relative assets, JavaScript and normal browser requests. The page is live: reloading reads current files. Scripts can read the published folder and send data over the network. Fork copies session files; deleting a session leaves its workspace alone.
+
 ## Remote access
 
 The optional [relay](relay/README.md) and [minimal iOS client](iOS/README.md) let a paired phone control the same headless agent while the Mac app remains open. Configure **Settings → Remote Access** and scan the QR-code. The relay has a Dockerfile for deployment behind your own TLS reverse proxy.

@@ -11,7 +11,8 @@ Exec has one authoritative Rust execution engine and a thin native Swift client.
 | `backend/src/providers/` | Provider wire formats, authentication, discovery, account services and opaque context |
 | `backend/src/tools/` | Exact action preparation, approval descriptions, validation and execution |
 | `backend/src/storage.rs` | Private single-owner profiles and atomic checkpoints |
-| `backend/src/images.rs`, `files.rs`, `shell_logs.rs` | Private image/file assets and retained subprocess output |
+| `backend/src/files.rs`, `images.rs`, `tools/shell.rs` | Session directories, streamed uploads, provider image decoding and log files |
+| `backend/src/service/site/` | Read-only static origins and paired range delivery |
 | `backend/src/native.rs` | Optional frontend capability broker, never headless capture |
 | `backend/src/service.rs`, `service_auth.rs` | HTTP/NDJSON boundary, authentication and composition |
 | `backend/src/main.rs` | Standalone launcher and signal-driven shutdown |
@@ -28,18 +29,18 @@ These folders organize existing modules; they do not introduce additional packag
 
 - Rust owns inference, tools, approvals, provider credentials, settings, instructions, titles, history, forks, deletion, assets, checkpoints and recovery. Clients own presentation state, not competing execution state or durable transcripts.
 - The runtime depends on `ChatProvider`, not provider wire formats. It remains usable without HTTP through `exec_agent::manager::AgentManager` and `core::ConversationOptions`.
-- Independent conversations may run concurrently; each has one active operation. Explicit operation-targeted steering queues input for the next model decision, not a second runner. It does not invalidate the in-flight response, its tool calls or their approvals; only explicit denial/cancellation stops actions.
-- A completed provider response is not necessarily a completed task. `ProviderEvent::Continue` marks an explicitly intermediate response; the runtime checkpoints it and advances within the same operation and step budget, even without tools. `Done` can settle only with no tool calls and no pending steering. Stream failures never request continuation, and restored/completed operations never resume automatically. Delegation returns only after successful operation settlement; parent result checkpointing still precedes child cleanup.
+- Independent conversations can run concurrently. Within one conversation, steering queues input for the next decision. The runner rechecks it between sequential calls. Stop interrupts active work.
+- `ProviderEvent::Continue` marks an intermediate response even without tool calls. The runner checkpoints it and continues in the same operation. The default has no arbitrary decision cutoff; a configured budget reserves an answer-only decision.
 - Sub-agents are ordinary conversations with immutable parent/session-operation/tool-call provenance. Blocking delegation reuses the runner, persistence, approvals and cancellation; children start with fresh context, cannot recursively delegate, and share the parent workspace without filesystem isolation.
 - Tools prepare exact actions without effects. Manual approval is single-use and identifies the conversation, operation and action. Persisted auto mode still validates, checkpoints intent and honors cancellation. Auto mode permits screenshot requests but cannot bypass native OS permission.
-- The core filters tool schemas centrally for every inference and compaction request to the name-ordered intersection of session selection and runtime capabilities. That same snapshot supplies append-only, trusted provider-neutral availability context, checkpointed only when the effective set changes at a request boundary. Historical calls/results and opaque provider state survive catalog changes; reduced prompt-cache reuse is possible, not a context reset. Availability context has stable IDs but is not part of UI transcripts; adapters use developer/system roles, not provider-native allowlists. Execution still rejects disabled/unavailable tools before preparation, including changes after request construction. Selection mutations remain durable and idle-only; clients may coalesce desired changes locally during active work.
+- Capability and session selection determine the exact schemas offered to inference. Calls must belong to that offer and still be enabled when prepared. New requests do not repeat tool names in a second policy prompt.
 - Cancellation retains ownership until provider/tool cleanup and final persistence settle. It cannot undo effects. Dropping an observer or completion receiver only detaches; embedders must explicitly cancel, await settlement, and close the manager.
-- The runtime retries a chat response once if the provider returns invalid or incomplete output. It reuses the same request, discards staged output, and does not rerun prior tools or consume another agent step. OpenAI Responses and DeepSeek chat can make two additional connection attempts only when the connection failed before dispatch. Other inference failures, tools, rotating-token exchanges, mutations and uncertain checkpoint writes are not retried automatically. A failed acknowledgement does not prove the operation had no effects. Agent instructions permit diagnosing clear local setup failures and rerunning safe verification commands after correcting the environment, but prohibit blind retries and approval bypasses. Interrupted or partially completed operations require state inspection; retries that may duplicate external effects, incur charges or consume credentials require renewed user authorization. Tool-specific no-retry restrictions still apply.
+- A failed provider decision remains failed. Preserve safe rejection details without resending the same inference, copying raw errors or replaying effects.
 - Failed/interrupted assistant output remains in provider context with an explicit incomplete-response annotation, never as a successful reply or executable partial calls. Streaming output stays out of context. Finalized tool calls receive outcomes, including denial, failure, interruption and non-execution. Execution begins only after the complete provider response validates.
 - Checkpoint input before inference and intent before effects; publish terminal success only after saving it. Recovery marks unfinished work interrupted and never replays it. Corrupt records are preserved; uncertain ownership and failed writes fail closed.
 - Commands, events, settlement and durability are distinct guarantees. An accepted command or observed tool result is not itself a durable receipt.
 - Reconnect with a current snapshot and live events, not command replay. Slow observers are disconnected rather than blocking execution. A lost native channel revokes its capability and invalidates correlated results.
-- Bound streams, files, subprocess output and execution time. Keep secrets out of workspaces, logs and tool environments. Built-in file tools are workspace-scoped; [shell commands](api.md#shell-filesystem-access) run with the backend process's OS permissions. Workspace selection and approvals are not a shell sandbox.
+- Bound active work and transport frames, not total file size or site dependencies. Tools share a per-session directory and optional workspace. [Shell](api.md#shell-filesystem-access) runs with the host user’s OS permissions and is off by default.
 
 ## Runtime tool capability previews
 
@@ -94,6 +95,12 @@ The app always launches its own bundled helper at `127.0.0.1:8765`, with separat
 
 Standalone hosting remains configurable for other trusted clients. The API token is a shared administrator credential, not per-user scopes. The Rust listener is HTTP-only: remote use requires HTTPS termination or an encrypted restricted tunnel, without upstream mutation retries or NDJSON buffering. Browser Origin/Fetch-Metadata requests are rejected. See the [API guide](api.md) for configuration and recovery.
 
+### Live sites and session files
+
+Each session owns `sessions/<id>/`, including inputs, generated images, logs and delegation results. Fork copies the tree. Clear resets history and publications but keeps the files. Delete removes the tree without following external links. The workspace stays shared. The transcript carries paths and display metadata, not copies of entire sites.
+
+`show_file` opens a top-level, nonpersistent WebKit view. A local publication has a dedicated read-only origin, separate from the agent API. The paired client terminates HTTP on-device and requests authorized ranges over its encrypted connection. Inspection uses the same local serving path or navigates to the real online URL. Scripts can read the published directory and send data over the network. See [Session files and live sites](api.md#session-files-and-live-sites).
+
 ### Storage and recovery
 
 The app profile is `~/Library/Application Support/Exec/Agent/`. Rust owns its private **plaintext** credentials, conversations, images, logs and caches. No legacy Swift data or Keychain entries are migrated or removed. Never share an active profile or downgrade its writer.
@@ -104,7 +111,7 @@ Normal shutdown releases the listener and store lock. After a crash, verify that
 
 ### Waiting
 
-`wait` is a one-shot tool in `backend/src/tools/wait.rs`, not a scheduler. It accepts a bounded duration, a short display description, and a wake prompt. After the normal intent checkpoint, its executor awaits a cancellation-aware timer; expiry returns the prompt as ordinary tool output and the same operation continues. Periodic checks use successive wait/check calls within the existing step budget. A wait must be the only tool call in its response and requires a remaining model step; invalid batches fail before any tool executes.
+`wait` pauses one operation until expiry or cancellation. It must be the only tool call in its response. The wake prompt returns as ordinary tool output; it does not authorize actions or create a persistent scheduler.
 
 The existing single-operation and sequential-tool invariants guarantee at most one live wait per session. Snapshots derive `activeToolName` from live tool ownership, including in catalog summaries; there is no separate wait registry, persisted deadline, or frontend timer. The operation stays `running`. macOS retains the pending tool spinner and displays a green stopwatch in its session row. Waiting counts as active for Stop, deletion confirmation, and quit. Cancellation, deletion, and helper shutdown interrupt waits and await settlement; restart never re-arms them. Steering queues normally and does not wake a timer early. This is not an OS wake scheduler and cannot promise checks while the machine is forcibly asleep or Exec is closed.
 
@@ -117,7 +124,7 @@ Capture requires a separately authenticated live native channel and macOS Screen
 - Automatic titles are backend-owned and enabled by default. Manual names are never replaced; title inference is bounded, isolated from history and never retried.
 - On macOS, model, reasoning and other idle-only edits chosen during a turn coalesce and apply to the source once it is idle. Forking does not wait: the fork starts with the source's current settings plus any pending edits. Auto mode is live; changing it does not resolve an existing approval. Stop discards queued actions; quit prevents them from starting.
 - The backend permits durable workspace changes before the first accepted turn and rejects them permanently afterward, including after failure or cancellation. Existing history is never rebound to another folder. Frontends retain their existing creation flows; macOS still limits workspace selection to unsaved conversations, and iOS chooses the folder before creation.
-- Steering is text-only. Images submitted during a response, or input during manual compaction, retain the draft rather than silently scheduling another turn.
+- Steering is queued at an operation boundary. It is neither approval nor a replacement for Stop.
 - OpenAI Responses maps the last message's documented `phase: commentary` to intermediate completion and `final_answer` to final output, preserving original items/phases in opaque replay context. Item/delta events alone never complete a response. Missing/null phase retains legacy completion behavior; unknown phases fail closed. Undocumented channel fields and progress-like wording are not completion signals. If a provider omits the distinction or labels progress as final, Exec cannot reliably detect it and does not invent a continuation. See the [Responses reference](https://developers.openai.com/api/reference/resources/responses/methods/create).
 - Drafts clear on backend acknowledgement. Uncertain acceptance retains the draft and reconciles state without resubmission; inspect history before explicitly resending.
 - Account allowance refreshes only when Settings opens. No per-turn quota attribution is invented.
