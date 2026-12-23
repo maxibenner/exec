@@ -91,7 +91,7 @@ impl From<&Error> for DiagnosticFailure {
             },
             Error::ProviderDetailed { reason, detail } => Self::Provider {
                 reason: *reason,
-                detail: Some(*detail),
+                detail: Some(detail.clone()),
             },
             Error::Api(status) => Self::Api { status: *status },
         }

@@ -80,9 +80,11 @@ async fn detailed_failures_persist_safely_without_retry_and_recover_only_on_new_
     for (reason, detail, detail_wire) in cases {
         let root = directory();
         let profile = root.path().join("conversations");
-        let error = Error::ProviderDetailed { reason, detail };
-        let display = Error::Provider(reason).to_string();
-        assert_eq!(error.to_string(), display);
+        let error = Error::ProviderDetailed {
+            reason,
+            detail: detail.clone(),
+        };
+        let display = error.to_string();
         let p = FakeProvider::new(vec![
             script(move |_| Box::pin(futures_util::stream::once(async move { Err(error) }))),
             answer(),
@@ -105,14 +107,14 @@ async fn detailed_failures_persist_safely_without_retry_and_recover_only_on_new_
         assert_eq!(p.count(), 1, "failure must not trigger an automatic retry");
         c.record().validate().unwrap();
         let messages = c.snapshot().messages;
-        let failed_id = messages.last().unwrap().id();
-        assert!(matches!(messages.last().unwrap(),
-            Message::Assistant { status: MessageStatus::Failed, text, .. } if text.is_empty()));
+        assert!(matches!(messages.as_slice(), [Message::User { .. }]));
         let expected_failure = DiagnosticFailure::Provider {
             reason,
             detail: Some(detail),
         };
         let (before, entries) = diagnostics(&profile, &c.id);
+        let failed_id = entries[1].message_id.as_deref().unwrap();
+        assert_ne!(messages[0].id(), failed_id);
         assert_eq!(
             entries
                 .iter()
@@ -184,8 +186,7 @@ async fn detailed_failures_persist_safely_without_retry_and_recover_only_on_new_
         assert!(
             p.requests.lock().unwrap()[1]
                 .incomplete_message_ids
-                .iter()
-                .any(|id| id == failed_id)
+                .is_empty()
         );
         let (after, recovered) = diagnostics(&profile, &c.id);
         assert!(after.starts_with(&before));
@@ -218,7 +219,7 @@ async fn detailed_failures_persist_safely_without_retry_and_recover_only_on_new_
 }
 
 #[test]
-fn detailed_errors_preserve_existing_user_facing_display_for_every_reason() {
+fn missing_messages_fall_back_to_http_status_or_transport_phase() {
     use ProviderFailure::*;
     for reason in [
         Authentication,
@@ -249,9 +250,14 @@ fn detailed_errors_preserve_existing_user_facing_display_for_every_reason() {
                 client_request_id: None,
             },
         ] {
-            assert_eq!(
-                Error::ProviderDetailed { reason, detail }.to_string(),
-                Error::Provider(reason).to_string()
+            let expected = match &detail {
+                ProviderDiagnostic::HttpStatus { .. } => "HTTP 599",
+                _ => "reading the response",
+            };
+            assert!(
+                Error::ProviderDetailed { reason, detail }
+                    .to_string()
+                    .contains(expected)
             );
         }
     }

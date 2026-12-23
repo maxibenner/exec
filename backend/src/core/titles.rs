@@ -35,7 +35,7 @@ pub(super) async fn generate(
                 ProviderEvent::Done => done = true,
                 ProviderEvent::ToolCall(_) | ProviderEvent::Continue => return None,
                 ProviderEvent::ResponseGap
-                | ProviderEvent::ToolArgumentActivity(_)
+                | ProviderEvent::ToolArgumentActivity
                 | ProviderEvent::Metadata { .. } => {}
             }
             if text.len() > 4096 {

@@ -73,7 +73,7 @@ fn file() -> FileRef {
         byte_count: id.len(),
         id,
         name: "input.wav".into(),
-        path: "/unused/input.wav".into(),
+        path: "$SESSION/inputs/input.wav".into(),
         sha256: "0".repeat(64),
     }
 }

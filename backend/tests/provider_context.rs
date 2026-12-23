@@ -360,6 +360,7 @@ async fn reported_context_usage_survives_in_flight_and_failed_requests() {
     let release = Arc::new(tokio::sync::Notify::new());
     let p = support::FakeProvider::new(vec![
         support::response(vec![
+            ProviderEvent::Text("Seed".into()),
             ProviderEvent::Metadata {
                 state: None,
                 usage: Some(TokenUsage {

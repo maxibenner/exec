@@ -6,6 +6,14 @@ use std::{io::Cursor, sync::Mutex};
 
 const SOURCE: &str = "https://example.com/plot.png";
 
+fn png() -> Vec<u8> {
+    let mut png = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(1, 1)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    png.into_inner()
+}
+
 struct Fixture {
     public: Arc<PublicFixture>,
     host: Arc<Host>,
@@ -23,11 +31,7 @@ impl Fixture {
         let manager = Arc::new(AgentManager::default());
         let provider = Arc::new(NoInference);
         let record = manager
-            .create(ConversationOptions::new(
-                provider.clone(),
-                "fake",
-                "/unused",
-            ))
+            .create(ConversationOptions::new(provider.clone(), "fake", ""))
             .await
             .unwrap();
         let host = Arc::new(Host {
@@ -80,11 +84,7 @@ impl Fixture {
 
 #[tokio::test]
 async fn https_is_local_bearer_only_and_follows_validated_public_redirects() {
-    let mut png = Cursor::new(Vec::new());
-    image::DynamicImage::new_rgb8(1, 1)
-        .write_to(&mut png, image::ImageFormat::Png)
-        .unwrap();
-    let png = png.into_inner();
+    let png = png();
     let fixture = Fixture::new(
         vec![
             response(
@@ -193,7 +193,11 @@ async fn stalled_https_reads_have_bounded_capacity_and_can_cancel_or_time_out() 
         body: Box::pin(stream::pending()),
     };
     let fixture = Fixture::new(
-        vec![pending(), pending()],
+        vec![
+            pending(),
+            pending(),
+            response(200, "image/png", None, png()),
+        ],
         HttpAccess::bearer(TOKEN, None).unwrap(),
     )
     .await;
@@ -210,10 +214,67 @@ async fn stalled_https_reads_have_bounded_capacity_and_can_cancel_or_time_out() 
         CancellationToken::new(),
     ));
     fixture.public.entered.notified().await;
-    assert_eq!(fixture.post(SOURCE).await.status(), 503);
+    let queued_cancel = CancellationToken::new();
+    let queued = tokio::spawn(dispatch(
+        fixture.host.clone(),
+        fixture.request(SOURCE, true, true),
+        queued_cancel.clone(),
+    ));
+    tokio::task::yield_now().await;
+    assert!(!queued.is_finished());
+    queued_cancel.cancel();
+    assert_eq!(queued.await.unwrap().status(), 408);
+    let next = tokio::spawn(dispatch(
+        fixture.host.clone(),
+        fixture.request(SOURCE, true, true),
+        CancellationToken::new(),
+    ));
+    tokio::task::yield_now().await;
+    assert!(!next.is_finished());
+    assert_eq!(fixture.public.requested.lock().unwrap().len(), 2);
     cancel.cancel();
     assert_eq!(first.await.unwrap().status(), 408);
+    let response = next.await.unwrap();
+    assert_eq!(response.status(), 200);
+    let bytes = to_bytes(response.into_body(), 512).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        json!({"base64":STANDARD.encode(png())})
+    );
     assert_eq!(second.await.unwrap().status(), 502); // Existing fetcher deadline.
-    assert!(fixture.host.markdown_images.admit().is_ok());
-    assert_eq!(fixture.public.requested.lock().unwrap().len(), 2);
+    assert_eq!(fixture.host.markdown_images.slots.available_permits(), 2);
+    assert_eq!(fixture.public.requested.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn desktop_session_paths_do_not_need_workspace_tools() {
+    let fixture = Fixture::new(vec![], HttpAccess::bearer(TOKEN, None).unwrap()).await;
+    let id = fixture.route.split('/').nth(3).unwrap();
+    let conversation = fixture.host.options.manager.get(id).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    conversation.attach_session(dir.path().canonicalize().unwrap());
+    let session = conversation.session_dir();
+    fs::create_dir_all(session.join("figures")).unwrap();
+    let png = png();
+    let path = session.join("figures/例 1.png");
+    fs::write(&path, &png).unwrap();
+    for source in [
+        "figures/例 1.png",
+        "$SESSION/figures/例 1.png",
+        path.to_str().unwrap(),
+    ] {
+        let response = fixture.post(source).await;
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 512).await.unwrap()).unwrap();
+        assert_eq!(body, json!({"base64": STANDARD.encode(&png)}));
+    }
+    for source in [
+        "$SESSION/../outside.png",
+        "$SESSION//outside.png",
+        "/outside.png",
+        "$WORKSPACE/plot.png",
+    ] {
+        assert_eq!(fixture.post(source).await.status(), 400);
+    }
 }

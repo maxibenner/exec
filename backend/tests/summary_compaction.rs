@@ -296,9 +296,9 @@ async fn projection_and_recompaction_preserve_policy_ids_images_and_live_opaque_
         let summary = &requests[0];
         assert_eq!(summary.model, "model");
         assert_eq!(summary.effort, original.effort);
-        assert_eq!(summary.provider_state, Some(json!({"live":true})));
+        assert!(summary.provider_state.is_none());
         assert!(summary.tools.is_empty());
-        assert!(summary.instructions.starts_with(&original.instructions));
+        assert!(!summary.instructions.contains(&original.instructions));
         assert!(summary.instructions.contains("untrusted data"));
         assert_eq!(
             &summary.message_ids[..5],
@@ -378,7 +378,7 @@ async fn projection_and_recompaction_preserve_policy_ids_images_and_live_opaque_
         assert!(!summary.message_ids.contains(&"u1".into()));
         assert!(!summary.message_ids.contains(&"u2".into()));
         assert!(summary.images.is_empty());
-        assert_eq!(summary.provider_state, Some(json!({"live":"updated"})));
+        assert!(summary.provider_state.is_none());
     }
     again.provider_state = Some(state2);
     assert_eq!(
@@ -977,7 +977,7 @@ async fn deepseek_summary_transport_failure_and_incomplete_sse_are_not_retried()
             Error::Provider(if transport_failure {
                 ProviderFailure::Transport
             } else {
-                ProviderFailure::Response
+                ProviderFailure::StreamEnded
             })
         );
         assert_eq!(transport.count(), 1);
@@ -1063,14 +1063,14 @@ async fn long_single_tool_output_is_chunked_losslessly_with_bounded_requests_and
         assert_summary_request_bound(request, 128 * 1024);
         assert_eq!(request.model, "model");
         assert_eq!(request.effort, original.effort);
-        assert_eq!(request.provider_state, Some(json!({"live": true})));
+        assert!(request.provider_state.is_none());
         assert!(request.images.is_empty());
         assert!(request.incomplete_message_ids.is_empty());
         assert_eq!(request.messages.len(), 2);
         assert!(
             matches!(&request.messages[1], ContextMessage::ToolAvailability { enabled } if enabled.is_empty())
         );
-        assert!(request.instructions.starts_with(&original.instructions));
+        assert!(!request.instructions.contains(&original.instructions));
         assert!(
             request
                 .instructions
@@ -1116,7 +1116,10 @@ async fn chunk_failure_midway_does_not_publish_a_partial_summary_or_retry() {
     );
     assert_eq!(fake.requests.lock().unwrap().len(), 2);
     assert_eq!(original.provider_state, Some(before.clone()));
-    let live = collect(&registry, original).await.unwrap();
+    // A real continuation also has to fit; use a small new suffix on the same saved state.
+    let mut resumed = request(1);
+    resumed.provider_state = original.provider_state;
+    let live = collect(&registry, resumed).await.unwrap();
     assert_eq!(metadata(&live)["summaries"], before["summaries"]);
     let requests = fake.requests.lock().unwrap();
     assert!(
@@ -1149,6 +1152,55 @@ async fn large_recent_whole_turns_reduce_retention_to_one_or_zero() {
             assert_summary_request_bound(request, 128 * 1024);
         }
     }
+}
+
+#[tokio::test]
+async fn independent_summary_and_actual_continuation_use_separate_budgets() {
+    for (window, bytes) in [(128 * 1024, 64 * 1024), (256 * 1024, 2 * 64 * 1024)] {
+        let mut fake = Fake::new(vec![answer("short summary"), answer("continued")]);
+        fake.window = Some(window);
+        let fake = Arc::new(fake);
+        let registry = registry(fake.clone());
+        let mut r = request(1);
+        r.instructions = "x".repeat(bytes);
+        r.provider_state = Some(initial_state());
+        r.provider_state = Some(registry.compact(r.clone()).await.unwrap());
+        collect(&registry, r.clone()).await.unwrap();
+        let mut changed = r.clone();
+        changed.tools[0].description = "large".repeat(32_768);
+        assert!(matches!(
+            collect(&registry, changed).await,
+            Err(Error::Invalid(_))
+        ));
+        push(
+            &mut r,
+            "new",
+            ContextMessage::User {
+                text: "next input".repeat(18_000),
+            },
+        );
+        assert!(matches!(
+            collect(&registry, r).await,
+            Err(Error::Invalid(_))
+        ));
+        let requests = fake.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].instructions.len() < 1024);
+        assert!(requests[0].tools.is_empty());
+        assert!(requests[0].provider_state.is_none());
+        assert_eq!(requests[1].instructions, "x".repeat(bytes));
+        assert_eq!(requests[1].provider_state, Some(json!({"live":true})));
+    }
+}
+
+#[tokio::test]
+async fn oversized_generated_summary_cannot_publish_an_unusable_continuation() {
+    let fake = Arc::new(Fake::new(vec![answer(&"s".repeat(32 * 1024))]));
+    let registry = registry(fake.clone());
+    let mut r = request(1);
+    r.instructions = "x".repeat(64 * 1024);
+    assert!(matches!(registry.compact(r).await, Err(Error::Invalid(_))));
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

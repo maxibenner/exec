@@ -226,7 +226,7 @@ impl Conversation {
         media: &ReplayMedia,
         compaction: bool,
     ) -> Result<Vec<usize>> {
-        // Retries use the same rows; investigations only append rows. Reuse an
+        // Investigations only append rows. Reuse an
         // immutable image group only if this request selects its index again.
         let mut previous_images = std::mem::take(&mut request.images);
         let indices = if compaction {
@@ -256,7 +256,10 @@ impl Conversation {
             ));
         }
         let inspect = !inspections.results.is_empty()
-            && request.tools.iter().any(|tool| tool.name == INSPECT_MEDIA)
+            && request
+                .tools
+                .iter()
+                .any(|tool| matches!(tool.name.as_str(), INSPECT_MEDIA | "inspect_file"))
             && inspections
                 .account
                 .as_ref()

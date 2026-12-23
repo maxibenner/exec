@@ -1,9 +1,5 @@
 mod support;
-use exec_agent::{
-    Result,
-    core::*,
-    tools::{create_workspace_tools, revision},
-};
+use exec_agent::{Result, core::*, tools::create_workspace_tools};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -28,7 +24,8 @@ async fn prepare(
             ToolContext {
                 available_images: vec![],
                 available_files: vec![],
-                session_files: Default::default(),
+                session_dir: root.canonicalize().unwrap(),
+                shell_enabled: false,
                 conversation_id: new_id(),
                 capture_preview: None,
                 operation_id: new_id(),
@@ -48,7 +45,7 @@ async fn execute(root: &std::path::Path, name: &str, args: Value) -> Result<Stri
         .await
 }
 fn edit(path: &str, before: &str, after: &str) -> Value {
-    json!({"path":path,"expected_revision":revision(before.as_bytes()),"old_text":before,"new_text":after})
+    json!({"path":path,"old_text":before,"new_text":after})
 }
 fn tool_call(name: &str, args: Value) -> ProviderEvent {
     ProviderEvent::ToolCall(ToolCall {
@@ -60,159 +57,159 @@ fn tool_call(name: &str, args: Value) -> ProviderEvent {
 fn runtime(root: &std::path::Path, p: Arc<dyn ChatProvider>) -> Arc<Conversation> {
     let mut config = options(p, create_workspace_tools());
     config.workspace = root.to_string_lossy().into();
-    Conversation::new(config, None).unwrap()
+    let c = Conversation::new(config, None).unwrap();
+    c.attach_session(root.canonicalize().unwrap());
+    c
 }
 #[tokio::test]
-async fn workspace_edits_keep_their_field_and_approval_byte_limits() {
+async fn file_read_pages_reconstruct_long_lines_and_ignore_invalid_suffixes() {
     let root = directory();
-    // The second input fits the field but exceeds 64 KiB when quoted for approval.
-    for value in ["x".repeat(32769), "\"".repeat(32768)] {
-        let args =
-            json!({"path":"draft.html","expected_revision":"new","old_text":"","new_text":value});
-        assert!(
-            prepare(root.path(), "edit_file", args, CancellationToken::new())
-                .await
-                .is_err()
-        );
+    let text = format!("{}\nlast line\n", "λ🦀".repeat(15_000));
+    let path = root.path().join("text");
+    fs::write(&path, &text).unwrap();
+    let mut args = json!({"path":"text","start_line":1,"end_line":2});
+    let mut restored = String::new();
+    loop {
+        let out = execute(root.path(), "read_file", args).await.unwrap();
+        let (header, bytes) = out.split_once('\n').unwrap();
+        assert!(out.len() <= 32768 && !bytes.is_empty());
+        restored.push_str(bytes);
+        assert!(header.contains(&format!("next_offset: {};", restored.len())));
+        if header.contains("eof: true") {
+            break;
+        }
+        args = json!({"path":"text","offset":restored.len()});
     }
-}
-#[tokio::test]
-async fn file_reads_full_revisions_utf8_and_output_bounds() {
-    let root = directory();
-    let content = "\u{feff}Hello λ\nsecond line\n";
-    fs::write(root.path().join("sample"), content).unwrap();
-    let p = prepare(
-        root.path(),
-        "read_file",
-        json!({"path":"sample","start_line":2,"end_line":2}),
-        CancellationToken::new(),
-    )
-    .await
-    .unwrap();
-    assert!(p.approval().is_none());
-    assert_eq!(
-        p.execute().await.unwrap(),
-        format!(
-            "Revision: {}\n2: second line\n",
-            revision(content.as_bytes())
-        )
-    );
-    fs::write(root.path().join("long"), "x".repeat(50000)).unwrap();
+    assert_eq!(restored, text);
+    fs::write(path, b"first\n\xff\0").unwrap();
     let out = execute(
         root.path(),
         "read_file",
-        json!({"path":"long","start_line":1,"end_line":1}),
+        json!({"path":"text","start_line":1,"end_line":1}),
     )
     .await
     .unwrap();
-    assert!(out.len() <= 32768 && out.contains("truncated"));
-    assert!(
-        prepare(
-            root.path(),
-            "read_file",
-            json!({"path":"sample","start_line":1,"end_line":401}),
-            CancellationToken::new()
-        )
-        .await
-        .is_err()
-    );
-}
-#[tokio::test]
-async fn workspace_range_streams_long_lines_without_raising_edit_or_search_limits() {
-    let root = directory();
-    // The first scalar on line 2 straddles a 64 KiB read boundary.
-    let content = format!("{}\n🦀needle\r\n", "x".repeat(17 * 65536 - 2));
-    let path = root.path().join("large");
-    fs::write(&path, &content).unwrap();
-    let hash = revision(content.as_bytes());
-    for (first, last, expected) in [
-        (1, 2, "[Output truncated at 32 KiB.]"),
-        (2, 3, "2: 🦀needle\r\n3: \n"),
-        (4, 4, "Requested range is past end of file (3 lines)."),
-    ] {
-        let out = execute(
-            root.path(),
-            "read_file",
-            json!({"path":"large","start_line":first,"end_line":last}),
-        )
+    assert!(out.contains("eof: false") && out.ends_with("\nfirst\n"));
+    let bytes = execute(root.path(), "read_file", json!({"path":"text","offset":6}))
         .await
         .unwrap();
-        assert_eq!(out, format!("Revision: {hash}\n{expected}"));
-    }
-    assert!(
-        prepare(
-            root.path(),
-            "edit_file",
-            json!({"path":"large","expected_revision":hash,"old_text":"needle","new_text":"other"}),
-            CancellationToken::new()
-        )
-        .await
-        .is_err()
+    assert!(bytes.contains("encoding: base64") && bytes.ends_with("/wA="));
+}
+#[tokio::test]
+async fn file_read_seeks_past_100_mib_and_allows_ranges_over_400_lines() {
+    use std::os::unix::fs::FileExt;
+    let root = directory();
+    let file = fs::File::create(root.path().join("log")).unwrap();
+    let offset = 100 * 1024 * 1024;
+    file.write_all_at("line\n".repeat(600).as_bytes(), 0)
+        .unwrap();
+    file.write_all_at(b"middle-end", offset).unwrap();
+    let bytes = execute(
+        root.path(),
+        "read_file",
+        json!({"path":"log","offset":offset,"length":6}),
+    )
+    .await
+    .unwrap();
+    assert!(bytes.ends_with("\nmiddle") && bytes.contains("eof: false"));
+    let prefix = execute(
+        root.path(),
+        "read_file",
+        json!({"path":"log","start_line":2,"end_line":600}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(prefix.matches("line\n").count(), 599);
+}
+#[tokio::test]
+async fn file_search_and_edit_span_chunks_in_large_files_without_hash_arguments() {
+    let root = directory();
+    let before = format!(
+        "{}\n{}needle🦀\nend",
+        "q".repeat(17 * 65536 - 1),
+        "x".repeat(65534)
     );
-    let out = execute(
+    let path = root.path().join("log");
+    fs::write(&path, &before).unwrap();
+    let result = execute(
         root.path(),
         "search_text",
-        json!({"path":".","query":"needle"}),
+        json!({"path":"log","query":"needle🦀"}),
     )
     .await
     .unwrap();
-    assert!(out.contains("No matches") && out.contains("incomplete"));
-}
-#[tokio::test]
-async fn workspace_range_validates_suffix_after_requested_lines() {
-    let root = directory();
-    for suffix in [&[0][..], &[0xff], &[0xf0, 0x9f]] {
-        let mut bytes = vec![b'x'; 100000];
-        bytes[1] = b'\n';
-        bytes.extend_from_slice(suffix);
-        fs::write(root.path().join("bad"), bytes).unwrap();
-        assert!(
-            execute(
-                root.path(),
-                "read_file",
-                json!({"path":"bad","start_line":1,"end_line":1})
-            )
-            .await
-            .is_err()
-        );
-    }
-}
-#[tokio::test]
-async fn workspace_range_accepts_exactly_64_mib() {
-    use std::io::Write;
-    let root = directory();
-    let mut file = fs::File::create(root.path().join("large")).unwrap();
-    let block = vec![b'x'; 64 * 1024];
-    for _ in 0..1023 {
-        file.write_all(&block).unwrap();
-    }
-    file.write_all(&block[4..]).unwrap();
-    file.write_all(b"\nend").unwrap();
-    let args = json!({"path":"large","start_line":2,"end_line":2});
-    let out = execute(root.path(), "read_file", args.clone())
+    assert!(result.contains("\"log\":2:") && result.contains("needle🦀 [byte"));
+    let insert = "\"".repeat(100_000);
+    execute(root.path(), "edit_file", edit("log", "needle🦀", &insert))
         .await
         .unwrap();
-    assert!(out.ends_with("\n2: end\n"));
-    file.write_all(b"!").unwrap();
-    let err = execute(root.path(), "read_file", args).await.unwrap_err();
-    assert!(err.to_string().contains("64 MiB"));
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        before.replace("needle🦀", &insert)
+    );
 }
 #[tokio::test]
-async fn file_tools_reject_traversal_symlinks_binary_input() {
+async fn file_pages_cover_wide_and_deep_trees_and_more_than_100_matches() {
+    let root = directory();
+    for i in (0..2050).rev() {
+        fs::write(root.path().join(format!("item-{i:04}")), b"").unwrap();
+    }
+    let deepest = root.path().join("z/".repeat(20));
+    fs::create_dir_all(&deepest).unwrap();
+    fs::write(deepest.join("results"), "unique needle\n".repeat(800)).unwrap();
+    let mut listed = Vec::new();
+    let mut args = json!({"path":"."});
+    loop {
+        let page = execute(root.path(), "list_files", args).await.unwrap();
+        listed.extend(
+            page.lines()
+                .filter(|s| s.starts_with("\"item-"))
+                .map(str::to_owned),
+        );
+        let Some((_, cursor)) = page.split_once("next_cursor: ") else {
+            assert!(page.ends_with("end: true"));
+            break;
+        };
+        args = json!({"path":".","cursor":cursor});
+    }
+    assert_eq!(
+        listed,
+        (0..2050)
+            .map(|i| format!("\"item-{i:04}\""))
+            .collect::<Vec<_>>()
+    );
+    let mut cursor = 0;
+    loop {
+        let out = execute(
+            root.path(),
+            "search_text",
+            json!({"path":".","query":"needle","cursor":cursor}),
+        )
+        .await
+        .unwrap();
+        assert!(
+            out.len() <= 32768 && out.contains(&format!("results\":{}: unique needle", cursor + 1))
+        );
+        cursor += out.matches("unique needle").count();
+        if out.ends_with("end: true") {
+            break;
+        }
+        assert!(out.ends_with(&format!("next_cursor: {cursor}")));
+    }
+    assert_eq!(cursor, 800);
+}
+#[tokio::test]
+async fn file_tools_reject_traversal_and_symlinks_without_shell() {
     let root = directory();
     let outside = directory();
     fs::write(outside.path().join("secret"), "outside").unwrap();
     symlink(outside.path(), root.path().join("linked")).unwrap();
     symlink(outside.path().join("secret"), root.path().join("file-link")).unwrap();
-    fs::write(root.path().join("binary"), [0, 1]).unwrap();
-    fs::write(root.path().join("invalid-utf8"), [255]).unwrap();
     for path in [
         "../secret".into(),
         outside.path().join("secret").to_string_lossy().into_owned(),
         "linked/secret".into(),
         "file-link".into(),
-        "binary".into(),
-        "invalid-utf8".into(),
     ] {
         assert!(
             execute(
@@ -238,7 +235,7 @@ async fn file_tools_reject_traversal_symlinks_binary_input() {
     );
 }
 #[tokio::test]
-async fn search_literal_excludes_hidden_build_linked_files() {
+async fn search_literal_includes_hidden_and_build_files_and_reports_skips() {
     let root = directory();
     for dir in ["src", "node_modules", "dist"] {
         fs::create_dir(root.path().join(dir)).unwrap();
@@ -256,8 +253,8 @@ async fn search_literal_excludes_hidden_build_linked_files() {
     .await
     .unwrap();
     assert!(out.contains("src/main.txt\":1: needle.*"));
-    assert!(!out.contains("dependency") && !out.contains(":2:") && !out.contains("hidden"));
-    assert!(out.contains("Search incomplete"));
+    assert!(out.contains("dependency") && out.contains("build") && out.contains("hidden"));
+    assert!(!out.contains(":2:") && out.contains("symlink; not followed"));
     assert!(
         execute(root.path(), "search_text", json!({"path":".","query":""}))
             .await
@@ -271,10 +268,18 @@ async fn edit_prepares_without_writing_applies_exact_text_preserves_mode() {
     let before = "\u{feff}first\nsecond\n";
     fs::write(&path, before).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o750)).unwrap();
-    let p=prepare(root.path(),"edit_file",json!({"path":"script","expected_revision":revision(before.as_bytes()),"old_text":"second","new_text":"changed"}),CancellationToken::new()).await.unwrap();
-    assert!(p.approval().unwrap().contains("Replace exact text"));
+    let p = prepare(
+        root.path(),
+        "edit_file",
+        edit("script", "second", "changed"),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(p.approval().unwrap().contains("-second\n+changed\n"));
+    assert!(p.resources().is_empty());
     assert_eq!(fs::read_to_string(&path).unwrap(), before);
-    assert!(p.execute().await.unwrap().contains("Revision:"));
+    assert!(p.execute().await.unwrap().contains("Edited"));
     assert_eq!(
         fs::read_to_string(&path).unwrap(),
         "\u{feff}first\nchanged\n"
@@ -290,7 +295,16 @@ async fn stale_nonunique_edits_leave_target_and_no_staging_files() {
     let root = directory();
     let path = root.path().join("file");
     fs::write(&path, "aaa").unwrap();
-    assert!(prepare(root.path(),"edit_file",json!({"path":"file","expected_revision":revision(b"aaa"),"old_text":"aa","new_text":"b"}),CancellationToken::new()).await.is_err());
+    assert!(
+        prepare(
+            root.path(),
+            "edit_file",
+            edit("file", "aa", "b"),
+            CancellationToken::new()
+        )
+        .await
+        .is_err()
+    );
     assert!(
         prepare(
             root.path(),
@@ -353,8 +367,7 @@ async fn concurrent_edits_serialize_checks_so_only_one_revision_wins() {
 #[tokio::test]
 async fn creation_never_overwrites_competitor_and_cancellation_never_writes() {
     let root = directory();
-    let args =
-        json!({"path":"new","expected_revision":"new","old_text":"","new_text":"new content"});
+    let args = json!({"path":"new","old_text":"","new_text":"new content"});
     let p = prepare(
         root.path(),
         "edit_file",
@@ -408,13 +421,7 @@ async fn ancestor_replaced_with_symlink_during_approval_is_refused() {
     .unwrap();
     fs::remove_dir_all(root.path().join("nested")).unwrap();
     symlink(outside.path(), root.path().join("nested")).unwrap();
-    assert!(
-        p.execute()
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("Symlinks")
-    );
+    assert!(p.execute().await.is_err());
     assert_eq!(
         fs::read_to_string(outside.path().join("file")).unwrap(),
         "outside"
@@ -641,11 +648,10 @@ async fn macos_scope_reaches_the_model_before_any_shell_call() {
     complete(conversation.submit("Inspect the project".into()).unwrap()).await;
     let requests = provider.requests.lock().unwrap();
     let request = &requests[0];
-    assert!(
-        request
-            .instructions
-            .contains(&format!("Selected workspace: {}", workspace.display()))
-    );
+    assert!(request.instructions.contains(&format!(
+        "Working directory ($WORKSPACE): {}",
+        workspace.display()
+    )));
     let description = &request
         .tools
         .iter()
@@ -865,6 +871,7 @@ async fn cancel_boundary(executor: bool) {
         }));
     }
     let c = Conversation::new(config, None).unwrap();
+    c.attach_session(root.path().canonicalize().unwrap());
     *reference.lock().unwrap() = Some(c.clone());
     let (_, mut events) = c.subscribe();
     let run = c.submit("Run once".into()).unwrap();

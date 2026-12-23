@@ -58,21 +58,16 @@ impl Tool for Probe {
     }
 }
 
-fn schemas_and_policy(r: &ProviderRequest, expected: &[&str]) {
+fn schemas(r: &ProviderRequest, expected: &[&str]) {
     assert_eq!(
         r.tools.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
         expected
     );
-    let policy = r
-        .messages
-        .iter()
-        .rev()
-        .find_map(|m| match m {
-            ContextMessage::ToolAvailability { enabled } => Some(enabled),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(policy, expected);
+    assert!(
+        !r.messages
+            .iter()
+            .any(|message| matches!(message, ContextMessage::ToolAvailability { .. }))
+    );
 }
 
 #[tokio::test]
@@ -131,7 +126,7 @@ async fn researches_with_parent_executors_and_private_continuation_state() {
     let [plan, followup] = requests.as_slice() else {
         panic!("expected one continuation")
     };
-    schemas_and_policy(
+    schemas(
         plan,
         &[
             "fetch_content",
@@ -141,7 +136,7 @@ async fn researches_with_parent_executors_and_private_continuation_state() {
             "web_search",
         ],
     );
-    schemas_and_policy(followup, &[]); // last step is answer-only
+    schemas(followup, &[]); // last step is answer-only
     assert!(
         followup.messages.starts_with(&plan.messages)
             && followup.message_ids.starts_with(&plan.message_ids)
@@ -157,6 +152,30 @@ async fn researches_with_parent_executors_and_private_continuation_state() {
     ] {
         assert!(followup.messages.iter().any(|m| matches!(m, ContextMessage::Tool {call_id, text, outcome: ToolOutcome::Completed} if call_id == id && text.contains(evidence))));
     }
+}
+
+#[tokio::test]
+async fn research_continues_across_batches_without_a_default_decision_budget() {
+    let mut scripts: Vec<_> = (0..9)
+        .map(|i| {
+            response(vec![
+                invoke("read_file", &format!("read-{i}"), json!({})),
+                ProviderEvent::Done,
+            ])
+        })
+        .collect();
+    scripts.push(answer());
+    let p = FakeProvider::new(scripts);
+    let read = Probe::new("read_file", tool(None, |_| async { Ok("evidence".into()) }));
+    let c = conversation(p.clone(), vec![read.clone()]);
+    assert_eq!(
+        c.investigate("quote", "query", CancellationToken::new())
+            .await
+            .unwrap(),
+        "Completed answer"
+    );
+    assert_eq!(read.prepared.load(Ordering::SeqCst), 9);
+    assert!(c.record().messages.is_empty());
 }
 
 #[tokio::test]
@@ -223,7 +242,7 @@ async fn unsolicited_disabled_unavailable_or_nonresearch_call_rejects_batch_befo
             .all(|p| p.prepared.load(Ordering::SeqCst) == 0)
     );
     for r in provider.requests.lock().unwrap().iter() {
-        schemas_and_policy(r, &["fetch_content"]);
+        schemas(r, &["fetch_content"]);
     }
 }
 
@@ -277,7 +296,7 @@ async fn rechecks_runtime_at_dispatch_and_never_uses_parent_consent() {
     assert_eq!(unavailable.prepared.load(Ordering::SeqCst), 0);
     assert_eq!(read.prepared.load(Ordering::SeqCst), 2);
     assert_eq!(list.prepared.load(Ordering::SeqCst), 1);
-    schemas_and_policy(
+    schemas(
         &provider.requests.lock().unwrap()[0],
         &["list_files", "read_file", "web_search"],
     );

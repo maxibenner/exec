@@ -96,7 +96,7 @@ impl ForkOverrides {
 }
 fn normalize_explicit_tools(names: &mut Vec<String>, tools: &[Arc<dyn Tool>]) -> Result<()> {
     let available: HashSet<_> = tools.iter().map(|tool| tool.definition().name).collect();
-    VisualPolicyMigration::apply_explicit(names, |name| available.contains(name))
+    normalize_permissions(names, |name| available.contains(name))
 }
 fn set_record_model(record: &mut ConversationRecord, model: String) {
     record.model = model;
@@ -116,7 +116,6 @@ struct Catalog {
     mutating: HashSet<String>,
     closed: bool,
     library: LibraryConfiguration,
-    library_policy_migration: VisualPolicyMigration,
     library_busy: bool,
     library_error: bool,
     // IDs that may still be on disk after restore pruning or a lost write acknowledgement.
@@ -130,7 +129,6 @@ struct Catalog {
     unreadable: HashSet<String>,
     uncertain_creations: HashSet<String>,
     deletions: BTreeMap<String, DeletionManifest>,
-    logs: Option<Arc<crate::shell_logs::ShellLogStore>>,
     forking: usize,
     images: Option<Arc<crate::images::ImageStore>>,
     files: Option<Arc<crate::files::FileStore>>,
@@ -218,12 +216,16 @@ impl AgentManager {
         store: Arc<dyn ConversationStore>,
         configure: impl Fn(&ConversationRecord) -> (Arc<dyn ChatProvider>, Vec<Arc<dyn Tool>>),
     ) -> Result<Arc<Self>> {
-        Self::open_with_setup(store, configure, |_| {}).await
+        let files = match store.session_root() {
+            Some(path) => crate::files::FileStore::open(path).await?,
+            None => crate::files::FileStore::temporary()?,
+        };
+        Self::open_with_setup(store, configure, |manager| manager.attach_files(files)).await
     }
     pub(crate) async fn open_with_setup(
         store: Arc<dyn ConversationStore>,
         configure: impl Fn(&ConversationRecord) -> (Arc<dyn ChatProvider>, Vec<Arc<dyn Tool>>),
-        setup: impl FnOnce(&Self),
+        setup: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<Arc<Self>> {
         let manager = Arc::new(Self {
             store: Some(store.clone()),
@@ -240,7 +242,7 @@ impl AgentManager {
             manager.catalog.lock().unwrap().deletions = deletions.clone();
             let catalog = store.load_catalog().await?;
             manager.catalog.lock().unwrap().unreadable = catalog.unreadable.into_iter().collect();
-            for mut record in catalog.records {
+            for record in catalog.records {
                 let (provider, tools) = configure(&record);
                 let mut options = ConversationOptions::new(
                     provider,
@@ -253,16 +255,12 @@ impl AgentManager {
                     Self::child_tools(tools)
                 };
                 options.checkpoint = Some(store.clone());
-                // Apply the current session budget to restored sessions as well.
-                let budget_changed = record.max_steps != options.max_steps;
-                record.max_steps = options.max_steps;
                 let active = record.operation.as_ref().is_some_and(|o| o.state.active());
-                let (conversation, policy_changed) =
-                    Conversation::new_with_migration(options, Some(record))?;
+                let conversation = Conversation::new(options, Some(record))?;
                 if deletions.contains_key(&conversation.id) {
                     // Recovery is explicit: never resume work or retry an uncertain deletion.
                     conversation.dispose()?;
-                } else if active || budget_changed || policy_changed {
+                } else if active {
                     store.save(conversation.record()).await?;
                 }
                 conversation.attach_changes(&manager.changes);
@@ -300,7 +298,7 @@ impl AgentManager {
             ));
         }
         // Restore all owners and attach asset stores before normal cascade deletion.
-        setup(&manager);
+        setup(&manager)?;
         let stale: Vec<_> = {
             let catalog = manager.catalog.lock().unwrap();
             catalog
@@ -328,13 +326,6 @@ impl AgentManager {
         if options.metadata.parent.is_some() {
             options.tools = Self::child_tools(options.tools);
         }
-        options.images = self
-            .catalog
-            .lock()
-            .unwrap()
-            .images
-            .clone()
-            .map(|s| s as Arc<dyn ImageReader>);
         if let Some(store) = &self.store {
             options.checkpoint = Some(store.clone());
         }
@@ -356,6 +347,9 @@ impl AgentManager {
             if c.blocks_sessions() {
                 return Err(Error::Busy);
             }
+            if c.files.is_none() {
+                c.files = Some(crate::files::FileStore::temporary()?);
+            }
             c.mutating.insert(conversation.id.clone());
         }
         let manager = self.clone();
@@ -369,6 +363,15 @@ impl AgentManager {
         conversation: Arc<Conversation>,
     ) -> Result<Arc<Conversation>> {
         let saved = AssertUnwindSafe(async {
+            {
+                let c = self.catalog.lock().unwrap();
+                if let Some(files) = &c.files {
+                    Self::attach_paths(&conversation, files)?;
+                }
+                if let Some(images) = &c.images {
+                    conversation.attach_images(Arc::new(images.for_session(&conversation.id)));
+                }
+            }
             if let Some(store) = &self.store {
                 store.save(conversation.record()).await?;
             }
@@ -384,11 +387,6 @@ impl AgentManager {
             // closed to work until explicit deletion or a profile reopen.
             conversation.dispose()?;
             c.uncertain_creations.insert(conversation.id.clone());
-        }
-        // Attach under the same lock as insertion so even a concurrent attach_files
-        // covers new sessions and forks finishing their first checkpoint.
-        if let Some(files) = &c.files {
-            conversation.attach_audio(files.clone());
         }
         conversation.attach_changes(&self.changes);
         c.conversations
@@ -838,24 +836,6 @@ impl AgentManager {
         .await
         .map_err(|_| Error::Internal)?
     }
-    /// Unlike a restored record, library defaults have no catalog until the service
-    /// supplies one. Use the same durable mutation boundary as subsequent PUT/PATCH.
-    pub(crate) async fn configure_library_tools(&self, tools: &[Arc<dyn Tool>]) -> Result<()> {
-        let migration = VisualPolicyMigration::for_tools(tools);
-        let needed = {
-            let mut catalog = self.catalog.lock().unwrap();
-            if catalog.library_busy {
-                return Err(Error::Busy);
-            }
-            catalog.library_policy_migration = migration;
-            migration.needed(&catalog.library.default_disabled_tools)
-        };
-        if needed {
-            self.modify_library(|current| Ok(current.clone())).await?;
-        }
-        Ok(())
-    }
-
     pub fn library_configuration(&self) -> Result<LibraryConfiguration> {
         let c = self.catalog.lock().unwrap();
         if c.closed {
@@ -915,7 +895,7 @@ impl AgentManager {
         &self,
         change: impl FnOnce(&LibraryConfiguration) -> Result<LibraryConfiguration>,
     ) -> Result<LibraryConfiguration> {
-        let mut library;
+        let library;
         {
             let mut c = self.catalog.lock().unwrap();
             if c.closed {
@@ -928,8 +908,6 @@ impl AgentManager {
                 return Err(Error::Busy);
             }
             library = change(&c.library)?;
-            c.library_policy_migration
-                .apply(&mut library.default_disabled_tools)?;
             library.validate()?;
             if library.folders != c.library.folders {
                 let existing: HashSet<_> = c.library.folder_members().collect();
@@ -1311,19 +1289,27 @@ impl AgentManager {
         tools: Vec<Arc<dyn Tool>>,
         overrides: Option<ForkOverrides>,
     ) -> Result<Arc<Conversation>> {
-        let mut record = {
+        let (mut record, source, reservation, files) = {
             let mut catalog = self.catalog.lock().unwrap();
             if catalog.closed || catalog.blocks_sessions() || catalog.mutating.contains(id) {
                 return Err(Error::Busy);
             }
-            let record = catalog
+            let source = catalog
                 .conversations
                 .get(id)
-                .ok_or(Error::Invalid("Conversation not found."))?
-                .fork_record()?;
+                .ok_or(Error::ConversationNotFound)?
+                .clone();
+            let boundary = source
+                .file_boundary
+                .clone()
+                .try_lock_owned()
+                .map_err(|_| Error::Busy)?;
+            let record = source.fork_record()?;
+            // Inference can continue, but the next effect cannot cross this copy.
+            let reservation = (source.reserve_clear()?, boundary);
             catalog.forking += 1;
             catalog.mutating.insert(record.id.clone());
-            record
+            (record, source, reservation, catalog.files.clone())
         };
         let manager = self.clone();
         tokio::spawn(async move {
@@ -1339,16 +1325,13 @@ impl AgentManager {
                     record.workspace.clone(),
                 );
                 options.tools = tools;
-                options.images = manager
-                    .catalog
-                    .lock()
-                    .unwrap()
-                    .images
-                    .clone()
-                    .map(|s| s as Arc<dyn ImageReader>);
                 options.checkpoint = manager.store.clone().map(|s| s as Arc<dyn Checkpoint>);
                 // Construction validates the merged settings and metadata before the first save.
                 let conversation = Conversation::new(options, Some(record))?;
+                if let Some(files) = files {
+                    files.fork(&source.id, &conversation.id).await?;
+                }
+                drop(reservation);
                 manager.save_conversation(conversation).await
             })
             .catch_unwind()
@@ -1571,31 +1554,21 @@ impl AgentManager {
         if ids.is_empty() {
             return Ok(vec![]);
         }
-        let resources = self.get(id)?.resources();
-        if ids.len() > MAX_MESSAGE_FILES
-            || ids.iter().any(|id| {
-                !resources
-                    .iter()
-                    .any(|r| r.id == *id && r.kind == ResourceKind::File && r.call_id.is_empty())
-            })
-        {
-            return Err(Error::Invalid("File is not owned by this conversation."));
-        }
-        let store = self
-            .catalog
-            .lock()
-            .unwrap()
-            .files
-            .clone()
-            .ok_or(Error::Invalid("File storage is unavailable."))?;
-        store.resolve(ids).await
+        self.get(id)?.resolve_files(ids)
     }
-    pub(crate) fn attach_files(&self, files: Arc<crate::files::FileStore>) {
+    fn attach_paths(conversation: &Conversation, files: &crate::files::FileStore) -> Result<()> {
+        let session = files.session(&conversation.id)?;
+        conversation.attach_audio(Arc::new(crate::files::SessionAudio(session.clone())));
+        conversation.attach_session(session);
+        Ok(())
+    }
+    pub fn attach_files(&self, files: Arc<crate::files::FileStore>) -> Result<()> {
         let mut catalog = self.catalog.lock().unwrap();
         for conversation in catalog.conversations.values() {
-            conversation.attach_audio(files.clone());
+            Self::attach_paths(conversation, &files)?;
         }
         catalog.files = Some(files);
+        Ok(())
     }
     fn file_upload_store(&self, id: &str) -> Result<Arc<crate::files::FileStore>> {
         self.get(id)?;
@@ -1613,42 +1586,24 @@ impl AgentManager {
         name: String,
         bytes: Vec<u8>,
     ) -> Result<FileRef> {
-        let files = self.file_upload_store(id)?;
-        let asset_id = new_id();
-        let prepared = files
-            .prepare(id.to_owned(), asset_id.clone(), name, bytes)
-            .await?;
-        self.store_upload(id, asset_id, files, prepared).await
+        self.upload_stream(
+            id,
+            name,
+            futures_util::stream::once(async move { Ok(bytes.into()) }),
+        )
+        .await
     }
-    pub(crate) async fn upload_video(
+    pub(crate) async fn upload_stream(
         &self,
         id: &str,
         name: String,
         chunks: impl futures_util::Stream<Item = Result<bytes::Bytes>>,
     ) -> Result<FileRef> {
         let files = self.file_upload_store(id)?;
-        let asset_id = new_id();
         let prepared = files
-            .prepare_video(id.to_owned(), asset_id.clone(), name, chunks)
+            .prepare_upload(id.into(), new_id(), name, chunks)
             .await?;
-        self.store_upload(id, asset_id, files, prepared).await
-    }
-    async fn store_upload(
-        &self,
-        id: &str,
-        asset_id: String,
-        files: Arc<crate::files::FileStore>,
-        prepared: crate::files::PreparedFile,
-    ) -> Result<FileRef> {
-        let conversation = self.get(id)?;
-        let resource = ResourceRef {
-            id: asset_id,
-            call_id: String::new(),
-            kind: ResourceKind::File,
-        };
-        conversation
-            .store_resource(resource, async move { files.put_prepared(prepared).await })
-            .await
+        self.get(id)?.receive_file(files, prepared).await
     }
     pub async fn update_settings(
         &self,
@@ -1672,17 +1627,6 @@ impl AgentManager {
             .get(id)
             .ok_or(Error::ConversationNotFound)?
             .snapshot())
-    }
-    pub(crate) fn conversation_workspace(&self, id: &str) -> Result<String> {
-        let catalog = self.catalog.lock().unwrap();
-        if catalog.closed {
-            return Err(Error::Closed);
-        }
-        Ok(catalog
-            .conversations
-            .get(id)
-            .ok_or(Error::ConversationNotFound)?
-            .workspace())
     }
     pub fn sync(&self, id: &str, cursor: SyncCursor<'_>) -> Result<ConversationSync> {
         let catalog = self.catalog.lock().unwrap();
@@ -1754,7 +1698,7 @@ impl AgentManager {
     pub(crate) fn attach_images(&self, images: Arc<crate::images::ImageStore>) {
         let mut c = self.catalog.lock().unwrap();
         for conversation in c.conversations.values() {
-            conversation.attach_images(images.clone());
+            conversation.attach_images(Arc::new(images.for_session(&conversation.id)));
         }
         c.images = Some(images);
     }
@@ -1775,6 +1719,7 @@ impl AgentManager {
                 .ok_or(Error::Invalid("Image storage is unavailable."))?
         };
         let asset_id = new_id();
+        let images = images.for_session(id);
         let prepared = images.prepare(asset_id.clone(), name, bytes).await?;
         let conversation = self.get(id)?;
         let resource = ResourceRef {
@@ -1806,65 +1751,36 @@ impl AgentManager {
         tokio::spawn(async move{
             let remove=asset.clone();let result=async{conversation.mutate_record(move|record|{
                 if record.messages.iter().chain(&record.pending_input).any(|message| {
-                    message.images().iter().any(|i| i.id == remove) || matches!(message,
-                        Message::Tool { details: Some(ToolDetails::ShownImage { image } | ToolDetails::FileInspection { image }), .. } if image.id == remove)
+                    message.images().iter().any(|i| i.id == remove)
                 }) {
                     return Err(Error::Invalid("Images in conversation history cannot be removed independently. Delete the conversation instead."));
                 }
                 let before=record.resources.len();record.resources.retain(|r|!(r.id==remove&&r.kind==ResourceKind::Image&&r.call_id.is_empty()));if before==record.resources.len(){return Err(Error::Invalid("Unused uploaded image not found."));}Ok(())
             }).await?;
-            let images={let c=manager.catalog.lock().unwrap();if !c.unreadable.is_empty()||c.conversations.values().any(|conv|conv.owned_resources().iter().any(|r|r.id==asset)){None}else{c.images.clone()}};
-            if let Some(images)=images{images.delete(vec![asset]).await?;}Ok(())}.await;
+            let images=manager.catalog.lock().unwrap().images.clone();
+            if let Some(images)=images{images.for_session(&id).delete(vec![asset]).await?;}Ok(())}.await;
             manager.catalog.lock().unwrap().mutating.remove(&id);result
         }).await.map_err(|_|Error::Internal)?
     }
     pub async fn read_image(&self, id: &str) -> Result<ImageData> {
         let images = {
             let c = self.catalog.lock().unwrap();
-            if c.closed
-                || !c
-                    .conversations
-                    .values()
-                    .any(|conv| conv.has_public_image(id))
-            {
-                return Err(Error::Invalid(
-                    "Image is not referenced by an available conversation.",
-                ));
+            if c.closed {
+                return Err(Error::Closed);
             }
+            let session = c
+                .conversations
+                .values()
+                .find(|conv| conv.has_public_image(id))
+                .ok_or(Error::Invalid(
+                    "Image is not referenced by an available conversation.",
+                ))?;
             c.images
-                .clone()
+                .as_ref()
                 .ok_or(Error::Invalid("Image storage is unavailable."))?
+                .for_session(&session.id)
         };
         images.read(id).await
-    }
-    pub(crate) fn attach_logs(&self, logs: Arc<crate::shell_logs::ShellLogStore>) {
-        self.catalog.lock().unwrap().logs = Some(logs);
-    }
-    pub async fn read_log(
-        &self,
-        id: &str,
-        offset: u64,
-        max_bytes: usize,
-    ) -> Result<crate::shell_logs::LogChunk> {
-        let logs = {
-            let catalog = self.catalog.lock().unwrap();
-            if catalog.closed
-                || !catalog.conversations.values().any(|c| {
-                    c.resources()
-                        .iter()
-                        .any(|r| r.id == id && r.kind == ResourceKind::ShellLog)
-                })
-            {
-                return Err(Error::Invalid(
-                    "Log is not referenced by an available conversation.",
-                ));
-            }
-            catalog
-                .logs
-                .clone()
-                .ok_or(Error::Invalid("Shell log storage is unavailable."))?
-        };
-        logs.read(id, offset, max_bytes).await
     }
     pub fn unreadable_sessions(&self) -> Vec<String> {
         let catalog = self.catalog.lock().unwrap();
@@ -2080,17 +1996,12 @@ impl AgentManager {
                             manifest.clone()
                         } else {
                             let conversation = catalog.conversations.get(&session_id);
-                            let mut resources =
-                                conversation.map_or_else(Vec::new, |c| c.owned_resources());
-                            for resource in &mut resources {
-                                resource.call_id.clear();
-                            }
                             DeletionManifest {
                                 id: session_id.clone(),
                                 parent_id: conversation
                                     .and_then(|c| c.parent())
                                     .map(|p| p.session_id),
-                                resources,
+                                resources: vec![],
                             }
                         };
                         catalog.deletions.insert(session_id, manifest.clone());
@@ -2128,107 +2039,22 @@ impl AgentManager {
         if manifest.parent_id.is_none() {
             self.remove_folder_member(id).await?;
         }
-        let cleanup = {
-            let mut catalog = self.catalog.lock().unwrap();
-            catalog.conversations.remove(id);
-            catalog.uncertain_creations.remove(id);
-            catalog.native.remove_session(id);
-            catalog.unreadable.remove(id);
-            self.changes.remove(id);
-            let referenced: HashSet<_> = catalog
-                .conversations
-                .values()
-                .flat_map(|c| c.owned_resources().into_iter().map(|r| r.id))
-                .collect();
-            if catalog.unreadable.is_empty() {
-                let unreferenced: Vec<_> = manifest
-                    .resources
-                    .iter()
-                    .filter(|r| !referenced.contains(&r.id))
-                    .cloned()
-                    .collect();
-                // An unacknowledged fork may not exist on disk. Its references
-                // protect assets in process, but cannot retire durable cleanup intent.
-                let uncertain: HashSet<_> = catalog
-                    .uncertain_creations
-                    .iter()
-                    .filter_map(|id| catalog.conversations.get(id))
-                    .flat_map(|c| c.owned_resources().into_iter().map(|r| r.id))
-                    .collect();
-                let can_complete = manifest
-                    .resources
-                    .iter()
-                    .all(|r| !uncertain.contains(&r.id));
-                Some((
-                    catalog.logs.clone(),
-                    catalog.images.clone(),
-                    catalog.files.clone(),
-                    unreferenced,
-                    can_complete,
-                ))
-            } else {
-                None
-            }
-        };
-        if let Some((logs, images, files, resources, can_complete)) = cleanup {
-            if resources.iter().any(|r| match r.kind {
-                ResourceKind::ShellLog => logs.is_none(),
-                ResourceKind::Image => images.is_none(),
-                ResourceKind::File => files.is_none(),
-            }) {
-                // Embedded managers may attach storage later. Never lose the manifest.
-                return Ok(());
-            }
-            let logs_result = if let Some(logs) = logs {
-                logs.delete(
-                    resources
-                        .iter()
-                        .filter(|r| r.kind == ResourceKind::ShellLog)
-                        .map(|r| r.id.clone())
-                        .collect(),
-                )
-                .await
-            } else {
-                Ok(())
-            };
-            let file_result = if let Some(files) = files {
-                files
-                    .delete(
-                        resources
-                            .iter()
-                            .filter(|r| r.kind == ResourceKind::File)
-                            .map(|r| r.id.clone())
-                            .collect(),
-                    )
-                    .await
-            } else {
-                Ok(())
-            };
-            let image_result = if let Some(images) = images {
-                images
-                    .delete(
-                        resources
-                            .into_iter()
-                            .filter(|r| r.kind == ResourceKind::Image)
-                            .map(|r| r.id)
-                            .collect(),
-                    )
-                    .await
-            } else {
-                Ok(())
-            };
-            logs_result.and(image_result).and(file_result)?;
-            if !can_complete {
-                return Ok(());
-            }
-            if let Some(store) = &self.store {
-                store.complete_delete(id.clone()).await?;
-            }
-            self.catalog.lock().unwrap().deletions.remove(id);
-            self.changes.catalog_changed();
+        crate::tools::stop_session(id);
+        let files = self.catalog.lock().unwrap().files.clone();
+        if let Some(files) = files {
+            files.remove(id).await?;
         }
-        // Unreadable records retain unknown references. Keep the manifest for a
-        // later explicit deletion after the user repairs/removes those records.
+        if let Some(store) = &self.store {
+            store.complete_delete(id.clone()).await?;
+        }
+        let mut catalog = self.catalog.lock().unwrap();
+        catalog.conversations.remove(id);
+        catalog.uncertain_creations.remove(id);
+        catalog.native.remove_session(id);
+        catalog.unreadable.remove(id);
+        catalog.deletions.remove(id);
+        self.changes.remove(id);
+        self.changes.catalog_changed();
         Ok(())
     }
     pub async fn close(&self) -> Result<()> {
@@ -2250,6 +2076,7 @@ impl AgentManager {
             // Holding the catalog lock excludes catalog operations. dispose also atomically excludes submissions through retained references.
             for conversation in c.conversations.values() {
                 conversation.dispose()?;
+                crate::tools::stop_session(&conversation.id);
             }
             c.closed = true;
         }

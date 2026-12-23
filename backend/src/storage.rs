@@ -40,7 +40,6 @@ impl DeletionManifest {
                 .parent_id
                 .as_ref()
                 .is_some_and(|id| !valid_id(id) || *id == self.id)
-            || self.resources.len() > 4096
             || self
                 .resources
                 .iter()
@@ -53,6 +52,9 @@ impl DeletionManifest {
 }
 #[async_trait]
 pub trait ConversationStore: Checkpoint {
+    fn session_root(&self) -> Option<PathBuf> {
+        None
+    }
     async fn load(&self) -> Result<Vec<ConversationRecord>>;
     async fn load_catalog(&self) -> Result<LoadedCatalog> {
         Ok(LoadedCatalog {
@@ -326,6 +328,7 @@ impl DiagnosticDirectory {
 }
 #[derive(Clone)]
 pub struct JsonConversationStore {
+    sessions: PathBuf,
     state: Arc<Mutex<StoreState>>,
 }
 impl JsonConversationStore {
@@ -341,7 +344,7 @@ impl JsonConversationStore {
                 writeln!(owner,"PID: {}",std::process::id())?; owner.sync_all()?; Ok(fs::symlink_metadata(&lock)?)
             })();
             match initialize {
-                Ok(identity) => Ok(Arc::new(Self{state:Arc::new(Mutex::new(StoreState{root,identity,closed:false}))})),
+                Ok(identity) => Ok(Arc::new(Self{sessions:root.join("sessions"),state:Arc::new(Mutex::new(StoreState{root,identity,closed:false}))})),
                 Err(_) => { let _=fs::remove_file(lock.join("owner")); let _=fs::remove_dir(lock); Err(Error::Invalid("Could not initialize profile ownership.")) }
             }
         }).await.map_err(|_|Error::Internal)?
@@ -466,6 +469,9 @@ impl Checkpoint for JsonConversationStore {
 }
 #[async_trait]
 impl ConversationStore for JsonConversationStore {
+    fn session_root(&self) -> Option<PathBuf> {
+        Some(self.sessions.clone())
+    }
     async fn load(&self) -> Result<Vec<ConversationRecord>> {
         let catalog = self.load_catalog().await?;
         if !catalog.unreadable.is_empty() {

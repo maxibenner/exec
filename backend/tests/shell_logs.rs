@@ -1,36 +1,13 @@
-use support::client::AgentClient;
 mod support;
-use exec_agent::{Error, core::*, service::*};
-use futures_util::StreamExt;
+use exec_agent::{core::*, manager::AgentManager, tools::create_shell_tool};
 use serde_json::json;
-use std::{fs, os::unix::fs::PermissionsExt};
+use std::{
+    fs,
+    os::unix::fs::{FileExt, PermissionsExt},
+    path::PathBuf,
+};
 use support::*;
-use tokio_util::sync::CancellationToken;
-async fn until_api(
-    client: &AgentClient,
-    id: &str,
-    predicate: impl Fn(&ConversationSnapshot) -> bool,
-) -> ConversationSnapshot {
-    let mut events = client.events(id, CancellationToken::new());
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while let Some(frame) = events.next().await {
-            let snapshot = match frame.unwrap() {
-                ServiceEvent::Snapshot { snapshot }
-                | ServiceEvent::Runtime {
-                    snapshot: Some(snapshot),
-                    ..
-                } => snapshot,
-                _ => continue,
-            };
-            if predicate(&snapshot) {
-                return snapshot;
-            }
-        }
-        panic!("missing state");
-    })
-    .await
-    .unwrap()
-}
+
 fn shell(command: &str) -> Script {
     response(vec![
         ProviderEvent::ToolCall(ToolCall {
@@ -44,183 +21,164 @@ fn shell(command: &str) -> Script {
         ProviderEvent::Done,
     ])
 }
-#[tokio::test]
-async fn full_logs_are_private_readable_and_shared_until_the_last_fork_is_deleted() {
-    let profile = directory();
-    let workspace = directory();
-    let p = FakeProvider::new(vec![
-        shell("printf BEGIN; head -c 200000 /dev/zero | tr '\\0' x; printf END"),
-        answer(),
-    ]);
-    let service = start_persistent_service(
-        profile.path(),
-        p,
-        true,
-        "127.0.0.1:0".parse().unwrap(),
-        support::http_access(),
-    )
-    .await
-    .unwrap();
-    let client = AgentClient::new(service.address).unwrap();
-    // These fixtures exercise chat requests, not optional metadata inference.
-    let mut library = client.library().await.unwrap();
-    library.automatic_titles = false;
-    library.default_disabled_tools.clear(); // Shell execution is the subject of this fixture.
-    client.update_library(library).await.unwrap();
-    let c = client
-        .create("fake", workspace.path().to_str().unwrap())
-        .await
+
+fn last_log(c: &Conversation) -> (String, PathBuf) {
+    let text = c
+        .snapshot()
+        .messages
+        .into_iter()
+        .rev()
+        .find_map(|m| match m {
+            Message::Tool { text, .. } => Some(text),
+            _ => None,
+        })
         .unwrap();
-    client.submit(&c.id, "run").await.unwrap();
-    let terminal = until_api(&client, &c.id, |s| {
-        s.operation.as_ref().is_some_and(|o| !o.state.active())
-    })
-    .await;
-    assert_eq!(terminal.operation.unwrap().state, OperationState::Completed);
-    assert_eq!(terminal.resources.len(), 1);
-    assert!(
-        terminal
-            .messages
-            .iter()
-            .any(|m| m.text().contains("Full captured output"))
-    );
-    let id = &terminal.resources[0].id;
-    let path = profile.path().join("shell-logs").join(format!("{id}.log"));
-    assert_eq!(
-        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    let mut offset = 0;
-    let mut all = String::new();
-    loop {
-        let chunk = client.read_log(id, offset, 32768).await.unwrap();
-        all.push_str(&chunk.text);
-        offset = chunk.next_offset;
-        if chunk.end_of_file {
-            break;
-        }
-    }
-    assert_eq!(all.len(), 200008);
-    assert!(all.starts_with("BEGIN") && all.ends_with("END"));
-    assert_eq!(
-        client.read_log(&new_id(), 0, 10).await.unwrap_err(),
-        Error::Api(404)
-    );
-    let fork = client.fork(&c.id).await.unwrap();
-    assert_eq!(fork.resources, terminal.resources);
-    service.close().await.unwrap();
-    let service = start_persistent_service(
-        profile.path(),
-        FakeProvider::new(vec![]),
-        true,
-        "127.0.0.1:0".parse().unwrap(),
-        support::http_access(),
-    )
-    .await
-    .unwrap();
-    let client = AgentClient::new(service.address).unwrap();
-    assert_eq!(
-        client.get(&fork.id).await.unwrap().resources,
-        fork.resources
-    );
-    client.delete(&c.id).await.unwrap();
-    assert!(path.exists());
-    assert_eq!(client.read_log(id, 0, 5).await.unwrap().text, "BEGIN");
-    client.delete(&fork.id).await.unwrap();
-    assert!(!path.exists());
-    service.close().await.unwrap();
+    let relative = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Log: $SESSION/"))
+        .unwrap();
+    let path = c.session_dir().join(relative);
+    (text, path)
 }
+
 #[tokio::test]
-async fn denial_creates_no_log_and_cancellation_keeps_diagnostics() {
-    let profile = directory();
-    let workspace = directory();
-    let p = FakeProvider::new(vec![
-        shell("printf denied"),
+async fn no_workspace_runs_in_session_and_retains_output_past_64_mib() {
+    let provider = FakeProvider::new(vec![
+        shell(
+            r#"set -e
+            test "$PWD" -ef "$SESSION"
+            test -z "${WORKSPACE+x}"
+            printf BEGIN
+            head -c 67108864 /dev/zero
+            printf 'END' >&2"#,
+        ),
         answer(),
-        shell("printf started; sleep 30"),
     ]);
-    let service = start_persistent_service(
-        profile.path(),
-        p,
-        true,
-        "127.0.0.1:0".parse().unwrap(),
-        support::http_access(),
+    let manager = AgentManager::default();
+    let sessions = directory();
+    manager
+        .attach_files(
+            exec_agent::files::FileStore::open(sessions.path().join("files"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+    let mut config = ConversationOptions::new(provider.clone(), "fake", "");
+    config.tools = vec![create_shell_tool()];
+    let c = manager.create(config).await.unwrap();
+    assert_eq!(
+        complete(c.submit("run".into()).unwrap()).await.state,
+        OperationState::Completed
+    );
+    assert_eq!(outcomes(&c), [ToolOutcome::Completed]);
+    assert!(
+        provider.requests.lock().unwrap()[0]
+            .tools
+            .iter()
+            .any(|t| t.name == "shell")
+    );
+    assert!(c.snapshot().resources.is_empty());
+    let (text, path) = last_log(&c);
+    assert!(text.contains("BEGIN") && text.contains("Output truncated") && text.ends_with("END"));
+    assert!(text.len() < 32768);
+    let file = fs::File::open(&path).unwrap();
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(file.metadata().unwrap().len(), 67108864 + 8);
+    let mut tail = [0; 3];
+    file.read_exact_at(&mut tail, 67108864 + 5).unwrap();
+    assert_eq!(&tail, b"END");
+    manager.delete(&c.id).await.unwrap();
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn fork_resolves_the_same_portable_log_path_to_its_own_copy() {
+    let profile = directory();
+    let provider = FakeProvider::new(vec![shell("printf original"), answer()]);
+    let manager = AgentManager::open(
+        exec_agent::storage::JsonConversationStore::open(profile.path())
+            .await
+            .unwrap(),
+        |_| (provider.clone(), vec![create_shell_tool()]),
     )
     .await
     .unwrap();
-    let client = AgentClient::new(service.address).unwrap();
-    // These fixtures exercise chat requests, not optional metadata inference.
-    let mut library = client.library().await.unwrap();
-    library.automatic_titles = false;
-    library.default_disabled_tools.clear(); // Test approval/cancellation with Shell explicitly enabled.
-    client.update_library(library).await.unwrap();
-    let c = client
-        .create_with_settings(
-            "fake",
-            workspace.path().to_str().unwrap(),
-            SessionSettings {
-                auto_approve: false,
-                ..SessionSettings::default()
-            },
+    let sessions = directory();
+    manager
+        .attach_files(
+            exec_agent::files::FileStore::open(sessions.path().join("files"))
+                .await
+                .unwrap(),
         )
-        .await
         .unwrap();
-    client.submit(&c.id, "deny").await.unwrap();
-    let pending = until_api(&client, &c.id, |s| s.approval.is_some())
-        .await
-        .approval
-        .unwrap();
-    client
-        .approve(&c.id, &pending.operation_id, &pending.id, false)
-        .await
-        .unwrap();
-    let terminal = until_api(&client, &c.id, |s| {
-        s.operation.as_ref().is_some_and(|o| !o.state.active())
-    })
-    .await;
-    assert!(terminal.resources.is_empty());
+    let mut config = ConversationOptions::new(provider.clone(), "fake", "");
+    config.tools = vec![create_shell_tool()];
+    let parent = manager.create(config).await.unwrap();
     assert_eq!(
-        fs::read_dir(profile.path().join("shell-logs"))
-            .unwrap()
-            .count(),
-        0
+        complete(parent.submit("run".into()).unwrap()).await.state,
+        OperationState::Completed
     );
-    client
-        .update_settings(&c.id, SessionSettings::default())
+    let fork = manager
+        .fork(&parent.id, provider, vec![create_shell_tool()])
         .await
         .unwrap();
-    let op = client.submit(&c.id, "cancel").await.unwrap();
-    let running = until_api(&client, &c.id, |s| s.active_tool_call_id.is_some()).await;
-    let log = running.resources[0].id.clone();
-    // Wait for observable output, not merely executor entry.
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        loop {
-            if let Ok(chunk) = client.read_log(&log, 0, 32768).await
-                && chunk.text.contains("started")
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    client.cancel(&c.id, &op).await.unwrap();
-    let terminal = until_api(&client, &c.id, |s| {
-        s.operation.as_ref().is_some_and(|o| !o.state.active())
-    })
-    .await;
+    let (text, original) = last_log(&parent);
+    let (copied_text, copied) = last_log(&fork);
+    assert_eq!(text, copied_text);
+    assert_ne!(original, copied);
+    fs::write(&original, "changed").unwrap();
+    manager.delete(&parent.id).await.unwrap();
+    assert_eq!(fs::read(&copied).unwrap(), b"original");
+    manager.delete(&fork.id).await.unwrap();
+    assert!(!copied.exists());
+    manager.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn denial_creates_no_log_and_stop_keeps_diagnostics_in_the_session() {
+    let workspace = directory();
+    let provider = FakeProvider::new(vec![
+        shell("touch denied"),
+        answer(),
+        shell(
+            r#"test "$PWD" -ef "$WORKSPACE" && printf started && touch "$SESSION/ready"; sleep 30"#,
+        ),
+    ]);
+    let manager = AgentManager::default();
+    let sessions = directory();
+    manager
+        .attach_files(
+            exec_agent::files::FileStore::open(sessions.path().join("files"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+    let mut config = options(provider.clone(), vec![create_shell_tool()]);
+    config.workspace = workspace.path().to_string_lossy().into_owned();
+    let c = manager.create(config).await.unwrap();
+    let denied = c.submit("deny".into()).unwrap();
+    let pending = approval(&c).await;
+    assert!(pending.description.contains("touch denied"));
+    assert!(pending.description.contains("Timeout: none"));
+    assert!(c.resolve_approval(&denied.operation_id, &pending.id, false));
+    assert_eq!(complete(denied).await.state, OperationState::Completed);
+    assert!(!workspace.path().join("denied").exists());
+    assert!(!c.session_dir().join("logs").exists());
+
+    let run = c.submit("stop".into()).unwrap();
+    let pending = approval(&c).await;
+    assert!(c.resolve_approval(&run.operation_id, &pending.id, true));
+    wait_file(&c.session_dir().join("ready")).await;
+    assert!(c.cancel(&run.operation_id));
+    assert_eq!(complete(run).await.state, OperationState::Interrupted);
     assert_eq!(
-        terminal.operation.unwrap().state,
-        OperationState::Interrupted
+        outcomes(&c),
+        [ToolOutcome::Denied, ToolOutcome::Interrupted]
     );
-    assert!(
-        client
-            .read_log(&log, 0, 32768)
-            .await
-            .unwrap()
-            .text
-            .contains("started")
-    );
-    service.close().await.unwrap();
+    let (text, path) = last_log(&c);
+    assert!(text.contains("interrupted") && text.contains("started"));
+    assert_eq!(fs::read(path).unwrap(), b"started");
+    assert!(workspace.path().read_dir().unwrap().next().is_none());
+    assert_eq!(provider.count(), 3);
+    manager.delete(&c.id).await.unwrap();
 }

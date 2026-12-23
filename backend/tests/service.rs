@@ -570,11 +570,18 @@ async fn api_delete_is_durable_and_does_not_repeat() {
     service.close().await.unwrap();
 }
 
-const HTML_NAME: &str = "sales.html";
+#[path = "service/sites.rs"]
+mod sites;
+
 const SESSION: Option<&str> = Some("session");
 fn file_call(id: &str, name: &str, scope: Option<&str>, mut args: Value) -> ProviderEvent {
     if let Some(scope) = scope {
-        args["scope"] = json!(scope);
+        let base = if scope == "session" {
+            "$SESSION"
+        } else {
+            "$WORKSPACE"
+        };
+        args["path"] = json!(format!("{base}/{}", args["path"].as_str().unwrap()));
     }
     ProviderEvent::ToolCall(ToolCall {
         id: id.into(),
@@ -586,7 +593,7 @@ fn edit(
     id: &str,
     scope: Option<&str>,
     path: &str,
-    rev: &str,
+    _rev: &str,
     old: &str,
     new: &str,
 ) -> ProviderEvent {
@@ -594,7 +601,7 @@ fn edit(
         id,
         "edit_file",
         scope,
-        json!({"path":path,"expected_revision":rev,"old_text":old,"new_text":new}),
+        json!({"path":path,"old_text":old,"new_text":new}),
     )
 }
 fn read(id: &str, scope: Option<&str>, path: &str) -> ProviderEvent {
@@ -603,22 +610,6 @@ fn read(id: &str, scope: Option<&str>, path: &str) -> ProviderEvent {
         "read_file",
         scope,
         json!({"path":path,"start_line":1,"end_line":1}),
-    )
-}
-fn show(id: &str, path: &str, revision: &str) -> ProviderEvent {
-    file_call(
-        id,
-        "show_file",
-        None,
-        json!({"path":path,"revision":revision,"title":"Sales","summary":"Sales doubled."}),
-    )
-}
-fn inspect(id: &str, path: &str, revision: &str, width: Option<u32>) -> ProviderEvent {
-    file_call(
-        id,
-        "inspect_file",
-        None,
-        json!({"path":path,"revision":revision,"width":width}),
     )
 }
 fn tool_result<'a>(
@@ -703,11 +694,7 @@ async fn null_workspace_can_be_replaced_before_first_turn() {
             .await
             .unwrap();
         for name in preview["names"].as_array().unwrap() {
-            assert_eq!(
-                tools[name.as_str().unwrap()]["available"],
-                available,
-                "{name}"
-            );
+            assert_eq!(tools[name.as_str().unwrap()]["available"], true, "{name}");
         }
         if !available {
             assert_eq!(
@@ -728,7 +715,7 @@ async fn null_workspace_can_be_replaced_before_first_turn() {
 
 #[tokio::test]
 async fn null_workspace_preserves_only_private_files_across_fork_and_restart() {
-    use ToolOutcome::{Completed, Failed, NotExecuted};
+    use ToolOutcome::{Completed, Failed};
     let profile = directory();
     let provider = FakeProvider::new(vec![
         response(vec![
@@ -785,25 +772,21 @@ async fn null_workspace_preserves_only_private_files_across_fork_and_restart() {
     let done = terminal(&client, id).await;
     assert!(done.configuration.instructions_frozen);
     assert_eq!(done.configuration.workspace_instructions, None);
-    tool_result(&done, "list", NotExecuted);
+    tool_result(&done, "list", Completed);
     tool_result(&done, "implicit", Failed);
     tool_result(&done, "local", Failed);
     tool_result(&done, "private", Completed);
     tool_result(&done, "child", Completed);
     for request in provider.requests.lock().unwrap().iter() {
-        assert!(request.instructions.contains("No workspace selected"));
-        assert!(
-            !request
-                .tools
-                .iter()
-                .any(|d| matches!(d.name.as_str(), "list_files" | "shell" | "search_text"))
-        );
-        for name in ["read_file", "edit_file"] {
-            let file = request.tools.iter().find(|d| d.name == name).unwrap();
-            assert_eq!(
-                file.parameters["properties"]["scope"]["enum"],
-                json!(["session"])
-            );
+        assert!(request.instructions.contains("$SESSION"));
+        for name in [
+            "read_file",
+            "edit_file",
+            "list_files",
+            "search_text",
+            "shell",
+        ] {
+            assert!(request.tools.iter().any(|t| t.name == name));
         }
     }
     let fork = client.fork(id).await.unwrap();
@@ -845,113 +828,6 @@ async fn null_workspace_preserves_only_private_files_across_fork_and_restart() {
 }
 
 #[tokio::test]
-async fn inherited_and_session_writer_opt_outs_filter_bundled_schemas_and_execution() {
-    use ToolOutcome::{Completed, NotExecuted};
-    let profile = directory();
-    let workspace = directory();
-    let calls = |phase: &str| {
-        let draft =
-            json!({"path":"sales.html", "expected_revision":"new", "html":"<p>Sales doubled.</p>"});
-        response(vec![
-            file_call("draft", "create_illustration", None, draft.clone()),
-            // Renaming the specialized call must not make its whole-document
-            // payload executable under an independently enabled edit_file.
-            file_call("draft-as-edit", "edit_file", SESSION, draft),
-            edit(
-                "edit",
-                Some("workspace"),
-                &format!("{phase}.txt"),
-                "new",
-                "",
-                "notes",
-            ),
-            ProviderEvent::Done,
-        ])
-    };
-    let provider = FakeProvider::new(vec![calls("fork"), answer(), calls("parent"), answer()]);
-    let (service, client) = file_service(profile.path(), provider.clone(), true).await;
-    let defaults = client
-        .call(
-            "PATCH",
-            "/v1/library",
-            Some(json!({"defaultDisabledTools":["create_illustration"]})),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        defaults["defaultDisabledTools"],
-        json!(["create_illustration"])
-    );
-    let parent = client
-        .create("fake", workspace.path().to_str().unwrap())
-        .await
-        .unwrap();
-    let fork = client.fork(&parent.id).await.unwrap();
-    assert_eq!(parent.metadata.disabled_tools, ["create_illustration"]);
-    assert_eq!(fork.metadata.disabled_tools, parent.metadata.disabled_tools);
-    // Change the parent after the fork: authoring is now allowed even though
-    // neither general edits nor inspection/publication are authorized there.
-    client
-        .call(
-            "PATCH",
-            &format!("/v1/conversations/{}", parent.id),
-            Some(json!({"disabledTools":["edit_file", "show_file"]})),
-        )
-        .await
-        .unwrap();
-    for (id, author) in [(&fork.id, false), (&parent.id, true)] {
-        client
-            .submit(id, "Draft a chart and edit the notes")
-            .await
-            .unwrap();
-        let s = terminal(&client, id).await;
-        let draft = tool_result(&s, "draft", if author { Completed } else { NotExecuted });
-        let edit = tool_result(&s, "edit", if author { NotExecuted } else { Completed });
-        let (_, details) = tool_result(
-            &s,
-            "draft-as-edit",
-            if author {
-                NotExecuted
-            } else {
-                ToolOutcome::Failed
-            },
-        );
-        assert!(details.is_null());
-        if author {
-            assert_eq!(
-                draft.1["type"], "session_file",
-                "authoring must not publish"
-            );
-            assert_eq!(s.resources.len(), 1);
-            assert_eq!(s.resources[0].call_id, "draft");
-            assert!(edit.0.contains("disabled for this session"));
-        } else {
-            assert!(draft.0.contains("disabled for this session"));
-            assert!(
-                s.resources.is_empty(),
-                "a denied draft must not reserve a file"
-            );
-        }
-    }
-    assert_eq!(
-        fs::read_to_string(workspace.path().join("fork.txt")).unwrap(),
-        "notes"
-    );
-    assert!(!workspace.path().join("parent.txt").exists());
-    assert!(!workspace.path().join("sales.html").exists());
-    service.close().await.unwrap();
-    let requests = provider.requests.lock().unwrap();
-    assert_eq!(requests.len(), 4);
-    for (request, author) in requests.iter().zip([false, false, true, true]) {
-        let offered = |name| request.tools.iter().any(|tool| tool.name == name);
-        assert_eq!(offered("create_illustration"), author);
-        for name in ["edit_file", "show_file", "inspect_file"] {
-            assert_eq!(offered(name), !author, "{name}");
-        }
-    }
-}
-
-#[tokio::test]
 async fn investigate_reuses_session_only_reader_without_opening_workspace_scope() {
     let profile = directory();
     let workspace = directory();
@@ -968,7 +844,10 @@ async fn investigate_reuses_session_only_reader_without_opening_workspace_scope(
             ProviderEvent::Done,
         ]),
         answer(),
-        response(vec![read("disk-read", None, name), ProviderEvent::Done]),
+        response(vec![
+            read("disk-read", Some("workspace"), name),
+            ProviderEvent::Done,
+        ]),
     ]);
     let (service, client) = file_service(profile.path(), provider.clone(), false).await;
     let c = client
@@ -999,257 +878,21 @@ async fn investigate_reuses_session_only_reader_without_opening_workspace_scope(
         .iter()
         .find(|t| t.name == "read_file")
         .unwrap();
-    assert_eq!(
-        tool.parameters["properties"]["scope"]["enum"],
-        json!(["session"])
-    );
-    assert!(requests[3].messages.iter().any(|m| matches!(m, ContextMessage::Tool { call_id, text, .. } if call_id == "private-read" && text.contains("1: session note"))));
-}
-
-#[tokio::test]
-async fn session_files_require_edit_approval_and_publish_without_workspace_tools() {
-    use ToolOutcome::{Completed, Denied, Failed, NotExecuted};
-    // Raw byte cap, not encoded JSON length. The read preview stays bounded even for a single long line.
-    let source = format!("<p>{}</p>!", "é\"a".repeat((256 * 1024 - 8) / 4));
-    assert_eq!(source.len(), 256 * 1024);
-    let revision = exec_agent::tools::revision(source.as_bytes());
-    let profile = directory();
-    let workspace = directory();
-    fs::write(workspace.path().join(HTML_NAME), "workspace only").unwrap();
-    let provider = FakeProvider::new(vec![
-        response(vec![
-            edit("write", SESSION, HTML_NAME, "new", "", &source),
-            edit("denied", SESSION, HTML_NAME, &revision, "!", "?"),
-            read("read", SESSION, HTML_NAME),
-            show("show", HTML_NAME, &revision),
-            ProviderEvent::Done,
-        ]),
-        answer(),
-        response(vec![
-            show("disabled", HTML_NAME, &revision),
-            edit("large", SESSION, HTML_NAME, &revision, "!", "!!"),
-            read("implicit-read", None, HTML_NAME),
-            read("workspace-read", Some("workspace"), HTML_NAME),
-            edit("implicit-edit", None, "one.txt", "new", "", "one"),
-            edit(
-                "workspace-edit",
-                Some("workspace"),
-                "two.txt",
-                "new",
-                "",
-                "two",
-            ),
-            ProviderEvent::Done,
-        ]),
-        answer(),
-    ]);
-    let (service, client) = file_service(profile.path(), provider.clone(), false).await;
-    let c = client
-        .create_with_settings(
-            "fake",
-            workspace.path().to_str().unwrap(),
-            SessionSettings {
-                auto_approve: false,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(client.health().await.unwrap()["toolsEnabled"], false);
-    let availability = client
-        .call(
-            "POST",
-            "/v1/tools/availability",
-            Some(json!({"conversationID":c.id,"model":"fake","names":["create_illustration","edit_file","read_file","show_file","inspect_file","write_html","read_html","inspect_html","show_html","show_visual"]})),
-        )
-        .await
-        .unwrap();
-    // Even without the packaged WebKit helper, inspect_file handles managed images.
-    for name in [
-        "create_illustration",
-        "edit_file",
-        "read_file",
-        "show_file",
-        "inspect_file",
-    ] {
-        assert_eq!(availability[name]["available"], true, "{name}");
-    }
-    for legacy in [
-        "write_html",
-        "read_html",
-        "inspect_html",
-        "show_html",
-        "show_visual",
-    ] {
-        assert_eq!(availability[legacy]["available"], false, "{legacy}");
-    }
-    client.submit(&c.id, "Create and show").await.unwrap();
-    // This fixture streams multiple full-size snapshots, including escaped approval text.
-    let timeout = Duration::from_secs(20);
-    let finished =
-        |s: &ConversationSnapshot| s.operation.as_ref().is_some_and(|o| !o.state.active());
-    for (id, approve, owned_versions) in [("write", true, 0), ("denied", false, 1)] {
-        let pending = until_api_for(&client, &c.id, timeout, |s| {
-            s.approval.as_ref().is_some_and(|a| a.call.id == id)
-        })
-        .await;
-        let a = pending.approval.unwrap();
-        assert_eq!(a.call.name, "edit_file");
-        assert_eq!(a.call.arguments["scope"], "session");
-        assert!(matches!(a.details, Some(ToolDetails::Edit { .. })));
-        if id == "write" {
-            assert!(
-                a.description
-                    .ends_with(&serde_json::to_string(&source).unwrap())
-            );
-            assert!(matches!(
-                a.details,
-                Some(ToolDetails::Edit {
-                    truncated: true,
-                    ..
-                })
-            ));
-        }
-        assert_eq!(pending.resources.len(), owned_versions);
-        client
-            .approve(&c.id, &a.operation_id, &a.id, approve)
-            .await
-            .unwrap();
-    }
-    let s = until_api_for(&client, &c.id, timeout, finished).await;
-    assert_eq!(s.resources.len(), 1);
-    let file = &s.resources[0];
-    assert_eq!(
-        (file.kind, file.call_id.as_str()),
-        (ResourceKind::File, "write")
-    );
-    let (text, details) = tool_result(&s, "write", Completed);
-    assert!(text.contains(&revision) && !text.contains("<p>") && !text.contains(&file.id));
-    assert_eq!(
-        details,
-        json!({"type":"session_file","name":HTML_NAME,"revision":revision,"fileId":file.id})
-    );
-    assert!(tool_result(&s, "denied", Denied).1.is_null());
-    assert_eq!(
-        tool_result(&s, "read", Completed),
-        (
-            format!("Revision: {revision}\n[Output truncated at 32 KiB.]").as_str(),
-            Value::Null
-        )
-    );
-    assert_eq!(
-        tool_result(&s, "show", Completed),
-        (
-            "Sales doubled.",
-            json!({"type":"html","version":1,"name":HTML_NAME,"revision":revision,"source":source})
-        )
-    );
-    let attach = client
-        .call(
-            "POST",
-            &format!("/v1/conversations/{}/turns", c.id),
-            Some(json!({"text":"attach", "files":[file.id]})),
-        )
-        .await;
-    assert!(attach.is_err(), "draft IDs are not user attachment IDs");
-    client
-        .call(
-            "PATCH",
-            &format!("/v1/conversations/{}", c.id),
-            Some(json!({"disabledTools":["show_file"]})),
-        )
-        .await
-        .unwrap();
-    client.submit(&c.id, "Continue").await.unwrap();
-    let s = until_api_for(&client, &c.id, timeout, finished).await;
-    assert!(tool_result(&s, "disabled", NotExecuted).1.is_null());
-    for id in [
-        "large",
-        "implicit-read",
-        "workspace-read",
-        "implicit-edit",
-        "workspace-edit",
-    ] {
-        assert!(tool_result(&s, id, Failed).1.is_null());
-    }
-    assert_eq!(s.resources.len(), 1);
-    assert_eq!(
-        fs::read_to_string(workspace.path().join(HTML_NAME)).unwrap(),
-        "workspace only"
-    );
-    assert_eq!(fs::read_dir(workspace.path()).unwrap().count(), 1);
-    service.close().await.unwrap();
-    let requests = provider.requests.lock().unwrap();
-    for name in [
-        "create_illustration",
-        "edit_file",
-        "read_file",
-        "show_file",
-        "inspect_file",
-    ] {
-        assert!(requests[0].tools.iter().any(|t| t.name == name), "{name}");
-    }
-    let show_schema = &requests[0]
-        .tools
-        .iter()
-        .find(|t| t.name == "show_file")
-        .unwrap()
-        .parameters;
-    assert_eq!(
-        show_schema["properties"]["preferred_height"]["default"],
-        320
-    );
-    for name in [
-        "write_html",
-        "read_html",
-        "inspect_html",
-        "show_html",
-        "show_visual",
-        "list_files",
-        "search_text",
-        "shell",
-    ] {
-        assert!(!requests[0].tools.iter().any(|t| t.name == name), "{name}");
-    }
-    for name in ["show_file", "inspect_file"] {
-        assert!(!requests[2].tools.iter().any(|t| t.name == name), "{name}");
-    }
+    assert!(tool.parameters["properties"].get("scope").is_none());
+    assert!(requests[3].messages.iter().any(|m| matches!(m, ContextMessage::Tool { call_id, text, .. } if call_id == "private-read" && text.contains("session note"))));
 }
 
 #[tokio::test]
 async fn session_text_edits_are_exact_and_do_not_cross_workspace_scope() {
-    use ToolOutcome::{Completed, Failed};
-    use exec_agent::tools::revision;
     let profile = directory();
     let workspace = directory();
-    let name = "notes.v2-a_1.md";
-    let disk = workspace.path().join(name);
-    fs::write(&disk, "local").unwrap();
-    let original = "aaa before\nsecond line";
-    let rev = revision(original.as_bytes());
-    let updated = revision("aaa café\nsecond line".as_bytes());
-    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><circle r="4"/></svg>"#;
-    let svg_rev = revision(svg.as_bytes());
+    let name = "files/édition.ts";
     let provider = FakeProvider::new(vec![
         response(vec![
-            edit("create", SESSION, name, "new", "", original),
-            edit("overlap", SESSION, name, &rev, "aa", "x"),
-            edit("missing", SESSION, name, &rev, "Before", "x"),
-            edit("partial", SESSION, name, &rev, "before", "café"),
-            edit("local", None, name, &revision(b"local"), "local", "disk"),
-            read("session", SESSION, name),
-            read("default", None, name),
-            read("workspace", Some("workspace"), name),
-            read("alias", SESSION, "./notes.v2-a_1.md"),
-            edit("nested", SESSION, "sub/draft.md", "new", "", "x"),
-            edit("traversal", SESSION, "../draft.md", "new", "", "x"),
-            edit("unicode", SESSION, "café.md", "new", "", "x"),
-            edit("binary", SESSION, "notes.bin", "new", "", "a\0b"),
-            show("show-text", name, &updated),
-            inspect("inspect-text", name, &updated, None),
-            edit("create-svg", SESSION, "shape.svg", "new", "", svg),
-            show("show-svg", "shape.svg", &svg_rev),
-            inspect("svg-without-helper", "shape.svg", &svg_rev, Some(480)),
+            edit("create", SESSION, name, "new", "", "session"),
+            edit("local", None, name, "new", "", "disk"),
+            edit("partial", SESSION, name, "", "session", "changed"),
+            read("check", SESSION, name),
             ProviderEvent::Done,
         ]),
         answer(),
@@ -1259,405 +902,22 @@ async fn session_text_edits_are_exact_and_do_not_cross_workspace_scope() {
         .create("fake", workspace.path().to_str().unwrap())
         .await
         .unwrap();
-    client.submit(&c.id, "Edit both files").await.unwrap();
-    let s = terminal(&client, &c.id).await;
-    for id in [
-        "overlap",
-        "missing",
-        "alias",
-        "nested",
-        "traversal",
-        "unicode",
-        "binary",
-        "show-text",
-        "inspect-text",
-    ] {
-        assert!(tool_result(&s, id, Failed).1.is_null());
-    }
-    let (error, details) = tool_result(&s, "svg-without-helper", Failed);
+    client.submit(&c.id, "edit").await.unwrap();
+    let snapshot = terminal(&client, &c.id).await;
     assert!(
-        error.contains("unavailable") && details.is_null(),
-        "{error}"
-    );
-    assert_eq!(tool_result(&s, "create", Completed).1["revision"], rev);
-    assert_eq!(tool_result(&s, "partial", Completed).1["revision"], updated);
-    assert_eq!(
-        tool_result(&s, "create-svg", Completed).1["revision"],
-        svg_rev
+        tool_result(&snapshot, "check", ToolOutcome::Completed)
+            .0
+            .contains("changed")
     );
     assert_eq!(
-        tool_result(&s, "show-svg", Completed),
-        (
-            "Sales doubled.",
-            json!({
-                "type":"svg", "version":1, "name":"shape.svg", "revision":svg_rev, "source":svg
-            })
-        )
+        std::fs::read_to_string(workspace.path().join(name)).unwrap(),
+        "disk"
     );
-    assert_eq!(s.resources.len(), 3);
     assert_eq!(
-        tool_result(&s, "session", Completed).0,
-        format!("Revision: {updated}\n1: aaa café\n")
-    );
-    for id in ["default", "workspace"] {
-        assert_eq!(
-            tool_result(&s, id, Completed).0,
-            format!("Revision: {}\n1: disk\n", revision(b"disk"))
-        );
-    }
-    assert_eq!(fs::read_to_string(disk).unwrap(), "disk");
-    service.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn html_ownership_is_rebuilt_from_history_after_fork_clear_and_restart() {
-    use ToolOutcome::{Completed, Failed};
-    let profile = directory();
-    let workspace = directory();
-    let a = "<p>First</p>";
-    let b = "<p>Replacement</p>";
-    let rev = exec_agent::tools::revision(a.as_bytes());
-    // The other conversation has both a same-name upload and a matching workspace
-    // revision. Neither authorizes reading or publishing a session file.
-    fs::write(workspace.path().join(HTML_NAME), a).unwrap();
-    let provider = FakeProvider::new(vec![
-        response(vec![
-            edit("original", SESSION, HTML_NAME, "new", "", a),
-            show("original-show", HTML_NAME, &rev),
-            ProviderEvent::Done,
-        ]),
-        answer(),
-        response(vec![
-            edit("update", SESSION, HTML_NAME, &rev, "First", "Replacement"),
-            show("stale", HTML_NAME, &rev),
-            edit(
-                "stale-write",
-                SESSION,
-                HTML_NAME,
-                &rev,
-                "Replacement",
-                "First",
-            ),
-            ProviderEvent::Done,
-        ]),
-        answer(),
-        response(vec![
-            read("attachment", SESSION, HTML_NAME),
-            show("foreign", HTML_NAME, &rev),
-            ProviderEvent::Done,
-        ]),
-        answer(),
-        response(vec![
-            read("cleared", SESSION, HTML_NAME),
-            ProviderEvent::Done,
-        ]),
-        answer(),
-        response(vec![
-            show("fork-show", HTML_NAME, &rev),
-            ProviderEvent::Done,
-        ]),
-        answer(),
-    ]);
-    let (service, client) = file_service(profile.path(), provider.clone(), true).await;
-    let folder = workspace.path().to_str().unwrap();
-    let c = client.create("fake", folder).await.unwrap();
-    client.submit(&c.id, "Draft").await.unwrap();
-    let s = terminal(&client, &c.id).await;
-    assert_eq!(tool_result(&s, "original", Completed).1["revision"], rev);
-    let fork = client.fork(&c.id).await.unwrap();
-    assert_eq!(fork.resources, s.resources);
-    client.submit(&c.id, "Replace").await.unwrap();
-    let s = terminal(&client, &c.id).await;
-    assert_eq!(s.resources.len(), 2);
-    assert_ne!(s.resources[0].id, s.resources[1].id);
-    assert_eq!(tool_result(&s, "original-show", Completed).1["source"], a);
-    assert_eq!(
-        tool_result(&s, "update", Completed).1["revision"],
-        exec_agent::tools::revision(b.as_bytes())
-    );
-    for id in ["stale", "stale-write"] {
-        assert!(tool_result(&s, id, Failed).1.is_null());
-    }
-    let other = client.create("fake", folder).await.unwrap();
-    let path = format!("/v1/conversations/{}", other.id);
-    let attachment = client
-        .call(
-            "POST",
-            &format!("{path}/files"),
-            Some(json!({"name":HTML_NAME,"base64":"YWJj"})),
-        )
-        .await
-        .unwrap();
-    client
-        .call(
-            "POST",
-            &format!("{path}/turns"),
-            Some(json!({"text":"Read and show","files":[attachment["id"]]})),
-        )
-        .await
-        .unwrap();
-    let other = terminal(&client, &other.id).await;
-    for id in ["attachment", "foreign"] {
-        assert!(tool_result(&other, id, Failed).1.is_null());
-    }
-    client
-        .call(
-            "POST",
-            &format!("/v1/conversations/{}/clear", c.id),
-            Some(json!({})),
-        )
-        .await
-        .unwrap();
-    service.close().await.unwrap();
-
-    let (service, client) = file_service(profile.path(), provider, true).await;
-    client.submit(&c.id, "Read cleared draft").await.unwrap();
-    assert!(
-        tool_result(&terminal(&client, &c.id).await, "cleared", Failed)
-            .1
-            .is_null()
-    );
-    client.delete(&c.id).await.unwrap();
-    client
-        .submit(&fork.id, "Publish inherited draft")
-        .await
-        .unwrap();
-    let shown = terminal(&client, &fork.id).await;
-    assert_eq!(tool_result(&shown, "fork-show", Completed).1["source"], a);
-    client.delete(&fork.id).await.unwrap();
-    for version in s.resources {
-        assert!(
-            !profile
-                .path()
-                .join("session-files")
-                .join(format!("{}.json", version.id))
-                .exists()
-        );
-    }
-    service.close().await.unwrap();
-}
-
-struct Vision(Arc<FakeProvider>);
-
-#[async_trait::async_trait]
-impl ChatProvider for Vision {
-    async fn accepts_images(&self, _: &str, _: CancellationToken) -> exec_agent::Result<bool> {
-        Ok(true)
-    }
-
-    fn stream(
-        &self,
-        request: ProviderRequest,
-    ) -> BoxStream<'static, exec_agent::Result<ProviderEvent>> {
-        self.0.stream(request)
-    }
-}
-
-#[tokio::test]
-async fn managed_files_reuse_fork_assets_and_only_authorized_inspections_send_pixels() {
-    use ToolOutcome::{Completed, Failed, NotExecuted};
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    use image::{DynamicImage, ImageFormat};
-    use std::io::Cursor;
-
-    let profile = directory();
-    let workspace = directory();
-    let folder = workspace.path().to_str().unwrap();
-    let seed = Arc::new(Vision(FakeProvider::new(vec![answer()])));
-    let (service, client) = file_service(profile.path(), seed, false).await;
-    let owner = client.create("fake", folder).await.unwrap();
-    let other = client.create("fake", folder).await.unwrap();
-    let mut images = vec![];
-    let mut originals = vec![];
-    for (name, format) in [
-        ("plot.png", ImageFormat::Png),
-        ("photo.jpg", ImageFormat::Jpeg),
-    ] {
-        let mut bytes = Cursor::new(vec![]);
-        DynamicImage::new_rgb8(2, 3)
-            .write_to(&mut bytes, format)
-            .unwrap();
-        let bytes = bytes.into_inner();
-        images.push(client.upload_image(&owner.id, name, &bytes).await.unwrap());
-        originals.push(bytes);
-    }
-    fs::write(workspace.path().join("plot.png"), &originals[0]).unwrap();
-    client
-        .submit_images(&owner.id, "Remember these", &images)
-        .await
-        .unwrap();
-    assert_eq!(
-        terminal(&client, &owner.id).await.operation.unwrap().state,
-        OperationState::Completed
-    );
-    let fork = client.fork(&owner.id).await.unwrap();
-    service.close().await.unwrap();
-
-    // Use real identifiers and exact digests even in the negative cases. A disk lookup
-    // or basename fallback must not bypass the fork's consumed-history boundary.
-    let asset = format!("asset:{}", images[0].id);
-    let revision = &images[0].sha256;
-    let attempt = |prefix: &str, path: &str, rev: &str| {
-        [
-            show(&format!("{prefix}-show"), path, rev),
-            inspect(&format!("{prefix}-inspect"), path, rev, None),
-        ]
-    };
-    let batch = |calls: Vec<ProviderEvent>| {
-        response(calls.into_iter().chain([ProviderEvent::Done]).collect())
-    };
-    let mut allowed = vec![];
-    for (image, width) in images.iter().zip([None, Some(480)]) {
-        let path = format!("asset:{}", image.id);
-        allowed.push(show(&format!("show-{}", image.name), &path, &image.sha256));
-        allowed.push(inspect(
-            &format!("inspect-{}", image.name),
-            &path,
-            &image.sha256,
-            width,
-        ));
-    }
-    allowed.extend(attempt("wrong-revision", &asset, &images[1].sha256));
-    allowed.extend(attempt("workspace", "plot.png", revision));
-    let model = FakeProvider::new(vec![
-        batch(attempt("foreign", &asset, revision).into()),
-        answer(),
-        batch(attempt("disabled", &asset, revision).into()),
-        answer(),
-        batch(allowed),
-        answer(),
-        answer(), // revoke permission after valid inspections are already in history
-    ]);
-    let (service, client) =
-        file_service(profile.path(), Arc::new(Vision(model.clone())), false).await;
-    client.delete(&owner.id).await.unwrap();
-    client
-        .submit(&other.id, "Try an asset from another chat")
-        .await
-        .unwrap();
-    let foreign = terminal(&client, &other.id).await;
-    for id in ["foreign-show", "foreign-inspect"] {
-        assert!(tool_result(&foreign, id, Failed).1.is_null());
-    }
-
-    let route = format!("/v1/conversations/{}", fork.id);
-    client
-        .call(
-            "PATCH",
-            &route,
-            Some(json!({"disabledTools":["show_file"]})),
-        )
-        .await
-        .unwrap();
-    client
-        .submit(&fork.id, "Try both tools while disabled")
-        .await
-        .unwrap();
-    let denied = terminal(&client, &fork.id).await;
-    for id in ["disabled-show", "disabled-inspect"] {
-        assert!(tool_result(&denied, id, NotExecuted).1.is_null());
-    }
-    client
-        .call("PATCH", &route, Some(json!({"disabledTools":[]})))
-        .await
-        .unwrap();
-    client
-        .submit(&fork.id, "Show and inspect the originals")
-        .await
-        .unwrap();
-    let shown = terminal(&client, &fork.id).await;
-    for id in [
-        "wrong-revision-show",
-        "wrong-revision-inspect",
-        "workspace-show",
-        "workspace-inspect",
-    ] {
-        assert!(tool_result(&shown, id, Failed).1.is_null());
-    }
-    assert_eq!(
-        shown.resources, fork.resources,
-        "show/inspect must not copy assets"
-    );
-    for image in &images {
-        assert_eq!(
-            tool_result(&shown, &format!("show-{}", image.name), Completed),
-            (
-                "Sales doubled.",
-                json!({"type":"shown_image", "image":image})
-            )
-        );
-        assert_eq!(
-            tool_result(&shown, &format!("inspect-{}", image.name), Completed).1,
-            json!({"type":"file_inspection", "image":image})
-        );
-    }
-    client
-        .call(
-            "PATCH",
-            &route,
-            Some(json!({"disabledTools":["show_file"]})),
-        )
-        .await
-        .unwrap();
-    client
-        .submit(&fork.id, "Continue without private previews")
-        .await
-        .unwrap();
-    assert_eq!(
-        terminal(&client, &fork.id).await.operation.unwrap().state,
-        OperationState::Completed
-    );
-    // No orphaned preview blobs or workspace copies after the last owner goes away.
-    client.delete(&fork.id).await.unwrap();
-    assert_eq!(
-        fs::read_dir(profile.path().join("images")).unwrap().count(),
-        0
-    );
-    assert_eq!(fs::read_dir(workspace.path()).unwrap().count(), 1);
-    assert_eq!(
-        fs::read(workspace.path().join("plot.png")).unwrap(),
-        originals[0]
+        std::fs::read_to_string(profile.path().join("sessions").join(c.id).join(name)).unwrap(),
+        "changed"
     );
     service.close().await.unwrap();
-
-    let requests = model.requests.lock().unwrap();
-    assert_eq!(requests.len(), 7);
-    let revoked = &requests[6];
-    assert_eq!(revoked.images.len(), 1);
-    assert!(
-        revoked
-            .images
-            .keys()
-            .all(|i| matches!(revoked.messages[*i], ContextMessage::User { .. }))
-    );
-    assert!(
-        requests[1].images.is_empty(),
-        "foreign calls supplied pixels"
-    );
-    // The disabled fork can still see the user's original attachments, but neither
-    // spoofed tool call may supply new private input. Hiding schemas alone isn't enough.
-    let denied = &requests[3];
-    assert_eq!(denied.images.len(), 1);
-    assert!(
-        denied
-            .images
-            .keys()
-            .all(|i| matches!(denied.messages[*i], ContextMessage::User { .. }))
-    );
-    let allowed = &requests[5];
-    assert_eq!(allowed.images.len(), 1 + images.len());
-    for (image, bytes) in images.iter().zip(&originals) {
-        let id = format!("inspect-{}", image.name);
-        let index = allowed
-            .messages
-            .iter()
-            .position(|m| matches!(m, ContextMessage::Tool { call_id, .. } if call_id == &id))
-            .unwrap();
-        let inputs = &allowed.images[&index];
-        assert_eq!(inputs.len(), 1);
-        assert_eq!(inputs[0].media_type, image.media_type);
-        assert_eq!(STANDARD.decode(&inputs[0].base64).unwrap(), *bytes);
-    }
 }
 
 #[tokio::test]
@@ -1931,7 +1191,17 @@ async fn api_approval_exact_single_use_denies() {
 #[tokio::test]
 async fn shutdown_persists_pending_approval_without_execution_or_restart() {
     let root = directory();
-    let p=FakeProvider::new(vec![response(vec![ProviderEvent::ToolCall(ToolCall{id:"write".into(),name:"edit_file".into(),arguments:json!({"path":"must-not-exist.txt","expected_revision":"new","old_text":"","new_text":"test"}).as_object().unwrap().clone()}),ProviderEvent::Done])]);
+    let p = FakeProvider::new(vec![response(vec![
+        ProviderEvent::ToolCall(ToolCall {
+            id: "write".into(),
+            name: "edit_file".into(),
+            arguments: json!({"path":"must-not-exist.txt","old_text":"","new_text":"test"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        }),
+        ProviderEvent::Done,
+    ])]);
     let service = start_persistent_service(
         root.path(),
         p.clone(),

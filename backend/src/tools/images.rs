@@ -1,15 +1,21 @@
-use super::*;
+use super::{media::Source, *};
 use crate::images::ImageStore;
 struct GenerateImage {
+    workspace: bool,
     provider: Arc<dyn ChatProvider>,
     images: Arc<ImageStore>,
 }
 pub fn create_image_tools(
     provider: Arc<dyn ChatProvider>,
     images: Arc<ImageStore>,
+    workspace: bool,
 ) -> Vec<Arc<dyn Tool>> {
     if provider.supports_image_generation() {
-        vec![Arc::new(GenerateImage { provider, images })]
+        vec![Arc::new(GenerateImage {
+            provider,
+            images,
+            workspace,
+        })]
     } else {
         vec![]
     }
@@ -19,6 +25,8 @@ struct PreparedImage {
     images: Arc<ImageStore>,
     id: String,
     input: ImageGeneration,
+    downloads: Vec<(usize, String)>,
+    remaining: usize,
     context: ToolContext,
     approval: String,
 }
@@ -34,17 +42,15 @@ impl Tool for GenerateImage {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "generate_image".into(),
-            description: format!(
-                "Generate or edit one image using the connected image provider. Only call when the user requests an image or edit. For editing or visual references, pass input_image_ids from this conversation's managed image assets; order is preserved, so describe each image's role in the prompt (image 1, image 2, etc.). Omitted, null or empty inputs generate from text. The prompt and selected image contents are sent to the image provider, which may differ from the chat provider; never include secrets. Uses image quota. Every result is a new immutable managed image, not a workspace file; originals are unchanged. Do not regenerate merely to save a copy, or retry failed/interrupted generation without a new user request. {GENERATED_IMAGE_DISPLAY_GUIDANCE}"
-            ),
+            description: "Generate or edit one image on request. Sends the prompt and optional reference images to the image provider and uses its quota. Saves a new session file and displays it automatically.".into(),
             parameters: schema(
                 serde_json::json!({
                     "prompt": {"type": "string"},
                     "transparent_background": {"type": "boolean"},
-                    "input_image_ids": {
+                    "input_images": {
                         "type": "array", "items": {"type": "string"},
                         "maxItems": self.provider.max_image_generation_inputs(),
-                        "description": "Ordered, unique managed image IDs from this conversation. PNG or JPEG, at most 32 MiB and 32 megapixels per image, 32 MiB combined. Do not use paths or URLs."
+                        "description": "Ordered PNG/JPEG paths or public HTTPS URLs. Up to 32 megapixels each, 32 MiB combined. Omit for text-only generation."
                     }
                 }),
                 &["prompt", "transparent_background"],
@@ -54,91 +60,56 @@ impl Tool for GenerateImage {
     async fn prepare(
         &self,
         args: Arguments,
-        context: ToolContext,
+        mut context: ToolContext,
     ) -> Result<Box<dyn PreparedTool>> {
-        fields(
-            &args,
-            &["prompt", "transparent_background", "input_image_ids"],
-        )?;
-        let prompt = string(&args, "prompt", 16 * 1024)?;
-        let transparent_background = args
-            .get("transparent_background")
-            .and_then(serde_json::Value::as_bool)
-            .ok_or_else(|| failure("transparent_background must be a boolean."))?;
-        let ids = match args.get("input_image_ids") {
-            None | Some(serde_json::Value::Null) => &[][..],
-            Some(serde_json::Value::Array(ids)) => ids.as_slice(),
-            _ => {
-                return Err(failure(
-                    "input_image_ids must be an array of managed image IDs.",
-                ));
-            }
-        };
-        let limit = self.provider.max_image_generation_inputs();
-        if ids.len() > limit {
-            return Err(failure(if limit == 0 {
-                "The selected image provider does not support image inputs.".into()
-            } else {
-                format!("The selected image provider accepts at most {limit} input images.")
-            }));
+        if !self.workspace {
+            context.workspace.clear();
+            context.shell_enabled = false;
         }
-        let mut selected = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        let mut total_bytes = 0usize;
-        for id in ids {
-            let id = id
-                .as_str()
-                .filter(|id| valid_id(id))
-                .ok_or_else(|| failure("Each input image must be a managed image ID."))?;
-            if !seen.insert(id) {
-                return Err(failure("Duplicate input image ID."));
-            }
-            let image = context
-                .available_images
-                .iter()
-                .find(|image| image.id == id)
-                .ok_or_else(|| failure("An input image is not available in this conversation."))?;
-            if image.byte_count > MAX_IMAGE_GENERATION_INPUT_BYTES
-                || u64::from(image.width) * u64::from(image.height) > MAX_TOOL_IMAGE_PIXELS
-            {
-                return Err(failure(
-                    "Each image generation input must be at most 32 MiB and 32 megapixels.",
-                ));
-            }
-            image.validate()?;
-            total_bytes = total_bytes.saturating_add(image.byte_count);
-            if total_bytes > MAX_IMAGE_GENERATION_INPUT_BYTES {
-                return Err(failure("Input images exceed 32 MiB combined."));
-            }
-            selected.push(image);
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Request {
+            prompt: String,
+            transparent_background: bool,
+            input_images: Option<Vec<String>>,
+        }
+        let args: Request = serde_json::from_value(serde_json::Value::Object(args))
+            .map_err(|e| failure(format!("Invalid generate_image arguments: {e}")))?;
+        let sources = args.input_images.unwrap_or_default();
+        let limit = self.provider.max_image_generation_inputs();
+        if sources.len() > limit {
+            return Err(failure(format!(
+                "The selected image provider accepts at most {limit} input images."
+            )));
         }
         let mut input = ImageGeneration {
-            prompt,
-            transparent_background,
-            input_images: vec![],
+            prompt: args.prompt,
+            transparent_background: args.transparent_background,
+            input_images: Vec::with_capacity(sources.len()),
         };
         input.validate()?;
-        for image in &selected {
-            if context.cancel.is_cancelled() {
-                return Err(Error::Cancelled);
+        let mut remaining = MAX_IMAGE_GENERATION_INPUT_BYTES;
+        let mut downloads = vec![];
+        for (index, path) in sources.iter().enumerate() {
+            // Freeze local bytes for review, but don't contact a server before approval.
+            match Source::resolve(path, &context)? {
+                Source::Url(url) => downloads.push((index, url)),
+                Source::Local(file) => {
+                    let (image, _, _) = file.image(&mut remaining, &context.cancel).await?;
+                    input.input_images.push(image);
+                }
             }
-            input
-                .input_images
-                .push(self.images.load(image).await.map_err(|_| {
-                    failure("An input image could not be read or failed integrity checks.")
-                })?);
         }
-        input.validate()?;
         let provider = self
             .provider
             .image_generation_provider_id()
             .unwrap_or_else(|| "the selected image provider".into());
-        let references = if selected.is_empty() {
+        let references = if sources.is_empty() {
             String::new()
         } else {
             format!(
                 "\nReference images sent to {provider} (in order):\n{}\n",
-                serde_json::to_string(&selected).expect("image references serialize")
+                serde_json::to_string(&sources)?
             )
         };
         let approval = format!(
@@ -150,6 +121,8 @@ impl Tool for GenerateImage {
             images: self.images.clone(),
             id: new_id(),
             input,
+            downloads,
+            remaining,
             context,
             approval,
         }))
@@ -170,21 +143,32 @@ impl PreparedTool for PreparedImage {
     async fn execute(self: Box<Self>) -> Result<String> {
         Ok(self.execute_output().await?.text)
     }
-    async fn execute_output(self: Box<Self>) -> Result<ToolOutput> {
-        if self.context.cancel.is_cancelled() {
-            return Err(Error::Cancelled);
+    async fn execute_output(mut self: Box<Self>) -> Result<ToolOutput> {
+        let cancel = &self.context.cancel;
+        // Insert in ascending original index order, including for mixed local/URL edits.
+        for (index, url) in self.downloads {
+            let file = Source::Url(url).open(cancel).await?;
+            let (image, _, _) = file.image(&mut self.remaining, cancel).await?;
+            self.input.input_images.insert(index, image);
         }
+        self.input.validate()?;
+        crate::check_cancel(cancel)?;
         let generated = self
             .provider
-            .generate_image(self.input, self.context.cancel)
+            .generate_image(self.input, cancel.clone())
             .await?;
+        crate::check_cancel(cancel)?;
         let image = self
             .images
+            .for_session(&self.context.conversation_id)
             .put(self.id, "Generated image".into(), generated.bytes)
             .await?;
         let text = format!(
-            "Generated image asset {} ({}×{}, {}). {GENERATED_IMAGE_DISPLAY_GUIDANCE} Managed source is read-only; use the image asset API to read/copy it. No workspace file was created.",
-            image.id, image.width, image.height, image.media_type
+            "Generated image: {} ({}×{}, {})",
+            image.session_path(),
+            image.width,
+            image.height,
+            image.media_type
         );
         Ok(ToolOutput {
             media: None,

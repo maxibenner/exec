@@ -67,7 +67,6 @@ pub(super) async fn decision(
     send: ProviderRequest,
     request: &mut ProviderRequest,
     known: &mut HashSet<String>,
-    remaining: usize,
 ) -> Result<(String, Vec<ToolCall>)> {
     let mut stream = provider.stream(send);
     let mut text = String::new();
@@ -91,14 +90,14 @@ pub(super) async fn decision(
             {
                 text = value
             }
-            ProviderEvent::ResponseGap | ProviderEvent::ToolArgumentActivity(_) => {}
+            ProviderEvent::ResponseGap | ProviderEvent::ToolArgumentActivity => {}
             ProviderEvent::Metadata { state, .. }
                 if metadata.is_none() && state.as_ref().is_none_or(valid_provider_state) =>
             {
                 metadata = Some(state)
             }
             ProviderEvent::ToolCall(call)
-                if calls.len() < remaining
+                if calls.len() < MAX_BATCH_CALLS
                     && request.tools.iter().any(|d| d.name == call.name)
                     && !call.id.trim().is_empty()
                     && call.id.len() <= 512

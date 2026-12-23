@@ -102,14 +102,11 @@ async fn http_upload_and_turn_share_the_full_attachment_budget() {
     let large = upload(&client, &id, "large.WAV", &pcm).await;
     let rest = upload(&client, &id, "rest.wav", &pcm_wave(2 * MIB)).await;
     let extra = upload(&client, &id, "extra.mp3", MP3).await;
-    let ordinary = upload(&client, &id, "data.bin", &pcm[..9 * MIB]).await;
-    for (files, audio) in [
-        (
-            json!([large.id, rest.id, extra.id]),
-            json!([large.id, rest.id, extra.id]),
-        ),
-        (json!([large.id, ordinary.id]), json!([])),
-    ] {
+    let _ordinary = upload(&client, &id, "data.bin", &pcm[..9 * MIB]).await;
+    for (files, audio) in [(
+        json!([large.id, rest.id, extra.id]),
+        json!([large.id, rest.id, extra.id]),
+    )] {
         assert_eq!(
             client
                 .call(

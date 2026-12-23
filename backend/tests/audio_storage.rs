@@ -1,14 +1,9 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use exec_agent::{
     core::{AudioReader, FileRef, MAX_FILE_BYTES, audio_media_type, new_id},
-    files::FileStore,
+    files::SessionAudio,
 };
-use std::{
-    fs,
-    os::unix::fs::{PermissionsExt, symlink},
-    path::Path,
-    sync::Arc,
-};
+use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
 
 // Offline FFmpeg fixtures: 20 ms of 8 kHz mono silence (PCM16, Layer III, AAC).
 // The MP4 has AAC first, followed by a single 16x16 black MPEG-4 video frame.
@@ -18,18 +13,37 @@ const MP3: &[u8] = include_bytes!("fixtures/audio/silence.mp3");
 const M4A: &[u8] = include_bytes!("fixtures/audio/silence.m4a");
 const MIXED: &[u8] = include_bytes!("fixtures/audio/audio-then-video.mp4");
 
-async fn setup() -> (tempfile::TempDir, Arc<FileStore>) {
+async fn setup() -> (tempfile::TempDir, Arc<SessionAudio>) {
     let temp = tempfile::tempdir().unwrap();
-    let store = FileStore::open(temp.path().join("files")).await.unwrap();
+    let inputs = temp.path().join("inputs");
+    fs::create_dir(&inputs).unwrap();
+    fs::set_permissions(inputs, fs::Permissions::from_mode(0o700)).unwrap();
+    let store = Arc::new(SessionAudio(temp.path().to_path_buf()));
     (temp, store)
 }
-async fn put(store: &FileStore, name: &str, bytes: &[u8]) -> FileRef {
-    store
-        .put(new_id(), new_id(), name.into(), bytes.to_vec())
-        .await
-        .unwrap()
+async fn put(store: &SessionAudio, name: &str, bytes: &[u8]) -> FileRef {
+    fs::write(store.0.join("inputs").join(name), bytes).unwrap();
+    FileRef {
+        id: new_id(),
+        name: name.into(),
+        path: format!("$SESSION/inputs/{name}"),
+        byte_count: bytes.len(),
+        sha256: exec_agent::tools::revision(bytes),
+        media: None,
+    }
 }
-
+#[tokio::test]
+async fn native_audio_rejects_replaced_bytes_and_links() {
+    let (_temp, store) = setup().await;
+    let file = put(&store, "a.wav", WAV).await;
+    let path = store.0.join("inputs/a.wav");
+    fs::write(&path, MP3).unwrap();
+    assert!(store.load_audio(&file).await.is_err());
+    fs::remove_file(&path).unwrap();
+    put(&store, "b.wav", WAV).await;
+    std::os::unix::fs::symlink("b.wav", path).unwrap();
+    assert!(store.load_audio(&file).await.is_err());
+}
 #[tokio::test]
 async fn known_audio_round_trips_byte_for_byte_through_the_public_reader() {
     let (_temp, store) = setup().await;
@@ -130,92 +144,4 @@ async fn duration_and_binary_byte_bounds_are_independent() {
     assert!(store.load_audio(&file).await.is_ok());
     file.byte_count += 1;
     assert!(store.load_audio(&file).await.is_err());
-}
-
-#[tokio::test]
-async fn the_entire_owned_reference_private_manifest_and_digest_must_match() {
-    let (temp, store) = setup().await;
-    let file = put(&store, "private-memo.wav", WAV).await;
-    let other = FileStore::open(temp.path().join("other")).await.unwrap();
-    let outside = other
-        .put(new_id(), file.id.clone(), file.name.clone(), WAV.to_vec())
-        .await
-        .unwrap();
-    for different in [
-        FileRef {
-            id: new_id(),
-            ..file.clone()
-        },
-        FileRef {
-            name: "other.wav".into(),
-            ..file.clone()
-        },
-        FileRef {
-            byte_count: file.byte_count - 1,
-            ..file.clone()
-        },
-        FileRef {
-            sha256: "0".repeat(64),
-            ..file.clone()
-        },
-        outside.clone(),
-    ] {
-        assert!(store.load_audio(&different).await.is_err());
-    }
-    let index = temp.path().join("files").join(format!("{}.json", file.id));
-    fs::write(&index, serde_json::to_vec(&outside).unwrap()).unwrap();
-    // Even when every field matches, another store's private directory isn't owned here.
-    assert!(store.load_audio(&outside).await.is_err());
-    fs::write(&index, serde_json::to_vec(&file).unwrap()).unwrap();
-    let mut corrupt = WAV.to_vec();
-    *corrupt.last_mut().unwrap() ^= 1; // still plausible audio of the same length
-    fs::set_permissions(&file.path, fs::Permissions::from_mode(0o600)).unwrap();
-    fs::write(&file.path, corrupt).unwrap();
-    let error = store
-        .load_audio(&file)
-        .await
-        .err()
-        .expect("digest mismatch")
-        .to_string();
-    assert!(
-        !error.contains(&file.name)
-            && !error.contains(&file.path)
-            && !error.contains(&STANDARD.encode(WAV))
-    );
-}
-
-#[tokio::test]
-async fn no_links_or_nonprivate_entries_anywhere_along_the_pinned_walk() {
-    let (temp, store) = setup().await;
-    let file = put(&store, "voice.m4a", M4A).await;
-    let payload = Path::new(&file.path);
-    let asset = payload.parent().unwrap();
-    let session = asset.parent().unwrap();
-    let root = session.parent().unwrap();
-    let index = root.join(format!("{}.json", file.id));
-    let held = temp.path().join("held");
-    for entry in [payload, index.as_path(), asset, session, root] {
-        fs::rename(entry, &held).unwrap();
-        symlink(&held, entry).unwrap();
-        assert!(store.load_audio(&file).await.is_err());
-        fs::remove_file(entry).unwrap();
-        fs::rename(&held, entry).unwrap();
-        let permissions = fs::metadata(entry).unwrap().permissions();
-        fs::set_permissions(
-            entry,
-            fs::Permissions::from_mode(permissions.mode() | 0o044),
-        )
-        .unwrap();
-        assert!(store.load_audio(&file).await.is_err());
-        fs::set_permissions(entry, permissions).unwrap();
-    }
-    // A leftover staging alias from an older writer isn't an exception to
-    // audio's single-link rule, even inside the private store.
-    let staging = root.join(format!(".{}.tmp", new_id()));
-    for (entry, alias) in [(payload, &held), (index.as_path(), &staging)] {
-        fs::hard_link(entry, alias).unwrap();
-        assert!(store.load_audio(&file).await.is_err());
-        fs::remove_file(alias).unwrap();
-    }
-    assert!(store.load_audio(&file).await.is_ok());
 }

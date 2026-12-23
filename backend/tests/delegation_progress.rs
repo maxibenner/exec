@@ -419,13 +419,10 @@ async fn each_child_is_checkpointed_then_deleted_while_the_parent_tool_keeps_run
         OperationState::Interrupted
     );
     restored.close().await.unwrap();
-    let fork = manager
-        .fork(&parent.id, provider.clone(), vec![])
-        .await
-        .unwrap();
-    fork.record().validate().unwrap();
-    assert!(results(&fork.snapshot().messages).is_empty());
-
+    assert!(matches!(
+        manager.fork(&parent.id, provider.clone(), vec![]).await,
+        Err(exec_agent::Error::Busy)
+    ));
     gates[0].release.cancel();
     assert_eq!(complete(run).await.state, OperationState::Completed);
     let snapshot = parent.snapshot();
@@ -981,8 +978,10 @@ async fn steered_child_waits_for_tools_and_final_before_returning_and_cleanup() 
     assert_eq!(returned.len(), 1);
     assert_eq!(
         returned[0].text,
-        format!("Child session: {id}\n\nCompleted answer")
+        format!("Full result: $SESSION/delegates/{id}.txt\n\nCompleted answer")
     );
+    let path = parent.session_dir().join(format!("delegates/{id}.txt"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "Completed answer");
     assert_eq!(returned[0].outcome, ToolOutcome::Completed);
     assert!(manager.get(&id).is_ok());
     assert_eq!(store.deletes.load(Ordering::SeqCst), 0);

@@ -122,10 +122,13 @@ async fn restart_removes_temporary_transcript_and_file_but_keeps_ordinary_histor
         )
         .await
         .unwrap();
-    let index = profile
-        .path()
-        .join("session-files")
-        .join(format!("{}.json", file["id"].as_str().unwrap()));
+    let index = profile.path().join("sessions").join(&id).join(
+        file["path"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("$SESSION/")
+            .unwrap(),
+    );
     let transcript = profile
         .path()
         .join("conversations")

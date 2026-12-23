@@ -1,3 +1,5 @@
+#[path = "file_upload.rs"]
+mod file_upload;
 use super::crypto::{Packet, Receiver, Sender};
 use super::direct::DirectPeer;
 use super::*;
@@ -6,6 +8,7 @@ use axum::{
     body::{Body, to_bytes},
     http::Request,
 };
+use file_upload::{FileStart, FileUpload};
 use futures_util::{SinkExt, StreamExt};
 use std::{
     collections::HashMap,
@@ -23,12 +26,6 @@ const MAX_FRAME: usize = 1024 * 1024;
 const MAX_COMMAND: usize = 192 * 1024;
 const UPLOAD_CHUNK: usize = 128 * 1024;
 
-fn published_image_reply(method: &str, path: &str) -> bool {
-    method == "POST"
-        && matches!(path.split('/').collect::<Vec<_>>().as_slice(),
-        ["", "v1", "conversations", cid, "illustration-image"] if valid_id(cid))
-}
-
 fn reply_byte_limit(method: &str, path: &str) -> usize {
     if method == "GET"
         && matches!(path.split('/').collect::<Vec<_>>().as_slice(),
@@ -36,9 +33,6 @@ fn reply_byte_limit(method: &str, path: &str) -> usize {
     {
         // JSON contains the base64 data plus a small image descriptor.
         crate::core::MAX_MESSAGE_IMAGE_BYTES.div_ceil(3) * 4 + 4096
-    } else if published_image_reply(method, path) {
-        crate::content_fetch::SOURCE_IMAGE_LIMIT.div_ceil(3) * 4
-            + br#"{"value":"data:image/jpeg;base64,"}"#.len()
     } else {
         32 * 1024 * 1024
     }
@@ -143,7 +137,7 @@ fn ready_payload(device: &str, launch_role: Option<&str>) -> Value {
     };
     json!({
         "ready": true, "version": crypto::VERSION, "deviceID": device, "hostType": host_type,
-        "changeNotifications": true, "directWebRTC": true, "attachmentUploads": true,
+        "changeNotifications": true, "directWebRTC": true, "attachmentUploads": true, "streamedFileUploads": true,
     })
 }
 
@@ -184,7 +178,7 @@ impl Upload {
         if !valid_id(&start.id)
             || !upload_route("POST", &start.upload_path)
             || start.name.len() > 1024
-            || start.size > crate::core::MAX_FILE_BYTES.div_ceil(3) * 4
+            || start.size > crate::core::MAX_MESSAGE_IMAGE_BYTES.div_ceil(3) * 4
             || !start.size.is_multiple_of(4)
         {
             return Err(Error::Internal);
@@ -226,7 +220,8 @@ impl Upload {
             return Err(Error::Internal);
         }
         if done
-            && self.start.size / 4 * 3 - (data.len() - unpadded.len()) > crate::core::MAX_FILE_BYTES
+            && self.start.size / 4 * 3 - (data.len() - unpadded.len())
+                > crate::core::MAX_MESSAGE_IMAGE_BYTES
         {
             return Err(Error::Internal);
         }
@@ -635,6 +630,7 @@ impl RemoteAccess {
         let mut transport = Transport::Relay(out);
         let mut first_packet = true;
         let mut upload: Option<Upload> = None;
+        let mut file: Option<FileUpload> = None;
         loop {
             // Discard buffered commands after a peer closes; never start a new mutation.
             if transport.relay_closed(&incoming) {
@@ -646,7 +642,7 @@ impl RemoteAccess {
                     if !self.device_exists(&device).await { return Err(Error::Internal); }
                     continue;
                 },
-                _ = upload_expiry(upload.as_ref().map(|upload| upload.deadline)) => break,
+                _ = upload_expiry(upload.as_ref().map(|u| u.deadline).or_else(|| file.as_ref().map(|f| f.deadline))) => break,
                 notice = next_notice(&mut observation) => {
                     if transport.relay_closed(&incoming) || !self.device_exists(&device).await { break; }
                     let value = serde_json::to_vec(&json!({"notification": notice?}))
@@ -684,6 +680,18 @@ impl RemoteAccess {
             if plaintext.len() > MAX_COMMAND {
                 return Err(Error::Internal);
             }
+            if let Some(partial) = file.as_mut() {
+                if partial.append(&plaintext).await? {
+                    let (id, status, bytes) = file.take().unwrap().finish().await?;
+                    if transport.relay_closed(&incoming) || !self.device_exists(&device).await {
+                        break;
+                    }
+                    reply_body(&transport, &mut sender, &id, status, &bytes).await?;
+                } else {
+                    upload_ack(&transport, &mut sender, &partial.id, partial.received).await?;
+                }
+                continue;
+            }
             let (id, method, path, body, staged) = if let Some(partial) = upload.as_mut() {
                 let chunk = serde_json::from_slice(&plaintext).map_err(|_| Error::Internal)?;
                 if !partial.append(chunk)? {
@@ -699,6 +707,20 @@ impl RemoteAccess {
                     complete.body,
                     true,
                 )
+            } else if let Ok(start) = serde_json::from_slice::<FileStart>(&plaintext) {
+                let slot = self
+                    .upload_slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| Error::Internal)?;
+                if transport.relay_closed(&incoming) || !self.device_exists(&device).await {
+                    break;
+                }
+                let partial = start.begin(host.upgrade().ok_or(Error::Internal)?, slot)?;
+                upload_ack(&transport, &mut sender, &partial.id, 0).await?;
+                file = Some(partial);
+                continue;
             } else if let Ok(start) = serde_json::from_slice::<UploadStart>(&plaintext) {
                 let partial = Upload::new(start)?;
                 upload_ack(&transport, &mut sender, &partial.start.id, 0).await?;
@@ -710,6 +732,11 @@ impl RemoteAccess {
                 if uuid::Uuid::parse_str(&command.id).is_err() {
                     return Err(Error::Internal);
                 }
+                // A raw file URI is constructed here, never supplied by a command.
+                if command.path.contains("?name=") {
+                    reply_body(&transport, &mut sender, &command.id, 403, &[]).await?;
+                    continue;
+                }
                 let body = command
                     .body
                     .map(|v| serde_json::to_vec(&v).unwrap())
@@ -720,6 +747,7 @@ impl RemoteAccess {
                 break;
             }
             let host = host.upgrade().ok_or(Error::Internal)?;
+            let site_read = method == "POST" && path.ends_with("/site-read");
             let (status, bytes) = if method == "GET" && path == "/v1/changes/subscribe" {
                 // Register BEFORE reading/responding. A change during the initial
                 // reply remains in the watch slot and cannot fall through a gap.
@@ -749,7 +777,6 @@ impl RemoteAccess {
                 } else {
                     None
                 };
-                let published_image = published_image_reply(&method, &path);
                 let reply_limit = reply_byte_limit(&method, &path);
                 let request = Request::builder()
                     .method(method.as_str())
@@ -765,24 +792,8 @@ impl RemoteAccess {
                     crate::service::remote_request(host, request).await
                 };
                 let status = response.status().as_u16();
-                if published_image && status == 200 {
-                    // Forward the admitted response incrementally: collecting here would
-                    // copy a large JSON body and release its read slot before delivery.
-                    if transport.relay_closed(&incoming) || !self.device_exists(&device).await {
-                        break;
-                    }
-                    let mut stream = response.into_body().into_data_stream();
-                    let mut remaining = reply_limit;
-                    while let Some(frame) = stream.next().await {
-                        let frame = frame.map_err(|_| Error::Internal)?;
-                        remaining = remaining.checked_sub(frame.len()).ok_or(Error::Internal)?;
-                        for chunk in frame.chunks(48 * 1024) {
-                            reply(&transport, &mut sender, &id, status, chunk, false).await?;
-                        }
-                    }
-                    reply(&transport, &mut sender, &id, status, &[], true).await?;
-                    continue;
-                }
+                // Site reads are already bounded to one chunk by the service.
+                // Forward header and bytes unchanged via the ordinary reply frames.
                 let bytes = to_bytes(response.into_body(), reply_limit)
                     .await
                     .map_err(|_| Error::Internal)?;
@@ -791,7 +802,22 @@ impl RemoteAccess {
             if transport.relay_closed(&incoming) || !self.device_exists(&device).await {
                 break;
             }
-            reply_body(&transport, &mut sender, &id, status, &bytes).await?;
+            if site_read && status == 200 {
+                // The existing encrypted channel multiplexes notices and responses.
+                // A zero byte distinguishes binary data from JSON. UUID and final
+                // flag are inside the authenticated frame, as are all asset bytes.
+                let mut chunks = bytes.chunks(48 * 1024).peekable();
+                while let Some(chunk) = chunks.next() {
+                    let mut frame = Vec::with_capacity(chunk.len() + 38);
+                    frame.push(0);
+                    frame.extend_from_slice(id.as_bytes());
+                    frame.push(u8::from(chunks.peek().is_none()));
+                    frame.extend_from_slice(chunk);
+                    encrypted(&transport, &mut sender, &frame).await?;
+                }
+            } else {
+                reply_body(&transport, &mut sender, &id, status, &bytes).await?;
+            }
         }
         Ok(())
     }
@@ -897,7 +923,12 @@ mod tests {
             name: "quote\".txt".into(),
             size,
         };
-        assert!(Upload::new(start(crate::core::MAX_FILE_BYTES.div_ceil(3) * 4 + 4)).is_err());
+        assert!(
+            Upload::new(start(
+                crate::core::MAX_MESSAGE_IMAGE_BYTES.div_ceil(3) * 4 + 4
+            ))
+            .is_err()
+        );
         assert!(Upload::new(start(3)).is_err());
         let mut upload = Upload::new(start(UPLOAD_CHUNK + 4)).unwrap();
         let append = |upload: &mut Upload, id: &str, offset, data: String| {
@@ -936,20 +967,36 @@ mod tests {
         assert!(Upload::new(start("files", size)).is_ok());
         assert!(Upload::new(start("files/extra", size)).is_err());
         assert!(reply_byte_limit("GET", &format!("{base}/images/{id}")) > size);
-        let source_size = (64usize * 1024 * 1024).div_ceil(3) * 4;
-        assert!(reply_byte_limit("POST", &format!("{base}/illustration-image")) > source_size);
-        assert_eq!(
-            reply_byte_limit("GET", &format!("{base}/illustration-image")),
-            32 * 1024 * 1024
-        );
+    }
+
+    #[test]
+    fn paired_sites_only_permit_exact_scoped_reads() {
+        let base = format!("/v1/conversations/{}", crate::core::new_id());
+        let route = format!("{base}/site-read");
+        assert!(permits("POST", &route));
+        for method in ["GET", "HEAD", "PUT", "DELETE"] {
+            assert!(!permits(method, &route));
+        }
+        for path in [
+            format!("{base}/illustration-image"),
+            format!("{base}/site"),
+            format!("{route}/index.html"),
+            format!("{route}?path=/"),
+            "/v1/conversations/not-a-uuid/site-read".into(),
+        ] {
+            assert!(!permits("POST", &path));
+        }
     }
 
     #[test]
     fn full_size_upload_reconstructs_existing_request_body() {
         let id = crate::core::new_id();
-        let bytes = vec![255; crate::core::MAX_FILE_BYTES];
+        let bytes = vec![255; crate::core::MAX_MESSAGE_IMAGE_BYTES];
         let encoded = crypto::encode(&bytes);
-        assert_eq!(encoded.len(), crate::core::MAX_FILE_BYTES.div_ceil(3) * 4);
+        assert_eq!(
+            encoded.len(),
+            crate::core::MAX_MESSAGE_IMAGE_BYTES.div_ceil(3) * 4
+        );
         let mut upload = Upload::new(UploadStart {
             id: id.clone(),
             upload_path: format!("/v1/conversations/{id}/files"),

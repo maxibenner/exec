@@ -73,8 +73,8 @@ async fn failed_response_after_completed_tool_is_precise_private_and_recoverable
         unreachable!()
     };
     call.arguments.insert("value".into(), ARGUMENT.into());
-    let attempt_ids = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()];
-    let failed = |id| Error::ProviderDetailed {
+    let id = uuid::Uuid::new_v4();
+    let rejection = Error::ProviderDetailed {
         reason: ProviderFailure::FailedResponse,
         detail: ProviderDiagnostic::ResponseEvent {
             event: ProviderResponseEvent::Failed,
@@ -83,7 +83,6 @@ async fn failed_response_after_completed_tool_is_precise_private_and_recoverable
             client_request_id: Some(id),
         },
     };
-    let [first_failure, final_failure] = attempt_ids.map(failed);
     let p = FakeProvider::new(vec![
         response(vec![
             ProviderEvent::Text(TEXT.into()),
@@ -94,8 +93,7 @@ async fn failed_response_after_completed_tool_is_precise_private_and_recoverable
             },
             ProviderEvent::Done,
         ]),
-        failure(first_failure.clone()),
-        failure(final_failure.clone()),
+        failure(rejection.clone()),
         answer(),
     ]);
     let executions = Arc::new(AtomicUsize::new(0));
@@ -117,14 +115,11 @@ async fn failed_response_after_completed_tool_is_precise_private_and_recoverable
     let failed_operation = run.operation_id.clone();
     let operation = complete(run).await;
     assert_eq!(operation.state, OperationState::Failed);
-    assert_eq!(
-        operation.error,
-        Some(Error::Provider(ProviderFailure::FailedResponse).to_string())
-    );
+    assert_eq!(operation.error, Some(rejection.to_string()));
     assert_eq!(
         p.count(),
-        3,
-        "retry the response once, not the completed tool"
+        2,
+        "neither the tool nor the inference is retried"
     );
     assert_eq!(executions.load(Ordering::SeqCst), 1);
     c.record().validate().unwrap();
@@ -141,14 +136,11 @@ async fn failed_response_after_completed_tool_is_precise_private_and_recoverable
         &completed_tool,
         Message::Tool { text, outcome: ToolOutcome::Completed, .. } if text == RESULT
     ));
-    assert!(matches!(
-        messages.last().unwrap(),
-        Message::Assistant { text, status: MessageStatus::Failed, .. } if text.is_empty()
-    ));
-    let failed_message = messages.last().unwrap().id();
-    let first_reason = DiagnosticFailure::from(&first_failure);
-    let final_reason = DiagnosticFailure::from(&final_failure);
+    assert_eq!(messages.len(), 3, "a rejection is not an assistant reply");
+    let final_reason = DiagnosticFailure::from(&rejection);
     let (before, previous) = diagnostics(&profile, &c.id);
+    let failed_message = previous[3].message_id.as_deref().unwrap();
+    assert!(!messages.iter().any(|m| m.id() == failed_message));
     assert_trace(
         &previous,
         &c.id,
@@ -158,8 +150,6 @@ async fn failed_response_after_completed_tool_is_precise_private_and_recoverable
             (ResponseStarted, Some(messages[1].id()), None),
             (ResponseCompleted, Some(messages[1].id()), None),
             (ResponseStarted, Some(failed_message), None),
-            (ResponseFailed, Some(failed_message), Some(first_reason)),
-            (ResponseStarted, Some(failed_message), None),
             (
                 ResponseFailed,
                 Some(failed_message),
@@ -168,11 +158,7 @@ async fn failed_response_after_completed_tool_is_precise_private_and_recoverable
             (OperationFailed, None, Some(final_reason)),
         ],
     );
-    for (index, id) in [
-        (4, attempt_ids[0]),
-        (6, attempt_ids[1]),
-        (7, attempt_ids[1]),
-    ] {
+    for index in [4, 5] {
         let wire: serde_json::Value =
             serde_json::from_str(before.lines().nth(index).unwrap()).unwrap();
         assert_eq!(
@@ -192,14 +178,14 @@ async fn failed_response_after_completed_tool_is_precise_private_and_recoverable
     .await
     .unwrap();
     let restored = manager.get(&c.id).unwrap();
-    assert_eq!(p.count(), 3, "reopening must not resume provider work");
+    assert_eq!(p.count(), 2, "reopening must not resume provider work");
     assert_eq!(restored.snapshot().messages, messages);
     assert_eq!(diagnostics(&profile, &c.id).0, before);
     let run = restored.submit(NEXT.into()).unwrap();
     let next_operation = run.operation_id.clone();
     assert_ne!(next_operation, failed_operation);
     assert_eq!(complete(run).await.state, OperationState::Completed);
-    assert_eq!(p.count(), 4);
+    assert_eq!(p.count(), 3);
     assert_eq!(executions.load(Ordering::SeqCst), 1);
     assert_eq!(restored.snapshot().messages[2], completed_tool);
     let final_messages = restored.snapshot().messages;
@@ -236,9 +222,12 @@ async fn failed_response_after_completed_tool_is_precise_private_and_recoverable
                     if text == RESULT
             )));
         }
-        assert_eq!(requests[1].message_ids, requests[2].message_ids);
-        assert!(!requests[2].incomplete_message_ids.contains(failed_message));
-        assert!(requests[3].incomplete_message_ids.contains(failed_message));
+        assert!(
+            requests[2]
+                .message_ids
+                .starts_with(&requests[1].message_ids)
+        );
+        assert!(requests[2].incomplete_message_ids.is_empty());
     }
     for private in [
         PROMPT,
@@ -262,7 +251,10 @@ async fn arbitrary_tool_and_invalid_errors_log_only_safe_categories_without_retr
     for (error, category, private) in [
         (
             Error::Tool("private-arbitrary-tool-error-32c9".into()),
-            DiagnosticFailure::Tool,
+            DiagnosticFailure::Provider {
+                reason: ProviderFailure::Response,
+                detail: None,
+            },
             "private-arbitrary-tool-error-32c9",
         ),
         (
@@ -287,24 +279,31 @@ async fn arbitrary_tool_and_invalid_errors_log_only_safe_categories_without_retr
         let operation_id = run.operation_id.clone();
         assert_eq!(complete(run).await.state, OperationState::Failed);
         assert_eq!(p.count(), 1);
-        let messages = c.snapshot().messages;
+        assert!(matches!(
+            c.snapshot().messages.as_slice(),
+            [Message::User { .. }]
+        ));
         let (text, entries) = diagnostics(&profile, &c.id);
+        let failed_message = entries[1].message_id.as_deref().unwrap();
         assert_trace(
             &entries,
             &c.id,
             &operation_id,
             &[
                 (OperationStarted, None, None),
-                (ResponseStarted, Some(messages.last().unwrap().id()), None),
-                (
-                    ResponseFailed,
-                    Some(messages.last().unwrap().id()),
-                    Some(category.clone()),
-                ),
-                (OperationFailed, None, Some(category)),
+                (ResponseStarted, Some(failed_message), None),
+                (ResponseFailed, Some(failed_message), Some(category.clone())),
+                (OperationFailed, None, Some(category.clone())),
             ],
         );
         assert!(!text.contains(private));
+        if matches!(category, DiagnosticFailure::Provider { .. }) {
+            assert!(
+                !serde_json::to_string(&c.snapshot())
+                    .unwrap()
+                    .contains(private)
+            );
+        }
         assert!(!text.contains("private-error-test-prompt-8cb0"));
         manager.close().await.unwrap();
     }

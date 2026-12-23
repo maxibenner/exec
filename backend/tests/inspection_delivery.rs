@@ -139,9 +139,8 @@ fn no_media(request: &ProviderRequest) {
 }
 
 #[tokio::test]
-async fn only_the_next_decision_and_its_retry_receive_media() {
+async fn only_the_next_decision_receives_media() {
     let model = Arc::new(Model::new(vec![
-        response(vec![]),
         response(vec![ProviderEvent::Continue]),
         answer(),
         answer(),
@@ -158,8 +157,9 @@ async fn only_the_next_decision_and_its_retry_receive_media() {
     let saved = serde_json::to_string(&record).unwrap();
     assert!(!saved.contains(&audio()) && !saved.contains(&frame()));
     let requests = model.chat.requests.lock().unwrap();
-    assert_eq!(requests.len(), 5);
-    for request in &requests[1..3] {
+    assert_eq!(requests.len(), 4);
+    {
+        let request = &requests[1];
         let (i, text) = result(request);
         assert_eq!(text, "Clip metadata");
         assert_eq!(request.audio[&i][0].base64, audio());
@@ -169,8 +169,8 @@ async fn only_the_next_decision_and_its_retry_receive_media() {
         assert_eq!(grant.account, "original");
         assert!(!grant.required);
     }
+    no_media(&requests[2]);
     no_media(&requests[3]);
-    no_media(&requests[4]);
 }
 
 #[tokio::test]
@@ -199,7 +199,7 @@ async fn reports_unsupported_audio_without_applying_attachment_count_to_frames()
 }
 
 #[tokio::test]
-async fn retry_cannot_redirect_either_modality_to_a_replacement_account() {
+async fn failed_delivery_is_not_resent_to_a_replacement_account() {
     let switched = CancellationToken::new();
     let signal = switched.clone();
     let mut model = Model::new(vec![
@@ -214,12 +214,17 @@ async fn retry_cannot_redirect_either_modality_to_a_replacement_account() {
     let c = conversation(model.clone(), vec![Arc::new(Inspect(1))]);
     assert_eq!(
         complete(c.submit("inspect".into()).unwrap()).await.state,
+        OperationState::Failed
+    );
+    assert_eq!(model.chat.count(), 2);
+    assert_eq!(
+        complete(c.submit("new turn".into()).unwrap()).await.state,
         OperationState::Completed
     );
     let requests = model.chat.requests.lock().unwrap();
     assert!(!requests[1].audio.is_empty() && !requests[1].images.is_empty());
     no_media(&requests[2]);
-    assert!(result(&requests[2]).1.contains("omitted"));
+    assert_eq!(result(&requests[2]).1, "Clip metadata");
 }
 
 #[tokio::test]

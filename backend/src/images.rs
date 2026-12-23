@@ -1,4 +1,4 @@
-//! Private, immutable image assets; catalog references (including forks) own their lifetime.
+//! Native image encoding and decoding at the session boundary.
 use crate::{Error, Result, core::*};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use sha2::{Digest, Sha256};
@@ -13,6 +13,7 @@ use std::{
 pub struct ImageStore {
     root: PathBuf,
     identity: Arc<Metadata>,
+    parent: Option<PathBuf>,
     validation: Arc<tokio::sync::Semaphore>,
 }
 /// Fully decoded and validated, but not yet owned or published on disk.
@@ -112,13 +113,41 @@ impl ImageStore {
             Ok(Arc::new(Self {
                 root,
                 identity: Arc::new(info),
+                parent: None,
                 validation: Arc::new(tokio::sync::Semaphore::new(2)),
             }))
         })
         .await
         .map_err(|_| failure())?
     }
-    fn check(&self) -> Result<()> {
+    pub fn for_session(&self, id: &str) -> Self {
+        assert!(valid_id(id));
+        Self {
+            root: self.root.join(id).join("images"),
+            parent: Some(self.root.clone()),
+            ..self.clone()
+        }
+    }
+    fn check(&self, create: bool) -> Result<()> {
+        if let Some(base) = &self.parent {
+            if !crate::storage::same_file(&fs::symlink_metadata(base)?, &self.identity) {
+                return Err(failure());
+            }
+            for path in [self.root.parent().unwrap(), &self.root] {
+                if create {
+                    match fs::DirBuilder::new().mode(0o700).create(path) {
+                        Ok(()) => (),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                let m = fs::symlink_metadata(path)?;
+                if !m.is_dir() || m.uid() != unsafe { libc::getuid() } || m.mode() & 0o077 != 0 {
+                    return Err(failure());
+                }
+            }
+            return Ok(());
+        }
         let info = fs::symlink_metadata(&self.root)?;
         if !info.is_dir()
             || info.mode() & 0o077 != 0
@@ -130,12 +159,13 @@ impl ImageStore {
     }
     // A UUID owns only one filename, even if two writers submit different formats.
     fn lock_directory(&self) -> Result<File> {
+        self.check(false)?;
         let directory = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(&self.root)?;
         directory.lock()?;
-        self.check()?;
+        self.check(false)?;
         Ok(directory)
     }
     fn existing_path(&self, id: &str) -> Result<Option<PathBuf>> {
@@ -182,12 +212,13 @@ impl ImageStore {
         bytes: Vec<u8>,
         usage: ImageUse,
     ) -> Result<PreparedImage> {
-        // Do not queue unbounded decoder work, or reserve ownership while decoding.
+        // Queue before scheduling decoder work.
         // The worker retains capacity even if its caller goes away.
         let permit = self
             .validation
             .clone()
-            .try_acquire_owned()
+            .acquire_owned()
+            .await
             .map_err(|_| Error::Busy)?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -205,7 +236,7 @@ impl ImageStore {
         let store = self.clone();
         tokio::task::spawn_blocking(move || -> Result<ImageRef> {
             let PreparedImage { image, bytes } = prepared;
-            store.check()?;
+            store.check(true)?;
             let path = store.asset_path(&image)?;
             // Publish only a fully synced immutable file. Interrupted staging is never promoted.
             let temp = store.root.join(format!(".{}.tmp", new_id()));
@@ -332,7 +363,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn preparation_rejects_excess_decode_work_without_queueing_or_writing() {
+    async fn preparation_queues_decode_work_before_writing() {
         let root = tempfile::tempdir().unwrap();
         let store = ImageStore::open(root.path().join("images")).await.unwrap();
         let permits = store
@@ -345,9 +376,8 @@ mod tests {
             std::time::Duration::from_millis(100),
             store.prepare(new_id(), "image.png".into(), vec![]),
         )
-        .await
-        .expect("preparation must not wait for capacity");
-        assert!(matches!(result, Err(Error::Busy)));
+        .await;
+        assert!(result.is_err());
         drop(permits);
         assert!(matches!(
             store.prepare(new_id(), "image.png".into(), vec![]).await,

@@ -1,5 +1,8 @@
 //! Fixed-origin, credential-redacting OpenAI transport. No redirects or proxies.
-use super::super::deepseek::HttpResponse;
+use super::super::{
+    deepseek::HttpResponse,
+    errors::{Errors, status_failure},
+};
 use crate::provider_diagnostics::{http_error, transport_error};
 use crate::{Error, ProviderFailure as Failure, ProviderTransportPhase as Phase, Result};
 use async_trait::async_trait;
@@ -126,32 +129,26 @@ impl Transport for Http {
             &cancel,
         )
         .await?;
-        Ok(HttpResponse {
-            status: response.status().as_u16(),
-            content_type: response
-                .headers()
-                .get("content-type")
-                .and_then(|h| h.to_str().ok())
-                .map(str::to_owned),
-            body: Box::pin(
-                response
-                    .bytes_stream()
-                    .map(|r| r.map_err(|e| transport_error(e, Phase::Body))),
-            ),
-        })
+        Ok(HttpResponse::from_reqwest(response))
     }
 }
 pub(crate) fn status(status: u16) -> Result<()> {
     match status {
         200..=299 => Ok(()),
-        401 | 403 => Err(http_error(Failure::Authentication, status)),
-        429 => Err(http_error(Failure::RateLimit, status)),
-        400..=499 => Err(http_error(Failure::Request, status)),
-        _ => Err(http_error(Failure::Transport, status)),
+        _ => Err(http_error(status_failure(status), status)),
     }
 }
 pub(crate) async fn json(
     transport: &dyn Transport,
+    request: Request,
+    limit: usize,
+    cancel: CancellationToken,
+) -> Result<serde_json::Value> {
+    session_json(transport, &[], request, limit, cancel).await
+}
+pub(super) async fn session_json(
+    transport: &dyn Transport,
+    private: &[&str],
     request: Request,
     limit: usize,
     cancel: CancellationToken,
@@ -161,12 +158,23 @@ pub(crate) async fn json(
     } else {
         30
     };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(deadline);
     let work = async {
         let response = transport.send(request, cancel.clone()).await?;
-        status(response.status)?;
-        json_body(response, limit).await
+        if private.is_empty() {
+            // Authentication responses, including device sign-in, are private.
+            status(response.status)?;
+            return json_body(response, limit).await;
+        }
+        let errors = Errors::new(&response, private);
+        let response = errors
+            .check_http(response, false, &cancel, Some(deadline))
+            .await?;
+        let value = json_body(response, limit).await?;
+        errors.check_json(&value)?;
+        Ok(value)
     };
-    tokio::select! {biased;_=cancel.cancelled()=>Err(Error::Cancelled),r=tokio::time::timeout(Duration::from_secs(deadline),work)=>r.map_err(|_|Error::Provider(Failure::Timeout))?}
+    tokio::select! {biased;_=cancel.cancelled()=>Err(Error::Cancelled),r=tokio::time::timeout_at(deadline,work)=>r.map_err(|_|Error::Provider(Failure::Timeout))?}
 }
 /// Read only successful responses; callers handle endpoint-specific pending statuses first.
 pub(super) async fn json_body(response: HttpResponse, limit: usize) -> Result<serde_json::Value> {
@@ -205,7 +213,7 @@ mod tests {
             (429, Failure::RateLimit),
             (500, Failure::Transport),
             (503, Failure::Transport),
-            (504, Failure::Transport),
+            (504, Failure::Timeout),
         ] {
             let error = status(status_code).unwrap_err();
             assert_eq!(
@@ -218,7 +226,7 @@ mod tests {
                     },
                 }
             );
-            assert_eq!(error.to_string(), Error::Provider(reason).to_string());
+            assert!(error.to_string().contains(&format!("HTTP {status_code}")));
         }
         assert!(status(200).is_ok());
     }
@@ -236,6 +244,7 @@ mod tests {
             (Some("application/json, text/html"), false),
         ] {
             let response = HttpResponse {
+                request_id: None,
                 status: 200,
                 content_type: kind.map(str::to_owned),
                 body: Box::pin(stream::iter([Ok(bytes::Bytes::from_static(b"{}"))])),

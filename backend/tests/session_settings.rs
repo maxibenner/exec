@@ -272,7 +272,7 @@ async fn failed_settings_ack_blocks_work_and_keeps_last_published_policy() {
 }
 
 #[tokio::test]
-async fn manager_freezes_first_send_instructions_and_restores_without_rereading() {
+async fn manager_refreshes_project_instructions_across_turns_and_restore() {
     let root = directory();
     let workspace = directory();
     let path = workspace.path().join("AGENTS.md");
@@ -295,7 +295,7 @@ async fn manager_freezes_first_send_instructions_and_restores_without_rereading(
         ))
         .await
         .unwrap();
-    fs::write(&path, "frozen at first send").unwrap();
+    fs::write(&path, "used on first send").unwrap();
     let settings = SessionSettings {
         auto_approve: false,
         system_prompt: "Custom instructions".into(),
@@ -307,7 +307,7 @@ async fn manager_freezes_first_send_instructions_and_restores_without_rereading(
         .await
         .unwrap();
     complete(manager.submit(&c.id, "First".into()).await.unwrap()).await;
-    fs::write(&path, "not used").unwrap();
+    fs::write(&path, "updated project rules").unwrap();
     complete(manager.submit(&c.id, "Second".into()).await.unwrap()).await;
     manager.close().await.unwrap();
     fs::remove_file(path).unwrap();
@@ -330,26 +330,60 @@ async fn manager_freezes_first_send_instructions_and_restores_without_rereading(
         settings
     );
     complete(manager.submit(&c.id, "Third".into()).await.unwrap()).await;
-    for request in provider.requests.lock().unwrap().iter() {
-        assert!(request.instructions.contains("Custom instructions"));
-        assert!(request.instructions.contains("frozen at first send"));
-        assert!(!request.instructions.contains("before creation"));
-        assert!(!request.instructions.contains("not used"));
-        assert!(
-            request
-                .instructions
-                .contains(workspace.path().to_str().unwrap())
-        );
-        assert!(!request.messages.iter().any(
-            |m| matches!(m, ContextMessage::User { text } if text.contains("frozen at first send"))
-        ));
+    {
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].instructions.contains("used on first send"));
+        assert!(!requests[1].instructions.contains("used on first send"));
+        assert!(requests[1].instructions.contains("updated project rules"));
+        assert!(!requests[2].instructions.contains("AGENTS.md"));
+        for request in requests.iter() {
+            assert!(request.instructions.contains("Custom instructions"));
+            assert!(!request.instructions.contains("before creation"));
+            assert!(
+                request
+                    .instructions
+                    .contains(workspace.path().to_str().unwrap())
+            );
+            assert!(!request.messages.iter().any(
+                |m| matches!(m, ContextMessage::User { text } if text.contains("project rules"))
+            ));
+        }
+        assert!(requests[2].messages.starts_with(&requests[1].messages));
     }
     manager.close().await.unwrap();
 }
 
 #[tokio::test]
+async fn oversized_project_guide_is_named_but_not_inlined() {
+    let workspace = directory();
+    let path = workspace.path().join("AGENTS.md");
+    fs::write(&path, vec![b'x'; INSTRUCTION_LIMIT + 1]).unwrap();
+    let p = FakeProvider::new(vec![answer()]);
+    let manager = AgentManager::default();
+    let mut library = manager.library_configuration().unwrap();
+    library.automatic_titles = false;
+    manager.update_library(library).await.unwrap();
+    let c = manager
+        .create(ConversationOptions::new(
+            p.clone(),
+            "fake",
+            workspace.path().to_string_lossy(),
+        ))
+        .await
+        .unwrap();
+    let op = complete(manager.submit(&c.id, "hello".into()).await.unwrap()).await;
+    assert_eq!(op.state, OperationState::Completed);
+    let prompt = p.requests.lock().unwrap()[0].instructions.clone();
+    assert!(prompt.contains(path.to_str().unwrap()));
+    assert!(prompt.contains("omitted"));
+    assert!(!prompt.contains(&"x".repeat(1024)));
+    manager.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn invalid_project_instructions_fail_before_acceptance_or_inference() {
-    for kind in ["symlink", "directory", "fifo", "oversize", "utf8", "nul"] {
+    for kind in ["symlink", "directory", "fifo", "utf8", "nul"] {
         let workspace = directory();
         let path = workspace.path().join("AGENTS.md");
         match kind {
@@ -360,7 +394,6 @@ async fn invalid_project_instructions_fail_before_acceptance_or_inference() {
                 let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
                 assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
             }
-            "oversize" => fs::write(&path, vec![b'x'; INSTRUCTION_LIMIT + 1]).unwrap(),
             "utf8" => fs::write(&path, [0xff]).unwrap(),
             _ => fs::write(&path, b"a\0b").unwrap(),
         }

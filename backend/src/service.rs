@@ -44,11 +44,11 @@ pub async fn private_directory(path: &Path) -> Result<PathBuf> {
 }
 pub use crate::service_auth::HttpAccess;
 
-mod illustration_source;
 mod markdown_image;
 mod message_image;
 #[cfg(test)]
 mod read_test_support;
+pub(crate) mod site;
 use markdown_image::MarkdownImages;
 
 pub const DEFAULT_ADDRESS: &str = "127.0.0.1:8765";
@@ -124,24 +124,16 @@ pub async fn start_persistent_service_with_native(
 ) -> Result<Service> {
     let profile = private_directory(profile).await?;
     let remote = crate::remote::RemoteAccess::load(&profile).await?;
-    let images = crate::images::ImageStore::open(profile.join("images")).await?;
-    let files = crate::files::FileStore::open(profile.join("session-files")).await?;
-    let logs = crate::shell_logs::ShellLogStore::open(profile.join("shell-logs")).await?;
+    let images = crate::images::ImageStore::open(profile.join("sessions")).await?;
+    let files = crate::files::FileStore::open(profile.join("sessions")).await?;
     let mut tools = crate::tools::create_persistent_file_tools(workspace_tools, files.clone());
     if workspace_tools {
-        tools.push(crate::tools::create_logged_shell_tool(logs.clone()));
+        tools.push(crate::tools::create_shell_tool());
     }
     tools.extend(crate::tools::create_provider_tools(provider.clone()));
     tools.push(crate::tools::create_fetch_tool());
-    tools.push(crate::tools::create_illustration_tool(files.clone()));
-    tools.push(crate::tools::create_show_file_tool(
-        files.clone(),
-        images.clone(),
-    ));
-    tools.push(crate::tools::create_inspect_file_tool(
-        files.clone(),
-        images.clone(),
-    ));
+    tools.push(crate::tools::create_show_file_tool(workspace_tools));
+    tools.push(crate::tools::create_inspect_file_tool(workspace_tools));
     tools.push(crate::tools::create_media_tool(
         provider.clone(),
         files.clone(),
@@ -152,6 +144,7 @@ pub async fn start_persistent_service_with_native(
     tools.extend(crate::tools::create_image_tools(
         provider.clone(),
         images.clone(),
+        workspace_tools,
     ));
     tools.push(crate::tools::create_annotation_tool(native.clone()));
     tools.push(crate::tools::create_screenshot_tool(
@@ -163,10 +156,10 @@ pub async fn start_persistent_service_with_native(
         store,
         |_| (provider.clone(), tools.clone()),
         |manager| {
-            manager.attach_logs(logs);
             manager.attach_images(images);
-            manager.attach_files(files);
+            manager.attach_files(files)?;
             manager.attach_native(native);
+            Ok(())
         },
     )
     .await?;
@@ -201,10 +194,6 @@ async fn start_service_with_remote(
 ) -> Result<Service> {
     let listener = tokio::net::TcpListener::bind(options.address).await?;
     let address = listener.local_addr()?;
-    options
-        .manager
-        .configure_library_tools(&options.tools)
-        .await?;
     let stop = CancellationToken::new();
     let host = Arc::new(Host {
         remote,
@@ -220,6 +209,7 @@ async fn start_service_with_remote(
             tokio::spawn(remote.clone().run(Arc::downgrade(&host), host.stop.clone()))
         });
         let mut connections = tokio::task::JoinSet::new();
+        let sites = site::Origins::default();
         let capacity = Arc::new(tokio::sync::Semaphore::new(64));
         loop {
             tokio::select! {biased;
@@ -231,7 +221,7 @@ async fn start_service_with_remote(
                         Err(_) => { host.stop.cancel(); break; }
                     };
                     let Ok(permit) = capacity.clone().try_acquire_owned() else { continue; };
-                    connections.spawn(serve_connection(host.clone(), socket, permit));
+                    connections.spawn(serve_connection(host.clone(), socket, permit, sites.clone()));
                 }
             }
         }
@@ -257,6 +247,7 @@ async fn serve_connection(
     host: Arc<Host>,
     socket: tokio::net::TcpStream,
     _permit: tokio::sync::OwnedSemaphorePermit,
+    sites: site::Origins,
 ) {
     let handler_host = host.clone();
     let loopback_peer = socket
@@ -265,6 +256,7 @@ async fn serve_connection(
     let handler = hyper::service::service_fn(move |mut request: Request<hyper::body::Incoming>| {
         if loopback_peer {
             request.extensions_mut().insert(LoopbackPeer);
+            request.extensions_mut().insert(sites.clone());
         }
         let host = handler_host.clone();
         let handlers = host.handlers.clone();
@@ -427,10 +419,10 @@ async fn body_with_limit<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&bytes)
         .map_err(|_| ApiError::rejected(400, "Invalid JSON or request fields."))
 }
-fn video_name(query: &str) -> ApiResult<String> {
-    let invalid = || ApiError::rejected(400, "Invalid video attachment name.");
+fn upload_name(query: &str) -> ApiResult<String> {
+    let invalid = || ApiError::rejected(400, "Invalid attachment name.");
     let encoded = query
-        .strip_prefix("video=")
+        .strip_prefix("name=")
         .filter(|value| !value.contains('&'))
         .ok_or_else(|| ApiError::rejected(404, "Route not found."))?;
     // This is a percent-encoded filename, not form data: keep literal '+' intact.
@@ -450,13 +442,13 @@ fn video_name(query: &str) -> ApiResult<String> {
         });
     }
     let name = String::from_utf8(decoded).map_err(|_| invalid())?;
-    if !valid_file_name(&name) || !is_video_name(&name) {
+    if !valid_file_name(&name) {
         return Err(invalid());
     }
     Ok(name)
 }
 
-fn video_chunks(
+fn upload_chunks(
     body: Body,
     cancel: CancellationToken,
 ) -> impl futures_util::Stream<Item = Result<bytes::Bytes>> {
@@ -578,13 +570,6 @@ struct PatchSession {
 #[serde(rename_all = "camelCase")]
 enum UpdateAutoApprove {
     AutoApprove(bool),
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct ReadLog {
-    offset: u64,
-    #[serde(rename = "maxBytes")]
-    max_bytes: usize,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -809,18 +794,10 @@ async fn handle(
         .and_then(|tail| tail.split_once('/'))
         .filter(|_| request.method() == "POST")
         .map(|(_, action)| action);
-    use illustration_source::ReadMode;
-    let illustration_read = match read_action {
-        Some("illustration-source") => Some(ReadMode::Source),
-        Some("illustration-stream") => Some(ReadMode::Stream),
-        Some("illustration-image") => Some(ReadMode::Image),
-        _ => None,
-    };
     let _mutation_permit = if request.method() == "GET"
-        || illustration_read.is_some()
         || matches!(
             read_action,
-            Some("markdown-image" | "message-image" | "investigate")
+            Some("site" | "site-read" | "markdown-image" | "message-image" | "investigate")
         ) {
         None
     } else {
@@ -832,8 +809,8 @@ async fn handle(
         })?)
     };
     let route = request.uri().path().to_owned();
-    let video = match request.uri().query() {
-        Some(query) if !remote_client && read_action == Some("files") => Some(video_name(query)?),
+    let upload = match request.uri().query() {
+        Some(query) if read_action == Some("files") => Some(upload_name(query)?),
         Some(_) if !route.ends_with("/sync") => {
             return Err(ApiError::rejected(404, "Route not found."));
         }
@@ -995,27 +972,6 @@ async fn handle(
     {
         identifier(id)?;
         return Ok(json_response(200, options.manager.read_image(id).await?));
-    }
-    if method == "POST"
-        && let Some(id) = route.strip_prefix("/v1/logs/")
-    {
-        identifier(id)?;
-        let input: ReadLog = body(request, &request_cancel).await?;
-        if input.max_bytes == 0 || input.max_bytes > 32768 {
-            return Err(ApiError::rejected(400, "Read 1–32768 log bytes."));
-        }
-        let chunk = options
-            .manager
-            .read_log(id, input.offset, input.max_bytes)
-            .await
-            .map_err(|error| match error {
-                Error::Invalid("Log is not referenced by an available conversation.") => {
-                    ApiError::uncertain(404, "Log not found.")
-                }
-                Error::Invalid(message) => ApiError::uncertain(400, message),
-                other => ApiError::from(other),
-            })?;
-        return Ok(json_response(200, chunk));
     }
     if method == "POST" && route == "/v1/fetch" {
         let input: Fetch = body(request, &request_cancel).await?;
@@ -1260,16 +1216,11 @@ async fn handle(
         return Err(ApiError::rejected(404, "Route not found."));
     };
     let parts: Vec<_> = tail.split('/').collect();
-    if let Some(mode) = illustration_read {
-        return illustration_source::read_response(
-            &host,
-            parts[0],
-            request,
-            &request_cancel,
-            mode,
-            remote_client,
-        )
-        .await;
+    if read_action == Some("site") {
+        return site::open(&host, parts[0], request, &request_cancel, remote_client).await;
+    }
+    if read_action == Some("site-read") {
+        return site::read(&host, parts[0], request, &request_cancel, remote_client).await;
     }
     if read_action == Some("message-image") {
         return message_image::read_response(
@@ -1626,22 +1577,24 @@ async fn handle(
             let _slot = options
                 .manager
                 .media_upload_slots
-                .try_acquire()
+                .acquire()
+                .await
                 .map_err(|_| ApiError::rejected(503, "Media upload capacity is full."))?;
-            if let Some(name) = video {
+            if let Some(name) = upload {
                 let mut types = request.headers().get_all("content-type").iter();
                 if types.next().is_none_or(|t| t != "application/octet-stream")
                     || types.next().is_some()
                 {
                     return Err(ApiError::rejected(415, "Use application/octet-stream."));
                 }
-                let chunks = video_chunks(request.into_body(), request_cancel);
+                let chunks = upload_chunks(request.into_body(), request_cancel);
                 let file = options
                     .manager
-                    .upload_video(parts[0], name, chunks)
+                    .upload_stream(parts[0], name, chunks)
                     .await
                     .map_err(|error| match error {
-                        Error::Cancelled => ApiError::rejected(408, "Video upload interrupted."),
+                        Error::Cancelled => ApiError::rejected(408, "File upload interrupted."),
+                        Error::Tool(message) => ApiError::uncertain(500, message),
                         other => other.into(),
                     })?;
                 return Ok(json_response(201, file));

@@ -1,8 +1,5 @@
 mod support;
-use exec_agent::{
-    core::*,
-    tools::{create_file_tools, revision},
-};
+use exec_agent::{core::*, tools::create_file_tools};
 use serde_json::json;
 use std::fs;
 use support::*;
@@ -13,7 +10,14 @@ async fn edit_previews_are_exact_and_only_successful_effects_get_applied_details
         let path = root.path().join("file.txt");
         let before = "first\nold\nlast\n";
         fs::write(&path, before).unwrap();
-        let call=ProviderEvent::ToolCall(ToolCall{id:"edit-1".into(),name:"edit_file".into(),arguments:json!({"path":"file.txt","expected_revision":revision(before.as_bytes()),"old_text":"old","new_text":"new"}).as_object().unwrap().clone()});
+        let call = ProviderEvent::ToolCall(ToolCall {
+            id: "edit-1".into(),
+            name: "edit_file".into(),
+            arguments: json!({"path":"file.txt","old_text":"old","new_text":"new"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        });
         let p = FakeProvider::new(vec![response(vec![call, ProviderEvent::Done]), answer()]);
         let mut options = options(p.clone(), create_file_tools());
         options.workspace = root.path().to_str().unwrap().into();
@@ -52,7 +56,14 @@ async fn long_line_diff_is_explicitly_truncated_without_changing_edit_execution(
     let root = directory();
     let before = format!("x{}", "a".repeat(100000));
     fs::write(root.path().join("long.txt"), &before).unwrap();
-    let call=ProviderEvent::ToolCall(ToolCall{id:"edit-1".into(),name:"edit_file".into(),arguments:json!({"path":"long.txt","expected_revision":revision(before.as_bytes()),"old_text":"x","new_text":"y"}).as_object().unwrap().clone()});
+    let call = ProviderEvent::ToolCall(ToolCall {
+        id: "edit-1".into(),
+        name: "edit_file".into(),
+        arguments: json!({"path":"long.txt","old_text":"x","new_text":"y"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    });
     let p = FakeProvider::new(vec![response(vec![call, ProviderEvent::Done]), answer()]);
     let mut options = options(p, create_file_tools());
     options.workspace = root.path().to_str().unwrap().into();

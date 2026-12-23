@@ -1,15 +1,14 @@
 use super::*;
 use crate::{check_cancel, manager::AgentManager};
-use std::sync::Weak;
+use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, sync::Weak};
 
 async fn run_child(
-    child: Arc<Conversation>,
+    child: &Arc<Conversation>,
     task: String,
     instructions: Option<String>,
-    cancel: tokio_util::sync::CancellationToken,
-    limit: usize,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<String> {
-    check_cancel(&cancel)?;
+    check_cancel(cancel)?;
     // No automatic title inference and no inherited provider context.
     let mut submission = child.submit_with_instructions(task, instructions)?;
     let operation = tokio::select! { biased;
@@ -23,44 +22,72 @@ async fn run_child(
     };
     if operation.state != OperationState::Completed {
         return Err(failure(format!(
-            "Sub-agent session {} {}. It may have had effects. Its session is removed after this result is saved.",
+            "Sub-agent session {} {}. It may have had effects.{}",
             child.id,
             if operation.state == OperationState::Interrupted {
                 "was cancelled by user"
             } else {
                 "failed"
-            }
+            },
+            operation
+                .error
+                .map_or_else(String::new, |error| format!("\n{error}"))
         )));
     }
-    let snapshot = child.snapshot();
     // Only successful operation settlement establishes finality. Never search
     // backward for a tool-free progress message if the terminal reply is missing.
-    let answer = match snapshot.messages.last() {
+    match child.snapshot().messages.pop() {
         Some(Message::Assistant {
             text,
             calls,
             status: MessageStatus::Completed,
             ..
-        }) if calls.is_empty() => text.as_str(),
-        _ => return Err(Error::Internal),
-    };
-    Ok(bounded_result(
-        format!("Child session: {}\n\n{answer}", child.id),
-        limit,
-    ))
+        }) if calls.is_empty() => Ok(text),
+        _ => Err(Error::Internal),
+    }
 }
 
-fn bounded_result(mut text: String, limit: usize) -> String {
-    const MARKER: &str = "\n[Response truncated to the delegation output limit.]";
-    if text.len() > limit {
-        let mut end = limit - MARKER.len();
-        while !text.is_char_boundary(end) {
-            end -= 1;
+// The parent checkpoint contains a preview, not the only copy of the answer.
+// A failed write must leave the child intact, just like a failed checkpoint.
+async fn save_result(
+    context: &ToolContext,
+    child_id: &str,
+    answer: String,
+    heading: String,
+    limit: usize,
+) -> Result<String> {
+    let path = context.resolve_path(&format!("$SESSION/delegates/{child_id}.txt"), true)?;
+    let name = context.portable_path(&path);
+    blocking(move || {
+        let write = || -> std::io::Result<()> {
+            let dir = path.parent().unwrap();
+            fs::create_dir_all(dir)?;
+            if !dir.symlink_metadata()?.is_dir() {
+                return Err(std::io::Error::other(
+                    "Expected a session directory, not a link",
+                ));
+            }
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)?;
+            file.write_all(answer.as_bytes())?;
+            file.sync_all()
+        };
+        write().map_err(|e| failure(format!("Save delegate result {name}: {e}")))?;
+        let mut text = format!("{heading}Full result: {name}\n\n");
+        let room = limit.saturating_sub(text.len()).min(4096);
+        if answer.len() <= room {
+            text.push_str(&answer);
+        } else {
+            const MARKER: &str = "\n[Response truncated; see full result above.]";
+            text.push_str(&answer[..answer.floor_char_boundary(room.saturating_sub(MARKER.len()))]);
+            text.push_str(MARKER);
         }
-        text.truncate(end);
-        text.push_str(MARKER);
-    }
-    text
+        Ok(text)
+    })
+    .await
 }
 
 struct Delegate {
@@ -100,7 +127,7 @@ impl Tool for Delegate {
         );
         ToolDefinition {
             name: "delegate".into(),
-            description: "Delegate tasks to sub-agent sessions and wait for their final responses. Supply one task with a required concise title, or a tasks array of {task, title} objects to run up to eight independent tasks concurrently in one call. Use a super concise title (2–5 words, at most 60 characters) describing what each child will do. Titles must be nonempty and single-line. Each child inherits this session's model, workspace, instructions and approval policy, but not its transcript. Supply all necessary context in each task. Child tools use normal approvals. Sessions share files; this is not filesystem isolation: avoid conflicting edits. Sub-agents cannot delegate, attach or generate images, or capture screenshots; managed images must be created in the parent session so they remain available after child cleanup. Each session has its own independent model-step budget (128 steps per turn); child steps do not consume the parent or sibling budgets. At most eight sub-agents may be created per parent turn. Cancellation stops all children and waits for cleanup. Results are bounded and returned in task order. Child sessions are deleted after their results, including failures and user cancellations, are saved in this session. A failed child does not retry or cancel siblings. Do not retry failed or interrupted delegation without a new user request.".into(),
+            description: "Delegate one task with a title, or independent {task, title} pairs in tasks (up to eight children per turn). Children share the workspace, model, instructions and approval policy, not the transcript or session directory. Supply necessary context and avoid conflicting edits. Children cannot delegate, generate images or capture screenshots. Returns excerpts in task order and paths to the full results in the parent session. Child sessions are deleted after saving. Cancellation stops children and waits for cleanup. A failed child does not cancel siblings. Do not retry failed or interrupted delegation without a new user request.".into(),
             parameters,
         }
     }
@@ -164,13 +191,7 @@ impl Tool for Delegate {
                                 } else {
                                     format!("Task {}\n", index + 1)
                                 };
-                                let result = run_child(
-                                    child.clone(),
-                                    task,
-                                    instructions,
-                                    context.cancel.clone(),
-                                    limit - heading.len(),
-                                ).await;
+                                let result = run_child(&child, task, instructions, &context.cancel).await;
                                 // Cancellation still checkpoints the child result before deletion.
                                 let outcome = if result.is_ok() {
                                     ToolOutcome::Completed
@@ -183,19 +204,15 @@ impl Tool for Delegate {
                                 } else {
                                     ToolOutcome::Failed
                                 };
-                                let text = match &result {
-                                    Ok(text) => text.clone(),
+                                let answer = match result {
+                                    Ok(text) | Err(Error::Tool(text)) => text,
                                     Err(Error::Cancelled) => format!(
                                         "Sub-agent session {} was cancelled before starting. No child request was sent.",
                                         child.id
                                     ),
-                                    Err(Error::Tool(message)) => message.clone(),
-                                    Err(_) => format!(
-                                        "Sub-agent session {} failed or was interrupted; it may have had effects.",
-                                        child.id
-                                    ),
+                                    Err(error) => format!("Sub-agent session {}: {error}", child.id),
                                 };
-                                let text = bounded_result(format!("{heading}{text}"), limit);
+                                let text = save_result(context, &child.id, answer, heading, limit).await?;
                                 parent.publish_delegation_result(
                                     context,
                                     total,
@@ -210,8 +227,8 @@ impl Tool for Delegate {
                                     &child.id, &context.conversation_id, &context.call_id,
                                 ).await?;
                                 // Preserve single-child failure as a failed tool outcome.
-                                Ok(if total == 1 && result.is_err() {
-                                    result
+                                Ok(if total == 1 && outcome != ToolOutcome::Completed {
+                                    Err(failure(text))
                                 } else {
                                     Ok(text)
                                 })

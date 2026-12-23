@@ -11,7 +11,6 @@ mod remote;
 pub mod server_config;
 pub mod service;
 mod service_auth;
-pub mod shell_logs;
 mod sse;
 pub mod storage;
 pub mod tools;
@@ -90,30 +89,24 @@ impl fmt::Display for Error {
                     "Service request failed (HTTP {status}). It may have taken effect. Inspect conversation state before continuing."
                 );
             }
-            Self::ProviderDetailed { reason, .. } => return Self::Provider(*reason).fmt(f),
+            Self::ProviderDetailed { reason, detail } => return detail.display(*reason, f),
             Self::Provider(code) => match code {
                 ProviderFailure::Authentication => {
                     "Provider authentication failed. Check the configured credential."
                 }
                 ProviderFailure::Quota => "Provider balance or quota is insufficient.",
                 ProviderFailure::RateLimit => "Provider rate limit reached.",
-                ProviderFailure::Request => {
-                    "Provider request was rejected. Check the model and input configuration."
-                }
-                ProviderFailure::Timeout => {
-                    "Provider request timed out; it may have been processed."
-                }
-                ProviderFailure::Transport => {
-                    "Provider connection failed; the request may have been processed."
-                }
-                ProviderFailure::Response
-                | ProviderFailure::EmptyResponse
-                | ProviderFailure::IncompleteResponse
-                | ProviderFailure::FailedResponse
-                | ProviderFailure::StreamEnded
-                | ProviderFailure::MalformedResponse
-                | ProviderFailure::UnexpectedContentType => {
-                    "Provider returned an invalid or incomplete response."
+                ProviderFailure::Request => "Provider rejected the request.",
+                ProviderFailure::Timeout => "Provider request timed out.",
+                ProviderFailure::Transport => "Provider request failed.",
+                ProviderFailure::Response => "Provider returned an invalid response.",
+                ProviderFailure::EmptyResponse => "Provider returned no answer or tool calls.",
+                ProviderFailure::IncompleteResponse => "Provider reported an incomplete response.",
+                ProviderFailure::FailedResponse => "Provider reported a failed response.",
+                ProviderFailure::StreamEnded => "Provider stream ended before completion.",
+                ProviderFailure::MalformedResponse => "Could not decode the provider response.",
+                ProviderFailure::UnexpectedContentType => {
+                    "Unexpected provider response content type."
                 }
                 ProviderFailure::Unsupported => {
                     "The provider returned an unsupported response mode."

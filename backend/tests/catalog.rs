@@ -542,7 +542,7 @@ async fn busy_sessions_allow_rename_and_fork_but_reject_model_changes() {
 }
 
 #[tokio::test]
-async fn active_fork_preserves_completed_tool_pieces_and_continues_independently() {
+async fn fork_requires_a_settled_effect_boundary_and_continues_independently() {
     let entered = CancellationToken::new();
     let blocked = entered.clone();
     let tools = vec![tool(None, move |context| {
@@ -577,38 +577,18 @@ async fn active_fork_preserves_completed_tool_pieces_and_continues_independently
     let run = c.submit("work".into()).unwrap();
     entered.cancelled().await;
     let source = c.snapshot();
-    let fork = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        manager.fork(&c.id, p.clone(), tools.clone()),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let snapshot = fork.snapshot();
-    assert_eq!(snapshot.messages.len(), 3);
-    assert_eq!(snapshot.messages[0], source.messages[0]);
-    assert_eq!(snapshot.messages[2], source.messages[2]);
-    assert!(
-        matches!(&snapshot.messages[1], Message::Assistant { text, calls, status: MessageStatus::Completed, .. }
-        if text == "Completed tool request" && calls.len() == 1 && calls[0].id == "first")
-    );
-    fork.record().validate().unwrap();
-    assert!(fork.record().provider_state.is_none());
-    assert!(snapshot.approval.is_none() && snapshot.active_tool_call_id.is_none());
-    assert_eq!(c.snapshot(), source);
-    assert!(c.busy());
-    complete(fork.submit("Continue fork".into()).unwrap()).await;
-    assert_eq!(c.snapshot(), source);
-    let saved = fork.snapshot();
+    assert!(matches!(
+        manager.fork(&c.id, p.clone(), tools.clone()).await,
+        Err(exec_agent::Error::Busy)
+    ));
+    assert_eq!(source, c.snapshot());
     c.cancel(&run.operation_id);
     complete(run).await;
+    let fork = manager.fork(&c.id, p.clone(), tools.clone()).await.unwrap();
+    fork.record().validate().unwrap();
+    assert_eq!(fork.snapshot().messages, c.snapshot().messages);
+    complete(fork.submit("Continue fork".into()).unwrap()).await;
     manager.close().await.unwrap();
-    let store = JsonConversationStore::open(root.path()).await.unwrap();
-    let restored = AgentManager::open(store, |_| (p.clone(), tools.clone()))
-        .await
-        .unwrap();
-    assert_eq!(restored.get(&fork.id).unwrap().snapshot(), saved);
-    restored.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -629,7 +609,7 @@ async fn fork_during_approval_does_not_copy_or_resolve_the_live_action() {
         fork.record().tool_availability,
         c.record().tool_availability
     );
-    assert_eq!(fork.record().tool_availability.len(), 1);
+    assert!(fork.record().tool_availability.is_empty());
     fork.record().validate().unwrap();
     let snapshot = fork.snapshot();
     assert!(snapshot.approval.is_none());

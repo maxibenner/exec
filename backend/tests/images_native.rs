@@ -72,6 +72,7 @@ impl ChatProvider for Provider {
             return Box::pin(async_stream::try_stream! {
                 entered.cancel();
                 tokio::select! { _ = release.cancelled() => {}, _ = r.cancel.cancelled() => {} }
+                yield ProviderEvent::Text("Ready".into());
                 yield ProviderEvent::Done;
             });
         }
@@ -300,10 +301,16 @@ async fn uploaded_and_generated_images_survive_restart_and_last_fork_owns_deleti
         .await
         .unwrap();
     assert_eq!(
-        std::fs::metadata(root.path().join("images").join(format!("{}.png", image.id)))
-            .unwrap()
-            .permissions()
-            .mode()
+        std::fs::metadata(
+            root.path()
+                .join("sessions")
+                .join(&c.id)
+                .join("images")
+                .join(format!("{}.png", image.id))
+        )
+        .unwrap()
+        .permissions()
+        .mode()
             & 0o777,
         0o600
     );
@@ -395,6 +402,8 @@ async fn uploaded_and_generated_images_survive_restart_and_last_fork_owns_deleti
     assert!(
         !root
             .path()
+            .join("sessions")
+            .join(&fork.id)
             .join("images")
             .join(format!("{}.png", generated.id))
             .exists()
@@ -402,6 +411,8 @@ async fn uploaded_and_generated_images_survive_restart_and_last_fork_owns_deleti
     assert!(
         !root
             .path()
+            .join("sessions")
+            .join(&fork.id)
             .join("images")
             .join(format!("{}.png", image.id))
             .exists()

@@ -255,30 +255,20 @@ async fn deletion_intent_is_immutable_and_blocks_transcript_resurrection_until_c
 }
 
 #[test]
-fn cleanup_ledgers_are_versioned_bounded_and_cannot_duplicate_usable_resources() {
+fn more_than_4096_native_references_can_reopen() {
     let mut record = empty_record();
     let resource = ResourceRef {
         id: new_id(),
         call_id: String::new(),
         kind: ResourceKind::Image,
     };
-    record.cleanup_resources.push(resource.clone());
-    assert!(record.validate().is_err());
-    record.version = 12;
-    record.validate().unwrap();
-    record.resources.push(resource.clone());
-    assert!(record.validate().is_err());
-    record.resources.clear();
-    record.cleanup_resources[0].call_id = "not-context".into();
-    assert!(record.validate().is_err());
-    record.cleanup_resources[0].call_id.clear();
-    record.cleanup_resources = (0..4097)
+    record.resources = (0..4097)
         .map(|_| ResourceRef {
             id: new_id(),
             ..resource.clone()
         })
         .collect();
-    assert!(record.validate().is_err());
+    record.validate().unwrap();
 }
 
 #[tokio::test]
@@ -330,9 +320,6 @@ async fn completed_conversations_round_trip_continue_and_delete_durably() {
             ContextMessage::User {
                 text: "Continue explicitly".into()
             },
-            ContextMessage::ToolAvailability {
-                enabled: vec!["delegate".into()]
-            }
         ]
     );
     let old = restored.get(&b.id).unwrap();
@@ -500,7 +487,7 @@ async fn crash_restart(phase: &str) {
         let requests = p.requests.lock().unwrap();
         if phase == "partial" {
             assert!(matches!(
-                &requests[0].messages[2],
+                &requests[0].messages[1],
                 ContextMessage::Assistant { text, calls }
                 if text.contains("was interrupted before completion")
                     && text.ends_with("Saved partial response") && calls.is_empty()

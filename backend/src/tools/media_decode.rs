@@ -384,31 +384,7 @@ mod tests {
         )
         .await;
         let cancel = CancellationToken::new();
-        let root = tempfile::tempdir().unwrap();
-        let store = crate::files::FileStore::open(root.path().join("files"))
-            .await
-            .unwrap();
-        let mut bytes = Vec::new();
         (&file).rewind().unwrap();
-        std::io::Read::read_to_end(&mut &file, &mut bytes).unwrap();
-        let reference = store
-            .put(
-                crate::core::new_id(),
-                crate::core::new_id(),
-                "movie.mp4".into(),
-                bytes,
-            )
-            .await
-            .unwrap();
-        let reference = store
-            .resolve(vec![reference.id])
-            .await
-            .unwrap()
-            .pop()
-            .unwrap();
-        let meta = reference.media.as_ref().unwrap();
-        assert_eq!((meta.width, meta.height, meta.has_audio), (1600, 900, true));
-        let file = store.open_attachment(&reference, &cancel).unwrap();
         let info = probe(&file, &cancel).await.unwrap();
         assert_eq!((info.width, info.height, info.fps), (1600, 900, 8.0));
         assert!(info.has_audio && (info.duration - 2.0).abs() < 0.05);

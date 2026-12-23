@@ -576,7 +576,8 @@ mod tests {
         ToolContext {
             available_images: vec![],
             available_files: vec![],
-            session_files: Default::default(),
+            session_dir: Default::default(),
+            shell_enabled: false,
             conversation_id: new_id(),
             capture_preview: None,
             operation_id: new_id(),

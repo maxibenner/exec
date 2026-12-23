@@ -1,277 +1,153 @@
-use super::failure;
-use crate::{
-    Result, check_cancel,
-    storage::{same_file, unchanged},
-};
+use super::{ToolContext, failure};
+use crate::{Error, Result, check_cancel, storage::unchanged};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, Metadata, OpenOptions},
-    io::Read,
-    os::unix::fs::OpenOptionsExt,
+    io,
+    ops::Range,
+    os::unix::fs::{FileExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 use tokio_util::sync::CancellationToken;
-pub const FILE_LIMIT: usize = 1024 * 1024;
-const RANGE_FILE_LIMIT: usize = 64 * 1024 * 1024;
-pub const OUTPUT_LIMIT: usize = 32 * 1024;
 pub fn revision(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
-pub fn text(data: &[u8]) -> Result<&str> {
-    if data.contains(&0) {
-        return Err(failure(
-            "File contains NUL bytes; only UTF-8 text is supported.",
-        ));
-    }
-    std::str::from_utf8(data).map_err(|_| failure("File is not valid UTF-8 text."))
-}
-pub fn relative_path(path: &str) -> Result<String> {
-    if path.is_empty()
-        || Path::new(path).is_absolute()
-        || path.contains(['\0', '\\'])
-        || path.len() > 4096
-        || path.split('/').any(|p| p == "..")
+pub(super) fn resolve(context: &ToolContext, path: &str, missing: bool) -> Result<PathBuf> {
+    let target = context
+        .resolve_path(path, missing)
+        .map_err(|error| match error {
+            Error::Invalid(message) => failure(format!("Resolve {path:?}: {message}")),
+            other => other,
+        })?;
+    if context.shell_enabled
+        && (!missing || target.try_exists().map_err(io_error("Stat", &target))?)
     {
-        return Err(failure(
-            "Use a relative workspace path without '..' or backslashes.",
-        ));
+        return fs::canonicalize(&target).map_err(io_error("Resolve", &target));
     }
-    let path = path
-        .split('/')
-        .filter(|p| !p.is_empty() && *p != ".")
-        .collect::<Vec<_>>()
-        .join("/");
-    Ok(if path.is_empty() { ".".into() } else { path })
+    if !context.shell_enabled {
+        // resolve_path checks components below the chosen root. Also reject
+        // a root that has itself been replaced with a link.
+        let root = if context.session_dir.is_absolute() && target.starts_with(&context.session_dir)
+        {
+            &context.session_dir
+        } else {
+            context.cwd()
+        };
+        let info = fs::symlink_metadata(root).map_err(io_error("Stat", root))?;
+        if !info.is_dir() {
+            return Err(failure(format!(
+                "Expected a directory without symlinks: {}",
+                root.display()
+            )));
+        }
+    }
+    Ok(target)
 }
-pub struct TextFile {
-    pub data: Vec<u8>,
+
+pub(super) fn io_error<'a>(
+    op: &'static str,
+    path: &'a Path,
+) -> impl FnOnce(io::Error) -> crate::Error + 'a {
+    move |error| failure(format!("{op} {}: {error}", path.display()))
+}
+
+/// The opened descriptor pins the inode through review. Never use a pathname
+/// to reopen an approved input for the actual copy.
+pub(super) struct Snapshot {
+    path: PathBuf,
+    pub file: File,
     pub info: Metadata,
 }
-pub struct Workspace {
-    pub root: PathBuf,
-    identity: Metadata,
-    pub cancel: CancellationToken,
-}
-impl Workspace {
-    pub fn new(root: &str, cancel: CancellationToken) -> Result<Self> {
-        check_cancel(&cancel)?;
-        if !Path::new(root).is_absolute() {
-            return Err(failure("Workspace must be an absolute directory path."));
-        }
-        let root = fs::canonicalize(root)?;
-        let identity = fs::symlink_metadata(&root)?;
-        if !identity.is_dir() {
-            return Err(failure("Workspace must be a directory."));
-        }
-        Ok(Self {
-            root,
-            identity,
-            cancel,
-        })
-    }
-    // Component checks plus O_NOFOLLOW match the TS boundary; external ancestor
-    // replacement races remain possible. These tools are not a sandbox.
-    pub fn path(&self, path: &str, allow_missing: bool) -> Result<(PathBuf, Option<Metadata>)> {
-        check_cancel(&self.cancel)?;
-        let relative = relative_path(path)?;
-        let target = if relative == "." {
-            self.root.clone()
-        } else {
-            self.root.join(relative)
-        };
-        let components: Vec<_> = target.components().collect();
-        let mut current = PathBuf::new();
-        let mut found = false;
-        let mut info = None;
-        for (index, part) in components.iter().enumerate() {
-            check_cancel(&self.cancel)?;
-            current.push(part.as_os_str());
-            let metadata = match fs::symlink_metadata(&current) {
-                Ok(info) => info,
-                Err(e)
-                    if allow_missing
-                        && index + 1 == components.len()
-                        && found
-                        && e.kind() == std::io::ErrorKind::NotFound =>
-                {
-                    return Ok((target, None));
-                }
-                Err(e) => return Err(e.into()),
-            };
-            if metadata.file_type().is_symlink() {
-                return Err(failure(
-                    "Symlinks are not followed by workspace file tools.",
-                ));
-            }
-            if index + 1 < components.len() && !metadata.is_dir() {
-                return Err(failure("Parent path must be a directory."));
-            }
-            if current == self.root {
-                if !same_file(&metadata, &self.identity) || !metadata.is_dir() {
-                    return Err(failure("Workspace changed."));
-                }
-                found = true;
-            }
-            info = Some(metadata);
-        }
-        if !found {
-            return Err(failure("Path is outside the workspace."));
-        }
-        Ok((target, info))
-    }
-    pub(super) fn open_regular(&self, path: &str, limit: usize) -> Result<(File, Metadata)> {
-        let (pathbuf, checked) = self.path(path, false)?;
-        let checked = checked.unwrap();
+
+impl Snapshot {
+    pub fn open(path: &Path) -> Result<Self> {
+        let checked = fs::symlink_metadata(path).map_err(io_error("Stat", path))?;
         if !checked.is_file() {
-            return Err(failure("Expected a regular file."));
-        }
-        if checked.len() > limit as u64 {
             return Err(failure(format!(
-                "Read requires a regular UTF-8 file of at most {} MiB.",
-                limit >> 20
+                "{}: expected a regular file.",
+                path.display()
             )));
         }
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(pathbuf)?;
-        let info = file.metadata()?;
-        if !info.is_file() || info.len() > limit as u64 || !same_file(&info, &checked) {
-            return Err(failure(
-                "File changed or exceeds the regular file size limit.",
-            ));
+            .open(path)
+            .map_err(io_error("Open", path))?;
+        let info = file.metadata().map_err(io_error("Stat", path))?;
+        if !unchanged(&checked, &info) {
+            return Err(failure(format!("{} changed during open.", path.display())));
         }
-        Ok((file, info))
+        Ok(Self {
+            path: path.to_owned(),
+            file,
+            info,
+        })
     }
-    pub(super) fn verify_read(&self, path: &str, file: &File, info: &Metadata) -> Result<()> {
-        let (_, latest) = self.path(path, false)?;
-        if !unchanged(info, &file.metadata()?)
-            || latest.as_ref().is_none_or(|m| !unchanged(info, m))
-        {
-            return Err(failure("File changed during reading; read it again."));
+
+    pub fn verify(&self, when: &str) -> Result<()> {
+        let current = fs::symlink_metadata(&self.path).map_err(io_error("Stat", &self.path))?;
+        let opened = self.file.metadata().map_err(io_error("Stat", &self.path))?;
+        if !unchanged(&self.info, &current) || !unchanged(&self.info, &opened) {
+            return Err(failure(format!(
+                "{} changed {when}; read it again.",
+                self.path.display()
+            )));
         }
         Ok(())
     }
-    // Deliver complete UTF-8 fragments; hash the original bytes exactly once.
-    pub fn stream_text(&self, path: &str, mut visit: impl FnMut(&str)) -> Result<String> {
-        let (mut file, info) = self.open_regular(path, RANGE_FILE_LIMIT)?;
-        let mut hash = Sha256::new();
-        let mut buf = vec![0; 64 * 1024];
-        let mut carry = 0;
-        let mut total = 0;
-        loop {
-            check_cancel(&self.cancel)?;
-            let n = file.read(&mut buf[carry..])?;
-            if n == 0 {
-                if carry != 0 {
-                    return Err(failure("File is not valid UTF-8 text."));
-                }
-                break;
-            }
-            total += n;
-            if total > RANGE_FILE_LIMIT {
-                return Err(failure(format!(
-                    "File exceeds {} MiB.",
-                    RANGE_FILE_LIMIT >> 20
-                )));
-            }
-            let bytes = &buf[..carry + n];
-            if bytes[carry..].contains(&0) {
-                return Err(failure(
-                    "File contains NUL bytes; only UTF-8 text is supported.",
-                ));
-            }
-            hash.update(&bytes[carry..]);
-            match std::str::from_utf8(bytes) {
-                Ok(s) => {
-                    visit(s);
-                    carry = 0;
-                }
-                Err(e) if e.error_len().is_none() => {
-                    let valid = e.valid_up_to();
-                    visit(std::str::from_utf8(&bytes[..valid]).unwrap());
-                    carry = bytes.len() - valid;
-                    buf.copy_within(valid..valid + carry, 0);
-                }
-                Err(_) => return Err(failure("File is not valid UTF-8 text.")),
-            }
-        }
-        self.verify_read(path, &file, &info)?;
-        Ok(format!("{:x}", hash.finalize()))
-    }
-    pub fn read(&self, path: &str) -> Result<TextFile> {
-        let (file, info) = self.open_regular(path, FILE_LIMIT)?;
-        let mut data = vec![];
-        (&file)
-            .take((FILE_LIMIT + 1) as u64)
-            .read_to_end(&mut data)?;
-        check_cancel(&self.cancel)?;
-        if data.len() > FILE_LIMIT {
-            return Err(failure("File exceeds 1 MiB."));
-        }
-        self.verify_read(path, &file, &info)?;
-        text(&data)?;
-        Ok(TextFile { data, info })
-    }
-    pub fn entries(&self, path: &str) -> Result<(Vec<String>, bool)> {
-        let (directory, info) = self.path(path, false)?;
-        let info = info.unwrap();
-        if !info.is_dir() {
-            return Err(failure("Choose a directory."));
-        }
-        let mut names = vec![];
-        let mut truncated = false;
-        for entry in fs::read_dir(directory)? {
-            check_cancel(&self.cancel)?;
-            if names.len() == 2000 {
-                truncated = true;
-                break;
-            }
-            names.push(entry?.file_name().to_string_lossy().into_owned());
-        }
-        let (_, latest) = self.path(path, false)?;
-        if latest.as_ref().is_none_or(|m| !same_file(&info, m)) {
-            return Err(failure("Directory changed during listing."));
-        }
-        names.sort();
-        Ok((names, truncated))
+
+    pub fn read(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.file
+            .read_exact_at(buf, offset)
+            .map_err(io_error("Read", &self.path))
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Both the original and the replacement can be large files. Only inline
+/// arguments and the current I/O chunk need to fit in memory.
+pub(super) enum Input {
+    Text(String),
+    File(Snapshot),
+}
+impl Input {
+    pub fn len(&self) -> u64 {
+        match self {
+            Self::Text(s) => s.len() as u64,
+            Self::File(f) => f.info.len(),
+        }
+    }
 
-    #[test]
-    fn stream_stops_on_cancellation_and_rejects_replaced_path() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("text");
-        fs::write(&path, vec![b'x'; 200_000]).unwrap();
-        let workspace =
-            Workspace::new(root.path().to_str().unwrap(), CancellationToken::new()).unwrap();
-        let mut visited = 0;
-        let result = workspace.stream_text("text", |chunk| {
-            visited += chunk.len();
-            workspace.cancel.cancel();
-        });
-        assert!(result.is_err() && (1..200_000).contains(&visited));
-
-        let workspace =
-            Workspace::new(root.path().to_str().unwrap(), CancellationToken::new()).unwrap();
-        let replacement = root.path().join("new");
-        fs::write(&replacement, b"other").unwrap();
-        let mut first = true;
-        let result = workspace.stream_text("text", |_| {
-            if first {
-                fs::rename(&replacement, &path).unwrap();
-                first = false;
+    pub fn visit(
+        &self,
+        range: Range<u64>,
+        cancel: &CancellationToken,
+        mut visit: impl FnMut(&[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        const CHUNK: usize = 64 * 1024;
+        let mut start = range.start;
+        let mut buf = vec![0; (range.end - start).min(CHUNK as u64) as usize];
+        while start < range.end {
+            check_cancel(cancel)?;
+            let count = (range.end - start).min(CHUNK as u64) as usize;
+            let bytes = match self {
+                Self::Text(s) => &s.as_bytes()[start as usize..start as usize + count],
+                Self::File(f) => {
+                    f.read(start, &mut buf[..count])?;
+                    &buf[..count]
+                }
+            };
+            if !visit(bytes)? {
+                break;
             }
-        });
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("changed during reading")
-        );
+            start += count as u64;
+        }
+        Ok(())
+    }
+
+    pub fn verify(&self, when: &str) -> Result<()> {
+        if let Self::File(f) = self {
+            f.verify(when)?;
+        }
+        Ok(())
     }
 }

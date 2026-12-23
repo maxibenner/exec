@@ -146,10 +146,9 @@ async fn automatic_compaction_uses_completed_prefix_keeps_new_input_and_visible_
 #[tokio::test]
 async fn compaction_preserves_failed_attempts_with_aligned_context_ids() {
     let failed = support::conversation(
-        support::FakeProvider::new(vec![
-            support::response(vec![]),
-            support::response(vec![ProviderEvent::Text("Partial attempt".into())]),
-        ]),
+        support::FakeProvider::new(vec![support::response(vec![ProviderEvent::Text(
+            "Partial attempt".into(),
+        )])]),
         vec![],
     );
     assert_eq!(
@@ -670,7 +669,7 @@ async fn automatic_failure_and_cancellation_publish_terminal_activity() {
 }
 
 #[tokio::test]
-async fn compaction_filters_catalog_and_keeps_availability_at_completed_request_boundaries() {
+async fn compaction_filters_catalog_without_appending_policy_messages() {
     let provider = Arc::new(Provider::default());
     let tool = support::tool(None, |_| async { panic!("unexpected tool execution") });
     let definition = tool.definition();
@@ -682,14 +681,12 @@ async fn compaction_filters_catalog_and_keeps_availability_at_completed_request_
         support::complete(c.compact().unwrap()).await.state,
         OperationState::Completed
     );
-    assert_eq!(c.record().tool_availability.len(), 1);
     c.update_disabled_tools(vec![]).await.unwrap();
     support::complete(c.submit("second".into()).unwrap()).await;
     c.update_disabled_tools(vec!["change".into()])
         .await
         .unwrap();
-    // Automatic compaction excludes the new user message, but records the latest
-    // policy before its own request. The following inference must not duplicate it.
+    // Automatic compaction excludes the new user message.
     support::complete(c.submit("third".into()).unwrap()).await;
     c.update_disabled_tools(vec![]).await.unwrap();
     assert_eq!(
@@ -710,9 +707,6 @@ async fn compaction_filters_catalog_and_keeps_availability_at_completed_request_
     assert!(compactions[0].tools.is_empty());
     assert!(compactions[1].tools.is_empty());
     assert_eq!(compactions[2].tools, [definition]);
-    assert!(
-        matches!(compactions[1].messages.last(), Some(ContextMessage::ToolAvailability { enabled }) if enabled.is_empty())
-    );
     assert!(requests[2].messages.starts_with(&compactions[1].messages));
     assert!(
         requests[2]
@@ -727,13 +721,13 @@ async fn compaction_filters_catalog_and_keeps_availability_at_completed_request_
         assert!(pair[1].message_ids.starts_with(&pair[0].message_ids));
     }
     let record = c.record();
-    assert_eq!(record.tool_availability.len(), 4);
+    assert!(record.tool_availability.is_empty());
     record.validate().unwrap();
     assert_eq!(record.clone().recover().unwrap(), record);
 }
 
 #[tokio::test]
-async fn failed_compaction_cannot_move_later_availability_before_an_existing_boundary() {
+async fn failed_compaction_keeps_the_previous_request_prefix() {
     let provider = Arc::new(Provider::default());
     let c = support::conversation(
         provider.clone(),
@@ -756,7 +750,6 @@ async fn failed_compaction_cannot_move_later_availability_before_an_existing_bou
         support::complete(c.compact().unwrap()).await.state,
         OperationState::Failed
     );
-    let boundary = c.record().tool_availability.last().unwrap().clone();
     c.update_disabled_tools(vec![]).await.unwrap();
     provider.fail.store(false, Ordering::SeqCst);
     assert_eq!(
@@ -767,11 +760,6 @@ async fn failed_compaction_cannot_move_later_availability_before_an_existing_bou
     );
     let record = c.record();
     record.validate().unwrap();
-    assert_eq!(record.tool_availability.len(), 3);
-    assert_eq!(
-        record.tool_availability[2].after_message_id,
-        boundary.after_message_id
-    );
     let compactions = provider.compactions.lock().unwrap();
     assert_eq!(compactions.len(), 2);
     assert!(

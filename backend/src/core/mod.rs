@@ -22,15 +22,6 @@ pub use record::*;
 pub use settings::*;
 pub use types::*;
 
-mod html;
-pub use html::{
-    HtmlDraftRef, MAX_HTML_BYTES, MAX_SESSION_FILE_BYTES, SessionFileRef, SessionFiles,
-    valid_session_file_name,
-};
-pub(crate) use html::{
-    IllustrationSource, IllustrationSourceKind, illustration_sources, parse_illustration_sources,
-    valid_html_name, valid_session_file_revision,
-};
 mod audio;
 pub use audio::{AudioInput, AudioReader, audio_media_type};
 mod files;

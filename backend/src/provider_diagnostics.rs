@@ -1,13 +1,14 @@
-//! Allowlisted provider failure details. Never retain reqwest errors, URLs,
-//! response headers, bodies, credentials or arbitrary server-supplied text.
+//! Allowlisted provider failure details. Never retain reqwest errors, raw
+//! responses, credentials or account information.
 use crate::{Error, ProviderFailure};
 use serde::{Deserialize, Serialize};
-use std::{error::Error as _, io};
+use std::{error::Error as _, fmt, io};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProviderDiagnostic {
+    Rejection(Box<ProviderRejection>),
     HttpStatus {
         status: u16,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,6 +123,89 @@ pub enum ProviderIoKind {
     InvalidData,
     PermissionDenied,
     Other,
+}
+
+/// Only constructed from individually checked error fields. Keep this boxed:
+/// `Error` is also the error type for every non-provider operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderRejection {
+    pub(crate) status: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) event: Option<ProviderResponseEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) param: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) client_request_id: Option<Uuid>,
+}
+
+impl ProviderDiagnostic {
+    pub(crate) fn display(
+        &self,
+        reason: ProviderFailure,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        let fallback = Error::Provider(reason);
+        match self {
+            Self::Rejection(detail) => {
+                match &detail.message {
+                    Some(message) => f.write_str(message)?,
+                    None => write!(f, "{fallback}")?,
+                }
+                write!(f, " (HTTP {}", detail.status)?;
+                if let Some(code) = &detail.code {
+                    write!(f, "; code: {code}")?;
+                }
+                if let Some(param) = &detail.param {
+                    write!(f, "; param: {param}")?;
+                }
+                if let Some(id) = &detail.request_id {
+                    write!(f, "; request ID: {id}")?;
+                }
+                f.write_str(")")
+            }
+            Self::HttpStatus { status, .. } => write!(f, "{fallback} (HTTP {status})"),
+            Self::Transport {
+                phase,
+                cause,
+                status,
+                ..
+            } => {
+                let phase = match phase {
+                    ProviderTransportPhase::Setup => "setting up the connection",
+                    ProviderTransportPhase::Send => "sending the request",
+                    ProviderTransportPhase::Body => "reading the response",
+                };
+                let failure = match cause {
+                    ProviderTransportKind::Timeout => "Timed out",
+                    ProviderTransportKind::Connect => "Could not connect to the provider",
+                    ProviderTransportKind::Decode => "Could not decode provider data",
+                    _ => "Provider connection failed",
+                };
+                write!(f, "{failure} while {phase}.")?;
+                if let Some(status) = status {
+                    write!(f, " (HTTP {status})")?;
+                }
+                Ok(())
+            }
+            Self::ResponseEvent { code, status, .. } => {
+                write!(f, "{fallback}")?;
+                if let Some(status) = status {
+                    write!(f, " (HTTP {status})")?;
+                }
+                if let Some(code) = code {
+                    write!(f, " (code: {code:?})")?;
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 impl From<io::ErrorKind> for ProviderIoKind {
@@ -241,6 +325,7 @@ pub(crate) fn with_http_context(mut error: Error, status: Option<u16>, id: Uuid)
     }
     if let Error::ProviderDetailed { detail, .. } = &mut error {
         match detail {
+            ProviderDiagnostic::Rejection(detail) => detail.client_request_id = Some(id),
             ProviderDiagnostic::HttpStatus {
                 client_request_id, ..
             } => {

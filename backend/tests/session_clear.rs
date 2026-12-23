@@ -126,7 +126,7 @@ async fn clear_is_durable_and_fork_copies_context_settings_and_shared_assets_wit
         search_model: Some("search-model".into()),
         auto_approve: false,
     };
-    let initial = client.call("POST", "/v1/conversations", Some(json!({"model":"fake", "workspace":workspace.path(), "settings":settings, "disabledTools":["fetch_content", "delegate", "show_visual", "wait", "inspect_media"]}))).await.unwrap();
+    let initial = client.call("POST", "/v1/conversations", Some(json!({"model":"fake", "workspace":workspace.path(), "settings":settings, "disabledTools":["fetch_content", "delegate", "show_file","read_file","edit_file","list_files","search_text", "wait", "inspect_media"]}))).await.unwrap();
     let id = initial["id"].as_str().unwrap();
     let path = format!("/v1/conversations/{id}");
     client.rename(id, "Keep this title").await.unwrap();
@@ -186,7 +186,17 @@ async fn clear_is_durable_and_fork_copies_context_settings_and_shared_assets_wit
         .unwrap();
     assert!(matches!(event, ServiceEvent::Snapshot { snapshot } if snapshot == cleared));
     assert_eq!(client.get(&fork.id).await.unwrap(), fork);
-    assert_eq!(fs::read(&file.path).unwrap(), b"shared notes");
+    assert_eq!(
+        fs::read(
+            profile
+                .path()
+                .join("sessions")
+                .join(&fork.id)
+                .join(file.path.strip_prefix("$SESSION/").unwrap())
+        )
+        .unwrap(),
+        b"shared notes"
+    );
     client.read_image(&image.id).await.unwrap();
     assert_eq!(fake.count(), 1);
     assert_eq!(
@@ -211,13 +221,7 @@ async fn clear_is_durable_and_fork_copies_context_settings_and_shared_assets_wit
     assert!(saved.executing_tool_id.is_none());
     assert!(saved.messages.is_empty() && saved.resources.is_empty());
     assert!(saved.tool_availability.is_empty());
-    let fork_availability = &records
-        .iter()
-        .find(|r| r.id == fork.id)
-        .unwrap()
-        .tool_availability;
-    assert_eq!(fork_availability.len(), 1);
-    assert!(fork_availability[0].enabled.is_empty());
+    assert!(saved.uploads.is_empty());
     assert_eq!(
         records
             .iter()
@@ -227,11 +231,7 @@ async fn clear_is_durable_and_fork_copies_context_settings_and_shared_assets_wit
         Some(json!({"opaque":"original context"}))
     );
     ConversationStore::close(store.as_ref()).await.unwrap();
-    fs::write(
-        workspace.path().join("AGENTS.md"),
-        "Changed rules must not be loaded",
-    )
-    .unwrap();
+    fs::write(workspace.path().join("AGENTS.md"), "Updated project rules").unwrap();
     let service = start_persistent_service(
         profile.path(),
         provider,
@@ -250,12 +250,7 @@ async fn clear_is_durable_and_fork_copies_context_settings_and_shared_assets_wit
     {
         let requests = fake.requests.lock().unwrap();
         let fresh = &requests[1];
-        assert_eq!(fresh.messages.len(), 2);
-        assert_eq!(
-            fresh.messages[1],
-            ContextMessage::ToolAvailability { enabled: vec![] }
-        );
-        assert_ne!(fresh.message_ids[1], fork_availability[0].id);
+        assert_eq!(fresh.messages.len(), 1);
         assert_eq!(
             fresh.messages[0],
             ContextMessage::User {
@@ -263,7 +258,8 @@ async fn clear_is_durable_and_fork_copies_context_settings_and_shared_assets_wit
             }
         );
         assert!(fresh.provider_state.is_none());
-        assert_eq!(fresh.instructions, requests[0].instructions);
+        assert!(fresh.instructions.contains("Updated project rules"));
+        assert!(!fresh.instructions.contains("Original project rules"));
         assert_eq!(fresh.effort, settings.effort);
         assert_eq!(fresh.model, "fake");
         assert_eq!(fresh.tools, requests[0].tools);

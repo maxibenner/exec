@@ -53,6 +53,7 @@ impl Transport for Fake {
 }
 fn response(value: Value) -> HttpResponse {
     HttpResponse {
+        request_id: None,
         status: 200,
         content_type: Some("application/json".into()),
         body: Box::pin(stream::iter([Ok(bytes::Bytes::from(value.to_string()))])),
@@ -87,6 +88,7 @@ fn wire(events: Vec<Value>) -> HttpResponse {
 }
 fn raw_wire(body: impl Into<bytes::Bytes>) -> HttpResponse {
     HttpResponse {
+        request_id: None,
         status: 200,
         content_type: Some("text/event-stream".into()),
         body: Box::pin(stream::iter([Ok(body.into())])),
@@ -281,12 +283,13 @@ async fn current_catalog_models_preserve_metadata_routing_and_reasoning_efforts(
 
 #[tokio::test]
 async fn held_responses_stream_signals_activity_between_visible_text_and_argument_bytes() {
-    use exec_agent::{files::FileStore, tools::create_illustration_tool};
+    use exec_agent::tools::create_show_file_tool;
     use tokio::sync::{mpsc, oneshot};
 
     let root = support::directory();
     let (send, mut receive) = mpsc::unbounded_channel::<(Value, oneshot::Sender<()>)>();
     let held = Mutex::new(Some(HttpResponse {
+        request_id: None,
         status: 200,
         content_type: Some("text/event-stream".into()),
         body: Box::pin(async_stream::stream! {
@@ -314,10 +317,9 @@ async fn held_responses_stream_signals_activity_between_visible_text_and_argumen
     )
     .await
     .unwrap();
-    let files = FileStore::open(root.path().join("files")).await.unwrap();
     let mut options = support::options(
         Arc::new(OpenAIProvider::new(auth, transport)),
-        vec![create_illustration_tool(files)],
+        vec![create_show_file_tool(true)],
     );
     options.model = "test".into();
     let chat = Conversation::new(options, None).unwrap();
@@ -358,22 +360,18 @@ async fn held_responses_stream_signals_activity_between_visible_text_and_argumen
     ))
     .await;
     assert_eq!(gap.messages.last().unwrap().text(), "First paragraph.");
-    assert!(gap.response_gap && !gap.generating_tool_arguments && !gap.generating_illustration);
+    assert!(gap.response_gap && !gap.generating_tool_arguments);
     assert!(
         matches!(updates.try_recv().as_deref(), Ok(ServiceEvent::Runtime { snapshot: Some(s), .. }) if s.response_gap)
     );
     assert_eq!(serde_json::to_value(&gap).unwrap()["responseGap"], true);
 
-    let call = json!({"type":"function_call","id":"draft","call_id":"not-executing","name":"create_illustration","arguments":""});
+    let call = json!({"type":"function_call","id":"draft","call_id":"not-executing","name":"show_file","arguments":""});
     let drafting = snapshot_after(added(1, call.clone())).await;
-    assert!(
-        !drafting.response_gap
-            && drafting.generating_tool_arguments
-            && drafting.generating_illustration
-    );
+    assert!(!drafting.response_gap && drafting.generating_tool_arguments);
     assert_eq!(drafting.messages, gap.messages);
     assert!(
-        matches!(updates.try_recv().as_deref(), Ok(ServiceEvent::Runtime { snapshot: Some(s), .. }) if s.generating_illustration)
+        matches!(updates.try_recv().as_deref(), Ok(ServiceEvent::Runtime { snapshot: Some(s), .. }) if s.generating_tool_arguments)
     );
     // The first argument byte doesn't re-publish the same phase. Even a complete
     // function item is not executable without a successful response envelope.
@@ -387,11 +385,7 @@ async fn held_responses_stream_signals_activity_between_visible_text_and_argumen
     ));
 
     let resumed = snapshot_after(text_delta(" More text.")).await;
-    assert!(
-        !resumed.response_gap
-            && !resumed.generating_tool_arguments
-            && !resumed.generating_illustration
-    );
+    assert!(!resumed.response_gap && !resumed.generating_tool_arguments);
     let reasoning = snapshot_after(added(2, json!({"type":"reasoning","id":"private-item","summary":[{"type":"summary_text","text":"private-reasoning"}]}))).await;
     assert!(reasoning.response_gap && !reasoning.generating_tool_arguments);
     assert_eq!(reasoning.messages, resumed.messages);
@@ -702,11 +696,7 @@ async fn commentary_needs_a_completed_envelope_and_unmarked_text_is_not_a_heuris
                 .iter()
                 .filter(|r| matches!(r.endpoint, Endpoint::Responses))
                 .count(),
-            if expected == OperationState::Failed {
-                2
-            } else {
-                1
-            }
+            1
         );
     }
 }
@@ -1259,7 +1249,7 @@ async fn assert_response_failure(
     };
     let mut events: Vec<_> = provider.stream(request).collect().await;
     // Only incremental text may escape a failed response, never calls, final
-    // snapshots, opaque metadata, or Done. The error itself contains no wire text.
+    // snapshots, opaque metadata, or Done. Only checked error fields may escape.
     let error = events.pop().unwrap().unwrap_err();
     assert_eq!(
         events,
@@ -1268,15 +1258,36 @@ async fn assert_response_failure(
             .into_iter()
             .collect::<Vec<_>>()
     );
-    assert_eq!(error.to_string(), Error::Provider(failure).to_string());
-    let wire = serde_json::to_value(DiagnosticFailure::from(&error)).unwrap();
+    let display = error.to_string();
+    let diagnostic = DiagnosticFailure::from(&error);
+    let wire = serde_json::to_value(&diagnostic).unwrap();
+    assert_eq!(
+        serde_json::from_value::<DiagnosticFailure>(wire.clone()).unwrap(),
+        diagnostic
+    );
     assert_eq!(wire["reason"], json!(failure));
-    assert!(!wire.to_string().contains("synthetic private"));
+    for private in [
+        "synthetic-private",
+        "synthetic-account",
+        "synthetic-subject",
+        "synthetic-refresh",
+        "never-release",
+        "sk-test",
+        "example.invalid",
+    ] {
+        assert!(!format!("{wire} {display} {error:?}").contains(private));
+    }
     let requests = transport.requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
     let id = requests[0].client_request_id.unwrap();
     let detail = &wire["detail"];
     if failure != ProviderFailure::EmptyResponse {
+        for field in ["message", "code", "param", "request_id"] {
+            if let Some(value) = detail[field].as_str() {
+                assert!(display.contains(value), "missing {field} from display");
+            }
+        }
+        assert!(display.contains(&format!("HTTP {status}")));
         assert_eq!(detail["status"], status);
         assert_eq!(detail["client_request_id"], json!(id));
     }
@@ -1315,78 +1326,75 @@ async fn completed_empty_and_reasoning_only_responses_are_failures_not_noops() {
 
 #[tokio::test]
 async fn response_failure_events_withhold_staged_calls_and_metadata() {
-    for (event_type, status, failure) in [
-        (
-            "response.incomplete",
-            "incomplete",
-            ProviderFailure::IncompleteResponse,
-        ),
-        ("response.failed", "failed", ProviderFailure::FailedResponse),
-        ("error", "failed", ProviderFailure::FailedResponse),
-        (
-            "response.done",
-            "incomplete",
-            ProviderFailure::IncompleteResponse,
-        ),
-        ("response.done", "failed", ProviderFailure::FailedResponse),
+    for (event_type, status) in [
+        ("response.incomplete", "incomplete"),
+        ("response.failed", "failed"),
+        ("error", "failed"),
+        ("response.completed", "failed"),
+        ("response.done", "incomplete"),
+        ("response.done", "failed"),
     ] {
+        let incomplete = status == "incomplete";
+        let mut response = json!({"status":status,"request_id":"req-1234"});
+        if incomplete {
+            response["incomplete_details"] = json!({"reason":"max_output_tokens"});
+        } else {
+            response["error"] = json!({"code":"context_length_exceeded","param":"input[1].content", "message":"Reduce the number of input tokens.","debug":"synthetic-private"});
+        }
         let detail = assert_response_failure(
             wire(vec![
                 json!({"type":"response.output_text.delta","delta":"synthetic partial"}),
                 json!({"type":"response.output_item.done","output_index":0,"item":{
                     "type":"function_call","call_id":"never-release","name":"shell","arguments":"{}"
                 }}),
-                json!({"type":event_type,"response":{
-                    "status":status,
-                    "incomplete_details":{"reason":"synthetic private reason"},
-                    "error":{"code":"rate_limit_exceeded","message":"synthetic private provider text"}
-                },"message":"synthetic private provider text"}),
+                json!({"type":event_type,"response":response}),
             ]),
-            failure,
+            if incomplete {
+                ProviderFailure::IncompleteResponse
+            } else {
+                ProviderFailure::Request
+            },
             Some("synthetic partial"),
         )
         .await;
-        assert_eq!(detail["kind"], "response_event");
+        assert_eq!(detail["kind"], "rejection");
         assert_eq!(detail["event"], event_type);
-        assert_eq!(
-            detail["code"],
-            if status == "incomplete" {
-                "unrecognized"
-            } else {
-                "rate_limit_exceeded"
-            }
-        );
+        assert_eq!(detail["request_id"], "req-1234");
+        if incomplete {
+            assert_eq!(detail["code"], "max_output_tokens");
+        } else {
+            assert_eq!(detail["code"], "context_length_exceeded");
+            assert_eq!(detail["message"], "Reduce the number of input tokens.");
+            assert_eq!(detail["param"], "input[1].content");
+        }
     }
 }
 
 #[tokio::test]
 async fn provider_codes_and_http_rejections_are_correlated_without_private_content() {
-    for (event, code, reason) in [
-        (
-            json!({"type":"error", "code":"server_error", "message":"synthetic private message"}),
-            "server_error",
-            ProviderFailure::FailedResponse,
-        ),
-        (
-            json!({"type":"error", "code":"synthetic-private-code"}),
-            "unrecognized",
-            ProviderFailure::FailedResponse,
-        ),
-        (
-            json!({"type":"response.incomplete", "response":{"incomplete_details":{"reason":"max_output_tokens"}}}),
-            "max_output_tokens",
-            ProviderFailure::IncompleteResponse,
-        ),
-    ] {
-        let detail = assert_response_failure(wire(vec![event]), reason, None).await;
-        assert_eq!(detail["code"], code);
-        assert!(!detail.to_string().contains("synthetic-private-code"));
-    }
-    let mut reply = response(json!({"error":{"message":"synthetic private message"}}));
-    reply.status = 503;
-    let detail = assert_response_failure(reply, ProviderFailure::Transport, None).await;
+    let detail = assert_response_failure(wire(vec![json!({"type":"error", "code":"new_safe_code", "message":"Model temporarily unavailable.","request_id":"req_01"})]), ProviderFailure::FailedResponse, None).await;
+    assert_eq!(detail["code"], "new_safe_code");
+    assert_eq!(detail["request_id"], "req_01");
+    assert_eq!(detail["message"], "Model temporarily unavailable.");
+    let mut reply = response(
+        json!({"error":{"code":"insufficient_quota", "message":"Quota exhausted. See https://example.invalid/login?token=sk-test", "param":"model", "extra":"synthetic-private"},"account":"synthetic-account"}),
+    );
+    reply.status = 429;
+    reply.request_id = Some("req_429".into());
+    let detail = assert_response_failure(reply, ProviderFailure::Quota, None).await;
+    assert_eq!(detail["message"], "Quota exhausted.");
+    assert_eq!(detail["request_id"], "req_429");
+    assert_eq!(detail["param"], "model");
+    assert_eq!(detail["code"], "insufficient_quota");
+    let mut reply = response(
+        json!({"error":{"message":"Bad credential synthetic-refresh", "code":"synthetic-subject", "param":"synthetic-account", "request_id":"sk-test"}}),
+    );
+    reply.status = 401;
+    let detail = assert_response_failure(reply, ProviderFailure::Authentication, None).await;
     assert_eq!(detail["kind"], "http_status");
-    assert_eq!(detail["status"], 503);
+    let detail = assert_response_failure(wire(vec![json!({"type":"error", "error":{"message":"Contact synthetic-private@example.invalid", "code":"invalid_prompt"}})]), ProviderFailure::Request, None).await;
+    assert!(detail.get("message").is_none());
+    assert_eq!(detail["code"], "invalid_prompt");
 }
 
 #[tokio::test]
@@ -1418,7 +1426,7 @@ async fn response_eof_framing_and_content_type_failures_are_distinct() {
         assert_response_failure(raw_wire(body), ProviderFailure::MalformedResponse, None).await;
     }
     assert_response_failure(
-        response(json!({"error":{"message":"synthetic private provider text"}})),
+        response(json!({"unrelated":"synthetic-private"})),
         ProviderFailure::UnexpectedContentType,
         None,
     )
@@ -1490,11 +1498,7 @@ async fn missing_response_content_type_still_requires_a_valid_completed_stream()
                 .iter()
                 .filter(|r| matches!(r.endpoint, Endpoint::Responses))
                 .count(),
-            if expected == OperationState::Failed {
-                2
-            } else {
-                1
-            }
+            1
         );
     }
 }
@@ -1778,6 +1782,7 @@ async fn image_edits_cancel_during_send_or_body_without_retry() {
                 assert!(matches!(request.endpoint, Endpoint::ImageEdits));
                 if during_body {
                     Ok(HttpResponse {
+                        request_id: None,
                         status: 200,
                         content_type: Some("application/json".into()),
                         body: Box::pin(stream::once(async move {
@@ -1845,7 +1850,13 @@ async fn image_edits_fail_without_retry_refresh_or_response_body_disclosure() {
             .expect("failed edit must not succeed");
         let expected = match status {
             None => Error::Provider(ProviderFailure::Transport),
-            Some(200) => Error::Provider(ProviderFailure::Response),
+            Some(200) => Error::ProviderDetailed {
+                reason: ProviderFailure::FailedResponse,
+                detail: exec_agent::ProviderDiagnostic::HttpStatus {
+                    status: 200,
+                    client_request_id: None,
+                },
+            },
             Some(status) => Error::ProviderDetailed {
                 reason: match status {
                     401 | 403 => ProviderFailure::Authentication,
@@ -2051,6 +2062,7 @@ async fn idle_and_active_forks_keep_compaction_without_replaying_omitted_live_wo
                         }})]));
                     }
                     return Ok(HttpResponse {
+                        request_id: None,
                         status: 200,
                         content_type: Some("text/event-stream".into()),
                         body: Box::pin(async_stream::try_stream! {
@@ -2087,7 +2099,7 @@ async fn idle_and_active_forks_keep_compaction_without_replaying_omitted_live_wo
             .unwrap(),
         );
         let signal = entered.clone();
-        let tools = vec![support::tool(None, move |context| {
+        let tools = vec![support::tool(Some("Review"), move |context| {
             let entered = signal.clone();
             async move {
                 entered.cancel();
@@ -2107,6 +2119,7 @@ async fn idle_and_active_forks_keep_compaction_without_replaying_omitted_live_wo
             "openai/test",
             workspace.path().to_str().unwrap(),
         );
+        options.settings.auto_approve = false;
         options.tools = tools.clone();
         let source = manager.create(options).await.unwrap();
         assert_eq!(
@@ -2146,9 +2159,13 @@ async fn idle_and_active_forks_keep_compaction_without_replaying_omitted_live_wo
         assert_eq!(source.record(), original);
 
         let run = source.submit("Hold source".into()).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(3), entered.cancelled())
-            .await
-            .unwrap();
+        if pending_tool {
+            support::approval(&source).await;
+        } else {
+            tokio::time::timeout(std::time::Duration::from_secs(3), entered.cancelled())
+                .await
+                .unwrap();
+        }
         assert_eq!(source.snapshot().context_usage.unwrap().tokens, 360);
         let original = source.record();
         let fork = manager
@@ -2377,6 +2394,7 @@ async fn disconnect_accepts_empty_revocation_response_clears_model_cache_and_pre
                 json!({"models":[{"slug":"model","context_window":100}]}),
             )),
             Endpoint::Revoke => Ok(HttpResponse {
+                request_id: None,
                 status: 204,
                 content_type: None,
                 body: Box::pin(stream::empty()),

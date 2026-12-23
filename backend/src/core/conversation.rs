@@ -32,6 +32,7 @@ pub struct ConversationOptions {
     pub model: String,
     pub workspace: String,
     pub tools: Vec<Arc<dyn Tool>>,
+    /// Optional per-turn decision budget. Zero means no limit; the last decision is answer-only.
     pub max_steps: usize,
     pub metadata: SessionMetadata,
     pub settings: SessionSettings,
@@ -50,7 +51,7 @@ impl ConversationOptions {
             model: model.into(),
             workspace: workspace.into(),
             tools: vec![],
-            max_steps: 128,
+            max_steps: 0,
             metadata: SessionMetadata::default(),
             settings: SessionSettings::default(),
             checkpoint: None,
@@ -72,12 +73,32 @@ struct Active {
     // Keep replay protection for the entire operation, including steered turns.
     delegation_calls: HashSet<String>,
 }
+const FINAL_ANSWER: &str = "\n\nGive your final answer now without calling tools.";
+
+/// Returns whether this decision must answer. No counter runs for unbudgeted work.
+fn reserve_decision(remaining: &mut Option<usize>) -> Result<bool> {
+    let Some(left) = remaining else {
+        return Ok(false);
+    };
+    if *left == 0 {
+        return Err(Error::Invalid(
+            "Agent step limit reached. No further request was sent.",
+        ));
+    }
+    *left -= 1;
+    Ok(*left == 0)
+}
+
+struct Decision {
+    calls: Vec<ToolCall>,
+    offered: HashSet<String>,
+    needs_continuation: bool,
+}
 struct Pending {
     approval: Approval,
     decision: oneshot::Sender<bool>,
 }
 struct State {
-    illustration_epoch: CancellationToken,
     investigation_epoch: CancellationToken,
     record: ConversationRecord,
     active: Option<Active>,
@@ -138,9 +159,6 @@ impl State {
     fn storage_failed(&mut self) {
         self.storage_error = Some(Error::Storage.to_string());
         self.investigation_epoch.cancel();
-    }
-    fn revoke_illustration_streams(&mut self) {
-        std::mem::replace(&mut self.illustration_epoch, CancellationToken::new()).cancel();
     }
     fn snapshot(&self, provider: &dyn ChatProvider) -> ConversationSnapshot {
         #[cfg(test)]
@@ -206,6 +224,8 @@ impl State {
     }
 }
 pub struct Conversation {
+    pub(crate) file_boundary: Arc<tokio::sync::Mutex<()>>,
+    session: std::sync::OnceLock<std::path::PathBuf>,
     pub id: String,
     state: Mutex<State>,
     provider: Arc<dyn ChatProvider>,
@@ -228,7 +248,6 @@ impl IdleReservation {
         if state.active.is_some() {
             return Err(Error::Busy);
         }
-        state.revoke_illustration_streams();
         state.investigation_epoch.cancel();
         state.disposed = true;
         state.updating = false;
@@ -260,16 +279,16 @@ impl Conversation {
         options: ConversationOptions,
         initial: Option<ConversationRecord>,
     ) -> Result<Arc<Self>> {
-        Ok(Self::new_with_migration(options, initial)?.0)
-    }
-
-    /// Report a policy migration so restore can checkpoint it even for idle sessions.
-    pub(crate) fn new_with_migration(
-        options: ConversationOptions,
-        initial: Option<ConversationRecord>,
-    ) -> Result<(Arc<Self>, bool)> {
-        let mut record = if let Some(record) = initial {
-            let record = record.recover()?;
+        let record = if let Some(record) = initial {
+            let empty_stream = Self::empty_stream(&record);
+            let mut record = record.recover()?;
+            if empty_stream {
+                record.messages.pop();
+            }
+            // Restoring with the current runtime defaults must not override an explicit budget.
+            record.max_steps = record
+                .decision_budget
+                .map_or(0, std::num::NonZeroUsize::get);
             if record.model != options.model || record.workspace != options.workspace {
                 return Err(Error::Invalid(
                     "Restored conversation configuration does not match.",
@@ -278,9 +297,9 @@ impl Conversation {
             record
         } else {
             ConversationRecord {
-                version: 9,
+                version: 13,
                 resources: vec![],
-                cleanup_resources: vec![],
+                uploads: vec![],
                 provider_state: None,
                 usage: None,
                 metadata: SessionMetadata {
@@ -292,6 +311,7 @@ impl Conversation {
                 model: options.model,
                 workspace: options.workspace,
                 max_steps: options.max_steps,
+                decision_budget: std::num::NonZeroUsize::new(options.max_steps),
                 messages: vec![],
                 tool_availability: vec![],
                 pending_input: vec![],
@@ -310,13 +330,10 @@ impl Conversation {
             definitions.push(definition);
         }
         definitions.sort_by(|a, b| a.name.cmp(&b.name));
-        let migration = VisualPolicyMigration::for_catalog(|name| tools.contains_key(name));
-        let migrated = migration.apply(&mut record.metadata.disabled_tools)?;
         let events = EventHub::default();
         let conversation = Arc::new(Self {
             id: record.id.clone(),
             state: Mutex::new(State {
-                illustration_epoch: CancellationToken::new(),
                 investigation_epoch: CancellationToken::new(),
                 record,
                 active: None,
@@ -331,6 +348,8 @@ impl Conversation {
                 #[cfg(test)]
                 full_snapshots: Default::default(),
             }),
+            session: Default::default(),
+            file_boundary: Default::default(),
             provider: options.provider,
             tools,
             definitions,
@@ -341,7 +360,13 @@ impl Conversation {
             events,
             input_arrived: Notify::new(),
         });
-        Ok((conversation, migrated))
+        Ok(conversation)
+    }
+    pub fn attach_session(&self, dir: std::path::PathBuf) {
+        let _ = self.session.set(dir);
+    }
+    pub fn session_dir(&self) -> std::path::PathBuf {
+        self.session.get().cloned().unwrap_or_default()
     }
     fn state(&self) -> StateGuard<'_> {
         StateGuard {
@@ -367,45 +392,6 @@ impl Conversation {
     pub(crate) fn workspace(&self) -> String {
         self.state.lock().unwrap().record.workspace.clone()
     }
-    /// Resolve against borrowed history and current tool policy under one lock.
-    /// A read must not clone the transcript, or use stale policy from publication time.
-    pub(crate) fn authorize_illustration_read(
-        &self,
-        lookup: impl FnOnce(&[Message]) -> Option<IllustrationSource>,
-    ) -> Option<(IllustrationSource, String, CancellationToken)> {
-        let state = self.state();
-        if state.updating {
-            return None;
-        }
-        let source = lookup(&state.record.messages)?;
-        let reader = if source.source.starts_with("asset:") {
-            None
-        } else if source.source.starts_with("https://") {
-            Some("fetch_content")
-        } else {
-            Some("read_file")
-        };
-        self.illustration_read_allowed(&state, reader).then(|| {
-            (
-                source,
-                state.record.workspace.clone(),
-                state.illustration_epoch.clone(),
-            )
-        })
-    }
-    /// A long-lived read rechecks current policy without scanning/cloning history for each frame.
-    pub(crate) fn illustration_stream_allowed(&self) -> bool {
-        self.illustration_read_allowed(&self.state(), Some("fetch_content"))
-    }
-    fn illustration_read_allowed(&self, state: &State, reader: Option<&str>) -> bool {
-        if state.disposed || state.storage_error.is_some() {
-            return false;
-        }
-        match reader {
-            Some(reader) => self.read_tools_enabled(state, &["show_file", reader]),
-            None => self.read_tools_enabled(state, &["show_file"]),
-        }
-    }
     /// Resolve against settled transcript history, never pending input, streaming
     /// output, a client-supplied message, or an ambiguous historical UUID.
     pub(crate) fn message_image_workspace(
@@ -418,7 +404,7 @@ impl Conversation {
         if state.disposed
             || state.updating
             || state.storage_error.is_some()
-            || reader.is_some_and(|name| !self.read_tools_enabled(&state, &[name]))
+            || reader.is_some_and(|name| !self.read_tool_enabled(&state, name))
         {
             return None;
         }
@@ -449,27 +435,18 @@ impl Conversation {
         }
         references(text).then(|| state.record.workspace.clone())
     }
-    fn read_tools_enabled(&self, state: &State, tools: &[&str]) -> bool {
+    fn read_tool_enabled(&self, state: &State, name: &str) -> bool {
         let record = &state.record;
         let Some(config) = &record.configuration else {
             return false;
         };
-        let context = ToolContext::idle(
-            self.id.clone(),
-            record.model.clone(),
-            config.settings.search_model.clone(),
-            record.workspace.clone(),
+        let context = self.idle_context(
+            record,
+            &record.model,
+            config.settings.search_model.as_deref(),
             None,
         );
-        let enabled = |name| {
-            record.metadata.tool_enabled(name)
-                && self.tools.get(name).is_some_and(|tool| {
-                    tool.available(&context)
-                        && (name != "read_file"
-                            || (!record.workspace.is_empty() && tool.supports_workspace()))
-                })
-        };
-        tools.iter().all(|tool| enabled(tool))
+        self.tool_enabled(record, name, &context)
     }
     /// Read and validate a cursor under one lock, cloning only the requested page.
     pub fn sync(&self, cursor: SyncCursor<'_>) -> Result<ConversationSync> {
@@ -480,7 +457,8 @@ impl Conversation {
         } = &mut *state;
         let messages = &record.messages;
         let total = messages.len();
-        let (offset, end, reset) = match cursor {
+        let incremental = matches!(cursor, SyncCursor::After { .. });
+        let (start, end, reset) = match cursor {
             SyncCursor::Latest => (total.saturating_sub(PAGE_SIZE), total, true),
             SyncCursor::Before(anchor) => {
                 let index =
@@ -512,6 +490,8 @@ impl Conversation {
         let prefix = total
             .checked_sub(1)
             .map(|end| prefixes.proof(messages, end));
+        let offset = prefixes.page_start(messages, start, end);
+        let reset = reset || (incremental && offset != start);
         Ok(ConversationSync {
             snapshot: state.snapshot_range(self.provider.as_ref(), offset..end),
             offset,
@@ -661,16 +641,63 @@ impl Conversation {
     pub fn resources(&self) -> Vec<ResourceRef> {
         self.state().record.resources.clone()
     }
-    /// Includes hidden cleanup ownership retained by clear, not just usable assets.
-    pub(crate) fn owned_resources(&self) -> Vec<ResourceRef> {
+    pub(crate) fn resolve_files(&self, ids: Vec<String>) -> Result<Vec<FileRef>> {
         let state = self.state();
-        state
-            .record
-            .resources
-            .iter()
-            .chain(&state.record.cleanup_resources)
-            .cloned()
+        let mut files = Self::attached_files(&state.record)
+            .map(|file| (&file.id, file))
+            .collect::<HashMap<_, _>>();
+        ids.iter()
+            .map(|id| {
+                files.remove(id).cloned().ok_or(Error::Invalid(
+                    "Unknown or duplicate file attachment in this session.",
+                ))
+            })
             .collect()
+    }
+    fn attached_files(record: &ConversationRecord) -> impl Iterator<Item = &FileRef> {
+        record.uploads.iter().chain(
+            record
+                .messages
+                .iter()
+                .chain(&record.pending_input)
+                .flat_map(|m| match m {
+                    Message::User { files, .. } => files.as_slice(),
+                    _ => &[],
+                }),
+        )
+    }
+    pub(crate) async fn receive_file(
+        self: &Arc<Self>,
+        files: Arc<crate::files::FileStore>,
+        prepared: crate::files::PreparedFile,
+    ) -> Result<FileRef> {
+        let reservation = self.reserve_clear()?;
+        let conversation = self.clone();
+        tokio::spawn(async move {
+            let _reservation = reservation;
+            let file = files.put_prepared(prepared).await?;
+            conversation.state().record.uploads.push(file.clone());
+            if let Err(e) = conversation.checkpoint(None).await {
+                conversation.state().storage_failed();
+                return Err(e);
+            }
+            Ok(file)
+        })
+        .await
+        .map_err(|_| Error::Internal)?
+    }
+    pub(crate) fn with_publications<T>(
+        &self,
+        f: impl FnOnce(&[Message]) -> Option<T>,
+    ) -> Option<T> {
+        let state = self.state.lock().unwrap();
+        if state.disposed
+            || state.storage_error.is_some()
+            || !state.record.metadata.tool_enabled("show_file")
+        {
+            return None;
+        }
+        f(&state.record.messages)
     }
     pub fn record(&self) -> ConversationRecord {
         self.state().record.clone()
@@ -711,7 +738,6 @@ impl Conversation {
         if s.active.is_some() || s.updating {
             return Err(Error::Busy);
         }
-        s.revoke_illustration_streams();
         s.investigation_epoch.cancel();
         s.disposed = true;
         Ok(())
@@ -830,9 +856,7 @@ impl Conversation {
                     "Sub-agents inherit their parent's tool selection.",
                 ));
             }
-            VisualPolicyMigration::apply_explicit(&mut disabled_tools, |name| {
-                self.tools.contains_key(name)
-            })?;
+            normalize_permissions(&mut disabled_tools, |name| self.tools.contains_key(name))?;
             record.metadata.disabled_tools = disabled_tools;
             Ok(())
         })
@@ -847,15 +871,44 @@ impl Conversation {
         search_model: Option<&str>,
         capture_preview: Option<CapturePreview>,
     ) -> std::collections::BTreeMap<String, RuntimeToolAvailability> {
-        let workspace = self.state().record.workspace.clone();
-        let context = ToolContext::idle(
+        let context = self.idle_context(&self.state().record, model, search_model, capture_preview);
+        runtime_tool_availability(names, &self.tools, &context)
+    }
+    fn idle_context(
+        &self,
+        record: &ConversationRecord,
+        model: &str,
+        search_model: Option<&str>,
+        capture_preview: Option<CapturePreview>,
+    ) -> ToolContext {
+        let mut context = ToolContext::idle(
             self.id.clone(),
             model.into(),
             search_model.map(str::to_owned),
-            workspace,
+            record.workspace.clone(),
             capture_preview,
         );
-        runtime_tool_availability(names, &self.tools, &context)
+        context.session_dir = self.session_dir();
+        context.shell_enabled =
+            self.tools.contains_key("shell") && record.metadata.tool_enabled("shell");
+        context
+    }
+    fn turn_context(&self, record: &ConversationRecord, cancel: &CancellationToken) -> ToolContext {
+        let mut context = self.idle_context(
+            record,
+            &record.model,
+            record
+                .configuration
+                .as_ref()
+                .unwrap()
+                .settings
+                .search_model
+                .as_deref(),
+            None,
+        );
+        context.operation_id = record.operation.as_ref().unwrap().id.clone();
+        context.cancel = cancel.clone();
+        context
     }
     fn tool_enabled(&self, record: &ConversationRecord, name: &str, context: &ToolContext) -> bool {
         record.metadata.tool_enabled(name)
@@ -875,46 +928,26 @@ impl Conversation {
     }
     fn turn_request(
         &self,
-        record: &mut ConversationRecord,
+        record: &ConversationRecord,
         end: usize,
         cancel: &CancellationToken,
+        answer_only: bool,
     ) -> ProviderRequest {
-        // Select schemas and trusted availability from the same local capability
-        // snapshot. History stays intact when a tool is no longer offered.
-        // Tool-free conversations need no policy unless replacing a previous set.
-        let tools = if !self.definitions.is_empty() || !record.tool_availability.is_empty() {
-            let context = ToolContext {
-                available_images: vec![],
-                available_files: vec![],
-                session_files: Default::default(),
-                conversation_id: self.id.clone(),
-                capture_preview: None,
-                operation_id: record.operation.as_ref().unwrap().id.clone(),
-                call_id: String::new(),
-                model: record.model.clone(),
-                search_model: record
-                    .configuration
-                    .as_ref()
-                    .unwrap()
-                    .settings
-                    .search_model
-                    .clone(),
-                workspace: record.workspace.clone(),
-                cancel: cancel.clone(),
-            };
-            let tools: Vec<_> = self
-                .definitions
+        let tools = if answer_only || self.definitions.is_empty() {
+            vec![]
+        } else {
+            let context = self.turn_context(record, cancel);
+            self.definitions
                 .iter()
                 .filter(|d| self.tool_enabled(record, &d.name, &context))
                 .map(|d| self.tool_definition(d, &context))
-                .collect();
-            let enabled = tools.iter().map(|d| d.name.clone()).collect();
-            record.update_tool_availability(end, enabled);
-            tools
-        } else {
-            vec![]
+                .collect()
         };
-        record.provider_request(end, tools, !self.definitions.is_empty(), cancel)
+        let mut request = record.provider_request(end, tools, &self.session_dir(), cancel);
+        if answer_only {
+            request.instructions.push_str(FINAL_ANSWER);
+        }
+        request
     }
     pub(crate) fn reserve_idle(self: &Arc<Self>) -> Result<IdleReservation> {
         let mut state = self.state();
@@ -968,13 +1001,8 @@ impl Conversation {
                 record.executing_tool_id = None;
                 record.provider_state = None;
                 record.usage = None;
-                // Hide cleared attachments, but durably retain their cleanup ownership.
-                // Neither shared forks nor unreadable records permit eager asset deletion.
-                for mut resource in record.resources.drain(..) {
-                    resource.call_id.clear();
-                    record.cleanup_resources.push(resource);
-                }
-                record.version = record.version.max(12);
+                record.resources.clear();
+                record.uploads.clear();
                 record.metadata.activity_at = SessionMetadata::activity();
                 Ok(())
             },
@@ -1053,16 +1081,6 @@ impl Conversation {
             let mut record = s.record.clone();
             mutate(&mut record)?;
             record.validate()?;
-            // Revoke leases granted against old history or authority, even when
-            // clear/disable/re-enable completes between two upstream events.
-            if reserved
-                || record.messages.len() < s.record.messages.len()
-                || ["show_file", "fetch_content"].iter().any(|name| {
-                    s.record.metadata.tool_enabled(name) && !record.metadata.tool_enabled(name)
-                })
-            {
-                s.revoke_illustration_streams();
-            }
             std::mem::take(&mut s.investigation_epoch).cancel();
             if reserved {
                 // Transfer the root reservation to this mutation; release it under
@@ -1201,7 +1219,7 @@ impl Conversation {
         }
         let mut record = state.record.clone();
         // A fork inherits usable context, not the source's cleared cleanup ledger.
-        record.cleanup_resources.clear();
+        record.uploads.clear();
         record.pending_input.clear();
         if state.active.is_some() {
             // Snapshot only completed transcript pieces, never live work.
@@ -1273,7 +1291,7 @@ impl Conversation {
     pub fn submit(self: &Arc<Self>, text: String) -> Result<Submission> {
         self.submit_with_instructions(text, None)
     }
-    /// Manager supplies a first-turn snapshot; embedded callers may supply their own.
+    /// Embedded callers can supply updated project instructions on each turn.
     pub fn submit_with_instructions(
         self: &Arc<Self>,
         text: String,
@@ -1322,7 +1340,7 @@ impl Conversation {
             return Err(Error::Busy);
         }
         // Instruction loading awaits filesystem I/O outside this lock. Reject a
-        // concurrent folder change rather than freezing context from the old folder.
+        // concurrent folder change rather than using context from the old folder.
         if expected_workspace.is_some_and(|workspace| workspace != s.record.workspace) {
             return Err(Error::Busy);
         }
@@ -1330,12 +1348,10 @@ impl Conversation {
         if let Some(value) = &instructions {
             validate_instructions(value)?;
         }
-        if files.iter().any(|file| {
-            !s.record
-                .resources
-                .iter()
-                .any(|r| r.id == file.id && r.kind == ResourceKind::File && r.call_id.is_empty())
-        }) {
+        if files
+            .iter()
+            .any(|file| !Self::attached_files(&s.record).any(|f| f == file))
+        {
             return Err(Error::Invalid("File is not owned by this conversation."));
         }
         if images
@@ -1345,10 +1361,17 @@ impl Conversation {
             return Err(Error::Invalid("Image is not owned by this conversation."));
         }
         let config = s.record.configuration.as_mut().unwrap();
-        if !config.instructions_frozen {
+        // The manager loads the guide on first acceptance. Later managed turns refresh
+        // it outside the lock. The durable flag binds the workspace, not its contents.
+        let refresh_guide = expected_workspace
+            .filter(|workspace| {
+                !workspace.is_empty() && config.instructions_frozen && instructions.is_none()
+            })
+            .map(str::to_owned);
+        if !config.instructions_frozen || instructions.is_some() {
             config.workspace_instructions = instructions;
-            config.instructions_frozen = true;
         }
+        config.instructions_frozen = true;
         let metadata = &mut s.record.metadata;
         let title_input = (automatic_titles && !metadata.temporary && !metadata.manually_named)
             .then(|| (metadata.title.clone().unwrap_or_default(), text.clone()));
@@ -1386,6 +1409,7 @@ impl Conversation {
         if !audio.is_empty() {
             s.record.version = s.record.version.max(13);
         }
+        s.record.uploads.retain(|f| !files.contains(f));
         s.record.messages.push(Message::User {
             audio_account: audio_target
                 .filter(|_| !audio.is_empty())
@@ -1401,7 +1425,7 @@ impl Conversation {
         let (settled, completion) = oneshot::channel();
         tokio::spawn(async move {
             tokio::task::yield_now().await;
-            let operation = runner.run(cancel, false, title_input).await;
+            let operation = runner.run(cancel, false, title_input, refresh_guide).await;
             let _ = settled.send(operation);
         });
         Ok(Submission {
@@ -1441,7 +1465,7 @@ impl Conversation {
         let runner = self.clone();
         let (settled, completion) = oneshot::channel();
         tokio::spawn(async move {
-            let op = runner.run(cancel, true, None).await;
+            let op = runner.run(cancel, true, None, None).await;
             let _ = settled.send(op);
         });
         Ok(Submission {
@@ -1453,7 +1477,7 @@ impl Conversation {
     async fn compact_history(&self, cancel: &CancellationToken, automatic: bool) -> Result<()> {
         check_cancel(cancel)?;
         let (mut request, media) = {
-            let mut s = self.state();
+            let s = self.state();
             if !self.provider.supports_compaction(&s.record.model) {
                 return if automatic {
                     Ok(())
@@ -1483,18 +1507,10 @@ impl Conversation {
             }
             let mut end = s.record.messages.len();
             if automatic {
-                // Never move behind a durable request boundary, even if a failed
-                // manual compaction covered an otherwise unanswered user message.
-                let last_boundary = s
-                    .record
-                    .tool_availability
-                    .last()
-                    .map(|a| a.after_message_id.as_str());
-                while end > 0
-                    && Some(s.record.messages[end - 1].id()) != last_boundary
-                    && (matches!(&s.record.messages[end - 1], Message::User { .. })
-                        || s.record.messages[end - 1].is_compaction())
-                {
+                // Leave this decision's fresh input out of the summary, without
+                // rewinding past earlier requests or splitting a tool batch.
+                let from = s.active.as_ref().unwrap().unrequested_from;
+                while end > from && matches!(&s.record.messages[end - 1], Message::User { .. }) {
                     end -= 1;
                 }
             }
@@ -1506,7 +1522,7 @@ impl Conversation {
                     Err(Error::Invalid("There is no completed history to compact."))
                 };
             }
-            let mut request = self.turn_request(&mut s.record, end, cancel);
+            let mut request = self.turn_request(&s.record, end, cancel, false);
             request.effort = None;
             (request, ReplayMedia::snapshot(&s.record, end, end)?)
         };
@@ -1571,16 +1587,19 @@ impl Conversation {
             // The call was issued even when its execution failed or was interrupted.
             *status = MessageStatus::Completed;
             let (outcome, text) = match &result {
-                Ok(()) => (ToolOutcome::Completed, "Conversation history compacted."),
+                Ok(()) => (
+                    ToolOutcome::Completed,
+                    "Conversation history compacted.".into(),
+                ),
                 Err(_) if cancel.is_cancelled() => {
-                    (ToolOutcome::Interrupted, "Compaction interrupted.")
+                    (ToolOutcome::Interrupted, "Compaction interrupted.".into())
                 }
-                Err(_) => (ToolOutcome::Failed, "Compaction failed."),
+                Err(error) => (ToolOutcome::Failed, error.to_string()),
             };
             s.record.messages.push(Message::Tool {
                 id: new_id(),
                 call_id,
-                text: text.into(),
+                text,
                 outcome,
                 details: None,
             });
@@ -1643,12 +1662,10 @@ impl Conversation {
         {
             return Err(Error::Busy);
         }
-        if files.iter().any(|file| {
-            !s.record
-                .resources
-                .iter()
-                .any(|r| r.id == file.id && r.kind == ResourceKind::File && r.call_id.is_empty())
-        }) {
+        if files
+            .iter()
+            .any(|file| !Self::attached_files(&s.record).any(|f| f == file))
+        {
             return Err(Error::Invalid("File is not owned by this conversation."));
         }
         if images
@@ -1666,6 +1683,7 @@ impl Conversation {
         if !audio.is_empty() {
             s.record.version = s.record.version.max(13);
         }
+        s.record.uploads.retain(|f| !files.contains(f));
         s.record.pending_input.push(Message::User {
             audio_account: audio_target
                 .filter(|_| !audio.is_empty())
@@ -1677,8 +1695,8 @@ impl Conversation {
             id: id.clone(),
             text,
         });
-        // Steering is additive. Only an explicit approval decision or cancellation
-        // may resolve an outstanding action; new input is consumed by the next step.
+        // Steering cannot resolve an outstanding action. It takes effect before
+        // the next call begins, with user input following all matching results.
         self.emit(
             &s,
             EventKind::Input {
@@ -1801,9 +1819,6 @@ impl Conversation {
             if state.storage_error.is_some() {
                 return Err(Error::Storage);
             }
-            if state.record.resources.len() + state.record.cleanup_resources.len() >= 4096 {
-                return Err(Error::Invalid("Too many conversation resources."));
-            }
             state.record.resources.push(resource);
             state.updating = true;
         }
@@ -1862,23 +1877,25 @@ impl Conversation {
     async fn checkpoint(&self, terminal: Option<OperationState>) -> Result<()> {
         // The runner and live mutations share ordered, fresh snapshots.
         let _checkpoint = self.checkpoint_lock.lock().await;
-        let mut record = {
+        let snapshot = {
             let s = self.state();
             if s.storage_error.is_some() {
                 return Err(Error::Storage);
             }
-            s.record.clone()
+            self.persist
+                .as_ref()
+                .map(|persist| (persist, s.record.clone()))
         };
-        if let Some(state) = terminal
-            && let Some(op) = &mut record.operation
-        {
-            op.state = state;
-        }
-        if let Some(persist) = &self.persist
-            && persist.save(record).await.is_err()
-        {
-            self.state().storage_failed();
-            return Err(Error::Storage);
+        if let Some((persist, mut record)) = snapshot {
+            if let Some(state) = terminal
+                && let Some(op) = &mut record.operation
+            {
+                op.state = state;
+            }
+            if persist.save(record).await.is_err() {
+                self.state().storage_failed();
+                return Err(Error::Storage);
+            }
         }
         // Keep later checkpoints from persisting a pre-terminal operation.
         if let Some(terminal) = terminal
@@ -1888,16 +1905,32 @@ impl Conversation {
         }
         Ok(())
     }
+    fn empty_stream(record: &ConversationRecord) -> bool {
+        matches!(record.messages.last(), Some(Message::Assistant {
+            status: MessageStatus::Streaming, text, calls, ..
+        }) if text.trim().is_empty() && calls.is_empty())
+    }
     async fn run(
         &self,
         cancel: CancellationToken,
         compact_only: bool,
         title_input: Option<(String, String)>,
+        refresh_guide: Option<String>,
     ) -> Operation {
         let result = AssertUnwindSafe(async {
             self.checkpoint(None).await?;
             self.diagnostic(DiagnosticEvent::OperationStarted, None, None)
                 .await;
+            if let Some(workspace) = refresh_guide {
+                check_cancel(&cancel)?;
+                let guide = crate::workspace_instructions::load(workspace).await?;
+                self.state()
+                    .record
+                    .configuration
+                    .as_mut()
+                    .unwrap()
+                    .workspace_instructions = guide;
+            }
             if compact_only {
                 self.compact_history(&cancel, false).await?;
                 let respond = {
@@ -1952,17 +1985,7 @@ impl Conversation {
             if let Err(error) = &result
                 && (!cancel.is_cancelled() || *error == Error::Storage)
             {
-                s.record.operation.as_mut().unwrap().error = Some(match error {
-                    Error::Provider(_)
-                    | Error::ProviderDetailed { .. }
-                    | Error::Storage
-                    | Error::Invalid(
-                        media::UNSUPPORTED_AUDIO
-                        | NATIVE_MEDIA_LIMIT
-                        | "Agent step limit reached. No further request was sent.",
-                    ) => error.to_string(),
-                    _ => "Provider operation failed or returned an incomplete response.".into(),
-                });
+                s.record.operation.as_mut().unwrap().error = Some(error.to_string());
             }
             // Invalidate before mutating any incomplete historical messages/results.
             if let Some(index) = s.record.messages.iter().position(|m| {
@@ -1978,6 +2001,11 @@ impl Conversation {
                 )
             }) {
                 s.prefixes.invalidate(index);
+            }
+            // A rejected request has no assistant reply. Keep real partial output, not
+            // an empty streaming placeholder that would invent a turn on replay.
+            if Self::empty_stream(&s.record) {
+                s.record.messages.pop();
             }
             // Panics from an embedded provider cannot leave a streaming message in terminal state.
             for m in &mut s.record.messages {
@@ -2058,29 +2086,34 @@ impl Conversation {
         }
         let model = self.state().record.model.clone();
         self.provider.prepare_model(&model, cancel.clone()).await?;
-        let max_steps = self.state().record.max_steps;
+        let mut remaining = self
+            .state()
+            .record
+            .decision_budget
+            .map(std::num::NonZeroUsize::get);
         // Bind to the recipient before the decision that can request inspection,
         // not to whichever account happens to be active after tool execution.
-        let account = self
-            .tools
-            .contains_key(INSPECT_MEDIA)
-            .then(|| self.provider.audio_account(&model))
-            .flatten();
+        let account = (self.tools.contains_key(INSPECT_MEDIA)
+            || self.tools.contains_key("inspect_file"))
+        .then(|| self.provider.audio_account(&model))
+        .flatten();
         let mut inspections = Inspections::default();
-        for step in 0..max_steps {
+        loop {
             check_cancel(cancel)?;
+            let answer_only = reserve_decision(&mut remaining)?;
             // Do not summarize away the result row before its one native delivery.
             if inspections.results.is_empty() {
                 self.compact_history(cancel, true).await?;
             }
-            let (calls, needs_continuation) = self.respond(cancel, inspections).await?;
+            let decision = self.respond(cancel, inspections, answer_only).await?;
             self.checkpoint(None).await?;
             check_cancel(cancel)?;
-            self.validate_tool_batch(&calls, step + 1 < max_steps)?;
+            self.validate_tool_batch(&decision.calls)?;
             inspections = Inspections::new(account.clone());
-            self.execute_calls(&calls, cancel, &mut inspections).await?;
+            self.execute_calls(&decision, cancel, &mut inspections)
+                .await?;
             check_cancel(cancel)?;
-            if calls.is_empty() && !needs_continuation {
+            if decision.calls.is_empty() && !decision.needs_continuation {
                 let mut s = self.state();
                 if s.record.pending_input.is_empty() {
                     // Linearize settlement against steering under the same lock.
@@ -2089,22 +2122,20 @@ impl Conversation {
                 }
             }
         }
-        Err(Error::Invalid(
-            "Agent step limit reached. No further request was sent.",
-        ))
     }
     async fn respond(
         &self,
         cancel: &CancellationToken,
         inspections: Inspections,
-    ) -> Result<(Vec<ToolCall>, bool)> {
-        let (request, media, index, known) = {
+        answer_only: bool,
+    ) -> Result<Decision> {
+        let (mut request, media, index, mut known) = {
             let mut s = self.state();
             // Include input accepted during compaction too. This lock establishes
             // which instructions belong to the response that is about to start.
             self.inject_pending_input(&mut s);
             let end = s.record.messages.len();
-            let request = self.turn_request(&mut s.record, end, cancel);
+            let request = self.turn_request(&s.record, end, cancel, answer_only);
             let from = s.active.as_ref().unwrap().unrequested_from;
             let mut media = ReplayMedia::snapshot(&s.record, end, from)?;
             media.inspections = inspections;
@@ -2114,11 +2145,10 @@ impl Conversation {
                 .messages
                 .iter()
                 .flat_map(|m| match m {
-                    Message::Assistant { calls, .. } => {
-                        calls.iter().map(|c| c.id.clone()).collect()
-                    }
-                    _ => Vec::new(),
+                    Message::Assistant { calls, .. } => calls.as_slice(),
+                    _ => &[],
                 })
+                .map(|call| call.id.clone())
                 .collect();
             let index = s.record.messages.len();
             s.record.messages.push(Message::Assistant {
@@ -2131,185 +2161,148 @@ impl Conversation {
             (request, media, index, known)
         };
         let mut metadata = None;
-        let response: Result<(Vec<ToolCall>, bool)> = async {
+        let response: Result<Decision> = async {
             self.checkpoint(None).await?;
             check_cancel(cancel)?;
             self.diagnostic(DiagnosticEvent::ResponseStarted, Some(index), None)
                 .await;
-            let illustration_offered = request.tools.iter().any(|tool| tool.name == ILLUSTRATION_TOOL_NAME);
-            let mut retry_request = Some(request.clone());
-            let mut attempt_request = request;
+            self.resolve_media(&mut request, &media, false).await?;
+            check_cancel(cancel)?;
+            let offered: HashSet<_> = request.tools.iter().map(|d| d.name.clone()).collect();
+            let mut stream = self.provider.stream(request);
+            let mut calls = vec![];
+            let mut last_save: Option<Instant> = None;
             loop {
-                self.resolve_media(&mut attempt_request, &media, false).await?;
-                if let Some(retry) = &mut retry_request {
-                    // Inspections are already retained for this decision and must be re-gated.
-                    retry.images = attempt_request.images.iter()
-                        .filter(|(i, _)| !media.inspections.results.contains_key(&attempt_request.message_ids[**i]))
-                        .map(|(&i, images)| (i, images.clone())).collect();
-                }
-                let mut known = known.clone();
-                let result = async {
-                    check_cancel(cancel)?;
-                    let mut stream = self.provider.stream(attempt_request);
-                    let mut calls = vec![];
-                    let mut last_save: Option<Instant> = None;
-                    loop {
-                        let event = tokio::select! {
-                            biased;
-                            _ = self.input_arrived.notified() => { self.checkpoint(None).await?; continue; }
-                            event = stream.next() => event,
+                let event = tokio::select! {
+                    biased;
+                    _ = self.input_arrived.notified() => { self.checkpoint(None).await?; continue; }
+                    event = stream.next() => event,
+                };
+                let Some(event) = event else {
+                    break;
+                };
+                check_cancel(cancel)?;
+                // Only structured provider failures may supply provider text.
+                // Tool errors are public at the tool boundary, not on this stream.
+                match event.map_err(|error| match error {
+                    Error::Tool(_) => Error::Provider(crate::ProviderFailure::Response),
+                    other => other,
+                })? {
+                    ProviderEvent::ResponseGap => {
+                        self.set_response_activity(index, ResponseActivity::Gap, cancel)?
+                    }
+                    ProviderEvent::ToolArgumentActivity => {
+                        self.set_response_activity(index, ResponseActivity::ToolArguments, cancel)?;
+                    }
+                    ProviderEvent::TextSnapshot(value) => {
+                        let mut s = self.text_state();
+                        // A final snapshot can repeat or trim the paragraph preceding a call.
+                        if s.response_activity.is_some()
+                            && !s.record.messages[index]
+                                .text()
+                                .starts_with(value.trim_end())
+                        {
+                            s.response_activity = None;
+                        }
+                        s.prefixes.invalidate(index);
+                        let Message::Assistant { text, .. } = &mut s.record.messages[index] else {
+                            unreachable!()
                         };
-                        let Some(event) = event else {
-                            break;
-                        };
-                        check_cancel(cancel)?;
-                        match event? {
-                            ProviderEvent::ResponseGap => self.set_response_activity(index, ResponseActivity::Gap, cancel)?,
-                            ProviderEvent::ToolArgumentActivity(activity) => {
-                                let activity = if illustration_offered { activity } else { ToolArgumentActivity::Generic };
-                                self.set_response_activity(index, ResponseActivity::ToolArguments(activity), cancel)?;
-                            }
-                            ProviderEvent::TextSnapshot(value) => {
-                                let mut s = self.text_state();
-                                // A final snapshot can repeat or trim the paragraph preceding a call.
-                                if s.response_activity.is_some() && !s.record.messages[index].text().starts_with(value.trim_end()) {
-                                    s.response_activity = None;
-                                }
-                                s.prefixes.invalidate(index);
-                                let Message::Assistant { text, .. } = &mut s.record.messages[index] else {
-                                    unreachable!()
-                                };
-                                *text = value;
+                        *text = value;
+                        self.changed(&s, index);
+                    }
+                    ProviderEvent::Text(delta) => {
+                        {
+                            let mut s = self.text_state();
+                            let resumed_text =
+                                s.response_activity.is_some() && !delta.trim().is_empty();
+                            s.prefixes.invalidate(index);
+                            let Message::Assistant { id, text, .. } = &mut s.record.messages[index]
+                            else {
+                                unreachable!()
+                            };
+                            text.push_str(&delta);
+                            let message_id = id.clone();
+                            self.emit(&s, EventKind::Text { message_id, delta });
+                            if resumed_text {
+                                // Text events are delta-only; publish the cleared phase once.
+                                s.response_activity = None;
                                 self.changed(&s, index);
                             }
-                            ProviderEvent::Text(delta) => {
-                                {
-                                    let mut s = self.text_state();
-                                    let resumed_text = s.response_activity.is_some() && !delta.trim().is_empty();
-                                    s.prefixes.invalidate(index);
-                                    let Message::Assistant { id, text, .. } = &mut s.record.messages[index]
-                                    else {
-                                        unreachable!()
-                                    };
-                                    text.push_str(&delta);
-                                    let message_id = id.clone();
-                                    self.emit(&s, EventKind::Text { message_id, delta });
-                                    if resumed_text {
-                                        // Text events are delta-only; publish the cleared phase once.
-                                        s.response_activity = None;
-                                        self.changed(&s, index);
-                                    }
-                                }
-                                if last_save.is_none_or(|time| time.elapsed() >= Duration::from_secs(1)) {
-                                    self.checkpoint(None).await?;
-                                    last_save = Some(Instant::now());
-                                }
-                            }
-                            ProviderEvent::ToolCall(call) => {
-                                if call.id.is_empty()
-                                    || call.id.starts_with("compaction:")
-                                    || call.name.is_empty()
-                                    || !known.insert(call.id.clone())
-                                    || calls.len() >= 64
-                                {
-                                    return Err(Error::Provider(ProviderFailure::MalformedResponse));
-                                }
-                                calls.push(call);
-                            }
-                            ProviderEvent::Metadata { state, usage } => {
-                                if usage.as_ref().is_some_and(|usage| !usage.valid()) {
-                                    return Err(Error::Provider(ProviderFailure::MalformedResponse));
-                                }
-                                if metadata.is_some()
-                                    || state.as_ref().is_some_and(|state| !valid_provider_state(state))
-                                {
-                                    return Err(Error::Provider(ProviderFailure::MalformedResponse));
-                                }
-                                metadata = Some((state, usage));
-                            }
-                            end @ (ProviderEvent::Done | ProviderEvent::Continue) => {
-                                check_cancel(cancel)?;
-                                return Ok((calls, matches!(end, ProviderEvent::Continue)));
-                            }
+                        }
+                        if last_save.is_none_or(|time| time.elapsed() >= Duration::from_secs(1)) {
+                            self.checkpoint(None).await?;
+                            last_save = Some(Instant::now());
                         }
                     }
-                    Err(Error::Provider(ProviderFailure::StreamEnded))
+                    ProviderEvent::ToolCall(call) => {
+                        if call.id.trim().is_empty()
+                            || call.id.starts_with("compaction:")
+                            || call.name.trim().is_empty()
+                            || !call.arguments.values().all(|arg| valid_json_depth(arg, 1))
+                            || !known.insert(call.id.clone())
+                            || calls.len() >= 64
+                        {
+                            return Err(Error::Provider(ProviderFailure::MalformedResponse));
+                        }
+                        calls.push(call);
+                    }
+                    ProviderEvent::Metadata { state, usage } => {
+                        if usage.as_ref().is_some_and(|usage| !usage.valid()) {
+                            return Err(Error::Provider(ProviderFailure::MalformedResponse));
+                        }
+                        if metadata.is_some()
+                            || state
+                                .as_ref()
+                                .is_some_and(|state| !valid_provider_state(state))
+                        {
+                            return Err(Error::Provider(ProviderFailure::MalformedResponse));
+                        }
+                        metadata = Some((state, usage));
+                    }
+                    end @ (ProviderEvent::Done | ProviderEvent::Continue) => {
+                        check_cancel(cancel)?;
+                        let needs_continuation = matches!(end, ProviderEvent::Continue);
+                        if !needs_continuation
+                            && calls.is_empty()
+                            && self.state().record.messages[index].text().trim().is_empty()
+                        {
+                            if let Some((_, Some(usage))) = &metadata {
+                                self.state().record.usage = Some(usage.clone());
+                            }
+                            return Err(Error::Provider(ProviderFailure::EmptyResponse));
+                        }
+                        return Ok(Decision {
+                            calls,
+                            offered,
+                            needs_continuation,
+                        });
+                    }
                 }
-                .await;
-                let reason = match &result {
-                    Err(Error::Provider(reason) | Error::ProviderDetailed { reason, .. }) => reason,
-                    _ => return result,
-                };
-                let Some(next_request) = retry_request.take().filter(|_| {
-                    !cancel.is_cancelled() && matches!(reason,
-                        ProviderFailure::Response
-                        | ProviderFailure::EmptyResponse
-                        | ProviderFailure::IncompleteResponse
-                        | ProviderFailure::FailedResponse
-                        | ProviderFailure::StreamEnded
-                        | ProviderFailure::MalformedResponse
-                        | ProviderFailure::UnexpectedContentType
-                    )
-                }) else {
-                    return result;
-                };
-                self.diagnostic(DiagnosticEvent::ResponseFailed, Some(index), result.as_ref().err())
-                    .await;
-                check_cancel(cancel)?;
-                // Retry the same decision, not a new step. No staged calls or
-                // metadata survive, and the partial reply is not part of the request.
-                metadata = None;
-                {
-                    let mut s = self.text_state();
-                    s.response_activity = None;
-                    s.prefixes.invalidate(index);
-                    let Message::Assistant { text, .. } = &mut s.record.messages[index] else {
-                        unreachable!()
-                    };
-                    text.clear();
-                    self.changed(&s, index);
-                }
-                self.checkpoint(None).await?;
-                check_cancel(cancel)?;
-                self.diagnostic(DiagnosticEvent::ResponseStarted, Some(index), None)
-                    .await;
-                check_cancel(cancel)?;
-                attempt_request = next_request;
             }
+            Err(Error::Provider(ProviderFailure::StreamEnded))
         }
         .await;
         {
             let mut s = self.state();
-            // End transient activity with this attempt, before any approval or execution.
             s.response_activity = None;
-            // Provider state and the finalized reply must be visible atomically:
-            // a concurrent checkpoint must not pair completed opaque output with
-            // a streaming reply that recovery would mark incomplete.
-            if let Some((state, usage)) = metadata.filter(|_| response.is_ok()) {
-                s.record.provider_state = state;
-                // Preserve the last measurement when this response reports none.
-                if usage.is_some() {
-                    s.record.usage = usage;
-                }
-            }
-            s.prefixes.invalidate(index);
-            let Message::Assistant { calls, status, .. } = &mut s.record.messages[index] else {
-                unreachable!()
-            };
-            match &response {
-                Ok((batch, _)) => {
-                    *calls = batch.clone();
-                    *status = MessageStatus::Completed;
-                }
-                Err(_) => {
-                    *status = if cancel.is_cancelled() {
-                        MessageStatus::Interrupted
-                    } else {
-                        MessageStatus::Failed
+            // Finalize calls and opaque provider output atomically. Failed streams
+            // never publish staged calls or metadata; run settles their partial text.
+            if let Ok(decision) = &response {
+                if let Some((state, usage)) = metadata {
+                    s.record.provider_state = state;
+                    if usage.is_some() {
+                        s.record.usage = usage;
                     }
                 }
+                s.prefixes.invalidate(index);
+                let Message::Assistant { calls, status, .. } = &mut s.record.messages[index] else {
+                    unreachable!()
+                };
+                *calls = decision.calls.clone();
+                *status = MessageStatus::Completed;
+                self.changed(&s, index);
             }
-            self.changed(&s, index);
         }
         self.diagnostic(
             match &response {
@@ -2373,107 +2366,58 @@ impl Conversation {
         }
         Ok(decision)
     }
-    fn validate_tool_batch(&self, calls: &[ToolCall], has_continuation: bool) -> Result<()> {
+    fn validate_tool_batch(&self, calls: &[ToolCall]) -> Result<()> {
         let standalone = calls.iter().any(|call| {
             self.tools.get(&call.name).is_some_and(|tool| {
                 tool.execution_policy() == ToolExecutionPolicy::StandaloneWithContinuation
             })
         });
-        if standalone {
-            if calls.len() != 1 {
-                return Err(Error::Invalid(
-                    "This tool requires a standalone response. No tools were executed.",
-                ));
-            }
-            if !has_continuation {
-                return Err(Error::Invalid(
-                    "Agent step limit reached. No further request was sent.",
-                ));
-            }
+        if standalone && calls.len() != 1 {
+            return Err(Error::Invalid(
+                "This tool requires a standalone response. No tools were executed.",
+            ));
         }
         Ok(())
     }
     async fn execute_calls(
         &self,
-        calls: &[ToolCall],
+        decision: &Decision,
         cancel: &CancellationToken,
         inspections: &mut Inspections,
     ) -> Result<()> {
-        for call in calls {
+        let mut redirected = false;
+        for call in &decision.calls {
             let mut media = None;
             let mut outcome = ToolOutcome::NotExecuted;
             let mut details = None;
             let mut text = "Not executed: operation interrupted.".to_string();
-            // Finish calls from the current response before injecting steering.
-            // Input must not invalidate preparation, approval or execution in flight.
+            // Once preparation starts, only Stop or an approval decision can interrupt
+            // this action. Close the rest of the batch in order before promoting input.
+            redirected |= !self.state().record.pending_input.is_empty();
             if !cancel.is_cancelled() {
-                if !self.state().record.metadata.tool_enabled(&call.name) {
-                    outcome = ToolOutcome::NotExecuted;
-                    text = "Tool is disabled for this session. Nothing was executed.".into();
+                if redirected {
+                    text = "Not executed: new user input arrived.".into();
+                } else if !decision.offered.contains(&call.name) {
+                    text = "Not executed: tool was not offered for this request.".into();
                 } else if let Some(tool) = self.tools.get(&call.name) {
                     let mut started = false;
                     let action = AssertUnwindSafe(async {
-                        let context = {
-                            let state = self.state();
-                            let record = &state.record;
-                            let owned: HashSet<_> = record
-                                .resources
-                                .iter()
-                                .filter(|r| r.kind == ResourceKind::Image)
-                                .map(|r| r.id.as_str())
-                                .collect();
-                            let available_images = record
-                                .messages
-                                .iter()
-                                .flat_map(Message::images)
-                                .filter(|image| owned.contains(image.id.as_str()))
-                                .cloned()
-                                .collect();
-                            let available_files = if call.name == INSPECT_MEDIA
-                                || (cfg!(target_os = "macos") && call.name == "shell")
-                            {
-                                // User-message files are validated against resource ownership on
-                                // submission and restoration. Unsubmitted or queued uploads are
-                                // not part of these consumed messages.
-                                record
-                                    .messages
-                                    .iter()
-                                    .flat_map(|message| match message {
-                                        Message::User { files, .. } => files.as_slice(),
-                                        _ => &[],
-                                    })
-                                    .cloned()
-                                    .collect()
-                            } else {
-                                vec![]
-                            };
-                            ToolContext {
-                                available_images,
-                                available_files,
-                                session_files: SessionFiles::from_record(record)?,
-                                conversation_id: self.id.clone(),
-                                capture_preview: None,
-                                operation_id: record.operation.as_ref().unwrap().id.clone(),
-                                search_model: record
-                                    .configuration
-                                    .as_ref()
-                                    .unwrap()
-                                    .settings
-                                    .search_model
-                                    .clone(),
-                                call_id: call.id.clone(),
-                                model: record.model.clone(),
-                                workspace: record.workspace.clone(),
-                                cancel: cancel.clone(),
-                            }
-                        };
-                        if !tool.available(&context) {
-                            return Ok((
+                        // Tools resolve paths against the session and workspace. Do not
+                        // rebuild a list of the entire turn's attachments for each call.
+                        let mut context = self.turn_context(&self.state().record, cancel);
+                        context.call_id.clone_from(&call.id);
+                        let unavailable = || {
+                            (
                                 ToolOutcome::NotExecuted,
-                                "Tool is currently unavailable. Nothing was executed.".into(),
-                            ));
+                                "Tool is currently unavailable. Nothing was executed.".to_owned(),
+                            )
+                        };
+                        if !self.tool_enabled(&self.state().record, &call.name, &context) {
+                            return Ok(unavailable());
                         }
-                        let prepared = tool.prepare(call.arguments.clone(), context).await?;
+                        let prepared = tool
+                            .prepare(call.arguments.clone(), context.clone())
+                            .await?;
                         check_cancel(cancel)?;
                         // Read once per call: updates do not resolve an approval or revoke authorization.
                         let auto_approve = self
@@ -2500,30 +2444,28 @@ impl Conversation {
                                 "User denied this action. Nothing was executed.".into(),
                             ));
                         }
+                        let _boundary=tokio::select!{biased; _=cancel.cancelled()=>return Err(Error::Cancelled), guard=self.file_boundary.lock()=>guard};
+                        // Capability can change while preparing or waiting for approval.
+                        if !self.tool_enabled(&self.state().record, &call.name, &context) {
+                            return Ok(unavailable());
+                        }
                         if asks_approval {
                             prepared.approval_granted()?;
                         }
                         {
                             let resources = prepared.resources();
                             let mut s = self.state();
-                            let mut ids: HashSet<_> = s
-                                .record
-                                .resources
-                                .iter()
-                                .chain(&s.record.cleanup_resources)
-                                .map(|r| r.id.clone())
-                                .collect();
-                            if s.record.resources.len()
-                                + s.record.cleanup_resources.len()
-                                + resources.len()
-                                > 4096
-                                || resources.iter().any(|r| {
-                                    !valid_id(&r.id)
-                                        || r.call_id != call.id
-                                        || !ids.insert(r.id.clone())
-                                })
-                            {
-                                return Err(Error::Internal);
+                            if !resources.is_empty() {
+                                let mut ids: HashSet<_> =
+                                    s.record.resources.iter().map(|r| r.id.as_str()).collect();
+                                for resource in &resources {
+                                    if !valid_id(&resource.id)
+                                        || resource.call_id != call.id
+                                        || !ids.insert(&resource.id)
+                                    {
+                                        return Err(Error::Internal);
+                                    }
+                                }
                             }
                             s.record.resources.extend(resources);
                             s.record.executing_tool_id = Some(call.id.clone());
@@ -2575,7 +2517,7 @@ impl Conversation {
                         // A known successful effect stays completed even if cancellation
                         // raced its return. The runner stops subsequent work separately.
                         let result = result.unwrap_or(Err(Error::Internal))?;
-                        if call.name == INSPECT_MEDIA {
+                        if matches!(call.name.as_str(), INSPECT_MEDIA | "inspect_file") {
                             media = result.media;
                         }
                         details = result.details;
@@ -2608,13 +2550,7 @@ impl Conversation {
                             } else {
                                 ToolOutcome::Failed
                             };
-                            text = if let Error::Tool(safe) = error {
-                                safe
-                            } else if started {
-                                "Action failed or was interrupted after execution began; it may have had effects.".into()
-                            } else {
-                                "Action did not execute. Preparation failed or the operation was interrupted.".into()
-                            };
+                            text = error.to_string();
                         }
                     }
                 } else {
@@ -2711,7 +2647,7 @@ mod tests {
     }
 
     #[test]
-    fn standalone_policy_requires_an_entire_response_and_a_continuation() {
+    fn standalone_policy_requires_an_entire_response() {
         let mut options = ConversationOptions::new(Arc::new(NoInference), "fake", "/test");
         options.tools = vec![
             Arc::new(PolicyTool {
@@ -2726,28 +2662,21 @@ mod tests {
         let c = Conversation::new(options, None).unwrap();
         let pause = policy_call("pause-1", "pause");
         let ordinary = policy_call("ordinary-1", "ordinary");
+        assert!(c.validate_tool_batch(std::slice::from_ref(&pause)).is_ok());
         assert!(
-            c.validate_tool_batch(std::slice::from_ref(&pause), true)
-                .is_ok()
-        );
-        assert!(
-            c.validate_tool_batch(std::slice::from_ref(&pause), false)
+            c.validate_tool_batch(&[pause.clone(), ordinary.clone()])
                 .is_err()
         );
         assert!(
-            c.validate_tool_batch(&[pause.clone(), ordinary.clone()], true)
+            c.validate_tool_batch(&[ordinary.clone(), pause.clone()])
                 .is_err()
         );
         assert!(
-            c.validate_tool_batch(&[ordinary.clone(), pause.clone()], true)
+            c.validate_tool_batch(&[pause, policy_call("pause-2", "pause")])
                 .is_err()
         );
-        assert!(
-            c.validate_tool_batch(&[pause, policy_call("pause-2", "pause")], true)
-                .is_err()
-        );
-        assert!(c.validate_tool_batch(&[ordinary], false).is_ok());
-        assert!(c.validate_tool_batch(&[], false).is_ok());
+        assert!(c.validate_tool_batch(&[ordinary]).is_ok());
+        assert!(c.validate_tool_batch(&[]).is_ok());
     }
 
     #[test]
@@ -3013,7 +2942,7 @@ mod tests {
             media: None,
             id: new_id(),
             name: "ordinary.wav".into(),
-            path: "/synthetic/ordinary.wav".into(),
+            path: "$SESSION/inputs/ordinary.wav".into(),
             byte_count: 1,
             sha256: "0".repeat(64),
         };
@@ -3059,6 +2988,29 @@ mod tests {
             Err(Error::Invalid(UNSUPPORTED_AUDIO))
         ));
         assert_eq!(c.record(), before);
+    }
+
+    #[tokio::test]
+    async fn uploading_past_4096_and_clearing_does_not_accumulate_a_cleanup_ledger() {
+        let c = Conversation::new(
+            ConversationOptions::new(Arc::new(NoInference), "fake", ""),
+            None,
+        )
+        .unwrap();
+        let file = || ResourceRef {
+            id: new_id(),
+            call_id: String::new(),
+            kind: ResourceKind::File,
+        };
+        c.state().record.resources = (0..4096).map(|_| file()).collect();
+        c.store_resource(file(), async { Ok(()) }).await.unwrap();
+        assert_eq!(c.resources().len(), 4097);
+        c.start_clear(vec![c.reserve_clear().unwrap()])
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(c.resources().is_empty());
     }
 
     #[test]

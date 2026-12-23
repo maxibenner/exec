@@ -3,7 +3,7 @@ use super::{ApiError, ApiResult, Host, LoopbackPeer, body_with_limit, identifier
 use crate::{
     Error, Result, check_cancel,
     content_fetch::{ContentFetcher, public_url},
-    core::MAX_IMAGE_BYTES,
+    core::{Conversation, ImageData, MAX_IMAGE_BYTES},
     images::validate_image,
     storage::unchanged,
 };
@@ -42,37 +42,103 @@ pub(super) async fn read_response(
         ));
     }
     identifier(id)?;
-    let permit = host
-        .markdown_images
-        .admit()
-        .map_err(|_| ApiError::rejected(503, "Markdown image capacity is full."))?;
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Input {
         source: String,
     }
     let input: Input = body_with_limit(request, cancel, 32 * 1024).await?;
-    let workspace = host.options.manager.conversation_workspace(id)?;
-    let (json, permit) = host
-        .markdown_images
-        .load(
-            input.source,
-            workspace,
-            cancel,
-            permit,
-            ImageResponse::Desktop,
+    deliver(
+        host,
+        id,
+        input.source,
+        ImageResponse::Desktop,
+        cancel,
+        |conversation, _| Some(conversation.workspace()),
+    )
+    .await
+}
+
+/// The two routes have different authority, but share the queue, file and URL
+/// readers, validation, and response lifetime. Check policy *after* waiting so
+/// a queued read cannot outlive revocation or a cleared message.
+pub(super) async fn deliver(
+    host: &Host,
+    cid: &str,
+    source: String,
+    output: ImageResponse,
+    cancel: &CancellationToken,
+    authorize: impl FnOnce(&Conversation, &str) -> Option<String>,
+) -> ApiResult<Response<Body>> {
+    let reads = &host.markdown_images;
+    let permit = tokio::select! { biased;
+        _ = cancel.cancelled() => return Err(ApiError::rejected(408, "Request interrupted.")),
+        permit = reads.slots.clone().acquire_owned() => permit.map_err(|_| Error::Closed)?,
+    };
+    let conversation = host.options.manager.get(cid)?;
+    let missing = || ApiError::rejected(404, "Message image unavailable.");
+    let workspace = authorize(&conversation, &source).ok_or_else(missing)?;
+    let input = if let Some(id) = source.strip_prefix("asset:") {
+        identifier(id)?;
+        let id = id.to_ascii_lowercase();
+        if matches!(output, ImageResponse::Dimensions) {
+            let image = conversation.downloadable_image(&id).ok_or_else(missing)?;
+            return Ok(bounded_json(dimensions(image.width, image.height)?, permit));
+        }
+        Source::Native(
+            conversation
+                .download_image(&id)
+                .await?
+                .ok_or_else(missing)?,
         )
-        .await
-        .map_err(|error| match error {
-            Error::Cancelled => ApiError::rejected(408, "Request interrupted."),
-            Error::Invalid(message) => ApiError::rejected(400, message),
-            Error::Tool(message) => ApiError::uncertain(502, message),
-            other => other.into(),
-        })?;
+    } else if is_https(&source) {
+        if source.contains('\\') || public_url(&source).is_err() {
+            return Err(ApiError::rejected(
+                400,
+                "Use a public HTTPS image URL without credentials on port 443.",
+            ));
+        }
+        if matches!(output, ImageResponse::Dimensions) {
+            // No DNS, HEAD or redirects just to lay out a remote image.
+            return Ok(bounded_json(b"{}".to_vec(), permit));
+        }
+        let bytes = reads
+            .fetcher
+            .fetch_image(&source, cancel)
+            .await
+            .map_err(|err| match err {
+                Error::Cancelled => ApiError::uncertain(408, "Request interrupted."),
+                Error::Tool(message) if matches!(output, ImageResponse::Desktop) => {
+                    ApiError::uncertain(502, message)
+                }
+                _ => ApiError::uncertain(502, "Image download failed."),
+            })?;
+        Source::Downloaded(bytes)
+    } else {
+        Source::Local(reads.local_path(
+            &source,
+            Path::new(&workspace),
+            &conversation.session_dir(),
+        )?)
+    };
+    let (json, permit) =
+        encode_with_permit(permit, cancel, move |token| input.encode(output, &token))
+            .await
+            .map_err(|error| match error {
+                Error::Cancelled => ApiError::uncertain(408, "Request interrupted."),
+                Error::Invalid(message) => ApiError::rejected(400, message),
+                other => other.into(),
+            })?;
     Ok(bounded_json(json, permit))
 }
 
-pub(super) fn bounded_json(json: Vec<u8>, permit: OwnedSemaphorePermit) -> Response<Body> {
+fn dimensions(width: u32, height: u32) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(
+        &serde_json::json!({"width":width,"height":height}),
+    )?)
+}
+
+fn bounded_json(json: Vec<u8>, permit: OwnedSemaphorePermit) -> Response<Body> {
     // Keep capacity until the client consumes the response (or disconnects).
     let length = json.len();
     let json = bytes::Bytes::from(json);
@@ -92,10 +158,9 @@ pub(super) fn bounded_json(json: Vec<u8>, permit: OwnedSemaphorePermit) -> Respo
 }
 
 pub(super) struct MarkdownImages {
-    pub(super) workspace_tools: bool,
+    workspace_tools: bool,
     pub(super) fetcher: ContentFetcher,
     slots: Arc<Semaphore>,
-    pub(super) stream_slots: Arc<Semaphore>,
 }
 
 impl MarkdownImages {
@@ -104,92 +169,84 @@ impl MarkdownImages {
             workspace_tools,
             fetcher: ContentFetcher::default(),
             slots: Arc::new(Semaphore::new(2)),
-            stream_slots: Arc::new(Semaphore::new(2)),
         }
     }
 
-    pub(super) fn admit(&self) -> Result<OwnedSemaphorePermit> {
-        self.slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::Busy)
-    }
-
-    pub(super) async fn load(
-        &self,
-        source: String,
-        workspace: String,
-        cancel: &CancellationToken,
-        permit: OwnedSemaphorePermit,
-        output: ImageResponse,
-    ) -> Result<(Vec<u8>, OwnedSemaphorePermit)> {
-        check_cancel(cancel)?;
-        let source = Source::parse(source, self.workspace_tools && !workspace.is_empty())?;
-        if matches!(
-            (&source, output),
-            (Source::Https(_), ImageResponse::Dimensions)
-        ) {
-            // No resolver, request (including HEAD), or redirect for passive layout.
-            return Ok((b"{}".to_vec(), permit));
+    /// Both clients send the once-decoded path. Markdown is not a shell:
+    /// even absolute paths have to stay under one of the selected roots.
+    fn local_path(&self, text: &str, workspace: &Path, session: &Path) -> Result<PathBuf> {
+        if text.is_empty()
+            || text.chars().any(char::is_control)
+            || text.contains('\\')
+            || text.ends_with('/')
+            || text.ends_with("/.")
+            || text.contains("//")
+            || reqwest::Url::parse(text).is_ok()
+        {
+            return Err(Error::Invalid("Invalid image path."));
         }
-        enum Input {
-            Local(PathBuf),
-            Downloaded(Vec<u8>),
-        }
-        let input = match source {
-            Source::Https(url) => Input::Downloaded(self.fetcher.fetch_image(&url, cancel).await?),
-            Source::Local(path) => Input::Local(path),
+        let text = text.strip_prefix("./").unwrap_or(text);
+        let cwd = if workspace.as_os_str().is_empty() {
+            session
+        } else {
+            workspace
         };
-        encode_with_permit(permit, cancel, move |worker_cancel| {
-            let bytes = match input {
-                Input::Local(path) => read_local(
-                    &path,
-                    Path::new(&workspace),
-                    MAX_IMAGE_BYTES,
-                    &worker_cancel,
-                )
-                .map_err(|error| match error {
-                    Error::Internal => Error::Invalid(
-                        "Could not read the image as a regular workspace file without symlinks.",
-                    ),
-                    other => other,
-                })?,
-                Input::Downloaded(bytes) => bytes,
-            };
-            check_cancel(&worker_cancel)?;
-            let (media, width, height) = validate_image(&bytes).map_err(|_| {
-                Error::Invalid(
-                    "Image must be a valid non-animated PNG or JPEG within image limits.",
-                )
-            })?;
-            check_cancel(&worker_cancel)?;
-            #[derive(Serialize)]
-            struct Payload {
-                base64: String,
+        let path = if let Some(relative) = text.strip_prefix("$SESSION/") {
+            session.join(relative)
+        } else if let Some(relative) = text.strip_prefix("$WORKSPACE/") {
+            workspace.join(relative)
+        } else {
+            cwd.join(text)
+        };
+        let in_session = session.is_absolute() && path.starts_with(session);
+        let in_workspace =
+            self.workspace_tools && workspace.is_absolute() && path.starts_with(workspace);
+        if !(in_session || in_workspace)
+            || path.components().any(|part| part == Component::ParentDir)
+        {
+            return Err(Error::Invalid(
+                "Image path outside the session or workspace.",
+            ));
+        }
+        Ok(path)
+    }
+}
+
+enum Source {
+    Local(PathBuf),
+    Downloaded(Vec<u8>),
+    Native(ImageData),
+}
+
+impl Source {
+    fn encode(self, output: ImageResponse, cancel: &CancellationToken) -> Result<Vec<u8>> {
+        let bytes = match self {
+            Self::Native(pixels) => {
+                let image = pixels.image;
+                return output.encode(&image.media_type, image.width, image.height, || {
+                    pixels.base64
+                });
             }
-            let json = match output {
-                ImageResponse::Desktop => serde_json::to_vec(&Payload {
-                    base64: STANDARD.encode(bytes),
-                })?,
-                ImageResponse::Dimensions => {
-                    serde_json::to_vec(&serde_json::json!({"width":width,"height":height}))?
+            Self::Local(path) => read_local(&path, cancel).map_err(|error| match error {
+                Error::Internal => {
+                    Error::Invalid("Could not read the image as a regular file without symlinks.")
                 }
-                ImageResponse::Full => serde_json::to_vec(&ImagePayload {
-                    data: STANDARD.encode(bytes),
-                    media_type: media,
-                    width,
-                    height,
-                })?,
-            };
-            Ok(json)
-        })
-        .await
+                other => other,
+            })?,
+            Self::Downloaded(bytes) => bytes,
+        };
+        check_cancel(cancel)?;
+        let (media, width, height) = validate_image(&bytes).map_err(|_| {
+            Error::Invalid("Image must be a valid non-animated PNG or JPEG within image limits.")
+        })?;
+        check_cancel(cancel)?;
+        output.encode(media, width, height, || STANDARD.encode(bytes))
     }
 }
 
 /// The blocking worker retains its slot even if the request stops awaiting it.
 /// On success the same permit follows the encoded bytes into the response body.
-pub(super) async fn encode_with_permit(
+async fn encode_with_permit(
     permit: OwnedSemaphorePermit,
     cancel: &CancellationToken,
     encode: impl FnOnce(CancellationToken) -> Result<Vec<u8>> + Send + 'static,
@@ -216,13 +273,37 @@ pub(super) enum ImageResponse {
     Full,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct ImagePayload<'a> {
-    pub data: String,
-    pub media_type: &'a str,
-    pub width: u32,
-    pub height: u32,
+impl ImageResponse {
+    fn encode(
+        self,
+        media_type: &str,
+        width: u32,
+        height: u32,
+        base64: impl FnOnce() -> String,
+    ) -> Result<Vec<u8>> {
+        #[derive(Serialize)]
+        struct Desktop {
+            base64: String,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Full<'a> {
+            data: String,
+            media_type: &'a str,
+            width: u32,
+            height: u32,
+        }
+        Ok(match self {
+            Self::Desktop => serde_json::to_vec(&Desktop { base64: base64() })?,
+            Self::Dimensions => return dimensions(width, height),
+            Self::Full => serde_json::to_vec(&Full {
+                data: base64(),
+                media_type,
+                width,
+                height,
+            })?,
+        })
+    }
 }
 
 pub(super) fn is_https(text: &str) -> bool {
@@ -230,70 +311,7 @@ pub(super) fn is_https(text: &str) -> bool {
         .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
 }
 
-enum Source {
-    Https(String),
-    Local(PathBuf),
-}
-
-impl Source {
-    fn parse(text: String, workspace_tools: bool) -> Result<Self> {
-        if text.is_empty() || text.len() > 4096 || text.chars().any(char::is_control) {
-            return Err(Error::Invalid("Invalid image source."));
-        }
-        let invalid_url =
-            || Error::Invalid("Use a public HTTPS image URL without credentials on port 443.");
-        if is_https(&text) {
-            if text.contains('\\') {
-                return Err(invalid_url());
-            }
-            public_url(&text).map_err(|_| invalid_url())?;
-            return Ok(Self::Https(text));
-        }
-        let path = PathBuf::from(&text);
-        if path.is_absolute()
-            || text.contains('\\')
-            || text.ends_with('/')
-            || text.ends_with("/.")
-            || path.file_name().is_none()
-            || path.components().any(|part| part == Component::ParentDir)
-        {
-            return Err(Error::Invalid(
-                "Use a workspace-relative image file path without '..' or backslashes.",
-            ));
-        }
-        if text.contains("://") || reqwest::Url::parse(&text).is_ok() {
-            return Err(invalid_url());
-        }
-        if !workspace_tools {
-            return Err(Error::Invalid(
-                "Local Markdown images require workspace tools to be enabled.",
-            ));
-        }
-        Ok(Self::Local(path))
-    }
-}
-
-pub(super) fn read_local(
-    path: &Path,
-    workspace: &Path,
-    limit: usize,
-    cancel: &CancellationToken,
-) -> Result<Vec<u8>> {
-    check_cancel(cancel)?;
-    if !workspace.is_absolute()
-        || workspace
-            .components()
-            .any(|part| part == Component::ParentDir)
-    {
-        return Err(Error::Invalid(
-            "Local Markdown images require an absolute workspace directory.",
-        ));
-    }
-    if path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
-        return Err(Error::Invalid("Invalid workspace-relative path."));
-    }
-    let absolute = workspace.join(path);
-
+fn read_local(absolute: &Path, cancel: &CancellationToken) -> Result<Vec<u8>> {
     // Walk using directory descriptors from /, not by re-opening a path that
     // was previously checked. No intermediate or final symlink is followed.
     let mut directory = File::open("/")?;
@@ -306,7 +324,7 @@ pub(super) fn read_local(
         let name =
             CString::new(name.as_bytes()).map_err(|_| Error::Invalid("Invalid image path."))?;
         if components.peek().is_none() {
-            return read_regular(&directory, &name, limit, cancel);
+            return read_regular(&directory, &name, cancel);
         }
         directory = open_at(&directory, &name, libc::O_DIRECTORY)?;
     }
@@ -329,12 +347,7 @@ fn open_at(directory: &File, name: &CStr, flags: libc::c_int) -> io::Result<File
     Ok(unsafe { File::from_raw_fd(descriptor) })
 }
 
-fn read_regular(
-    directory: &File,
-    name: &CStr,
-    limit: usize,
-    cancel: &CancellationToken,
-) -> Result<Vec<u8>> {
+fn read_regular(directory: &File, name: &CStr, cancel: &CancellationToken) -> Result<Vec<u8>> {
     let invalid = || Error::Invalid("Source must be a regular file within the size limit.");
     let mut stat = MaybeUninit::<libc::stat>::uninit();
     // SAFETY: the live directory and name are borrowed; fstatat writes to stat on success.
@@ -357,7 +370,7 @@ fn read_regular(
     // Also check the opened file: the final name may have been replaced since fstatat.
     let file = open_at(directory, name, libc::O_NONBLOCK | libc::O_NOCTTY)?;
     let before = file.metadata()?;
-    if !before.is_file() || before.len() > limit as u64 {
+    if !before.is_file() || before.len() > MAX_IMAGE_BYTES as u64 {
         return Err(invalid());
     }
     let changed = || Error::Invalid("Image file changed during reading.");

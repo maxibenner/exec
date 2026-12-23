@@ -139,7 +139,9 @@ async fn local_images_load_decoded_paths_without_mutating_the_conversation_or_im
     assert_eq!(client.get(&c.id).await.unwrap(), c);
     assert_eq!(fs::read(&record).unwrap(), before);
     assert_eq!(
-        fs::read_dir(profile.path().join("images")).unwrap().count(),
+        fs::read_dir(profile.path().join("sessions").join(&c.id))
+            .unwrap()
+            .count(),
         0
     );
     assert_eq!(provider.count(), 0);
@@ -207,6 +209,8 @@ async fn deleting_chat_preserves_rendered_workspace_png_but_removes_uploaded_ima
         .unwrap();
     let managed_file = profile
         .path()
+        .join("sessions")
+        .join(&chat.id)
         .join("images")
         .join(format!("{}.jpg", upload.id));
     client
@@ -307,10 +311,11 @@ async fn legacy_imported_assets_still_load_and_fork_but_new_attach_calls_fail() 
     .record();
     let png = fixture(image::ImageFormat::Png);
     fs::write(workspace.path().join("legacy.png"), &png).unwrap();
-    let images = ImageStore::open(profile.path().join("images"))
+    let images = ImageStore::open(profile.path().join("sessions"))
         .await
         .unwrap();
     let image = images
+        .for_session(&record.id)
         .put(new_id(), "Imported image".into(), png.clone())
         .await
         .unwrap();
@@ -403,7 +408,7 @@ async fn legacy_imported_assets_still_load_and_fork_but_new_attach_calls_fail() 
                 assert!(matches!(
                     current.messages.iter().rev().nth(1),
                     Some(Message::Tool {
-                        outcome: ToolOutcome::Failed,
+                        outcome: ToolOutcome::NotExecuted,
                         details: None,
                         ..
                     })
@@ -422,23 +427,15 @@ async fn legacy_imported_assets_still_load_and_fork_but_new_attach_calls_fail() 
         for request in requests.iter() {
             assert!(request.tools.iter().all(|t| t.name != "attach_image"));
             assert!(request.images.is_empty());
-            for guidance in [
-                "asset:<uuid>",
-                "figures/plot%20final.png",
-                "https://example.com/image.png",
-                "contacts the host automatically when the image comes into view",
-            ] {
-                assert!(
-                    request.instructions.contains(guidance),
-                    "missing: {guidance}"
-                );
-            }
+            assert!(!request.instructions.contains("asset:<uuid>"));
         }
     }
     client.delete(&fork.id).await.unwrap();
     assert!(client.read_image(&image.id).await.is_err());
     assert_eq!(
-        fs::read_dir(profile.path().join("images")).unwrap().count(),
+        fs::read_dir(profile.path().join("sessions"))
+            .unwrap()
+            .count(),
         0
     );
     service.close().await.unwrap();

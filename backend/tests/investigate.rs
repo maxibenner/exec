@@ -106,16 +106,12 @@ async fn investigate_during_approval_cannot_run_parent_action_or_change_parent_o
                 assert!(r.instructions.contains(expected));
             }
             // Exactly the parent request prefix (no orphan/unfinished call, no steering),
-            // then a trusted empty availability and the private question as user data.
-            let end = r.messages.len() - 2;
+            // then the private question as user data.
+            let end = r.messages.len() - 1;
             assert_eq!(r.messages[..end], requests[0].messages);
             assert_eq!(r.message_ids[..end], requests[0].message_ids);
-            assert_eq!(
-                r.messages[end],
-                ContextMessage::ToolAvailability { enabled: vec![] }
-            );
             assert_eq!(r.message_ids.len(), r.messages.len());
-            let ContextMessage::User { text } = &r.messages[end + 1] else {
+            let ContextMessage::User { text } = &r.messages[end] else {
                 panic!()
             };
             assert_eq!(

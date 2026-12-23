@@ -4,9 +4,27 @@ use futures_util::{StreamExt, stream::BoxStream};
 fn invalid() -> Error {
     Error::Provider(ProviderFailure::Response)
 }
+// One assembled JSON frame per call, independent of tool name, scope and
+// escaping. Tool implementations validate their own decoded fields.
+pub(super) const MAX_ARGUMENT_BYTES: usize = 4 * 1024 * 1024;
+pub(super) fn tool_arguments(data: &str) -> Result<serde_json::Map<String, serde_json::Value>> {
+    if data.len() > MAX_ARGUMENT_BYTES {
+        return Err(invalid());
+    }
+    let value = serde_json::from_str(data).map_err(|_| invalid())?;
+    if !crate::core::valid_json_depth(&value, 0) {
+        return Err(invalid());
+    }
+    match value {
+        serde_json::Value::Object(args) => Ok(args),
+        _ => Err(invalid()),
+    }
+}
+
 /// Bounded framing only. No reconnection, inference retry, or EOF completion.
+/// Both adapters accept the same SSE envelope around an argument frame.
 pub fn read_sse(bytes: ByteStream) -> BoxStream<'static, Result<String>> {
-    read_sse_bounded(bytes, 256 * 1024, ProviderFailure::Response)
+    read_sse_bounded(bytes, 5 * 1024 * 1024, ProviderFailure::MalformedResponse)
 }
 pub fn read_sse_bounded(
     bytes: ByteStream,

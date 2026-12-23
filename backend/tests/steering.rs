@@ -8,7 +8,7 @@ use support::*;
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
-async fn steering_preserves_approvals_and_saves_input_until_calls_settle() {
+async fn steering_preserves_the_pending_approval_but_skips_the_next_call() {
     let provider = FakeProvider::new(vec![
         response(vec![call("a"), call("b"), ProviderEvent::Done]),
         answer(),
@@ -48,14 +48,12 @@ async fn steering_preserves_approvals_and_saves_input_until_calls_settle() {
     assert_eq!(effects.load(Ordering::SeqCst), 0);
     assert_eq!(provider.count(), 1);
     assert!(c.resolve_approval(&run.operation_id, &a.id, true));
-    let b = until(&c, |s| s.approval.as_ref().is_some_and(|b| b.id != a.id))
-        .await
-        .approval
-        .unwrap();
-    assert!(c.resolve_approval(&run.operation_id, &b.id, false));
     assert_eq!(complete(run).await.state, OperationState::Completed);
     assert_eq!(effects.load(Ordering::SeqCst), 1);
-    assert_eq!(outcomes(&c), [ToolOutcome::Completed, ToolOutcome::Denied]);
+    assert_eq!(
+        outcomes(&c),
+        [ToolOutcome::Completed, ToolOutcome::NotExecuted]
+    );
     assert!(c.snapshot().pending_input.is_empty());
     let requests = provider.requests.lock().unwrap();
     assert!(
@@ -65,7 +63,7 @@ async fn steering_preserves_approvals_and_saves_input_until_calls_settle() {
 }
 
 #[tokio::test]
-async fn steering_during_stream_is_saved_without_polluting_current_request() {
+async fn steering_during_stream_is_saved_before_any_planned_call_starts() {
     let entered = CancellationToken::new();
     let release = CancellationToken::new();
     let ready = entered.clone();
@@ -83,10 +81,7 @@ async fn steering_during_stream_is_saved_without_polluting_current_request() {
     let saved = records.clone();
     let mut opts = options(
         provider.clone(),
-        vec![tool(None, |context| async move {
-            assert!(!context.cancel.is_cancelled());
-            Ok("original action completed".into())
-        })],
+        vec![tool(None, |_| async { panic!("superseded call ran") })],
     );
     opts.checkpoint = Some(checkpoint(move |record| {
         saved.lock().unwrap().push(record);
@@ -114,19 +109,14 @@ async fn steering_during_stream_is_saved_without_polluting_current_request() {
     assert_eq!(provider.count(), 1);
     assert_eq!(
         provider.requests.lock().unwrap()[0].messages,
-        vec![
-            ContextMessage::User {
-                text: "original".into()
-            },
-            ContextMessage::ToolAvailability {
-                enabled: vec!["change".into()]
-            },
-        ]
+        vec![ContextMessage::User {
+            text: "original".into()
+        },]
     );
     release.cancel();
     assert_eq!(complete(run).await.state, OperationState::Completed);
     assert_eq!(provider.count(), 2);
-    assert_eq!(outcomes(&c), [ToolOutcome::Completed]);
+    assert_eq!(outcomes(&c), [ToolOutcome::NotExecuted]);
     assert!(matches!(
         provider.requests.lock().unwrap()[1].messages.last(),
         Some(ContextMessage::User { text }) if text == "new input"
@@ -137,7 +127,7 @@ async fn steering_during_stream_is_saved_without_polluting_current_request() {
 }
 
 #[tokio::test]
-async fn steering_keeps_live_executor_and_remaining_calls_in_the_batch() {
+async fn steering_keeps_the_live_executor_and_pairs_every_skipped_call() {
     let entered = CancellationToken::new();
     let release = CancellationToken::new();
     let ready = entered.clone();
@@ -170,21 +160,21 @@ async fn steering_keeps_live_executor_and_remaining_calls_in_the_batch() {
     assert!(c.busy());
     release.cancel();
     assert_eq!(complete(run).await.state, OperationState::Completed);
-    assert_eq!(effects.load(Ordering::SeqCst), 2);
+    assert_eq!(effects.load(Ordering::SeqCst), 1);
     assert_eq!(
         outcomes(&c),
-        [ToolOutcome::Completed, ToolOutcome::Completed]
+        [ToolOutcome::Completed, ToolOutcome::NotExecuted]
     );
     let requests = provider.requests.lock().unwrap();
     assert!(matches!(
-        &requests[1].messages[3],
+        &requests[1].messages[2],
         ContextMessage::Tool { call_id, text, outcome: ToolOutcome::Completed }
         if call_id == "a" && text == "a completed"
     ));
     assert!(matches!(
-        &requests[1].messages[4],
-        ContextMessage::Tool { call_id, text, outcome: ToolOutcome::Completed }
-        if call_id == "b" && text == "b completed"
+        &requests[1].messages[3],
+        ContextMessage::Tool { call_id, text, outcome: ToolOutcome::NotExecuted }
+        if call_id == "b" && text.contains("user input")
     ));
     assert!(matches!(
         requests[1].messages.last(),
@@ -243,7 +233,7 @@ async fn cancel_pending_input_removes_only_the_target_during_a_tool_batch() {
     assert_eq!(complete(run).await.state, OperationState::Completed);
     assert_eq!(
         outcomes(&c),
-        [ToolOutcome::Completed, ToolOutcome::Completed]
+        [ToolOutcome::Completed, ToolOutcome::NotExecuted]
     );
     assert_eq!(
         provider.requests.lock().unwrap()[1]
@@ -286,7 +276,7 @@ async fn cancelled_and_recovered_pending_input_never_replays_itself() {
     complete(restored.submit("Continue explicitly".into()).unwrap()).await;
     let requests = p.requests.lock().unwrap();
     assert!(
-        matches!(&requests[0].messages[2], ContextMessage::User { text } if text == "retained instruction")
+        matches!(&requests[0].messages[1], ContextMessage::User { text } if text == "retained instruction")
     );
     assert!(restored.snapshot().pending_input.is_empty());
 }

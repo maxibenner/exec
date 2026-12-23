@@ -1,5 +1,6 @@
+use super::errors::Errors;
 use super::response_stream::{ByteStream, read_json, read_sse};
-use crate::provider_diagnostics::{http_error, transport_error};
+use crate::provider_diagnostics::{transport_error, transport_timeout};
 use crate::{
     Error, ProviderFailure as Failure, ProviderTransportPhase as Phase, Result, check_cancel,
     core::*,
@@ -13,13 +14,35 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 pub type CredentialSource =
     Arc<dyn Fn(CancellationToken) -> BoxFuture<'static, Result<String>> + Send + Sync>;
 pub struct HttpResponse {
     pub status: u16,
+    pub request_id: Option<String>,
     pub content_type: Option<String>,
     pub body: ByteStream,
+}
+impl HttpResponse {
+    pub(super) fn from_reqwest(response: reqwest::Response) -> Self {
+        let header = |name| response.headers().get(name).and_then(|v| v.to_str().ok());
+        let request_id = ["x-request-id", "x-ds-request-id", "request-id"]
+            .into_iter()
+            .find_map(header)
+            .filter(|id| id.len() <= 128)
+            .map(str::to_owned);
+        Self {
+            status: response.status().as_u16(),
+            request_id,
+            content_type: header("content-type").map(str::to_owned),
+            body: Box::pin(
+                response
+                    .bytes_stream()
+                    .map(|r| r.map_err(|e| transport_error(e, Phase::Body))),
+            ),
+        }
+    }
 }
 #[async_trait]
 pub trait HttpTransport: Send + Sync {
@@ -78,19 +101,7 @@ impl HttpTransport for ReqwestTransport {
             &cancel,
         )
         .await?;
-        Ok(HttpResponse {
-            status: response.status().as_u16(),
-            content_type: response
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned),
-            body: Box::pin(
-                response
-                    .bytes_stream()
-                    .map(|r| r.map_err(|e| transport_error(e, Phase::Body))),
-            ),
-        })
+        Ok(HttpResponse::from_reqwest(response))
     }
 }
 fn error(code: Failure) -> Error {
@@ -179,9 +190,10 @@ struct Fragment {
     arguments: String,
 }
 #[derive(Default)]
-struct Decoder {
+struct Decoder<'a> {
+    errors: Errors<'a>,
     calls: BTreeMap<usize, Fragment>,
-    streaming_arguments: Option<ToolArgumentActivity>,
+    streaming_arguments: bool,
     finish: Option<String>,
     text_bytes: usize,
     has_text: bool,
@@ -189,7 +201,7 @@ struct Decoder {
     reasoning: String,
     usage: Option<TokenUsage>,
 }
-impl Decoder {
+impl Decoder<'_> {
     fn decode(&mut self, data: &str) -> Result<Vec<ProviderEvent>> {
         let invalid = error(Failure::Response);
         if data == "[DONE]" {
@@ -209,25 +221,17 @@ impl Decoder {
                 {
                     return Err(invalid);
                 }
-                let args: Value =
-                    serde_json::from_str(&call.arguments).map_err(|_| invalid.clone())?;
-                if !valid_json_depth(&args, 0)
-                    || (call.name == "edit_file"
-                        && call.arguments.len() > 32768
-                        && args["scope"] != "session")
-                {
-                    return Err(invalid);
-                }
                 events.push(ProviderEvent::ToolCall(ToolCall {
                     id: call.id.clone(),
                     name: call.name.clone(),
-                    arguments: object(&args)?.clone(),
+                    arguments: super::response_stream::tool_arguments(&call.arguments)?,
                 }));
             }
             events.push(ProviderEvent::Done);
             return Ok(events);
         }
         let chunk: Value = serde_json::from_str(data).map_err(|_| invalid.clone())?;
+        self.errors.check_json(&chunk)?;
         let chunk = object(&chunk)?;
         if let Some(usage) = chunk.get("usage").filter(|v| !v.is_null()) {
             let usage = object(usage)?;
@@ -255,7 +259,7 @@ impl Decoder {
             .get("choices")
             .and_then(Value::as_array)
             .ok_or(invalid.clone())?;
-        if chunk.get("error").is_some_and(|v| !v.is_null()) || choices.len() > 1 {
+        if choices.len() > 1 {
             return Err(invalid);
         }
         if choices.is_empty() {
@@ -288,7 +292,7 @@ impl Decoder {
         }
         let visible_text = !content.trim().is_empty();
         self.has_text |= visible_text;
-        let mut activity = None;
+        let mut activity = false;
         if let Some(calls) = delta.get("tool_calls").filter(|v| !v.is_null()) {
             for fragment in calls.as_array().ok_or(invalid.clone())? {
                 let fragment = object(fragment)?;
@@ -309,23 +313,10 @@ impl Decoder {
                     let function = object(function)?;
                     call.name.push_str(optional_text(function.get("name"))?);
                     let arguments = optional_text(function.get("arguments"))?;
-                    if !arguments.is_empty() {
-                        let kind = ToolArgumentActivity::for_name(Some(&call.name));
-                        // A chunk can interleave multiple calls. Don't attribute mixed work to one tool.
-                        activity = Some(if activity.is_none_or(|previous| previous == kind) {
-                            kind
-                        } else {
-                            ToolArgumentActivity::Generic
-                        });
-                    }
-                    // JSON escaping can expand each source byte sixfold. Session edits
-                    // carry two replacement fields; their decoded limits are checked in prepare.
-                    let limit = match call.name.as_str() {
-                        "create_illustration" => 6 * MAX_HTML_BYTES + 1024,
-                        "edit_file" => 12 * MAX_SESSION_FILE_BYTES + 1024,
-                        _ => 32768,
-                    };
-                    if call.arguments.len() + arguments.len() > limit {
+                    activity |= !arguments.is_empty();
+                    if call.arguments.len() + arguments.len()
+                        > super::response_stream::MAX_ARGUMENT_BYTES
+                    {
                         return Err(invalid);
                     }
                     call.arguments.push_str(arguments);
@@ -337,7 +328,12 @@ impl Decoder {
         }
         if let Some(finish) = choice.get("finish_reason").filter(|v| !v.is_null()) {
             if finish != "stop" && finish != "tool_calls" {
-                return Err(invalid);
+                let code = finish.as_str().ok_or(invalid)?;
+                return Err(self.errors.rejection(
+                    &json!({"code":code}),
+                    Some(crate::ProviderResponseEvent::Incomplete),
+                    Failure::IncompleteResponse,
+                ));
             }
             self.finish = Some(finish.as_str().unwrap().into());
         }
@@ -345,12 +341,12 @@ impl Decoder {
         if !content.is_empty() {
             events.push(ProviderEvent::Text(content.into()));
             if visible_text {
-                self.streaming_arguments = None;
+                self.streaming_arguments = false;
             }
         }
-        if let Some(kind) = activity.filter(|kind| Some(*kind) != self.streaming_arguments) {
-            self.streaming_arguments = Some(kind);
-            events.push(ProviderEvent::ToolArgumentActivity(kind));
+        if activity && !self.streaming_arguments {
+            self.streaming_arguments = true;
+            events.push(ProviderEvent::ToolArgumentActivity);
         }
         Ok(events)
     }
@@ -505,16 +501,18 @@ impl DeepSeekProvider {
         check_cancel(&parent)?;
         let cancel = parent.child_token();
         let _guard = cancel.clone().drop_guard();
-        let request = async {
-            let response = self.request(path, cancel, body, None).await?;
-            content_type(&response, "application/json")?;
-            read_json(response.body).await
-        };
-        tokio::select! { biased;
+        let deadline = Instant::now() + self.timeout;
+        let (response, key) = self.request(path, cancel, body, None, deadline).await?;
+        content_type(&response, "application/json")?;
+        let private = [key.trim()];
+        let errors = Errors::new(&response, &private);
+        let value = tokio::select! { biased;
             _ = parent.cancelled() => Err(Error::Cancelled),
-            _ = tokio::time::sleep(self.timeout) => Err(error(Failure::Timeout)),
-            result = request => result,
-        }
+            _ = tokio::time::sleep_until(deadline) => Err(transport_timeout(Phase::Body)),
+            value = read_json(response.body) => value,
+        }?;
+        errors.check_json(&value)?;
+        Ok(value)
     }
     async fn request(
         &self,
@@ -522,46 +520,53 @@ impl DeepSeekProvider {
         cancel: CancellationToken,
         body: Option<String>,
         inspection_account: Option<&str>,
-    ) -> Result<HttpResponse> {
-        check_cancel(&cancel)?;
-        let key = (self.credentials)(cancel.clone())
-            .await
-            .map_err(|_| error(Failure::Authentication))?;
-        check_cancel(&cancel)?;
-        let key = key.trim();
-        if inspection_account.is_some_and(|expected| self.inspection_stamp(key) != expected) {
-            return Err(Error::Invalid(
-                "Inspection media belongs to a different account.",
-            ));
-        }
-        if key.is_empty() || key.len() > 8192 || !key.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
-            return Err(error(Failure::Authentication));
-        }
-        let response = self
-            .transport
-            .request(path, key, body, cancel)
-            .await
-            .map_err(|e| {
-                if matches!(e, Error::Cancelled | Error::ProviderDetailed { .. }) {
-                    e
-                } else {
-                    error(Failure::Transport)
-                }
-            })?;
-        if !(200..300).contains(&response.status) {
-            return Err(http_error(
-                match response.status {
-                    401 | 403 => Failure::Authentication,
-                    402 => Failure::Quota,
-                    429 => Failure::RateLimit,
-                    408 | 504 => Failure::Timeout,
-                    400..=499 => Failure::Request,
-                    _ => Failure::Transport,
-                },
-                response.status,
-            ));
-        }
-        Ok(response)
+        deadline: Instant,
+    ) -> Result<(HttpResponse, String)> {
+        let send = async {
+            check_cancel(&cancel)?;
+            let credential = (self.credentials)(cancel.clone())
+                .await
+                .map_err(|_| error(Failure::Authentication))?;
+            check_cancel(&cancel)?;
+            let key = credential.trim();
+            if inspection_account.is_some_and(|expected| self.inspection_stamp(key) != expected) {
+                return Err(Error::Invalid(
+                    "Inspection media belongs to a different account.",
+                ));
+            }
+            if key.is_empty()
+                || key.len() > 8192
+                || !key.bytes().all(|b| (0x21..=0x7e).contains(&b))
+            {
+                return Err(error(Failure::Authentication));
+            }
+            let response = self
+                .transport
+                .request(path, key, body, cancel.clone())
+                .await
+                .map_err(|e| {
+                    if matches!(e, Error::Cancelled | Error::ProviderDetailed { .. }) {
+                        e
+                    } else {
+                        error(Failure::Transport)
+                    }
+                })?;
+            Ok((response, credential))
+        };
+        let (response, credential) = tokio::select! { biased;
+            _ = cancel.cancelled() => Err(Error::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => Err(transport_timeout(Phase::Send)),
+            result = send => result,
+        }?;
+        let response = Errors::new(&response, &[credential.trim()])
+            .check_http(
+                response,
+                path == "chat/completions",
+                &cancel,
+                Some(deadline),
+            )
+            .await?;
+        Ok((response, credential))
     }
 }
 fn content_type(response: &HttpResponse, expected: &str) -> Result<()> {
@@ -571,7 +576,7 @@ fn content_type(response: &HttpResponse, expected: &str) -> Result<()> {
         .and_then(|s| s.split(';').next())
         .is_none_or(|s| !s.trim().eq_ignore_ascii_case(expected))
     {
-        return Err(error(Failure::Response));
+        return Err(error(Failure::UnexpectedContentType));
     }
     Ok(())
 }
@@ -667,142 +672,140 @@ impl ChatProvider for DeepSeekProvider {
     fn stream(&self, request: ProviderRequest) -> BoxStream<'static, Result<ProviderEvent>> {
         let provider = self.clone();
         Box::pin(async_stream::try_stream! {
-            check_cancel(&request.cancel)?;let body=request_body(&request)?;
+            check_cancel(&request.cancel)?;
+            let body = request_body(&request)?;
             let mut state = conversation_state(request.provider_state.as_ref())?;
             state.retain_context(&request.messages);
             let thinking = request.effort.as_deref() != Some("none");
-            let cancel=request.cancel.child_token();let _guard=cancel.clone().drop_guard();
-            let source_cancel=cancel.clone();
-            let deadline=tokio::time::sleep(provider.timeout);tokio::pin!(deadline);
+            let cancel = request.cancel.child_token();
+            let _guard = cancel.clone().drop_guard();
+            let deadline = Instant::now() + provider.timeout;
             let account = request.inspection_images().next().map(|(_, a)| a.account.clone());
             if request.inspection_images().any(|(_, a)| Some(&a.account) != account.as_ref()) {
                 Err(Error::Invalid("Conflicting inspection accounts."))?;
             }
-            let source=async_stream::try_stream!{
-                let response=provider.request("chat/completions",source_cancel,Some(body),account.as_deref()).await?;content_type(&response,"text/event-stream")?;
-                let mut frames=read_sse(response.body);let mut decoder=Decoder { allow_thinking: thinking, ..Decoder::default() }; let mut state = state;
-                while let Some(frame)=frames.next().await {
-                    for event in decoder.decode(&frame?)? {
-                        let done=matches!(event,ProviderEvent::Done);
-                        if done && (!decoder.reasoning.is_empty() || decoder.usage.is_some()) {
-                            if let Some(call) = decoder.calls.values().next() && !decoder.reasoning.is_empty() { state.reasoning.insert(call.id.clone(), decoder.reasoning.clone()); }
-                            state.validate(Failure::Response)?;
-                            let state = serde_json::to_value(&state).map_err(|_| error(Failure::Response))?;
-                            yield ProviderEvent::Metadata { state: Some(state), usage: decoder.usage.clone() };
+            let (response, key) = provider.request("chat/completions", cancel, Some(body), account.as_deref(), deadline).await?;
+            content_type(&response,"text/event-stream")?;
+            let private = [key.trim()];
+            let errors = Errors::new(&response, &private);
+            let mut frames = read_sse(response.body);
+            let mut decoder = Decoder {errors, allow_thinking: thinking, ..Decoder::default()};
+            loop {
+                let frame = tokio::select! { biased;
+                    _ = request.cancel.cancelled() => Err(Error::Cancelled),
+                    _ = tokio::time::sleep_until(deadline) => Err(transport_timeout(Phase::Body)),
+                    frame = frames.next() => frame.unwrap_or_else(|| Err(error(Failure::StreamEnded))),
+                }?;
+                for event in decoder.decode(&frame)? {
+                    check_cancel(&request.cancel)?;
+                    let done = matches!(event, ProviderEvent::Done);
+                    if done && (!decoder.reasoning.is_empty() || decoder.usage.is_some()) {
+                        if let Some(call) = decoder.calls.values().next() && !decoder.reasoning.is_empty() {
+                            state.reasoning.insert(call.id.clone(), std::mem::take(&mut decoder.reasoning));
                         }
-                        yield event;if done{return;}
+                        state.validate(Failure::Response)?;
+                        let state = serde_json::to_value(&state).map_err(|_| error(Failure::Response))?;
+                        yield ProviderEvent::Metadata { state: Some(state), usage: decoder.usage.take() };
+                        check_cancel(&request.cancel)?;
                     }
+                    yield event;
+                    if done { return; }
                 }
-                Err(error(Failure::Response))?;
-            };
-            futures_util::pin_mut!(source);
-            loop{
-                let next=tokio::select!{biased;_=request.cancel.cancelled()=>Err(Error::Cancelled),_=&mut deadline=>Err(error(Failure::Timeout)),value=source.next()=>Ok(value)}?;
-                let Some(event):Option<Result<ProviderEvent>>=next else {break;};check_cancel(&request.cancel)?;
-                let event=event?;let done=matches!(event,ProviderEvent::Done);yield event;if done{break;}
             }
         })
     }
     async fn models(&self, parent: CancellationToken) -> Result<Vec<ChatModel>> {
-        check_cancel(&parent)?;
-        let cancel = parent.child_token();
-        let _guard = cancel.clone().drop_guard();
-        let request = async {
-            let response = self.request("models", cancel, None, None).await?;
-            content_type(&response, "application/json")?;
-            let result = read_json(response.body).await?;
-            let object = object(&result)?;
-            if object.get("object") != Some(&json!("list")) {
+        let result = self.json_service("models", None, parent).await?;
+        let object = object(&result)?;
+        if object.get("object") != Some(&json!("list")) {
+            return Err(error(Failure::Response));
+        }
+        let data = object
+            .get("data")
+            .and_then(Value::as_array)
+            .filter(|a| a.len() <= 256)
+            .ok_or(error(Failure::Response))?;
+        let mut ids = HashSet::new();
+        let mut models = vec![];
+        for model in data {
+            let id = model
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| valid_model(id))
+                .ok_or(error(Failure::Response))?;
+            if !ids.insert(id) {
                 return Err(error(Failure::Response));
             }
-            let data = object
-                .get("data")
-                .and_then(Value::as_array)
-                .filter(|a| a.len() <= 256)
-                .ok_or(error(Failure::Response))?;
-            let mut ids = HashSet::new();
-            let mut models = vec![];
-            for model in data {
-                let id = model
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|id| valid_model(id))
-                    .ok_or(error(Failure::Response))?;
-                if !ids.insert(id) {
-                    return Err(error(Failure::Response));
-                }
-                let name = match model.get("name") {
-                    None => id,
-                    Some(v) => optional_text(Some(v))?,
-                };
-                if name.trim().is_empty()
-                    || name.chars().count() > 256
-                    || name.chars().any(|c| c <= '\u{1f}' || c == '\u{7f}')
-                {
-                    return Err(error(Failure::Response));
-                }
-                let limit = |key| -> Result<Option<u64>> {
-                    match model.get(key) {
-                        None => Ok(None),
-                        Some(v) => Ok(Some(
-                            v.as_u64()
-                                .filter(|v| *v > 0 && *v <= 1_000_000_000)
-                                .ok_or(error(Failure::Response))?,
-                        )),
-                    }
-                };
-                let levels = model
-                    .get("effort")
-                    .and_then(|v| v.get("supported_levels"))
-                    .and_then(Value::as_array);
-                let mut efforts = Vec::new();
-                if let Some(levels) = levels {
-                    let mut seen = HashSet::new();
-                    for level in levels
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .filter(|s| ["low", "high", "max"].contains(s))
-                    {
-                        if seen.insert(level) {
-                            efforts.push(ChatEffort {
-                                id: level.into(),
-                                name: level.into(),
-                            });
-                        }
-                    }
-                    if !efforts.is_empty() {
-                        efforts.insert(
-                            0,
-                            ChatEffort {
-                                id: "none".into(),
-                                name: "Off".into(),
-                            },
-                        );
-                    }
-                }
-                let default_effort = model
-                    .get("effort")
-                    .and_then(|v| v.get("default_level"))
-                    .and_then(Value::as_str)
-                    .filter(|id| efforts.iter().any(|e| e.id == *id))
-                    .map(str::to_owned);
-                models.push(ChatModel {
-                    id: id.into(),
-                    name: name.into(),
-                    context_window: limit("context_window")?,
-                    max_output_tokens: limit("max_output_tokens")?,
-                    efforts,
-                    provider: None,
-                    default_effort,
-                    accepts_audio: None,
-                    accepts_images: model
-                        .get("input_modalities")
-                        .and_then(Value::as_array)
-                        .map(|a| a.iter().any(|v| v.as_str() == Some("image"))),
-                });
+            let name = match model.get("name") {
+                None => id,
+                Some(v) => optional_text(Some(v))?,
+            };
+            if name.trim().is_empty()
+                || name.chars().count() > 256
+                || name.chars().any(|c| c <= '\u{1f}' || c == '\u{7f}')
+            {
+                return Err(error(Failure::Response));
             }
-            Ok(models)
-        };
-        tokio::select! {biased;_=parent.cancelled()=>Err(Error::Cancelled),_=tokio::time::sleep(self.timeout)=>Err(error(Failure::Timeout)),result=request=>result}
+            let limit = |key| -> Result<Option<u64>> {
+                match model.get(key) {
+                    None => Ok(None),
+                    Some(v) => Ok(Some(
+                        v.as_u64()
+                            .filter(|v| *v > 0 && *v <= 1_000_000_000)
+                            .ok_or(error(Failure::Response))?,
+                    )),
+                }
+            };
+            let levels = model
+                .get("effort")
+                .and_then(|v| v.get("supported_levels"))
+                .and_then(Value::as_array);
+            let mut efforts = Vec::new();
+            if let Some(levels) = levels {
+                let mut seen = HashSet::new();
+                for level in levels
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| ["low", "high", "max"].contains(s))
+                {
+                    if seen.insert(level) {
+                        efforts.push(ChatEffort {
+                            id: level.into(),
+                            name: level.into(),
+                        });
+                    }
+                }
+                if !efforts.is_empty() {
+                    efforts.insert(
+                        0,
+                        ChatEffort {
+                            id: "none".into(),
+                            name: "Off".into(),
+                        },
+                    );
+                }
+            }
+            let default_effort = model
+                .get("effort")
+                .and_then(|v| v.get("default_level"))
+                .and_then(Value::as_str)
+                .filter(|id| efforts.iter().any(|e| e.id == *id))
+                .map(str::to_owned);
+            models.push(ChatModel {
+                id: id.into(),
+                name: name.into(),
+                context_window: limit("context_window")?,
+                max_output_tokens: limit("max_output_tokens")?,
+                efforts,
+                provider: None,
+                default_effort,
+                accepts_audio: None,
+                accepts_images: model
+                    .get("input_modalities")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().any(|v| v.as_str() == Some("image"))),
+            });
+        }
+        Ok(models)
     }
 }

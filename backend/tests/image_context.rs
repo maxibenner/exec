@@ -68,6 +68,7 @@ impl Transport for ImageTransport {
             _ => panic!("Unexpected authentication or service request"),
         };
         Ok(HttpResponse {
+            request_id: None,
             status: 200,
             content_type: Some(content_type.into()),
             body: Box::pin(stream::iter([Ok(bytes::Bytes::from(body))])),
@@ -444,7 +445,6 @@ async fn retry_and_investigation_reuse_only_still_visible_images() {
         }
     }
     let chat = FakeProvider::new(vec![
-        response(vec![]), // Early EOF: retry the same decision.
         answer(),
         response(vec![
             ProviderEvent::ToolCall(ToolCall {
@@ -478,9 +478,9 @@ async fn retry_and_investigation_reuse_only_still_visible_images() {
         .unwrap();
 
     let requests = chat.requests.lock().unwrap();
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 3);
     for (i, request) in requests.iter().enumerate() {
-        let expected = if i == 3 { &images[1..2] } else { &images[..2] };
+        let expected = if i == 2 { &images[1..2] } else { &images[..2] };
         let sent: Vec<_> = request
             .images
             .values()

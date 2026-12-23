@@ -134,6 +134,7 @@ async fn malformed_balance_and_failed_search_never_retry_or_leak_provider_bodies
     }
     let transport = Transport::new(|_| async {
         Ok(HttpResponse {
+            request_id: None,
             status: 429,
             content_type: Some("application/json".into()),
             body: Box::pin(futures_util::stream::once(async {
@@ -172,7 +173,7 @@ async fn service_requests_honor_cancellation_and_deadlines_without_retry() {
         Duration::from_millis(20),
     )
     .unwrap();
-    assert_eq!(
+    assert!(matches!(
         p.search_web(
             "deepseek-chat",
             "public query".into(),
@@ -180,8 +181,11 @@ async fn service_requests_honor_cancellation_and_deadlines_without_retry() {
         )
         .await
         .unwrap_err(),
-        Error::Provider(ProviderFailure::Timeout)
-    );
+        Error::ProviderDetailed {
+            reason: ProviderFailure::Timeout,
+            ..
+        }
+    ));
     assert_eq!(transport.count(), 1);
     let cancel = CancellationToken::new();
     cancel.cancel();

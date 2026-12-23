@@ -22,7 +22,6 @@ pub fn valid_id(id: &str) -> bool {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ResourceKind {
-    ShellLog,
     Image,
     File,
 }
@@ -284,18 +283,10 @@ pub fn context(messages: &[Message]) -> Vec<ContextMessage> {
                 call_id,
                 text,
                 outcome,
-                details,
                 ..
             } => Some(ContextMessage::Tool {
                 call_id: call_id.clone(),
-                // Older image tools reported an ID but not the digest needed for
-                // show_file/inspect_file. Supply both without exposing private previews.
-                text: match details {
-                    Some(ToolDetails::Image { image, .. }) if *outcome == ToolOutcome::Completed => {
-                        format!("{text}\n\nManaged file path: asset:{}\nRevision: {}", image.id, image.sha256)
-                    }
-                    _ => text.clone(),
-                },
+                text: text.clone(),
                 outcome: *outcome,
             }),
             _ => None,
@@ -362,27 +353,11 @@ impl ProviderRequest {
     }
 }
 
-pub(crate) const ILLUSTRATION_TOOL_NAME: &str = "create_illustration";
-
-/// The only information an adapter may disclose about streaming arguments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolArgumentActivity {
-    Generic,
-    Illustration,
-}
-impl ToolArgumentActivity {
-    pub(crate) fn for_name(name: Option<&str>) -> Self {
-        match name {
-            Some(ILLUSTRATION_TOOL_NAME) => Self::Illustration,
-            _ => Self::Generic,
-        }
-    }
-}
 /// Transient, mutually exclusive display hints. Never part of the conversation record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResponseActivity {
     Gap,
-    ToolArguments(ToolArgumentActivity),
+    ToolArguments,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProviderEvent {
@@ -392,7 +367,7 @@ pub enum ProviderEvent {
     ResponseGap,
     /// A tool call is being drafted. Carries no call identity or data;
     /// it is neither a staged call nor authorization to execute one.
-    ToolArgumentActivity(ToolArgumentActivity),
+    ToolArgumentActivity,
     ToolCall(ToolCall),
     Metadata {
         state: Option<Value>,
@@ -687,8 +662,8 @@ pub struct ToolContext {
     pub available_images: Vec<super::ImageRef>,
     /// Consumed, conversation-owned attachments. This is never a model-supplied path list.
     pub available_files: Vec<super::FileRef>,
-    /// Completed private file versions; separate from user attachments and workspace paths.
-    pub session_files: super::SessionFiles,
+    pub session_dir: std::path::PathBuf,
+    pub shell_enabled: bool,
     pub conversation_id: String,
     /// Metadata preview only; runtime contexts must leave this unset.
     pub capture_preview: Option<CapturePreview>,
@@ -711,7 +686,8 @@ impl ToolContext {
         Self {
             available_images: vec![],
             available_files: vec![],
-            session_files: Default::default(),
+            session_dir: Default::default(),
+            shell_enabled: false,
             conversation_id,
             capture_preview,
             operation_id: String::new(),
@@ -796,6 +772,11 @@ pub(crate) fn append_delegation_notice(text: &mut String, notice: &str) {
     rename_all_fields = "camelCase"
 )]
 pub enum ToolDetails {
+    Site {
+        path: String,
+        root: Option<String>,
+        preferred_height: Option<u32>,
+    },
     Delegation {
         total: usize,
         results: Vec<DelegationResult>,
@@ -818,39 +799,6 @@ pub enum ToolDetails {
     Page {
         content: super::FetchedContent,
     },
-    SessionFile {
-        #[serde(flatten)]
-        file: super::SessionFileRef,
-    },
-    /// Legacy write_html result. Preserve its wire format when restoring or forking.
-    HtmlDraft {
-        #[serde(flatten)]
-        draft: super::HtmlDraftRef,
-    },
-    Html {
-        version: u8,
-        name: String,
-        revision: String,
-        source: String,
-    },
-    Svg {
-        version: u8,
-        name: String,
-        revision: String,
-        source: String,
-    },
-    /// A publication of an already consumed asset. This adds no resource or model input.
-    ShownImage {
-        image: super::ImageRef,
-    },
-    /// Pixels for the inspecting model, not a publication or selectable tool input.
-    FileInspection {
-        image: super::ImageRef,
-    },
-    /// Historical successful display request; the visual source lives in the associated call arguments.
-    Visual {
-        version: u8,
-    },
 }
 /// One decision's native inputs. Never part of a message, resource, or checkpoint.
 #[derive(Default)]
@@ -860,7 +808,7 @@ pub struct InspectionMedia {
 }
 
 pub struct ToolOutput {
-    /// Only successful inspect_media calls can supply transient native inputs.
+    /// Only successful inspection calls can supply transient native inputs.
     pub media: Option<InspectionMedia>,
     pub text: String,
     pub details: Option<ToolDetails>,
@@ -1026,10 +974,6 @@ impl ConversationSummary {
         approval: Option<Approval>,
         response_activity: Option<ResponseActivity>,
     ) -> ConversationSnapshot {
-        let argument_activity = match response_activity {
-            Some(ResponseActivity::ToolArguments(kind)) => Some(kind),
-            _ => None,
-        };
         ConversationSnapshot {
             id: self.id,
             configuration: self.configuration,
@@ -1049,8 +993,7 @@ impl ConversationSummary {
             messages,
             approval,
             response_gap: response_activity == Some(ResponseActivity::Gap),
-            generating_tool_arguments: argument_activity.is_some(),
-            generating_illustration: argument_activity == Some(ToolArgumentActivity::Illustration),
+            generating_tool_arguments: response_activity == Some(ResponseActivity::ToolArguments),
         }
     }
 }
@@ -1081,9 +1024,6 @@ pub struct ConversationSnapshot {
     /// A live response is drafting a tool call, not executing a tool.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub generating_tool_arguments: bool,
-    /// A subset of argument generation: the response is authoring an offered illustration.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub generating_illustration: bool,
     #[serde(rename = "activeToolCallID")]
     pub active_tool_call_id: Option<String>,
     /// Derived from the executing call before catalog snapshots strip messages.
@@ -1146,4 +1086,83 @@ pub enum ServiceEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         snapshot: Option<ConversationSnapshot>,
     },
+}
+
+impl ToolContext {
+    pub fn cwd(&self) -> &std::path::Path {
+        if self.workspace.is_empty() {
+            &self.session_dir
+        } else {
+            std::path::Path::new(&self.workspace)
+        }
+    }
+
+    /// Local tools share a working directory. With Shell off, do not widen the
+    /// selected roots via an absolute path, parent traversal or a symlink.
+    pub fn resolve_path(
+        &self,
+        path: &str,
+        allow_missing: bool,
+    ) -> crate::Result<std::path::PathBuf> {
+        use std::{
+            fs,
+            path::{Component, Path},
+        };
+        let invalid = crate::Error::Invalid("Use a path inside the session or selected workspace.");
+        if path.is_empty() || path.contains('\0') || path.contains("://") {
+            return Err(invalid);
+        }
+        let target = if path == "$SESSION" || path.starts_with("$SESSION/") {
+            if !self.session_dir.is_absolute() {
+                return Err(invalid);
+            }
+            self.session_dir.join(path[8..].trim_start_matches('/'))
+        } else if path == "$WORKSPACE" || path.starts_with("$WORKSPACE/") {
+            if self.workspace.is_empty() {
+                return Err(invalid);
+            }
+            Path::new(&self.workspace).join(path[10..].trim_start_matches('/'))
+        } else {
+            self.cwd().join(path)
+        };
+        if !target.is_absolute() {
+            return Err(invalid);
+        }
+        let error = |e| crate::Error::Tool(format!("Resolve {}: {e}", target.display()));
+        if self.shell_enabled {
+            if !allow_missing {
+                fs::metadata(&target).map_err(error)?;
+            }
+            return Ok(target);
+        }
+        let base = [&self.session_dir as &Path, Path::new(&self.workspace)]
+            .into_iter()
+            .find(|base| base.is_absolute() && target.starts_with(base))
+            .ok_or_else(|| invalid.clone())?;
+        if !fs::symlink_metadata(base).map_err(error)?.is_dir() {
+            return Err(invalid);
+        }
+        let mut current = base.to_owned();
+        for part in target.strip_prefix(base).unwrap().components() {
+            let Component::Normal(name) = part else {
+                return Err(invalid);
+            };
+            current.push(name);
+            match fs::symlink_metadata(&current) {
+                Ok(m) if m.is_symlink() => return Err(invalid),
+                Ok(_) => (),
+                Err(e) if allow_missing && e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(error(e)),
+            }
+        }
+        Ok(current)
+    }
+    pub fn portable_path(&self, path: &std::path::Path) -> String {
+        if self.session_dir.is_absolute()
+            && let Ok(rel) = path.strip_prefix(&self.session_dir)
+        {
+            return format!("$SESSION/{}", rel.display());
+        }
+        path.display().to_string()
+    }
 }

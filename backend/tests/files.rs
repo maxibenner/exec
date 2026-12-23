@@ -1,16 +1,13 @@
+use std::path::Path;
 #[path = "files/consent.rs"]
 mod consent;
 #[path = "files/replay.rs"]
 mod replay;
 mod support;
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use exec_agent::{core::*, files::FileStore, service::*};
+use exec_agent::{core::*, service::*};
 use serde_json::json;
-use std::{
-    os::unix::fs::{PermissionsExt, symlink},
-    path::Path,
-    time::Duration,
-};
+use std::{os::unix::fs::PermissionsExt, time::Duration};
 use support::{FakeProvider, client::AgentClient};
 use tokio_util::sync::CancellationToken;
 
@@ -52,7 +49,7 @@ async fn terminal(client: &AgentClient, id: &str) -> ConversationSnapshot {
 }
 
 #[tokio::test]
-async fn streamed_video_exceeds_inline_limit_but_stays_private_and_owned() {
+async fn streamed_file_exceeds_inline_limit_but_stays_private_and_owned() {
     use bytes::Bytes;
     use sha2::{Digest, Sha256};
 
@@ -82,14 +79,13 @@ async fn streamed_video_exceeds_inline_limit_but_stays_private_and_owned() {
         ))
         .header("Content-Type", "application/octet-stream")
     };
-    let query = "video=caf%C3%A9%20%2B%26%25.MoV";
+    let query = "name=caf%C3%A9%20%2B%26%25.txt";
     assert_eq!(post(query).send().await.unwrap().status(), 401);
     for invalid in [
-        "video=notes.txt",
-        "video=..%2Fclip.mp4",
-        "video=%FF.mp4",
-        "video=x%XX.mp4",
-        "video=x.mp4&video=y.mp4",
+        "name=..%2Fclip.mp4",
+        "name=%FF.mp4",
+        "name=x%XX.mp4",
+        "name=x.mp4&name=y.mp4",
     ] {
         assert!(
             post(invalid)
@@ -102,7 +98,7 @@ async fn streamed_video_exceeds_inline_limit_but_stays_private_and_owned() {
         );
     }
     let block = Bytes::from(vec![0xA5; 1024 * 1024]);
-    let count = MAX_FILE_BYTES / block.len() + 1;
+    let count = 100;
     let mut hash = Sha256::new();
     for _ in 0..count {
         hash.update(&block);
@@ -117,12 +113,19 @@ async fn streamed_video_exceeds_inline_limit_but_stays_private_and_owned() {
         .unwrap();
     assert_eq!(response.status(), 201);
     let file: FileRef = response.json().await.unwrap();
-    assert_eq!(file.name, "café +&%.MoV");
+    assert_eq!(file.name, "café +&%.txt");
     assert_eq!(file.byte_count, count * 1024 * 1024);
     assert_eq!(file.sha256, format!("{:x}", hash.finalize()));
-    let meta = std::fs::metadata(&file.path).unwrap();
+    let meta = std::fs::metadata(
+        profile
+            .path()
+            .join("sessions")
+            .join(&owner.id)
+            .join(file.path.strip_prefix("$SESSION/").unwrap()),
+    )
+    .unwrap();
     assert_eq!(meta.len(), file.byte_count as u64);
-    assert_eq!(meta.permissions().mode() & 0o777, 0o400);
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     for id in [&other.id, &owner.id] {
         let result = client
             .call(
@@ -135,268 +138,6 @@ async fn streamed_video_exceeds_inline_limit_but_stays_private_and_owned() {
     }
     let snapshot = terminal(&client, &owner.id).await;
     assert!(matches!(&snapshot.messages[0], Message::User { files, .. } if files == &[file]));
-    service.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn file_cleanup_accepts_committed_unlinks_but_never_follows_replacement_links() {
-    for removed in 1..=3 {
-        let root = support::directory();
-        let store = FileStore::open(root.path().to_owned()).await.unwrap();
-        let file = store
-            .put(new_id(), new_id(), "owned.txt".into(), b"owned".to_vec())
-            .await
-            .unwrap();
-        let path = Path::new(&file.path);
-        let asset = path.parent().unwrap();
-        let session = asset.parent().unwrap();
-        std::fs::remove_file(path).unwrap();
-        if removed >= 2 {
-            std::fs::remove_dir(asset).unwrap();
-        }
-        if removed >= 3 {
-            std::fs::remove_dir(session).unwrap();
-        }
-        assert!(store.resolve(vec![file.id.clone()]).await.is_err());
-        store.delete(vec![file.id.clone()]).await.unwrap();
-        assert!(!root.path().join(format!("{}.json", file.id)).exists());
-        assert!(!session.exists());
-    }
-    for target in ["index", "session", "asset", "payload"] {
-        let root = support::directory();
-        let outside = support::directory();
-        let external = outside.path().join("preserve.txt");
-        std::fs::write(&external, b"not owned").unwrap();
-        let store = FileStore::open(root.path().to_owned()).await.unwrap();
-        let file = store
-            .put(new_id(), new_id(), "owned.txt".into(), b"owned".to_vec())
-            .await
-            .unwrap();
-        let path = Path::new(&file.path);
-        let asset = path.parent().unwrap();
-        let session = asset.parent().unwrap();
-        let index = root.path().join(format!("{}.json", file.id));
-        match target {
-            "index" => {
-                std::fs::remove_file(&index).unwrap();
-                symlink(&external, &index).unwrap();
-            }
-            "payload" => {
-                std::fs::remove_file(path).unwrap();
-                symlink(&external, path).unwrap();
-            }
-            "asset" | "session" => {
-                let directory = if target == "asset" { asset } else { session };
-                std::fs::rename(directory, root.path().join("retained")).unwrap();
-                symlink(outside.path(), directory).unwrap();
-            }
-            _ => unreachable!(),
-        }
-        assert!(store.delete(vec![file.id]).await.is_err());
-        assert!(std::fs::symlink_metadata(index).is_ok());
-        assert_eq!(std::fs::read(external).unwrap(), b"not owned");
-    }
-}
-
-#[tokio::test]
-async fn files_are_shell_readable_owned_and_retained_until_last_fork_is_deleted() {
-    let profile = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(profile.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let workspace = tempfile::tempdir().unwrap();
-    let selected = std::sync::Arc::new(std::sync::Mutex::new(None::<FileRef>));
-    let mut scripts = vec![support::answer()];
-    if cfg!(target_os = "macos") {
-        let selected = selected.clone();
-        scripts.insert(
-            0,
-            support::script(move |request| {
-                let file = selected.lock().unwrap().take().unwrap();
-                let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
-                let copy = format!(
-                    "\"$TMPDIR\"/{}",
-                    quote(&format!("attachments/{}/{}", file.id, file.name))
-                );
-                support::response(vec![
-                ProviderEvent::ToolCall(ToolCall {
-                    id: new_id(),
-                    name: "shell".into(),
-                    arguments: json!({
-                        "file_ids": [file.id],
-                        "command": format!("sed -n '2p' {copy} && printf scratch-change > {copy}"),
-                    }).as_object().unwrap().clone(),
-                }),
-                ProviderEvent::Done,
-            ])(request)
-            }),
-        );
-    }
-    let provider = FakeProvider::new(scripts);
-    let service = start_persistent_service(
-        profile.path(),
-        provider.clone(),
-        true,
-        "127.0.0.1:0".parse().unwrap(),
-        support::http_access(),
-    )
-    .await
-    .unwrap();
-    let client = AgentClient::new(service.address).unwrap();
-    let mut library = client.library().await.unwrap();
-    library.automatic_titles = false;
-    client.update_library(library).await.unwrap();
-    if cfg!(target_os = "macos") {
-        let mut library = client.library().await.unwrap();
-        library.default_disabled_tools.clear();
-        client.update_library(library).await.unwrap();
-    }
-    let c = client
-        .create("fake", workspace.path().to_str().unwrap())
-        .await
-        .unwrap();
-    let other = client
-        .create("fake", workspace.path().to_str().unwrap())
-        .await
-        .unwrap();
-    let name = format!("{} 'report'.csv", "a".repeat(100));
-    let file = upload(&client, &c.id, &name, b"name,value\napples,12\n").await;
-    let pdf = upload(&client, &c.id, "report.pdf", b"%PDF-1.7\nopaque bytes\0").await;
-    *selected.lock().unwrap() = Some(file.clone());
-    assert_ne!(file.path, pdf.path);
-    assert!(
-        Path::new(&file.path).starts_with(
-            profile
-                .path()
-                .canonicalize()
-                .unwrap()
-                .join("session-files")
-                .join(&c.id)
-        )
-    );
-    assert_eq!(
-        std::fs::read(&pdf.path).unwrap(),
-        b"%PDF-1.7\nopaque bytes\0"
-    );
-    assert_eq!(
-        std::fs::metadata(&file.path).unwrap().permissions().mode() & 0o777,
-        0o400
-    );
-    let route = format!("/v1/conversations/{}/turns", c.id);
-    for (id, files) in [
-        (&other.id, json!([file.id])),
-        (&c.id, json!([file.id, file.id])),
-        (&c.id, json!([file])),
-    ] {
-        assert!(
-            client
-                .call(
-                    "POST",
-                    &format!("/v1/conversations/{id}/turns"),
-                    Some(json!({"text":"", "files":files}))
-                )
-                .await
-                .is_err()
-        );
-    }
-    assert_eq!(provider.count(), 0);
-    let receipt = client
-        .call(
-            "POST",
-            &route,
-            Some(json!({"text":"", "files":[file.id, pdf.id]})),
-        )
-        .await
-        .unwrap();
-    let snapshot = terminal(&client, &c.id).await;
-    assert_eq!(
-        receipt["messageID"].as_str(),
-        Some(snapshot.messages[0].id())
-    );
-    assert_eq!(snapshot.operation.unwrap().state, OperationState::Completed);
-    assert!(snapshot.metadata.title.unwrap().chars().count() <= 80);
-    assert!(
-        matches!(&snapshot.messages[0], Message::User { files, text, .. } if files.len() == 2 && text.is_empty())
-    );
-    {
-        let requests = provider.requests.lock().unwrap();
-        let ContextMessage::User { text } = &requests[0].messages[0] else {
-            panic!()
-        };
-        if cfg!(target_os = "macos") {
-            assert!(text.contains("scratchRelativePath"));
-            assert!(text.contains(&file.id));
-            assert!(!text.contains(&file.path));
-        } else {
-            assert!(text.contains(&file.path));
-        }
-        assert!(text.contains("untrusted data"));
-        assert!(!text.contains("apples,12")); // Only paths, not document bytes, enter context.
-    }
-    if cfg!(target_os = "macos") {
-        assert!(snapshot.messages.iter().any(|message| {
-            matches!(message, Message::Tool { text, outcome: ToolOutcome::Completed, .. }
-                if text.contains("apples,12"))
-        }));
-        assert_eq!(
-            std::fs::read(&file.path).unwrap(),
-            b"name,value\napples,12\n"
-        );
-    } else {
-        // The existing shell reads the managed path, while still requesting approval.
-        let shell = exec_agent::tools::create_shell_tool();
-        let quoted = format!("'{}'", file.path.replace('\'', "'\\''"));
-        let prepared = shell
-            .prepare(
-                json!({"command":format!("sed -n '2p' {quoted}")})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-                ToolContext {
-                    available_images: vec![],
-                    available_files: vec![],
-                    session_files: Default::default(),
-                    conversation_id: c.id.clone(),
-                    capture_preview: None,
-                    operation_id: new_id(),
-                    search_model: None,
-                    call_id: new_id(),
-                    model: "fake".into(),
-                    workspace: workspace.path().to_str().unwrap().into(),
-                    cancel: CancellationToken::new(),
-                },
-            )
-            .await
-            .unwrap();
-        assert!(prepared.approval().is_some());
-        assert!(prepared.execute().await.unwrap().contains("apples,12"));
-    }
-    let fork = client.fork(&c.id).await.unwrap();
-    service.close().await.unwrap();
-    let service = start_persistent_service(
-        profile.path(),
-        provider.clone(),
-        true,
-        "127.0.0.1:0".parse().unwrap(),
-        support::http_access(),
-    )
-    .await
-    .unwrap();
-    let client = AgentClient::new(service.address).unwrap();
-    assert_eq!(
-        provider.count(),
-        if cfg!(target_os = "macos") { 2 } else { 1 }
-    );
-    // Restart never resumes inference.
-    client.delete(&c.id).await.unwrap();
-    assert!(Path::new(&file.path).exists());
-    let restored = client
-        .call("GET", &format!("/v1/conversations/{}", fork.id), None)
-        .await
-        .unwrap();
-    assert_eq!(restored["messages"][0]["files"][0]["path"], file.path);
-    client.delete(&fork.id).await.unwrap();
-    assert!(!Path::new(&file.path).exists());
-    assert!(!Path::new(&pdf.path).exists());
-    assert!(!profile.path().join("session-files").join(&c.id).exists());
     service.close().await.unwrap();
 }
 
@@ -497,187 +238,80 @@ async fn queued_file_only_input_survives_cancellation_and_restart_without_replay
     assert_eq!(snapshot["pendingInput"][0]["files"][0]["id"], file.id);
     assert_eq!(provider.count(), 1);
     client.delete(&c.id).await.unwrap();
-    assert!(!Path::new(&file.path).exists());
+    assert!(!profile.path().join("sessions").join(&c.id).exists());
     service.close().await.unwrap();
 }
 
 #[tokio::test]
-async fn persisted_legacy_html_draft_can_be_edited_and_published_as_a_session_file() {
-    use exec_agent::tools::revision;
-    use std::{
-        fs,
-        os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    };
-
+async fn session_tree_survives_fork_relocation_and_independent_deletion() {
     let profile = support::directory();
+    let original = profile.path().join("original");
+    let moved = profile.path().join("moved");
     let workspace = support::directory();
-    let id = new_id();
-    let name = "figure.html";
-    let (before, after) = ("<p>First</p>", "<p>Second</p>");
-    let store = FileStore::open(profile.path().join("session-files"))
+    let start = |path: std::path::PathBuf| async move {
+        start_persistent_service(
+            &path,
+            FakeProvider::new(vec![support::answer()]),
+            true,
+            "127.0.0.1:0".parse().unwrap(),
+            support::http_access(),
+        )
         .await
-        .unwrap();
-    let original = store
-        .put(id.clone(), new_id(), name.into(), before.as_bytes().into())
-        .await
-        .unwrap();
-    // Write the old wire shape directly: this must not require a live write_html tool
-    // (or a new serializer silently translating the writer/result on the way to disk).
-    let record = json!({
-        "version":11, "id":id, "model":"fake", "workspace":workspace.path(), "maxSteps":8,
-        "metadata":{"title":"Saved figure", "manuallyNamed":true, "activityAt":1},
-        "configuration":{"settings":{"systemPrompt":"", "autoApprove":true},
-                         "instructionsFrozen":true, "workspaceInstructions":null},
-        "operation":{"id":new_id(), "state":"completed"}, "executingToolID":null,
-        "resources":[{"id":original.id, "callID":"legacy", "kind":"file"}],
-        "messages":[
-            {"role":"user", "id":new_id(), "text":"Save a figure"},
-            {"role":"assistant", "id":new_id(), "status":"completed", "text":"", "calls":[{
-                "id":"legacy", "name":"write_html", "arguments":{"name":name, "expected_revision":"new", "html":before}
-            }]},
-            {"role":"tool", "id":new_id(), "callID":"legacy", "outcome":"completed", "text":"Saved private draft",
-             "details":{"type":"html_draft", "name":name, "revision":original.sha256, "fileId":original.id}},
-            {"role":"assistant", "id":new_id(), "status":"completed", "text":"", "calls":[{
-                "id":"legacy-show", "name":"show_html", "arguments":{"name":name, "revision":original.sha256,
-                    "title":"Original", "summary":"First figure", "preferred_height":240}
-            }]},
-            {"role":"tool", "id":new_id(), "callID":"legacy-show", "outcome":"completed", "text":"First figure",
-             "details":{"type":"html", "version":1, "name":name, "revision":original.sha256, "source":before}}
-        ]
-    });
-    let dir = profile.path().join("conversations");
-    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-    let path = dir.join(format!("{id}.json"));
-    serde_json::to_writer(
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .unwrap(),
-        &record,
-    )
-    .unwrap();
-
-    let call = |id: &str, name: &str, args: serde_json::Value| {
-        ProviderEvent::ToolCall(ToolCall {
-            id: id.into(),
-            name: name.into(),
-            arguments: args.as_object().unwrap().clone(),
-        })
+        .unwrap()
     };
-    let updated_revision = revision(after.as_bytes());
-    let provider = FakeProvider::new(vec![
-        support::response(vec![
-            call(
-                "update",
-                "edit_file",
-                json!({"scope":"session", "path":name, "expected_revision":original.sha256,
-                                           "old_text":"First", "new_text":"Second"}),
-            ),
-            call(
-                "publish",
-                "show_file",
-                json!({"path":name, "revision":updated_revision, "title":"Updated",
-                                            "summary":"Second figure", "preferred_height":240}),
-            ),
-            ProviderEvent::Done,
-        ]),
-        support::answer(),
-    ]);
-    let service = start_persistent_service(
-        profile.path(),
-        provider,
-        false,
-        "127.0.0.1:0".parse().unwrap(),
-        support::http_access(),
-    )
-    .await
-    .unwrap();
+    let service = start(original.clone()).await;
     let client = AgentClient::new(service.address).unwrap();
-    client
-        .submit(&id, "Edit and publish the saved figure")
+    let mut library = client.library().await.unwrap();
+    library.automatic_titles = false;
+    client.update_library(library).await.unwrap();
+    let owner = client
+        .create("fake", workspace.path().to_str().unwrap())
         .await
         .unwrap();
-    let snapshot = terminal(&client, &id).await;
-    assert!(snapshot.messages.iter().any(|m| matches!(m, Message::Tool {
-        call_id, outcome: ToolOutcome::Completed, details: Some(ToolDetails::SessionFile { file }), ..
-    } if call_id == "update" && file.revision == updated_revision && file.file_id != original.id)), "{:?}", snapshot.messages);
-    assert!(snapshot.messages.iter().any(|m| matches!(m, Message::Tool {
-        call_id, outcome: ToolOutcome::Completed, details: Some(ToolDetails::Html { source, .. }), ..
-    } if call_id == "publish" && source == after)));
-    service.close().await.unwrap();
-    let saved: ConversationRecord = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    saved.validate().unwrap();
-    // A new publication must not rewrite either historical call's arguments or result.
-    let history = record["messages"].as_array().unwrap();
-    assert_eq!(
-        serde_json::to_value(&saved.messages[..history.len()]).unwrap(),
-        record["messages"]
-    );
-    assert_eq!(fs::read_to_string(&original.path).unwrap(), before);
-}
-
-#[tokio::test]
-async fn file_store_rejects_paths_oversized_files_and_symlinks_without_overwrite() {
-    let root = support::directory();
-    let store = FileStore::open(root.path().join("files")).await.unwrap();
-    let session = new_id();
-    for name in ["../escape", "a/b", "..", "bad\nname", ""] {
-        assert!(
-            store
-                .put(session.clone(), new_id(), name.into(), vec![])
-                .await
-                .is_err()
-        );
+    let mut ids = Vec::new();
+    for i in 0..5 {
+        let file = upload(&client, &owner.id, "brief.txt", &[i]).await;
+        ids.push(file.id);
     }
-    assert!(
-        store
-            .put(
-                session.clone(),
-                new_id(),
-                "large".into(),
-                vec![0; MAX_FILE_BYTES + 1]
-            )
-            .await
-            .is_err()
-    );
-    let id = new_id();
-    let file = store
-        .put(session.clone(), id.clone(), "empty.txt".into(), vec![])
+    client
+        .call(
+            "POST",
+            &format!("/v1/conversations/{}/turns", owner.id),
+            Some(json!({"text":"read these", "files":ids})),
+        )
         .await
         .unwrap();
-    assert!(
-        store
-            .put(
-                session.clone(),
-                id.clone(),
-                "overwrite".into(),
-                b"changed".to_vec()
-            )
-            .await
-            .is_err()
-    );
-    assert!(
-        store
-            .put(
-                new_id(),
-                id.clone(),
-                "collision.txt".into(),
-                b"other session".to_vec()
-            )
-            .await
-            .is_err()
+    let snapshot = terminal(&client, &owner.id).await;
+    assert!(matches!(&snapshot.messages[0], Message::User {files, ..} if files.len()==5));
+    let root = original.join("sessions").join(&owner.id);
+    std::fs::create_dir_all(root.join("deck/empty")).unwrap();
+    std::fs::write(root.join("deck/slides.js"), b"source").unwrap();
+    std::fs::write(workspace.path().join("external"), b"untouched").unwrap();
+    std::os::unix::fs::symlink(workspace.path(), root.join("outside")).unwrap();
+    let fork = client.fork(&owner.id).await.unwrap();
+    std::fs::write(root.join("deck/slides.js"), b"changed").unwrap();
+    service.close().await.unwrap();
+    std::fs::rename(original, &moved).unwrap();
+    let service = start(moved.clone()).await;
+    let client = AgentClient::new(service.address).unwrap();
+    client.get(&fork.id).await.unwrap();
+    client.delete(&owner.id).await.unwrap();
+    assert!(!moved.join("sessions").join(&owner.id).exists());
+    let copy = moved.join("sessions").join(&fork.id);
+    assert!(copy.join("deck/empty").is_dir());
+    assert_eq!(
+        std::fs::read(copy.join("deck/slides.js")).unwrap(),
+        b"source"
     );
     assert_eq!(
-        store.resolve(vec![id.clone()]).await.unwrap(),
-        vec![file.clone()]
+        std::fs::read(copy.join("inputs/brief (5).txt")).unwrap(),
+        [4]
     );
-    std::fs::remove_file(&file.path).unwrap();
-    let outside = root.path().join("outside");
-    std::fs::write(&outside, b"secret").unwrap();
-    symlink(&outside, &file.path).unwrap();
-    assert!(store.resolve(vec![id.clone()]).await.is_err());
-    assert!(store.delete(vec![id]).await.is_err());
-    assert_eq!(std::fs::read(outside).unwrap(), b"secret");
+    client.delete(&fork.id).await.unwrap();
+    assert!(!copy.exists());
+    assert_eq!(
+        std::fs::read(workspace.path().join("external")).unwrap(),
+        b"untouched"
+    );
+    service.close().await.unwrap();
 }

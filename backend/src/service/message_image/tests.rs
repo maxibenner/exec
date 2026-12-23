@@ -88,7 +88,11 @@ impl Fixture {
             ConversationOptions::new(provider.clone(), "fake", path.to_str().unwrap());
         options.tools = tools.clone();
         let conversation = manager.create(options).await.unwrap();
+        conversation.attach_session(path.join("session"));
+        let session = conversation.session_dir();
+        fs::create_dir_all(session.join("figures")).unwrap();
         let png = pixels(image::ImageFormat::Png);
+        fs::write(session.join("figures/例 1.png"), &png).unwrap();
         fs::write(path.join("plot 1.png"), &png).unwrap();
         symlink("plot 1.png", path.join("link.png")).unwrap();
         let image = manager
@@ -104,7 +108,7 @@ impl Fixture {
         let message = new_id();
         let user = new_id();
         let markdown = format!(
-            "_Image previews:_\n\n![Plot](./plot%201.png) ![Remote]({URL})\n![Link](link.png) ![](asset:{asset}) ![](asset:{unpublished})\n\n```markdown\n\n![Example]({CODE_URL})\n\n```"
+            "_Image previews:_\n\n![Plot](./plot%201.png) ![Session]($SESSION/figures/%E4%BE%8B%201.png) ![Remote]({URL})\n![Link](link.png) ![](asset:{asset}) ![](asset:{unpublished})\n\n```markdown\n\n![Example]({CODE_URL})\n\n```"
         );
         conversation.mutate_record(|record| {
             record.configuration = Some(ConversationConfiguration::legacy());
@@ -207,6 +211,15 @@ async fn paired_reads_bind_to_persisted_reply_and_current_tool_permissions() {
         f.post("plot 1.png", false, 200).await,
         json!({"mediaType":"image/png","width":2,"height":3,"data":STANDARD.encode(fs::read(f.root.path().join("plot 1.png")).unwrap())})
     );
+    assert_eq!(
+        f.post("$SESSION/figures/例 1.png", true, 200).await,
+        json!({"width":2,"height":3})
+    );
+    assert_eq!(
+        f.post("$SESSION/figures/例 1.png", false, 200).await,
+        json!({"mediaType":"image/png","width":2,"height":3,"data":STANDARD.encode(pixels(image::ImageFormat::Png))})
+    );
+    f.post("$SESSION/other.png", false, 404).await;
     f.post("link.png", false, 400).await;
     assert_eq!(f.conversation.record(), before);
     f.conversation
@@ -216,6 +229,7 @@ async fn paired_reads_bind_to_persisted_reply_and_current_tool_permissions() {
     for meta in [false, true] {
         f.post(URL, meta, 404).await;
         f.post("plot 1.png", meta, 404).await;
+        f.post("$SESSION/figures/例 1.png", meta, 404).await;
     }
     assert_eq!(*f.public.requested.lock().unwrap(), [URL]);
 }
@@ -287,4 +301,45 @@ async fn ordinary_http_requires_bearer_and_a_strict_object() {
         403
     );
     assert!(f.public.resolved.lock().unwrap().is_empty());
+}
+
+#[test]
+fn paired_paths_decode_once_and_never_grant_a_different_source_type() {
+    assert!(references(
+        "![]($SESSION/%E4%BE%8B+%20photo.png)",
+        "$SESSION/例+ photo.png"
+    ));
+    assert!(references("![](/work/%E4%BE%8B.png)", "/work/例.png"));
+    for (reply, source) in [
+        ("![](%2Fwork/plot.png)", "/work/plot.png"),
+        ("![]($SESSION/%2E%2E/plot.png)", "$SESSION/../plot.png"),
+        (
+            "![](https%3A//example.com/plot.png)",
+            "https://example.com/plot.png",
+        ),
+        ("![](asset%3Aabc)", "asset:abc"),
+        ("![](plot%25201.png)", "plot 1.png"),
+        ("![](%XX.png)", "%XX.png"),
+    ] {
+        assert!(!references(reply, source), "{reply}");
+    }
+}
+
+#[tokio::test]
+async fn queued_paired_read_rechecks_permissions_after_response_capacity_frees() {
+    let f = Fixture::new().await;
+    let request = || f.request("POST", "message-image", f.input("plot 1.png", false));
+    let first = remote_request(f.host.clone(), request()).await;
+    let second = remote_request(f.host.clone(), request()).await;
+    assert_eq!(first.status(), 200);
+    assert_eq!(second.status(), 200);
+    let queued = tokio::spawn(remote_request(f.host.clone(), request()));
+    tokio::task::yield_now().await;
+    assert!(!queued.is_finished());
+    f.conversation
+        .update_disabled_tools(vec!["read_file".into()])
+        .await
+        .unwrap();
+    drop(first);
+    assert_eq!(queued.await.unwrap().status(), 404);
 }

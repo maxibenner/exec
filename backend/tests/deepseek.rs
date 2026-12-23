@@ -73,6 +73,7 @@ async fn fragmented_calls_assembled_by_index_withheld_until_completion() {
                 yield bytes::Bytes::from(event(delta(json!({"tool_calls":[{"index":0,"function":{"arguments":".\"}"}},{"index":1,"function":{"arguments":"\"x\",\"start_line\":1,\"end_line\":2}"}}]}),Some("tool_calls")))+&event(json!("[DONE]")));
             };
             Ok(HttpResponse {
+                request_id: None,
                 status: 200,
                 content_type: Some("text/event-stream".into()),
                 body: Box::pin(body),
@@ -91,7 +92,7 @@ async fn fragmented_calls_assembled_by_index_withheld_until_completion() {
     first.cancelled().await;
     let public = [
         ProviderEvent::Text("A paragraph about Atlantis.".into()),
-        ProviderEvent::ToolArgumentActivity(ToolArgumentActivity::Generic),
+        ProviderEvent::ToolArgumentActivity,
     ];
     assert_eq!(*seen.lock().unwrap(), public);
     release.cancel();
@@ -107,12 +108,12 @@ async fn fragmented_calls_assembled_by_index_withheld_until_completion() {
     );
 }
 #[tokio::test]
-async fn drafting_activity_uses_the_accumulated_call_name_not_argument_text() {
+async fn drafting_activity_is_coalesced_across_argument_fragments() {
     let fragments = [
-        json!({"index":0,"id":"draft","function":{"name":"create_","arguments":"{"}}),
-        json!({"index":0,"function":{"name":"illustration","arguments":"\"html\":"}}),
+        json!({"index":0,"id":"draft","function":{"name":"show_","arguments":"{"}}),
+        json!({"index":0,"function":{"name":"file","arguments":"\"html\":"}}),
         json!({"index":0,"function":{"arguments":"\"page\"}"}}),
-        json!({"index":1,"id":"other","function":{"name":"read_file","arguments":"{\"path\":\"create_illustration\"}"}}),
+        json!({"index":1,"id":"other","function":{"name":"read_file","arguments":"{\"path\":\"show_file\"}"}}),
     ];
     let mut data = String::new();
     for fragment in fragments {
@@ -124,51 +125,43 @@ async fn drafting_activity_uses_the_accumulated_call_name_not_argument_text() {
         let data = data.clone();
         async move { Ok(wire(data)) }
     });
-    let phases: Vec<_> = collect(&provider(t), request())
+    let phases = collect(&provider(t), request())
         .await
         .unwrap()
         .into_iter()
-        .filter_map(|e| match e {
-            ProviderEvent::ToolArgumentActivity(kind) => Some(kind),
-            _ => None,
-        })
-        .collect();
-    use ToolArgumentActivity::{Generic, Illustration};
-    assert_eq!(phases, [Generic, Illustration, Generic]);
+        .filter(|e| matches!(e, ProviderEvent::ToolArgumentActivity))
+        .count();
+    assert_eq!(phases, 1);
 }
 
 #[tokio::test]
-async fn full_size_draft_arguments_survive_fragmented_streaming() {
-    let html = "\"".repeat(MAX_HTML_BYTES);
-    let args = json!({"path":"full.html", "expected_revision":"new", "html":html}).to_string();
-    let mut data = event(delta(
-        json!({"tool_calls":[{"index":0,"id":"draft","function":{"name":"create_illustration"}}]}),
-        None,
-    ));
-    for chunk in args.as_bytes().chunks(8192) {
-        let fragment =
-            json!({"index":0,"function":{"arguments":std::str::from_utf8(chunk).unwrap()}});
-        data += &event(delta(json!({"tool_calls":[fragment]}), None));
-    }
-    data += &event(delta(json!({}), Some("tool_calls")));
-    data += &event(json!("[DONE]"));
-    let transport = Transport::new(move |_| {
-        let data = data.clone();
-        async move {
-            Ok(response(
-                data,
-                8192,
-                false,
-                Arc::new(AtomicBool::new(false)),
-            ))
+async fn large_escaped_arguments_are_framed_independently_of_tool_and_scope() {
+    for name in ["edit_file", "custom_tool"] {
+        let fields = json!({"scope":"workspace", "old_text":"\"".repeat(32768),"new_text":"\\".repeat(32768)});
+        let mut data = event(delta(
+            json!({"tool_calls":[{"index":0,"id":"c","function":{"name":name}}]}),
+            None,
+        ));
+        let size = if name == "edit_file" {
+            usize::MAX
+        } else {
+            8192
+        };
+        for chunk in fields.to_string().as_bytes().chunks(size) {
+            data += &event(delta(
+                json!({"tool_calls":[{"index":0,"function":{"arguments":std::str::from_utf8(chunk).unwrap()}}]}),
+                None,
+            ));
         }
-    });
-    let events = collect(&provider(transport), request()).await.unwrap();
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, ProviderEvent::ToolCall(c) if c.arguments["html"] == html))
-    );
+        data += &event(delta(json!({}), Some("tool_calls")));
+        data += &event(json!("[DONE]"));
+        let transport = Transport::new(move |_| {
+            let data = data.clone();
+            async move { Ok(response(data, 8192, false, Arc::default())) }
+        });
+        let events = collect(&provider(transport), request()).await.unwrap();
+        assert!(events.iter().any(|e| matches!(e, ProviderEvent::ToolCall(c) if c.name == name && &c.arguments == fields.as_object().unwrap())));
+    }
 }
 
 async fn invalid_response(case: usize) {
@@ -185,12 +178,11 @@ async fn invalid_response(case: usize) {
         6 => event(call("{}", 0, "same")) + &event(call("{}", 1, "same")) + &finish + &done,
         7 => event(call("{}", 1, "call-1")) + &finish + &done,
         8 => {
-            event(call(
-                &json!({"x":"x".repeat(32768)}).to_string(),
-                0,
-                "call-1",
-            )) + &finish
-                + &done
+            let fragment = event(delta(
+                json!({"tool_calls":[{"index":0,"function":{"arguments":" ".repeat(128 * 1024)}}]}),
+                None,
+            ));
+            normal + &fragment.repeat(32) + &finish + &done
         }
         9 => event(json!("{malformed")),
         10 => event(delta(
@@ -201,7 +193,7 @@ async fn invalid_response(case: usize) {
     };
     let t = Transport::new(move |_| {
         let data = data.clone();
-        async move { Ok(wire(data)) }
+        async move { Ok(response(data, 8192, false, Arc::default())) }
     });
     let mut stream = provider(t.clone()).stream(request());
     let mut failed = false;
@@ -211,7 +203,7 @@ async fn invalid_response(case: usize) {
                 event,
                 ProviderEvent::ToolCall(_) | ProviderEvent::Done
             )),
-            Err(Error::Provider(_)) => {
+            Err(Error::Provider(_) | Error::ProviderDetailed { .. }) => {
                 failed = true;
                 break;
             }
@@ -242,22 +234,25 @@ invalid!(malformed_event, 9);
 invalid!(unexpected_thinking, 10);
 #[tokio::test]
 async fn malformed_utf8_and_oversized_frames_are_bounded_failures() {
-    for data in [
-        vec![255],
-        format!("data: {}\n\n", "x".repeat(256 * 1024)).into_bytes(),
+    for (data, reason) in [
+        (vec![255], Failure::MalformedResponse),
+        (
+            format!("data: {}\n\n", "x".repeat(5 * 1024 * 1024)).into_bytes(),
+            Failure::Response,
+        ),
     ] {
         let t = Transport::new(move |_| {
             let data = data.clone();
-            async move { Ok(wire(data)) }
+            async move { Ok(response(data, 8192, false, Arc::default())) }
         });
         assert_eq!(
             collect(&provider(t), request()).await.unwrap_err(),
-            Error::Provider(Failure::Response)
+            Error::Provider(reason)
         );
     }
 }
-#[tokio::test]
-async fn http_failures_sanitized_body_discarded_no_retry() {
+#[tokio::test(start_paused = true)]
+async fn http_failures_with_unusable_bodies_preserve_status_without_retry() {
     for (status, code) in [
         (401, Failure::Authentication),
         (402, Failure::Quota),
@@ -294,6 +289,82 @@ async fn http_failures_sanitized_body_discarded_no_retry() {
         assert!(dropped.load(Ordering::SeqCst));
     }
 }
+#[tokio::test]
+async fn deepseek_reports_checked_http_and_stream_errors_once_without_calls() {
+    for status in [200, 429] {
+        let transport = Transport::new(move |_| async move {
+            let error = json!({"error":{"code":"rate_limit_exceeded", "message":"Try again after 25 seconds.", "param":"messages[3]", "request_id":"req_345", "extra":"private-detail"}, "billing":"private-balance"});
+            if status == 200 {
+                return Ok(wire(
+                    event(call("{}", 0, "staged")) + &event(error) + &complete("not reached"),
+                ));
+            }
+            let mut response = json_response(error);
+            response.status = status;
+            response.request_id = Some("req_header".into());
+            Ok(response)
+        });
+        let events: Vec<_> = provider(transport.clone())
+            .stream(request())
+            .collect()
+            .await;
+        assert!(events.iter().all(|e| !matches!(
+            e,
+            Ok(ProviderEvent::Done | ProviderEvent::Metadata { .. } | ProviderEvent::ToolCall(_))
+        )));
+        let error = events.last().unwrap().as_ref().unwrap_err();
+        let display = error.to_string();
+        let detail = serde_json::to_value(DiagnosticFailure::from(error)).unwrap();
+        assert_eq!(detail["reason"], "rate_limit");
+        assert_eq!(detail["detail"]["status"], status);
+        assert!(display.contains(&format!("HTTP {status}")));
+        for expected in [
+            "Try again after 25 seconds.",
+            "messages[3]",
+            "rate_limit_exceeded",
+            if status == 200 {
+                "req_345"
+            } else {
+                "req_header"
+            },
+        ] {
+            assert!(display.contains(expected));
+            assert!(detail.to_string().contains(expected));
+        }
+        assert!(!format!("{detail} {display} {error:?}").contains("private-"));
+        assert_eq!(transport.count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn credentials_and_account_details_are_removed_from_every_error_field() {
+    for http in [false, true] {
+        let transport = Transport::new(move |r| async move {
+            let error = json!({"error":{"code":r.key, "param":"sk-test-redacted", "message":"Quota for alice@example.invalid was exhausted", "request_id":r.key, "token":"other-sensitive-data"}});
+            if !http {
+                return Ok(wire(event(error)));
+            }
+            let mut response = json_response(error);
+            response.status = 429;
+            response.request_id = Some(r.key);
+            Ok(response)
+        });
+        let error = collect(&provider(transport.clone()), request())
+            .await
+            .unwrap_err();
+        let detail = serde_json::to_string(&DiagnosticFailure::from(&error)).unwrap();
+        for private in [
+            "synthetic-test-key",
+            "sk-test",
+            "alice",
+            "other-sensitive-data",
+        ] {
+            assert!(!format!("{detail} {error} {error:?}").contains(private));
+        }
+        assert_eq!(transport.count(), 1);
+    }
+}
+
 #[tokio::test]
 async fn credential_transport_errors_never_enter_runtime_verbatim() {
     let t = Transport::new(|_| async { Err(Error::Tool("raw request synthetic-test-key".into())) });
@@ -368,10 +439,15 @@ async fn timeout_cancels_stalled_body_without_retry() {
     });
     let p = DeepSeekProvider::with_transport(credentials(), t.clone(), Duration::from_millis(30))
         .unwrap();
-    assert_eq!(
-        collect(&p, request()).await.unwrap_err(),
-        Error::Provider(Failure::Timeout)
-    );
+    let error = collect(&p, request()).await.unwrap_err();
+    assert!(matches!(
+        error,
+        Error::ProviderDetailed {
+            reason: Failure::Timeout,
+            ..
+        }
+    ));
+    assert!(error.to_string().contains("reading the response"));
     assert_eq!(t.count(), 1);
     assert!(dropped.load(Ordering::SeqCst));
 }
@@ -434,10 +510,11 @@ async fn successful_http_still_requires_expected_body_and_type() {
             r.content_type = kind.map(str::to_owned);
             Ok(r)
         });
-        assert_eq!(
-            collect(&provider(t), request()).await.unwrap_err(),
-            Error::Provider(Failure::Response)
-        );
+        let error = collect(&provider(t), request()).await.unwrap_err();
+        match kind {
+            Some("text/event-stream") => assert_eq!(error, Error::Provider(Failure::StreamEnded)),
+            _ => assert!(error.to_string().contains("content type")),
+        }
     }
 }
 #[tokio::test]
@@ -522,7 +599,13 @@ async fn deepseek_shaped_responses_drive_approved_real_tools_and_durable_continu
         let index = count.fetch_add(1, Ordering::SeqCst);
         async move {
             Ok(wire(if index == 0 {
-                event(call(&json!({"path":"result.txt","expected_revision":"new","old_text":"","new_text":"approved content"}).to_string(),0,"call-1"))+&event(delta(json!({}),Some("tool_calls")))+&event(json!("[DONE]"))
+                event(call(
+                    &json!({"path":"result.txt","old_text":"","new_text":"approved content"})
+                        .to_string(),
+                    0,
+                    "call-1",
+                )) + &event(delta(json!({}), Some("tool_calls")))
+                    + &event(json!("[DONE]"))
             } else {
                 complete("File created")
             }))
@@ -558,17 +641,10 @@ async fn deepseek_shaped_responses_drive_approved_real_tools_and_durable_continu
         let body: serde_json::Value =
             serde_json::from_str(requests[1].body.as_ref().unwrap()).unwrap();
         assert_eq!(body["messages"][0]["role"], "system");
-        assert_eq!(body["messages"][2]["role"], "system");
+        assert_eq!(body["messages"][2]["role"], "assistant");
+        assert_eq!(body["messages"][3]["tool_call_id"], "call-1");
         assert!(
-            body["messages"][2]["content"]
-                .as_str()
-                .unwrap()
-                .contains("Runtime tool availability")
-        );
-        assert_eq!(body["messages"][3]["role"], "assistant");
-        assert_eq!(body["messages"][4]["tool_call_id"], "call-1");
-        assert!(
-            body["messages"][4]["content"]
+            body["messages"][3]["content"]
                 .as_str()
                 .unwrap()
                 .contains("Edited")
@@ -599,8 +675,8 @@ async fn deepseek_shaped_responses_drive_approved_real_tools_and_durable_continu
         .as_array()
         .unwrap()
         .len();
-    // Initial policy plus a new availability update when restore adds delegation.
-    assert_eq!(count, 8);
+    // Schemas are the availability authority, not extra system messages.
+    assert_eq!(count, 6);
     restored.close().await.unwrap();
 }
 #[tokio::test]

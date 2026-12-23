@@ -4,17 +4,24 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use reqwest::Url;
 use std::{
+    fs,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::Semaphore;
+use tokio::{io::AsyncWriteExt, sync::Semaphore};
 use tokio_util::sync::CancellationToken;
-pub(crate) const FETCH_DEADLINE: Duration = Duration::from_secs(30);
-const BODY_LIMIT: usize = 1024 * 1024;
+const FETCH_DEADLINE: Duration = Duration::from_secs(30);
+// Bound the optional parser input, never the download.
+const PREVIEW_LIMIT: usize = 1024 * 1024;
 const TEXT_LIMIT: usize = 24000;
-fn failure() -> Error {
-    Error::Tool("Content fetch failed or the public page was unsupported.".into())
+fn invalid_url() -> Error {
+    Error::Tool("Expected a public HTTPS URL without credentials on port 443.".into())
+}
+fn transport_error(error: reqwest::Error) -> Error {
+    Error::Tool(format!("Download: {}", error.without_url()))
 }
 
 pub fn public_address(ip: IpAddr) -> bool {
@@ -54,19 +61,19 @@ pub fn public_url(text: &str) -> Result<Url> {
         || text.len() > 2048
         || text.chars().any(|c| c.is_whitespace() || c.is_control())
     {
-        return Err(failure());
+        return Err(invalid_url());
     }
-    let mut url = Url::parse(text).map_err(|_| failure())?;
+    let mut url = Url::parse(text).map_err(|_| invalid_url())?;
     if url.scheme() != "https"
         || !url.username().is_empty()
         || url.password().is_some()
         || url.port_or_known_default() != Some(443)
     {
-        return Err(failure());
+        return Err(invalid_url());
     }
     let host = url
         .host_str()
-        .ok_or_else(failure)?
+        .ok_or_else(invalid_url)?
         .trim_matches(['[', ']'])
         .trim_end_matches('.')
         .to_lowercase();
@@ -85,24 +92,18 @@ pub fn public_url(text: &str) -> Result<Url> {
         .iter()
         .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
     {
-        return Err(failure());
+        return Err(invalid_url());
     }
     if let Ok(ip) = host.parse::<IpAddr>()
         && !public_address(ip)
     {
-        return Err(failure());
+        return Err(invalid_url());
     }
     url.set_fragment(None);
     Ok(url)
 }
 pub use crate::core::FetchedContent;
-use crate::core::IllustrationSourceKind;
-pub(crate) const STREAM_BYTE_LIMIT: usize = 2 * 1024 * 1024;
-pub(crate) const STREAM_DEADLINE: Duration = Duration::from_secs(300);
-pub(crate) const SOURCE_TEXT_LIMIT: usize = 4 * 1024 * 1024;
 pub(crate) const SOURCE_IMAGE_LIMIT: usize = 64 * 1024 * 1024;
-pub(crate) const SOURCE_IMAGE_DEADLINE: Duration = Duration::from_secs(120);
-pub(crate) const SOURCE_SCRIPT_LIMIT: usize = 4 * 1024 * 1024;
 #[async_trait]
 pub trait Resolver: Send + Sync {
     async fn resolve(&self, host: &str) -> Result<Vec<SocketAddr>>;
@@ -114,15 +115,15 @@ async fn bounded_lookup(
     slots: &'static Semaphore,
     lookup: impl FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
 ) -> Result<Vec<SocketAddr>> {
-    // Fail before queueing work. Once started, the OS lookup can outlive the
+    // Queue instead of failing when all workers are busy. A lookup can outlive the
     // request, so the blocking worker (not its async caller) must own the slot.
-    let slot = slots.try_acquire().map_err(|_| failure())?;
+    let slot = slots.acquire().await.map_err(|_| Error::Internal)?;
     tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        lookup().map_err(|_| failure())
+        lookup().map_err(|e| Error::Tool(format!("DNS lookup: {e}")))
     })
     .await
-    .map_err(|_| failure())?
+    .map_err(|_| Error::Internal)?
 }
 
 #[async_trait]
@@ -150,46 +151,12 @@ pub struct PageResponse {
 pub enum FetchKind {
     Page,
     Image,
-    DeclaredText,
-    DeclaredImage,
-    DeclaredScript,
-    DeclaredStream,
 }
 impl FetchKind {
     fn accept(self) -> &'static str {
         match self {
-            Self::Page => "text/html, text/plain, text/markdown, application/json;q=0.8",
-            Self::Image | Self::DeclaredImage => "image/png, image/jpeg",
-            Self::DeclaredText => "application/json, text/csv, text/plain",
-            Self::DeclaredStream => "text/event-stream",
-            Self::DeclaredScript => "text/javascript, application/javascript",
-        }
-    }
-    fn body_limit(self) -> usize {
-        match self {
-            Self::Page => BODY_LIMIT,
-            Self::Image => crate::core::MAX_IMAGE_BYTES,
-            Self::DeclaredText => SOURCE_TEXT_LIMIT,
-            Self::DeclaredImage => SOURCE_IMAGE_LIMIT,
-            Self::DeclaredScript => SOURCE_SCRIPT_LIMIT,
-            Self::DeclaredStream => STREAM_BYTE_LIMIT,
-        }
-    }
-    fn accepts(self, mime: &str) -> bool {
-        match self {
-            Self::Page => {
-                mime.starts_with("text/")
-                    || [
-                        "application/json",
-                        "application/xml",
-                        "application/xhtml+xml",
-                    ]
-                    .contains(&mime)
-            }
-            Self::Image | Self::DeclaredImage => ["image/png", "image/jpeg"].contains(&mime),
-            Self::DeclaredText => ["application/json", "text/csv", "text/plain"].contains(&mime),
-            Self::DeclaredStream => mime == "text/event-stream",
-            Self::DeclaredScript => matches!(mime, "text/javascript" | "application/javascript"),
+            Self::Page => "*/*",
+            Self::Image => "image/png, image/jpeg",
         }
     }
 }
@@ -202,8 +169,7 @@ pub trait PageTransport: Send + Sync {
         cancel: CancellationToken,
     ) -> Result<PageResponse>;
 
-    /// The caller also checks the response MIME and streamed size. Transports
-    /// that negotiate content can use the kind to select request headers.
+    /// Transports can use the kind to negotiate content.
     async fn get_for(
         &self,
         url: &Url,
@@ -238,33 +204,26 @@ impl PageTransport for PublicPageTransport {
             .referer(false)
             .no_proxy()
             .pool_max_idle_per_host(0)
-            .timeout(match kind {
-                FetchKind::DeclaredStream => STREAM_DEADLINE,
-                FetchKind::DeclaredImage => SOURCE_IMAGE_DEADLINE,
-                _ => Duration::from_secs(20),
-            })
-            .resolve_to_addrs(url.host_str().ok_or_else(failure)?, addresses)
+            .connect_timeout(FETCH_DEADLINE)
+            .read_timeout(FETCH_DEADLINE)
+            .resolve_to_addrs(url.host_str().ok_or_else(invalid_url)?, addresses)
             .build()
-            .map_err(|_| failure())?;
+            .map_err(transport_error)?;
         let request = client
             .get(url.clone())
             .header("Accept", kind.accept())
             .header("User-Agent", "Exec/1.0");
         let response = tokio::select! { biased;
             _ = cancel.cancelled() => return Err(Error::Cancelled),
-            result = request.send() => result.map_err(|_| failure())?,
+            result = request.send() => result.map_err(transport_error)?,
         };
         if response
             .remote_addr()
             .is_none_or(|peer| !addresses.contains(&peer) || !public_address(peer.ip()))
         {
-            return Err(failure());
-        }
-        if response
-            .content_length()
-            .is_some_and(|size| size > kind.body_limit() as u64)
-        {
-            return Err(failure());
+            return Err(Error::Tool(
+                "Response peer was not a verified public address.".into(),
+            ));
         }
         let header = |key| {
             response
@@ -280,16 +239,71 @@ impl PageTransport for PublicPageTransport {
             body: Box::pin(
                 response
                     .bytes_stream()
-                    .map(|chunk| chunk.map_err(|_| failure())),
+                    .map(|chunk| chunk.map_err(transport_error)),
             ),
         })
     }
 }
-struct Download {
-    url: Url,
-    mime: String,
-    bytes: Vec<u8>,
+pub(crate) struct Download {
+    pub url: String,
+    pub mime: String,
+    pub bytes: u64,
+    prefix: Vec<u8>,
 }
+impl Download {
+    pub async fn extract(self) -> Result<FetchedContent> {
+        let Self {
+            url,
+            mime,
+            bytes,
+            mut prefix,
+        } = self;
+        if !mime.starts_with("text/")
+            && !matches!(
+                mime.as_str(),
+                "application/xml" | "application/json" | "application/xhtml+xml"
+            )
+        {
+            return Err(Error::Tool(format!("No text extractor for {mime}.")));
+        }
+        tokio::task::spawn_blocking(move || {
+            let partial = bytes > prefix.len() as u64;
+            if partial
+                && let Err(e) = std::str::from_utf8(&prefix)
+                && e.error_len().is_none()
+            {
+                prefix.truncate(e.valid_up_to());
+            }
+            let (text, truncated) = extract_text(&prefix, &mime)?;
+            Ok(FetchedContent {
+                url,
+                content_type: mime,
+                text,
+                truncated: partial || truncated,
+            })
+        })
+        .await
+        .map_err(|_| Error::Internal)?
+    }
+}
+
+/// The target appears atomically only after the last byte. Dropping the
+/// future on cancellation or a stream error also removes the partial file.
+struct Partial(PathBuf);
+impl Drop for Partial {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// For consumers such as media inspection. The destination must be new.
+pub async fn download_to(url: &str, dest: &Path, cancel: &CancellationToken) -> Result<()> {
+    ContentFetcher::default()
+        .download(url, Some(dest), false, cancel)
+        .await?;
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct ContentFetcher {
     resolver: Arc<dyn Resolver>,
@@ -307,94 +321,109 @@ impl ContentFetcher {
             transport,
         }
     }
+    /// Text-only API callers have no session. They need only a bounded prefix.
     pub async fn fetch(&self, url: &str, cancel: CancellationToken) -> Result<FetchedContent> {
-        let run = self.fetch_inner(url, &cancel);
+        let download = self.download(url, None, true, &cancel).await?;
         tokio::select! { biased;
-            _ = cancel.cancelled() => Err(Error::Cancelled),
-            result = tokio::time::timeout(FETCH_DEADLINE, run) => result.map_err(|_| failure())?,
+            _=cancel.cancelled()=>Err(Error::Cancelled),
+            result=download.extract()=>result,
         }
     }
-    async fn fetch_inner(&self, url: &str, cancel: &CancellationToken) -> Result<FetchedContent> {
-        let Download { url, mime, bytes } = self.download(url, FetchKind::Page, cancel).await?;
-        let parse_mime = mime.clone();
-        let (text, truncated) =
-            tokio::task::spawn_blocking(move || extract_text(&bytes, &parse_mime))
-                .await
-                .map_err(|_| failure())??;
-        check_cancel(cancel)?;
-        Ok(FetchedContent {
-            url: url.into(),
-            content_type: mime,
-            text,
-            truncated,
-        })
+
+    pub(crate) async fn download(
+        &self,
+        url: &str,
+        dest: Option<&Path>,
+        preview: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Download> {
+        let run = async {
+            let (url, mime, mut body) = self.open(url, FetchKind::Page, cancel).await?;
+            let mut download = Download {
+                url: url.into(),
+                mime,
+                bytes: 0,
+                prefix: Vec::new(),
+            };
+            let io_error = |path: &Path, error| {
+                Error::Tool(format!("Save download {}: {error}", path.display()))
+            };
+            let mut output = if let Some(path) = dest {
+                let part = path.with_file_name(format!(".download-{}", crate::core::new_id()));
+                let file = fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&part)
+                    .map_err(|e| io_error(path, e))?;
+                Some((
+                    path,
+                    Partial(part),
+                    tokio::io::BufWriter::new(tokio::fs::File::from_std(file)),
+                ))
+            } else {
+                None
+            };
+            while let Some(chunk) = body.next().await {
+                check_cancel(cancel)?;
+                let chunk = chunk?;
+                download.bytes += chunk.len() as u64;
+                if preview {
+                    let n = (PREVIEW_LIMIT - download.prefix.len()).min(chunk.len());
+                    download.prefix.extend_from_slice(&chunk[..n]);
+                }
+                if let Some((path, _, file)) = &mut output {
+                    file.write_all(&chunk)
+                        .await
+                        .map_err(|e| io_error(path, e))?;
+                } else if download.bytes > PREVIEW_LIMIT as u64 {
+                    break;
+                }
+            }
+            if let Some((path, part, mut file)) = output {
+                file.flush().await.map_err(|e| io_error(path, e))?;
+                check_cancel(cancel)?;
+                fs::hard_link(&part.0, path).map_err(|e| io_error(path, e))?;
+            }
+            Ok(download)
+        };
+        tokio::select! { biased;
+            _ = cancel.cancelled() => Err(Error::Cancelled),
+            result = run => result,
+        }
     }
+
     pub(crate) async fn fetch_image(
         &self,
         url: &str,
         cancel: &CancellationToken,
     ) -> Result<Vec<u8>> {
-        let unavailable = || {
-            Error::Tool(
-                "Image download failed or the public response was not a bounded PNG or JPEG."
-                    .into(),
-            )
-        };
-        let run = self.download(url, FetchKind::Image, cancel);
-        tokio::select! { biased;
-            _ = cancel.cancelled() => Err(Error::Cancelled),
-            result = tokio::time::timeout(FETCH_DEADLINE, run) => {
-                match result {
-                    Ok(Ok(download)) => Ok(download.bytes),
-                    Ok(Err(Error::Cancelled)) => Err(Error::Cancelled),
-                    _ => Err(unavailable()),
+        let run = async {
+            let (_, mime, mut body) = self.open(url, FetchKind::Image, cancel).await?;
+            if !matches!(mime.as_str(), "image/png" | "image/jpeg") {
+                return Err(Error::Tool("Expected PNG or JPEG.".into()));
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = body.next().await {
+                check_cancel(cancel)?;
+                let chunk = chunk?;
+                if chunk.len() > crate::core::MAX_IMAGE_BYTES - bytes.len() {
+                    return Err(Error::Tool(
+                        "Markdown image exceeds the decode limit.".into(),
+                    ));
                 }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(bytes)
+        };
+        tokio::select! { biased;
+            _=cancel.cancelled()=>Err(Error::Cancelled),
+            result=tokio::time::timeout(FETCH_DEADLINE,run)=>match result {
+                Ok(Ok(bytes))=>Ok(bytes),
+                Ok(Err(Error::Cancelled))=>Err(Error::Cancelled),
+                _=>Err(Error::Tool("Image download failed or the public response was not a bounded PNG or JPEG.".into())),
             },
         }
-    }
-    /// Only the declared resource: never follow redirects, even to the same origin.
-    /// The broker owns cancellation and the deadline across both download and decode.
-    pub(crate) async fn fetch_declared(
-        &self,
-        url: &str,
-        kind: IllustrationSourceKind,
-        cancel: &CancellationToken,
-    ) -> Result<(String, Vec<u8>)> {
-        let kind = match kind {
-            IllustrationSourceKind::Stream => return Err(failure()),
-            IllustrationSourceKind::Text => FetchKind::DeclaredText,
-            IllustrationSourceKind::Image => FetchKind::DeclaredImage,
-            IllustrationSourceKind::Script => FetchKind::DeclaredScript,
-        };
-        let download = self.download(url, kind, cancel).await?;
-        Ok((download.mime, download.bytes))
-    }
-    async fn download(
-        &self,
-        text: &str,
-        kind: FetchKind,
-        cancel: &CancellationToken,
-    ) -> Result<Download> {
-        let (url, mime, mut body) = self.open(text, kind, cancel).await?;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = body.next().await {
-            check_cancel(cancel)?;
-            let chunk = chunk?;
-            if chunk.len() > kind.body_limit() - bytes.len() {
-                return Err(failure());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        check_cancel(cancel)?;
-        Ok(Download { url, mime, bytes })
-    }
-    /// Return the verified response body without buffering or following redirects.
-    pub(crate) async fn open_declared_stream(
-        &self,
-        url: &str,
-        cancel: &CancellationToken,
-    ) -> Result<ByteStream> {
-        Ok(self.open(url, FetchKind::DeclaredStream, cancel).await?.2)
     }
     async fn open(
         &self,
@@ -405,15 +434,19 @@ impl ContentFetcher {
         let mut url = public_url(text)?;
         for redirects in 0..=3 {
             check_cancel(cancel)?;
-            let host = url.host_str().ok_or_else(failure)?.trim_matches(['[', ']']);
+            let host = url
+                .host_str()
+                .ok_or_else(invalid_url)?
+                .trim_matches(['[', ']']);
             let addresses = self.resolver.resolve(host).await?;
             if addresses.is_empty()
-                || addresses.len() > 64
                 || addresses
                     .iter()
                     .any(|a| a.port() != 443 || !public_address(a.ip()))
             {
-                return Err(failure());
+                return Err(Error::Tool(
+                    "DNS returned no addresses or a non-public address.".into(),
+                ));
             }
             check_cancel(cancel)?;
             let response = self
@@ -421,26 +454,27 @@ impl ContentFetcher {
                 .get_for(&url, &addresses, kind, cancel.clone())
                 .await?;
             if [301, 302, 303, 307, 308].contains(&response.status) {
-                if redirects == 3 || !matches!(kind, FetchKind::Page | FetchKind::Image) {
-                    return Err(failure());
+                if redirects == 3 {
+                    return Err(Error::Tool("Too many HTTP redirects.".into()));
                 }
                 let mut target = url
-                    .join(response.location.as_deref().ok_or_else(failure)?)
-                    .map_err(|_| failure())?;
+                    .join(response.location.as_deref().ok_or_else(invalid_url)?)
+                    .map_err(|_| invalid_url())?;
                 if target.scheme() == "http" {
                     if target.port_or_known_default() != Some(80) {
-                        return Err(failure());
+                        return Err(invalid_url());
                     }
-                    target.set_scheme("https").map_err(|_| failure())?;
-                    target.set_port(None).map_err(|_| failure())?;
+                    target.set_scheme("https").map_err(|_| invalid_url())?;
+                    target.set_port(None).map_err(|_| invalid_url())?;
                 }
                 url = public_url(target.as_str())?;
                 continue;
             }
-            if !(200..300).contains(&response.status)
-                || (matches!(kind, FetchKind::DeclaredStream) && response.status != 200)
-            {
-                return Err(failure());
+            if !(200..300).contains(&response.status) {
+                return Err(Error::Tool(format!(
+                    "Download failed: HTTP {}.",
+                    response.status
+                )));
             }
             let mime = response
                 .content_type
@@ -449,25 +483,23 @@ impl ContentFetcher {
                 .unwrap_or("")
                 .trim()
                 .to_ascii_lowercase();
-            if !kind.accepts(&mime) {
-                return Err(failure());
-            }
             return Ok((url, mime, response.body));
         }
-        Err(failure())
+        Err(invalid_url())
     }
 }
 pub fn extract_text(bytes: &[u8], mime: &str) -> Result<(String, bool)> {
-    let source = std::str::from_utf8(bytes).map_err(|_| failure())?;
+    let source =
+        std::str::from_utf8(bytes).map_err(|_| Error::Tool("Text preview is not UTF-8.".into()))?;
     if source.contains('\0') {
-        return Err(failure());
+        return Err(Error::Tool("Text preview contains NUL bytes.".into()));
     }
     let text = if ["text/html", "application/xhtml+xml"].contains(&mime) {
         let html = scraper::Html::parse_document(source);
         let mut text = String::new();
         for (index, node) in html.root_element().descendants().enumerate() {
             if index >= 400000 {
-                return Err(failure());
+                return Err(Error::Tool("HTML preview is too complex.".into()));
             }
             if let scraper::node::Node::Text(value) = node.value() {
                 let mut ancestors = node.ancestors();
@@ -482,7 +514,7 @@ pub fn extract_text(bytes: &[u8], mime: &str) -> Result<(String, bool)> {
                     }
                 }
                 if !hidden && ancestors.next().is_some() {
-                    return Err(failure());
+                    return Err(Error::Tool("HTML preview nesting is too deep.".into()));
                 }
                 if !hidden {
                     text.push_str(value);
@@ -495,7 +527,7 @@ pub fn extract_text(bytes: &[u8], mime: &str) -> Result<(String, bool)> {
         source.to_owned()
     };
     if text.trim().is_empty() {
-        return Err(failure());
+        return Err(Error::Tool("No readable text in the preview.".into()));
     }
     let truncated = text.len() > TEXT_LIMIT;
     let mut text = text;
@@ -525,10 +557,11 @@ mod tests {
         running.await.unwrap();
         caller.abort();
         assert!(caller.await.unwrap_err().is_cancelled());
-        assert!(matches!(
-            bounded_lookup(&SLOT, || Ok(vec![])).now_or_never(),
-            Some(Err(_))
-        ));
+        assert!(
+            bounded_lookup(&SLOT, || Ok(vec![]))
+                .now_or_never()
+                .is_none()
+        );
         release.send(()).unwrap();
         let _slot = tokio::time::timeout(Duration::from_secs(3), SLOT.acquire())
             .await

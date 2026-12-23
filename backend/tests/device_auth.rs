@@ -69,6 +69,7 @@ impl Transport for Fake {
 }
 fn raw(status: u16, body: impl Into<bytes::Bytes>) -> HttpResponse {
     HttpResponse {
+        request_id: None,
         status,
         content_type: Some("application/json".into()),
         body: Box::pin(stream::iter([Ok(body.into())])),

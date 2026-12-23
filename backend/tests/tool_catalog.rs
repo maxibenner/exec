@@ -59,7 +59,7 @@ async fn image_tool_catalog_tracks_image_connection_not_chat_vision() {
         "deepseek/fake",
         "/isolated-test-workspace",
     );
-    options.tools = create_image_tools(provider, store);
+    options.tools = create_image_tools(provider, store, true);
     let c = Conversation::new(options, None).unwrap();
     for connected in [true, false, true] {
         images.connected.store(connected, Ordering::SeqCst);
@@ -83,10 +83,6 @@ async fn image_tool_catalog_tracks_image_connection_not_chat_vision() {
             } else {
                 vec![]
             }
-        );
-        assert!(
-            matches!(request.messages.last(), Some(ContextMessage::ToolAvailability { enabled })
-            if enabled == &names)
         );
         if requests.len() > 1 {
             let previous = &requests[requests.len() - 2];

@@ -1,4 +1,4 @@
-//! Manager-owned first-turn workspace instruction loading. Never run by the provider.
+//! Load the project guide at a user turn boundary, without following symlinks.
 use crate::{
     Error, Result,
     core::{INSTRUCTION_LIMIT, validate_instructions},
@@ -18,8 +18,11 @@ pub(crate) async fn load(root: String) -> Result<Option<String>> {
         return Ok(None);
     }
     tokio::task::spawn_blocking(move || read(&root))
-        .await.map_err(|_| Error::Internal)?
-        .map_err(|_| Error::Invalid("Could not read workspace AGENTS.md. It must be a regular UTF-8 file without NUL bytes, at most 64 KiB; symlinks are not followed."))
+        .await
+        .map_err(|_| Error::Internal)?
+        .map_err(|_| Error::Invalid(
+            "Could not read workspace AGENTS.md. It must be a regular UTF-8 file without NUL bytes; symlinks are not followed.",
+        ))
 }
 fn read(root: &str) -> Result<Option<String>> {
     if !Path::new(root).is_absolute() {
@@ -47,8 +50,14 @@ fn read(root: &str) -> Result<Option<String>> {
     }
     let file = unsafe { File::from_raw_fd(descriptor) };
     let before = file.metadata()?;
-    if !before.is_file() || before.len() > INSTRUCTION_LIMIT as u64 {
+    if !before.is_file() {
         return Err(Error::Internal);
+    }
+    if before.len() > INSTRUCTION_LIMIT as u64 {
+        return Ok(Some(format!(
+            "Contents omitted (over 64 KiB). Project guide: {}",
+            Path::new(root).join("AGENTS.md").display()
+        )));
     }
     let mut bytes = Vec::new();
     (&file)

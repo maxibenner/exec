@@ -63,7 +63,7 @@ async fn delegated_children_cannot_execute_managed_image_tools_even_if_the_model
         assert!(requests[0].tools.iter().any(|tool| tool.name == name));
         assert!(requests[1].tools.iter().all(|tool| tool.name != name));
     }
-    assert!(requests[2].messages.iter().any(|m| matches!(m, ContextMessage::Tool { call_id, outcome: ToolOutcome::Failed, .. } if call_id == "forbidden-image")));
+    assert!(requests[2].messages.iter().any(|m| matches!(m, ContextMessage::Tool { call_id, outcome: ToolOutcome::NotExecuted, .. } if call_id == "forbidden-image")));
 }
 
 #[tokio::test]
@@ -320,7 +320,7 @@ async fn delegation_reuses_sessions_without_sharing_context_and_survives_restore
     assert_eq!(saved.configuration, parent.snapshot().configuration);
     assert_eq!(saved.model, parent.snapshot().model);
     assert_eq!(saved.workspace, parent.snapshot().workspace);
-    assert_eq!(child.record().max_steps, 128);
+    assert_eq!(child.record().max_steps, 0);
     release.cancel();
     assert_eq!(finish(submission).await.state, OperationState::Completed);
     assert!(manager.get(&child.id).is_err());
@@ -349,8 +349,8 @@ async fn delegation_reuses_sessions_without_sharing_context_and_survives_restore
                 _ => None,
             })
             .unwrap();
-        assert!(text.contains(&child.id) && text.contains("Response truncated"));
-        assert!(text.len() < 33 * 1024);
+        assert!(text.contains(&format!("Full result: $SESSION/delegates/{}.txt", child.id)));
+        assert!(text.contains("Response truncated") && text.len() < 5 * 1024);
     }
     let saved_parent = parent.snapshot();
     manager.close().await.unwrap();
@@ -361,10 +361,38 @@ async fn delegation_reuses_sessions_without_sharing_context_and_survives_restore
     .await
     .unwrap();
     assert!(restored.get(&child.id).is_err());
-    assert_eq!(restored.get(&parent.id).unwrap().snapshot(), saved_parent);
+    let restored_parent = restored.get(&parent.id).unwrap();
+    assert_eq!(restored_parent.snapshot(), saved_parent);
+    let path = restored_parent
+        .session_dir()
+        .join(format!("delegates/{}.txt", child.id));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "é".repeat(20_000));
     assert_eq!(provider.count(), 3);
     restored.delete(&parent.id).await.unwrap();
     restored.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_parent_result_write_keeps_the_child_answer() {
+    let workspace = directory();
+    let provider = FakeProvider::new(vec![
+        response(vec![delegate("d", "Work"), ProviderEvent::Done]),
+        answer(),
+        answer(),
+    ]);
+    let manager = Arc::new(AgentManager::default());
+    let parent = root(&manager, provider.clone(), vec![], workspace.path()).await;
+    assert!(parent.session_dir().is_absolute());
+    std::fs::write(parent.session_dir().join("delegates"), "not a directory").unwrap();
+    let run = manager.submit(&parent.id, "Delegate".into()).await.unwrap();
+    assert_eq!(finish(run).await.state, OperationState::Completed);
+    assert_eq!(outcomes(&parent), [ToolOutcome::Failed]);
+    let child = child(&manager).await;
+    assert_eq!(
+        child.snapshot().messages.last().unwrap().text(),
+        "Completed answer"
+    );
+    assert_eq!(provider.count(), 3);
 }
 
 #[tokio::test]
@@ -604,7 +632,7 @@ async fn delegation_limits_spawning_and_children_cannot_recursively_delegate() {
     assert_eq!(sessions.len(), 1);
     assert!(
         provider.requests.lock().unwrap()[2].messages.iter().any(
-            |m| matches!(m, ContextMessage::Tool { text, .. } if text.contains("Unknown tool"))
+            |m| matches!(m, ContextMessage::Tool { text, .. } if text.contains("not offered"))
         )
     );
     assert!(parent.snapshot().messages.iter().any(|m| matches!(m, Message::Tool { call_id, text, outcome: ToolOutcome::Failed, .. } if call_id == "d-8" && text.contains("eight sub-agents"))));
@@ -656,70 +684,39 @@ async fn restart_preserves_parent_links_and_interrupts_both_sessions_without_res
         );
     }
     assert_eq!(restored.get(&child.id).unwrap().parent(), child.parent());
-    assert_eq!(restored.get(&parent.id).unwrap().record().max_steps, 128);
-    assert_eq!(restored.get(&child.id).unwrap().record().max_steps, 128);
+    assert_eq!(restored.get(&parent.id).unwrap().record().max_steps, 0);
+    assert_eq!(restored.get(&child.id).unwrap().record().max_steps, 0);
     assert_eq!(provider.count(), 2);
     restored.close().await.unwrap();
 }
 
 #[tokio::test]
-async fn parent_and_child_have_independent_full_step_budgets() {
-    for child_tool_steps in [127, 128] {
-        let workspace = directory();
-        let mut scripts = vec![response(vec![
-            delegate("delegate-budget", "Perform the child work"),
-            ProviderEvent::Done,
-        ])];
+async fn parent_and_child_can_both_continue_beyond_128_decisions() {
+    let workspace = directory();
+    let mut scripts = vec![response(vec![
+        delegate("delegate-budget", "Perform the child work"),
+        ProviderEvent::Done,
+    ])];
+    for agent in ["child", "parent"] {
         scripts.extend(
-            (0..child_tool_steps)
-                .map(|i| response(vec![call(&format!("child-{i}")), ProviderEvent::Done])),
-        );
-        if child_tool_steps == 127 {
-            scripts.push(answer());
-        }
-        // The parent can still use all 127 remaining steps, even when its child
-        // consumes its entire independent budget or fails at that boundary.
-        scripts.extend(
-            (0..126).map(|i| response(vec![call(&format!("parent-{i}")), ProviderEvent::Done])),
+            (0..128).map(|i| response(vec![call(&format!("{agent}-{i}")), ProviderEvent::Done])),
         );
         scripts.push(answer());
-        let provider = FakeProvider::new(scripts);
-        let manager = Arc::new(AgentManager::default());
-        let parent = root(
-            &manager,
-            provider.clone(),
-            vec![tool(None, |_| async { Ok("done".into()) })],
-            workspace.path(),
-        )
-        .await;
-        let operation = finish(
-            manager
-                .submit(&parent.id, "Delegate work".into())
-                .await
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(operation.state, OperationState::Completed);
-        assert_eq!(provider.count(), 256);
-        assert_eq!(outcomes(&parent).len(), 127);
-        let snapshot = parent.snapshot();
-        let child_result = snapshot
-            .messages
-            .iter()
-            .find_map(|message| match message {
-                Message::Tool {
-                    call_id, outcome, ..
-                } if call_id == "delegate-budget" => Some(*outcome),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(
-            child_result,
-            if child_tool_steps == 127 {
-                ToolOutcome::Completed
-            } else {
-                ToolOutcome::Failed
-            }
-        );
     }
+    let provider = FakeProvider::new(scripts);
+    let manager = Arc::new(AgentManager::default());
+    let parent = root(
+        &manager,
+        provider.clone(),
+        vec![tool(None, |_| async { Ok("done".into()) })],
+        workspace.path(),
+    )
+    .await;
+    let run = manager
+        .submit(&parent.id, "Delegate work".into())
+        .await
+        .unwrap();
+    assert_eq!(finish(run).await.state, OperationState::Completed);
+    assert_eq!(provider.count(), 259);
+    assert_eq!(outcomes(&parent), vec![ToolOutcome::Completed; 129]);
 }

@@ -1,4 +1,4 @@
-//! Owned by the runner between one tool batch and its next decision (including retry).
+//! Owned by the runner between one tool batch and its next decision.
 //! Never put these inputs in State: even a concurrent investigation must not see them.
 use super::*;
 

@@ -1,7 +1,7 @@
 //! Paired-device / bearer reads. The request selects a destination from a
 //! settled reply; it is not a general file or URL reader.
 use super::{
-    markdown_image::{ImagePayload, ImageResponse, bounded_json, encode_with_permit, is_https},
+    markdown_image::{ImageResponse, deliver, is_https},
     *,
 };
 pub(super) async fn read_response(
@@ -18,10 +18,6 @@ pub(super) async fn read_response(
         ));
     }
     identifier(cid)?;
-    let reads = &host.markdown_images;
-    let permit = reads
-        .admit()
-        .map_err(|_| ApiError::rejected(503, "Image read capacity is full."))?;
     #[derive(Deserialize)]
     #[serde(untagged, deny_unknown_fields)]
     enum Input {
@@ -40,67 +36,31 @@ pub(super) async fn read_response(
     } = body_with_limit(request, cancel, 32 * 1024).await?;
     identifier(&message)?;
     text(&source, 4096)?;
-    let missing = || ApiError::rejected(404, "Message image unavailable.");
-    let asset = source.strip_prefix("asset:");
-    let reader = asset.is_none().then_some(if is_https(&source) {
-        "fetch_content"
+    let output = if metadata_only {
+        ImageResponse::Dimensions
     } else {
-        "read_file"
-    });
-    let conversation = host.options.manager.get(cid)?;
-    let workspace = conversation
-        .message_image_workspace(&message, reader, |markdown| references(markdown, &source))
-        .ok_or_else(missing)?;
-    let (json, permit) = if let Some(id) = asset {
-        identifier(id)?;
-        let id = id.to_ascii_lowercase();
-        if metadata_only {
-            let image = conversation.downloadable_image(&id).ok_or_else(missing)?;
-            return Ok(json_response(
-                200,
-                json!({"width":image.width,"height":image.height}),
-            ));
-        }
-        let pixels = conversation
-            .download_image(&id)
-            .await?
-            .ok_or_else(missing)?;
-        encode_with_permit(permit, cancel, move |_| {
-            Ok(serde_json::to_vec(&ImagePayload {
-                data: pixels.base64,
-                media_type: &pixels.image.media_type,
-                width: pixels.image.width,
-                height: pixels.image.height,
-            })?)
-        })
-        .await?
-    } else {
-        let output = if metadata_only {
-            ImageResponse::Dimensions
-        } else {
-            ImageResponse::Full
-        };
-        reads
-            .load(source, workspace, cancel, permit, output)
-            .await
-            .map_err(|e| match e {
-                Error::Tool(_) => ApiError::uncertain(502, "Image download failed."),
-                Error::Cancelled => ApiError::uncertain(408, "Request interrupted."),
-                other => other.into(),
-            })?
+        ImageResponse::Full
     };
-    Ok(bounded_json(json, permit))
+    deliver(host, cid, source, output, cancel, |conversation, source| {
+        let reader = if source.starts_with("asset:") {
+            None
+        } else if is_https(source) {
+            Some("fetch_content")
+        } else {
+            Some("read_file")
+        };
+        conversation
+            .message_image_workspace(&message, reader, |markdown| references(markdown, source))
+    })
+    .await
 }
 
 /// Deliberately a subset, not a second general Markdown renderer: only whole
 /// top-level paragraphs of space-separated inline images with plain labels.
 /// Do not start looking again inside an unknown block (e.g. fences or HTML
 /// comments can contain blank lines). Plain prose and ATX headings may precede
-/// an image paragraph. Bound work while borrowing the conversation's history.
+/// an image paragraph. Scan lines without copying the conversation history.
 fn references(markdown: &str, source: &str) -> bool {
-    if markdown.len() > 256 * 1024 {
-        return false;
-    }
     let mut image_only = true;
     let mut matched = false;
     for line in markdown.lines().chain(std::iter::once("")) {
@@ -162,12 +122,19 @@ fn image_line(mut line: &str, source: &str) -> Option<bool> {
         } else if is_https(dest) {
             source == dest
         } else {
-            // Clients send a once-decoded workspace path. Support the standard
-            // space escape only, and never reinterpret a local spelling as a URL.
-            let path = dest.strip_prefix("./").unwrap_or(dest).replace("%20", " ");
+            // Match the exact path the clients send. Never interpret a percent-
+            // encoded scheme as a URL or use a local name to authorize an asset.
+            let path = decoded_path(dest)?;
+            let path = path.strip_prefix("./").unwrap_or(&path);
+            let parts = if dest.starts_with('/') {
+                &path[1..]
+            } else {
+                path
+            };
             !path.starts_with('~')
-                && !path.contains(['%', ':', '?', '#'])
-                && !path.split('/').any(|p| matches!(p, "" | "." | ".."))
+                && !path.contains([':', '?', '#', '\\'])
+                && !path.chars().any(char::is_control)
+                && !parts.split('/').any(|p| matches!(p, "" | "." | ".."))
                 && path == source
         };
         if tail.is_empty() {
@@ -180,6 +147,22 @@ fn image_line(mut line: &str, source: &str) -> Option<bool> {
             return Some(matched);
         }
     }
+}
+
+// A Markdown destination is a URL path, not form data. Decode UTF-8 once;
+// preserve literal '+' and reject malformed escapes rather than guessing.
+fn decoded_path(dest: &str) -> Option<String> {
+    let mut bytes = dest.bytes();
+    let mut path = Vec::with_capacity(dest.len());
+    while let Some(byte) = bytes.next() {
+        path.push(if byte == b'%' {
+            let mut hex = || char::from(bytes.next()?).to_digit(16);
+            (16 * hex()? + hex()?) as u8
+        } else {
+            byte
+        });
+    }
+    String::from_utf8(path).ok()
 }
 
 #[cfg(test)]

@@ -155,6 +155,7 @@ pub fn response(
         Box::pin(stream::iter(chunks))
     };
     HttpResponse {
+        request_id: None,
         status: 200,
         content_type: Some("text/event-stream; charset=utf-8".into()),
         body: tracked(bytes, dropped),

@@ -658,14 +658,12 @@ async fn invalid_uploads_do_not_checkpoint_ownership_or_create_assets() {
             modified
         );
         assert_eq!(client.get(&c.id).await.unwrap(), c);
-        for directory in ["images", "session-files"] {
-            assert_eq!(
-                std::fs::read_dir(profile.path().join(directory))
-                    .unwrap()
-                    .count(),
-                0
-            );
-        }
+        assert_eq!(
+            std::fs::read_dir(profile.path().join("sessions").join(&c.id))
+                .unwrap()
+                .count(),
+            0
+        );
     }
     service.close().await.unwrap();
     let service = start_persistent_service(
@@ -709,16 +707,15 @@ async fn storage_failures_keep_reserved_uploads_and_are_not_bad_requests() {
         .create("fake", workspace.path().to_str().unwrap())
         .await
         .unwrap();
-    for (kind, directory, name, bytes) in [
-        ("images", "images", "valid.png", png()),
-        ("files", "session-files", "valid.txt", b"data".to_vec()),
+    let directory = "sessions";
+    let root = profile.path().join(directory);
+    std::fs::rename(&root, profile.path().join("sessions-original")).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for (kind, name, bytes) in [
+        ("images", "valid.png", png()),
+        ("files", "valid.txt", b"data".to_vec()),
     ] {
-        // Break store identity in this isolated profile before publication. The
-        // write boundary still must conservatively retain checkpointed ownership.
-        let root = profile.path().join(directory);
-        std::fs::rename(&root, profile.path().join(format!("{directory}-original"))).unwrap();
-        std::fs::create_dir(&root).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(
             client
                 .call(
@@ -732,7 +729,7 @@ async fn storage_failures_keep_reserved_uploads_and_are_not_bad_requests() {
         );
     }
     let snapshot = client.get(&c.id).await.unwrap();
-    assert_eq!(snapshot.resources.len(), 2);
+    assert_eq!(snapshot.resources.len(), 1);
     let durable: ConversationRecord = serde_json::from_slice(
         &std::fs::read(
             profile

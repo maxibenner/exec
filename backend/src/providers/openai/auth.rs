@@ -776,6 +776,7 @@ mod tests {
             );
             self.0.notified().await;
             Ok(crate::providers::HttpResponse {
+                request_id: None,
                 status: 200,
                 content_type: Some("application/json".into()),
                 body: Box::pin(futures_util::stream::once(async {

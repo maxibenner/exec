@@ -370,6 +370,17 @@ fn upload_route(method: &str, path: &str) -> bool {
 }
 
 pub(crate) fn permits(method: &str, path: &str) -> bool {
+    // Only the tunnel's streamed POST /files generates this canonical query.
+    // Never accept a query or escapes on a site route or in the route itself.
+    if let Some((route, encoded)) = path.split_once("?name=") {
+        return upload_route(method, route)
+            && route.ends_with("/files")
+            && !encoded.is_empty()
+            && encoded.len().is_multiple_of(3)
+            && encoded.as_bytes().chunks_exact(3).all(|triple| {
+                triple[0] == b'%' && triple[1].is_ascii_hexdigit() && triple[2].is_ascii_hexdigit()
+            });
+    }
     if path.contains('%') {
         return false;
     }
@@ -429,7 +440,7 @@ pub(crate) fn permits(method: &str, path: &str) -> bool {
         "v1",
         "conversations",
         cid,
-        "message-image" | "illustration-image",
+        "message-image" | "site-read",
     ] = parts.as_slice()
     {
         return method == "POST" && valid_id(cid);

@@ -3,14 +3,11 @@ pub mod auth;
 mod catalog;
 mod device_auth;
 pub mod transport;
+use super::errors::Errors;
 use crate::{
-    Error, ProviderDiagnostic, ProviderFailure as Failure, ProviderTransportPhase as Phase, Result,
-    check_cancel,
+    Error, ProviderFailure as Failure, ProviderTransportPhase as Phase, Result, check_cancel,
     core::*,
-    provider_diagnostics::{
-        ProviderResponseCode as Code, ProviderResponseEvent as Event, transport_timeout,
-        with_http_context,
-    },
+    provider_diagnostics::{ProviderResponseEvent as Event, transport_timeout, with_http_context},
 };
 
 use async_trait::async_trait;
@@ -25,36 +22,14 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 use transport::{Endpoint, Request, Transport};
-fn response_failure(event: &Value, kind: Event, reason: Failure) -> Error {
-    let code = if reason == Failure::IncompleteResponse {
-        event["response"]["incomplete_details"]["reason"].as_str()
-    } else {
-        event["code"]
-            .as_str()
-            .or_else(|| event["error"]["code"].as_str())
-            .or_else(|| event["response"]["error"]["code"].as_str())
-    };
-    Error::ProviderDetailed {
-        reason,
-        detail: ProviderDiagnostic::ResponseEvent {
-            event: kind,
-            code: code.map(|code| match code {
-                "server_error" => Code::ServerError,
-                "internal_server_error" => Code::InternalServerError,
-                "rate_limit_exceeded" => Code::RateLimitExceeded,
-                "insufficient_quota" => Code::InsufficientQuota,
-                "invalid_prompt" => Code::InvalidPrompt,
-                "invalid_request_error" => Code::InvalidRequestError,
-                "context_length_exceeded" => Code::ContextLengthExceeded,
-                "model_not_found" => Code::ModelNotFound,
-                "vector_store_timeout" => Code::VectorStoreTimeout,
-                "max_output_tokens" => Code::MaxOutputTokens,
-                "content_filter" => Code::ContentFilter,
-                _ => Code::Unrecognized,
-            }),
-            status: None,
-            client_request_id: None,
-        },
+impl auth::Session {
+    fn private_values(&self) -> [&str; 4] {
+        [
+            &self.access_token,
+            &self.refresh_token,
+            &self.account_id,
+            &self.subject,
+        ]
     }
 }
 
@@ -332,26 +307,16 @@ fn encode_response_request(body: &Value, limit: usize) -> Result<String> {
     Ok(encoded)
 }
 #[derive(Default)]
-struct Decoder {
+struct Decoder<'a> {
+    errors: Errors<'a>,
     items: BTreeMap<usize, Value>,
     text_bytes: usize,
     activity: Option<ResponseActivity>,
 }
-impl Decoder {
-    fn argument_activity(&self, delta: &Value) -> ToolArgumentActivity {
-        // Use the item already tracked by the response decoder, never the argument payload.
-        let item = delta["output_index"]
-            .as_u64()
-            .and_then(|index| usize::try_from(index).ok())
-            .and_then(|index| self.items.get(&index))
-            .filter(|item| {
-                item["type"] == "function_call"
-                    && delta["item_id"].as_str().is_none_or(|id| item["id"] == id)
-            });
-        ToolArgumentActivity::for_name(item.and_then(|item| item["name"].as_str()))
-    }
-
+impl Decoder<'_> {
     fn decode(&mut self, event: &Value) -> Result<Option<ResponseEvent>> {
+        let response_failure =
+            |event: &Value, kind, reason| self.errors.rejection(event, Some(kind), reason);
         let activity = match event["type"].as_str() {
             Some("response.output_text.delta" | "response.refusal.delta") => {
                 let delta = event["delta"].as_str().ok_or_else(invalid)?;
@@ -367,9 +332,7 @@ impl Decoder {
             Some("response.function_call_arguments.delta")
                 if event["delta"].as_str().is_some_and(|s| !s.is_empty()) =>
             {
-                Some(ResponseActivity::ToolArguments(
-                    self.argument_activity(event),
-                ))
+                Some(ResponseActivity::ToolArguments)
             }
             Some(transition @ ("response.output_item.added" | "response.output_item.done")) => {
                 let index = event["output_index"]
@@ -400,9 +363,7 @@ impl Decoder {
                         None
                     }
                     ("response.output_item.added", Some("function_call")) => {
-                        Some(ResponseActivity::ToolArguments(
-                            ToolArgumentActivity::for_name(item["name"].as_str()),
-                        ))
+                        Some(ResponseActivity::ToolArguments)
                     }
                     ("response.output_item.added", Some("reasoning")) => {
                         Some(ResponseActivity::Gap)
@@ -426,7 +387,11 @@ impl Decoder {
                 };
                 let response = &event["response"];
                 match response["status"].as_str() {
-                    Some("completed") => {}
+                    Some("completed")
+                        if response["error"].is_null() && event["error"].is_null() => {}
+                    _ if !response["error"].is_null() || !event["error"].is_null() => {
+                        return Err(response_failure(event, kind, Failure::FailedResponse));
+                    }
                     Some("incomplete") => {
                         return Err(response_failure(event, kind, Failure::IncompleteResponse));
                     }
@@ -505,7 +470,7 @@ impl Decoder {
                     Failure::FailedResponse,
                 ));
             }
-            Some("error") => {
+            _ if !event["error"].is_null() || event["type"] == "error" => {
                 return Err(response_failure(
                     event,
                     Event::Error,
@@ -609,12 +574,9 @@ fn calls(output: &[Value]) -> Result<Vec<ToolCall>> {
         if !seen.insert(id) || calls.len() >= 64 {
             return Err(invalid());
         }
-        let args: Value = serde_json::from_str(item["arguments"].as_str().ok_or_else(invalid)?)
-            .map_err(|_| invalid())?;
-        if !valid_json_depth(&args, 0) {
-            return Err(invalid());
-        }
-        let mut arguments = args.as_object().ok_or_else(invalid)?.clone();
+        let mut arguments = super::response_stream::tool_arguments(
+            item["arguments"].as_str().ok_or_else(invalid)?,
+        )?;
         // Strict-schema nullable optional properties represent omission to our tools.
         arguments.retain(|_, v| !v.is_null());
         calls.push(ToolCall {
@@ -691,8 +653,9 @@ impl OpenAIProvider {
         body: Option<String>,
         cancel: CancellationToken,
     ) -> Result<Value> {
-        transport::json(
+        transport::session_json(
             self.transport.as_ref(),
+            &session.private_values(),
             Request {
                 session_id: None,
                 client_request_id: None,
@@ -839,8 +802,8 @@ impl OpenAIProvider {
                 session_id: Some(session_id),
                 client_request_id: Some(id),
                 endpoint: Endpoint::Responses,
-                access: Some(session.access_token),
-                account: Some(session.account_id),
+                access: Some(session.access_token.clone()),
+                account: Some(session.account_id.clone()),
                 body: Some(encoded),
             }, cancel.clone());
             let response = tokio::select! {
@@ -851,14 +814,16 @@ impl OpenAIProvider {
             }.map_err(|error| with_http_context(error, None, id))?;
             let status = response.status;
             let contextualize = |error| with_http_context(error, Some(status), id);
-            transport::status(status).map_err(contextualize)?;
+            let private = session.private_values();
+            let errors = Errors::new(&response, &private);
+            let response = errors.check_http(response, true, &cancel, None).await.map_err(contextualize)?;
             // Successful Codex streams can omit Content-Type. Bounded SSE and
             // terminal completion still validate the response.
             if response.content_type.as_deref().is_some_and(|s| s.split(';').next().is_none_or(|t| !t.trim().eq_ignore_ascii_case("text/event-stream"))) {
                 Err(contextualize(Error::Provider(Failure::UnexpectedContentType)))?;
             }
-            let mut source = super::response_stream::read_sse_bounded(response.body, 5*1024*1024, Failure::MalformedResponse);
-            let mut decoder = Decoder::default();
+            let mut source = super::response_stream::read_sse(response.body);
+            let mut decoder = Decoder {errors, ..Decoder::default()};
             let deadline = tokio::time::sleep(Duration::from_secs(600));
             tokio::pin!(deadline);
             loop {
@@ -1073,7 +1038,7 @@ impl ChatProvider for OpenAIProvider {
             let mut source = Self::response(provider.transport.clone(), session, body, Self::response_limit(&request), request.cancel.clone());
             while let Some(event)=source.next().await {match event? {ResponseEvent::Text(delta)=>yield ProviderEvent::Text(delta),
                 ResponseEvent::Activity(ResponseActivity::Gap) => yield ProviderEvent::ResponseGap,
-                ResponseEvent::Activity(ResponseActivity::ToolArguments(kind)) => yield ProviderEvent::ToolArgumentActivity(kind),
+                ResponseEvent::Activity(ResponseActivity::ToolArguments) => yield ProviderEvent::ToolArgumentActivity,
                 ResponseEvent::Completed(output,usage)=>{
                 let needs_continuation=needs_continuation(&output);
                 let calls=calls(&output)?;let final_text=text(&output);if final_text.is_empty()&&calls.is_empty(){Err(Error::Provider(Failure::EmptyResponse))?;}
@@ -1280,36 +1245,15 @@ mod tests {
     }
 
     #[test]
-    fn argument_deltas_only_label_a_matching_illustration_item() {
-        let mut decoder = Decoder::default();
-        decoder
-            .decode(
-                &json!({"type":"response.output_item.added", "output_index":1,
-            "item":{"id":"draft", "type":"function_call", "name":"create_illustration"}}),
-            )
-            .unwrap();
-        let classify = |index, id| {
-            decoder.argument_activity(&json!({
-            "type":"response.function_call_arguments.delta", "output_index":index, "item_id":id, "delta":"create_illustration"
-        }))
-        };
-        assert_eq!(classify(1, "draft"), ToolArgumentActivity::Illustration);
-        assert_eq!(classify(0, "draft"), ToolArgumentActivity::Generic);
-        assert_eq!(classify(1, "unrelated"), ToolArgumentActivity::Generic);
-    }
-
-    #[test]
     fn function_start_requires_a_valid_slot_and_never_labels_from_arguments() {
         let mut decoder = Decoder::default();
         let mut added = json!({"type":"response.output_item.added","output_index":256,
-            "item":{"id":"other","type":"function_call","name":"change","arguments":"create_illustration"}});
+            "item":{"id":"other","type":"function_call","name":"change","arguments":"private-argument"}});
         assert!(decoder.decode(&added).is_err());
         added["output_index"] = json!(0);
         assert_eq!(
             decoder.decode(&added).unwrap(),
-            Some(ResponseEvent::Activity(ResponseActivity::ToolArguments(
-                ToolArgumentActivity::Generic
-            )))
+            Some(ResponseEvent::Activity(ResponseActivity::ToolArguments))
         );
     }
 
@@ -1434,7 +1378,7 @@ mod tests {
             assert!(
                 matches!(d.decode(&json!({"type":event_type,"response":{}})),
                 Err(Error::ProviderDetailed {
-                    reason, detail: ProviderDiagnostic::ResponseEvent { code: None, .. },
+                    reason, detail: crate::ProviderDiagnostic::Rejection(_),
                 }) if reason == failure)
             );
         }

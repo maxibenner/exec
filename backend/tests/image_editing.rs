@@ -49,7 +49,7 @@ impl Provider {
         .unwrap()
         .clone();
         if let Some(ids) = ids {
-            arguments.insert("input_image_ids".into(), ids);
+            arguments.insert("input_images".into(), ids);
         }
         assert!(self.next_call.lock().unwrap().replace(arguments).is_none());
     }
@@ -309,12 +309,9 @@ async fn generation_reports_inline_display_without_suggesting_a_duplicate_embed(
                 _ => None,
             })
             .unwrap();
-        for guidance in [&request.instructions, &tool.description, result] {
-            assert!(guidance.contains("already displays the image"));
-        }
-        assert!(!result.contains("!["));
-        assert!(result.contains(&format!("asset:{}", image.id)));
-        assert!(result.contains(&image.sha256));
+        assert!(tool.description.contains("displays it automatically"));
+        assert!(result.contains(&image.session_path()));
+        assert!(!result.contains(&image.sha256));
     }
     f.close().await;
 }
@@ -345,7 +342,10 @@ async fn edit_accepts_managed_upload_larger_than_tool_output_limit() {
         .upload_image(&f.id, "reference.png", &bytes)
         .await
         .unwrap();
-    generated(&f.generate(Some(json!([image.id])), &[image]).await);
+    generated(
+        &f.generate(Some(json!([image.session_path()])), &[image])
+            .await,
+    );
     f.provider.assert_inputs(0, &[bytes]);
     f.close().await;
 }
@@ -367,7 +367,11 @@ async fn ordered_uploads_and_generated_sources_produce_reusable_immutable_fork_a
     let second = f.upload("second.png", 201).await;
     let edited = generated(
         &f.generate(
-            Some(json!([second.id, seed.id, first.id])),
+            Some(json!([
+                second.session_path(),
+                seed.session_path(),
+                first.session_path()
+            ])),
             &[first.clone(), second.clone()],
         )
         .await,
@@ -395,7 +399,7 @@ async fn ordered_uploads_and_generated_sources_produce_reusable_immutable_fork_a
     let fork = f.client.fork(&f.id).await.unwrap();
     f.client.delete(&f.id).await.unwrap();
     // The fork still owns both sources and the edit; the next edit needs no re-upload.
-    f.provider.plan(Some(json!([edited.id])));
+    f.provider.plan(Some(json!([edited.session_path()])));
     f.client.submit(&fork.id, "generate").await.unwrap();
     let next = generated(&terminal(&f.client, &fork.id).await);
     assert_ne!(next.id, edited.id);
@@ -420,7 +424,7 @@ async fn ordered_uploads_and_generated_sources_produce_reusable_immutable_fork_a
 }
 
 #[tokio::test]
-async fn foreign_unused_and_cleared_images_are_rejected_even_while_assets_exist() {
+async fn only_this_sessions_paths_resolve_after_clear() {
     let f = Fixture::new(true, Generation::Success).await;
     let cleared = f.upload("cleared.png", 200).await;
     f.client
@@ -456,18 +460,18 @@ async fn foreign_unused_and_cleared_images_are_rejected_even_while_assets_exist(
         .unwrap();
     terminal(&f.client, &other.id).await;
     let owned = f.client.get(&f.id).await.unwrap().resources;
-    for image in [&foreign, &unused, &cleared] {
-        assert!(f.client.read_image(&image.id).await.is_ok());
-        let snapshot = f.generate(Some(json!([image.id])), &[]).await;
-        assert_last_outcome(&snapshot, ToolOutcome::Failed);
-        assert_eq!(snapshot.resources, owned);
-        assert_eq!(
-            f.provider.generation_count(),
-            0,
-            "{} escaped scope",
-            image.name
-        );
-    }
+    let failed = f.generate(Some(json!([foreign.session_path()])), &[]).await;
+    assert_last_outcome(&failed, ToolOutcome::Failed);
+    assert_eq!(failed.resources, owned);
+    // Clear changes context, not files. Paths in this session remain ordinary inputs.
+    generated(
+        &f.generate(
+            Some(json!([unused.session_path(), cleared.session_path()])),
+            &[],
+        )
+        .await,
+    );
+    f.provider.assert_inputs(0, &[png(201), png(200)]);
     f.client.delete(&fork.id).await.unwrap();
     f.close().await;
 }
@@ -476,7 +480,7 @@ async fn foreign_unused_and_cleared_images_are_rejected_even_while_assets_exist(
 async fn queued_image_is_unavailable_until_its_user_message_is_consumed() {
     let f = Fixture::new(true, Generation::Success).await;
     let image = f.upload("queued.png", 200).await;
-    f.provider.plan(Some(json!([image.id])));
+    f.provider.plan(Some(json!([image.session_path()])));
     let operation = f
         .client
         .submit(&f.id, "generate after queue")
@@ -499,7 +503,7 @@ async fn queued_image_is_unavailable_until_its_user_message_is_consumed() {
     );
     f.provider.stream_release.cancel();
     let snapshot = terminal(&f.client, &f.id).await;
-    assert_last_outcome(&snapshot, ToolOutcome::Failed);
+    assert_last_outcome(&snapshot, ToolOutcome::NotExecuted);
     assert_eq!(f.provider.generation_count(), 0);
     assert!(snapshot.pending_input.is_empty());
     assert!(
@@ -509,7 +513,7 @@ async fn queued_image_is_unavailable_until_its_user_message_is_consumed() {
             .any(|m| matches!(m, Message::User { images, .. } if images.contains(&image)))
     );
     // The same ID becomes usable only after the queued input joins consumed history.
-    generated(&f.generate(Some(json!([image.id])), &[]).await);
+    generated(&f.generate(Some(json!([image.session_path()])), &[]).await);
     f.provider.assert_inputs(0, &[png(200)]);
     assert_eq!(f.provider.generation_count(), 1);
     f.close().await;
@@ -521,7 +525,7 @@ async fn denied_or_cancelled_edit_approval_never_calls_generation() {
         let f = Fixture::new(false, Generation::Success).await;
         let image = f.upload("source.png", 200).await;
         let owned = f.client.get(&f.id).await.unwrap().resources;
-        f.provider.plan(Some(json!([image.id])));
+        f.provider.plan(Some(json!([image.session_path()])));
         let operation = f
             .client
             .submit_images(&f.id, "generate", std::slice::from_ref(&image))
@@ -580,7 +584,7 @@ async fn failed_or_cancelled_edit_generation_is_not_retried_or_published() {
         };
         let f = Fixture::new(true, mode).await;
         let image = f.upload("source.png", 200).await;
-        f.provider.plan(Some(json!([image.id])));
+        f.provider.plan(Some(json!([image.session_path()])));
         let operation = f
             .client
             .submit_images(&f.id, "generate", std::slice::from_ref(&image))
@@ -629,7 +633,7 @@ async fn failed_or_cancelled_edit_generation_is_not_retried_or_published() {
         )));
         assert_eq!(f.provider.generation_count(), 1);
         assert_eq!(
-            std::fs::read_dir(f.root.path().join("images"))
+            std::fs::read_dir(f.root.path().join("sessions").join(&f.id).join("images"))
                 .unwrap()
                 .count(),
             1

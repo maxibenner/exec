@@ -147,7 +147,11 @@ impl Fixture {
             .await
             .unwrap();
         let mut tools = create_provider_tools(provider.clone());
-        tools.extend(create_image_tools(provider.clone(), image_store.clone()));
+        tools.extend(create_image_tools(
+            provider.clone(),
+            image_store.clone(),
+            true,
+        ));
         tools.push(create_screenshot_tool(manager.native(), image_store));
         let mut library = manager.library_configuration().unwrap();
         library.automatic_titles = false;
@@ -307,9 +311,6 @@ async fn reads_ignore_selection_do_not_mutate_and_match_the_next_request_catalog
                 .map(|t| t.name.as_str())
                 .collect::<Vec<_>>(),
             expected
-        );
-        assert!(
-            matches!(request.messages.last(), Some(ContextMessage::ToolAvailability { enabled }) if enabled == &expected)
         );
     }
     // Capability reads remain available while a turn owns the session.
@@ -638,10 +639,6 @@ async fn screenshot_frontend_preview_is_prospective_read_only_and_never_substitu
         let requests = f.chat.inference.requests.lock().unwrap();
         let request = requests.last().unwrap();
         assert!(request.tools.iter().all(|t| t.name != "take_screenshot"));
-        assert!(request.messages.iter().any(|m| {
-            matches!(m, ContextMessage::ToolAvailability { enabled }
-                if !enabled.iter().any(|name| name == "take_screenshot"))
-        }));
     }
     assert_eq!(native.permission(&c.id), disabled);
     assert!(!native.approved(&c.id));
@@ -806,4 +803,68 @@ async fn screenshot_reads_preserve_consent_and_binding_and_native_changes_invali
     );
     assert_eq!(f.chat.inference.count(), 0);
     f.service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn first_request_describes_the_offered_paths_without_a_second_catalog() {
+    let profile = support::directory();
+    let workspace = support::directory();
+    let provider = LocalProvider::new("fake", true, true, vec![support::answer()]);
+    let service = exec_agent::service::start_persistent_service(
+        profile.path(),
+        provider.clone(),
+        true,
+        "127.0.0.1:0".parse().unwrap(),
+        support::http_access(),
+    )
+    .await
+    .unwrap();
+    let client = AgentClient::new(service.address).unwrap();
+    let mut library = client.library().await.unwrap();
+    library.automatic_titles = false;
+    library.default_disabled_tools.clear();
+    client.update_library(library).await.unwrap();
+    let workspace = workspace.path().canonicalize().unwrap();
+    let session = client
+        .create("fake", workspace.to_str().unwrap())
+        .await
+        .unwrap();
+    client.submit(&session.id, "Hello").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while provider.inference.count() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let request = provider.inference.requests.lock().unwrap()[0].clone();
+    let session = profile
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("sessions")
+        .join(&session.id);
+    let instructions = request
+        .instructions
+        .replace(workspace.to_str().unwrap(), "/work")
+        .replace(session.to_str().unwrap(), "/session");
+    let definitions = serde_json::to_vec(&request.tools).unwrap();
+    let names = request
+        .tools
+        .iter()
+        .map(|t| t.name.as_str())
+        .collect::<Vec<_>>();
+    println!(
+        "{names:?}: definitions={} instructions={} total={}",
+        definitions.len(),
+        instructions.len(),
+        definitions.len() + instructions.len()
+    );
+    assert!(instructions.contains("/work") && instructions.contains("/session"));
+    for name in ["show_file", "shell", "generate_image", "web_search"] {
+        assert!(names.contains(&name));
+        assert!(!instructions.contains(name));
+    }
+    assert!(!names.contains(&"create_illustration"));
+    service.close().await.unwrap();
 }

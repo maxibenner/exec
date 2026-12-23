@@ -160,18 +160,11 @@ impl Fixture {
                 .any(|tool| tool.name == "take_screenshot"),
             expected,
         );
-        let enabled = first
-            .messages
-            .iter()
-            .rev()
-            .find_map(|message| match message {
-                ContextMessage::ToolAvailability { enabled } => Some(enabled),
-                _ => None,
-            })
-            .expect("first inference must carry runtime tool availability");
-        assert_eq!(
-            enabled.iter().any(|name| name == "take_screenshot"),
-            expected
+        assert!(
+            !first
+                .messages
+                .iter()
+                .any(|message| matches!(message, ContextMessage::ToolAvailability { .. }))
         );
     }
 

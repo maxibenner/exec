@@ -10,7 +10,7 @@ mod html;
 mod inspect_html;
 mod media;
 mod media_decode;
-pub(crate) use media::{create_media_tool, video_metadata};
+pub(crate) use media::create_media_tool;
 mod provider_search;
 mod shell;
 pub use inspect_html::create_inspect_file_tool;
@@ -21,12 +21,10 @@ use async_trait::async_trait;
 pub use files::create_file_tools;
 pub(crate) use files::create_persistent_file_tools;
 use futures_util::future::BoxFuture;
-pub use html::{
-    HtmlSnapshot, authorized_html_snapshot, create_html_tools, create_illustration_tool,
-    create_show_file_tool,
-};
+pub use html::create_show_file_tool;
 pub use provider_search::create_provider_tools;
-pub use shell::{create_logged_shell_tool, create_shell_tool};
+pub use shell::create_shell_tool;
+pub(crate) use shell::stop_session;
 use std::sync::Arc;
 pub use wait::create_wait_tool;
 pub use workspace::revision;

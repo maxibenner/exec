@@ -150,9 +150,74 @@ async fn redirects_upgrade_https_and_revalidate_dns_before_each_request() {
     assert_eq!(pages.count.load(Ordering::SeqCst), 1);
 }
 #[tokio::test]
-async fn oversized_binary_failed_and_redirect_loop_responses_never_retry() {
+async fn downloads_stream_binary_content_and_keep_the_path_when_preview_fails() {
+    let root = tempfile::tempdir().unwrap();
+    let data = vec![0xff; 64 * 1024];
+    let mut binary = page(200, "application/pdf", None, vec![]);
+    binary.body = Box::pin(futures_util::stream::iter(
+        (0..40).map(move |_| Ok(bytes::Bytes::copy_from_slice(&data))),
+    ));
+    let mut broken = page(200, "text/plain", None, vec![]);
+    broken.body = Box::pin(futures_util::stream::iter([
+        Ok(bytes::Bytes::from_static(b"partial")),
+        Err(Error::Cancelled),
+    ]));
+    let (fetcher, pages) = fetcher(vec![
+        binary,
+        page(200, "text/plain", None, vec![b'z'; 2 * 1024 * 1024]),
+        broken,
+    ]);
+    let tool = create_fetch_tool_with(fetcher);
+    let context = ToolContext {
+        available_images: vec![],
+        available_files: vec![],
+        session_dir: root.path().to_owned(),
+        shell_enabled: true,
+        conversation_id: new_id(),
+        capture_preview: None,
+        operation_id: new_id(),
+        search_model: None,
+        call_id: new_id(),
+        model: "fake".into(),
+        workspace: String::new(),
+        cancel: CancellationToken::new(),
+    };
+    let run = |path: &str| {
+        let args = json!({"url":"https://example.com/content","path":path});
+        let ctx = context.clone();
+        let tool = tool.clone();
+        async move {
+            let prepared = tool.prepare(args.as_object().unwrap().clone(), ctx).await?;
+            assert!(prepared.resources().is_empty());
+            prepared.execute().await
+        }
+    };
+    assert!(run("../escape").await.is_err());
+    let saved: serde_json::Value =
+        serde_json::from_str(&run("$SESSION/docs/étude 1.pdf").await.unwrap()).unwrap();
+    assert_eq!(saved["path"], "$SESSION/docs/étude 1.pdf");
+    assert!(saved["preview_error"].is_string());
+    assert_eq!(
+        std::fs::read(root.path().join("docs/étude 1.pdf")).unwrap(),
+        vec![0xff; 40 * 64 * 1024]
+    );
+    assert!(run("docs/étude 1.pdf").await.is_err());
+    let saved: serde_json::Value = serde_json::from_str(&run("large.txt").await.unwrap()).unwrap();
+    assert_eq!(saved["truncated"], true);
+    assert_eq!(saved["text"].as_str().unwrap().len(), 24000);
+    assert_eq!(
+        std::fs::metadata(root.path().join("large.txt"))
+            .unwrap()
+            .len(),
+        2 * 1024 * 1024
+    );
+    assert_eq!(run("interrupted").await.unwrap_err(), Error::Cancelled);
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+    assert_eq!(pages.count.load(Ordering::SeqCst), 3);
+}
+#[tokio::test]
+async fn unsupported_previews_http_errors_and_redirect_loops_never_retry() {
     for response in [
-        page(200, "text/plain", None, vec![b'x'; 1024 * 1024 + 1]),
         page(200, "application/pdf", None, vec![]),
         page(500, "text/plain", None, b"private raw diagnostics".to_vec()),
     ] {

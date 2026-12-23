@@ -1,20 +1,27 @@
-use super::edit_diff::edit_diff;
-use super::{workspace::*, *};
-use crate::{
-    check_cancel,
-    files::{FileStore, PreparedFile},
-    storage::{same_file, unchanged},
+use super::{edit_diff::Patch, workspace::*, *};
+use crate::{check_cancel, files::FileStore, storage::same_file};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
-    fs::{self, OpenOptions, Permissions},
-    io::Write,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::Path,
+    collections::BTreeSet,
+    ffi::{OsStr, OsString},
+    fs::{self, File, OpenOptions, Permissions},
+    io,
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
+    path::{Path, PathBuf},
     sync::Mutex,
-    time::{Duration, Instant},
 };
+use tokio_util::sync::CancellationToken;
+
+const PAGE: usize = 32 * 1024 - 512;
 static WRITES: Mutex<()> = Mutex::new(());
+
 #[derive(Clone, Copy)]
 enum Kind {
     List,
@@ -25,26 +32,23 @@ enum Kind {
 struct FileTool {
     kind: Kind,
     workspace_enabled: bool,
-    session: Option<Arc<FileStore>>,
 }
 pub fn create_file_tools() -> Vec<Arc<dyn Tool>> {
-    file_tools(true, None)
+    file_tools(true)
 }
 pub(crate) fn create_persistent_file_tools(
-    workspace_enabled: bool,
-    files: Arc<FileStore>,
+    workspace_tools: bool,
+    _files: Arc<FileStore>,
 ) -> Vec<Arc<dyn Tool>> {
-    file_tools(workspace_enabled, Some(files))
+    file_tools(workspace_tools)
 }
-fn file_tools(workspace_enabled: bool, session: Option<Arc<FileStore>>) -> Vec<Arc<dyn Tool>> {
+fn file_tools(workspace_enabled: bool) -> Vec<Arc<dyn Tool>> {
     [Kind::List, Kind::Read, Kind::Search, Kind::Edit]
         .into_iter()
-        .filter(|kind| workspace_enabled || matches!(kind, Kind::Read | Kind::Edit))
         .map(|kind| {
             Arc::new(FileTool {
                 kind,
                 workspace_enabled,
-                session: session.clone(),
             }) as Arc<dyn Tool>
         })
         .collect()
@@ -55,763 +59,777 @@ impl Tool for FileTool {
         self.workspace_enabled
     }
     fn session_only_definition(&self) -> Option<ToolDefinition> {
-        if !matches!(self.kind, Kind::Read | Kind::Edit) {
-            return None;
-        }
-        Some(
-            Self {
-                kind: self.kind,
-                workspace_enabled: false,
-                session: Some(self.session.clone()?),
-            }
-            .definition(),
-        )
+        Some(self.definition())
     }
     fn definition(&self) -> ToolDefinition {
-        let (name, description, mut properties, required) = match self.kind {
+        let (name, description, properties, required) = match self.kind {
             Kind::List => (
                 "list_files",
-                "List one workspace directory. Use a workspace-relative path with forward slashes, never an absolute path, '..', or backslashes. Use '.' for the workspace root. Symlinks are not followed. Output is bounded.",
-                json!({"path":{"type":"string"}}),
+                "List one directory in name order. Use . for the working directory. Pass next_cursor as cursor for another page.",
+                json!({"path":{"type":"string"},"cursor":{"type":"string"}}),
                 vec!["path"],
             ),
             Kind::Read => (
                 "read_file",
-                "Read 1–400 lines of a UTF-8 file with its full-file revision. Output is bounded to 32 KiB.",
-                json!({"path":{"type":"string"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}}),
-                vec!["path", "start_line", "end_line"],
+                "Read a page from zero-based byte offset (optional length in bytes) or inclusive one-based start_line/end_line. Continue with next_offset. Returns raw UTF-8 or base64 for binary data.",
+                json!({"path":{"type":"string"},"offset":{"type":"integer","minimum":0},"length":{"type":"integer","minimum":1},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1},"encoding":{"type":"string","enum":["utf8","base64"]}}),
+                vec!["path"],
             ),
             Kind::Search => (
                 "search_text",
-                "Bounded case-sensitive literal search within a directory. The path must name a directory, not a file. Use a workspace-relative path with forward slashes, never an absolute path, '..', or backslashes. Use '.' for the workspace root. Skips hidden entries, node_modules, dist, symlinks, binary and oversized files; reports incomplete searches.",
-                json!({"path":{"type":"string"},"query":{"type":"string","minLength":1}}),
+                "Find a case-sensitive literal in a file or directory tree, including hidden files. One hit per matching line, with byte offset. Pass next_cursor as cursor to continue.",
+                json!({"path":{"type":"string"},"query":{"type":"string","minLength":1},"cursor":{"type":"integer","minimum":0}}),
                 vec!["path", "query"],
             ),
             Kind::Edit => (
                 "edit_file",
-                "Propose one unique exact replacement, requiring approval in Manual mode. Read first and supply its revision. For creation, use expected_revision 'new' and empty old_text.",
-                json!({"path":{"type":"string"},"expected_revision":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}}),
-                vec!["path", "expected_revision", "old_text", "new_text"],
+                "Create a file (including parents), replace a unique old_text, or splice at zero-based offset (delete_bytes defaults to 0). Supply either new_text or source_path for streamed file contents. Manual mode reviews the diff.",
+                json!({"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"},"source_path":{"type":"string"},"offset":{"type":"integer","minimum":0},"delete_bytes":{"type":"integer","minimum":0}}),
+                vec!["path"],
             ),
         };
-        let mut description = description.to_owned();
-        if matches!(self.kind, Kind::Read | Kind::Edit) {
-            // Optional in the base schema; strict providers require it and allow null.
-            let scopes = match (self.workspace_enabled, self.session.is_some()) {
-                (true, true) => vec!["workspace", "session"],
-                (true, false) => vec!["workspace"],
-                _ => vec!["session"],
-            };
-            properties["scope"] = json!({"type":"string", "enum": scopes, "description":"Omission or null means workspace."});
-            if self.workspace_enabled {
-                description.push_str(if matches!(self.kind, Kind::Read) {
-                    " Workspace paths are relative to the selected workspace (regular files up to 64 MiB)."
-                } else {
-                    " Workspace paths are relative to the selected workspace (max 1 MiB, existing parent)."
-                });
-            } else {
-                description.push_str(" Workspace access is off; set scope to 'session'.");
-            }
-            if self.session.is_some() {
-                description.push_str(" For scope 'session', path is a private conversation file (max 256 KiB): one ASCII basename starting with a letter or digit, using only letters, digits, dot, underscore and hyphen.");
-            }
-        }
         ToolDefinition {
             name: name.into(),
-            description,
+            description: description.into(),
             parameters: schema(properties, &required),
         }
     }
+
     async fn prepare(
         &self,
-        args: Arguments,
-        context: ToolContext,
+        mut args: Arguments,
+        mut context: ToolContext,
     ) -> Result<Box<dyn PreparedTool>> {
+        check_cancel(&context.cancel)?;
+        let definition = self.definition();
+        let properties = &definition.parameters["properties"];
+        if let Some(key) = args.keys().find(|k| properties.get(*k).is_none()) {
+            return Err(failure(format!(
+                "Unexpected {} argument: {key}.",
+                definition.name
+            )));
+        }
+        args.retain(|_, v| !v.is_null());
+        if !self.workspace_enabled {
+            context.workspace.clear();
+            context.shell_enabled = false;
+        }
+        let path = take_string(&mut args, "path")?;
+        if path.is_empty() {
+            return Err(failure("path must not be empty."));
+        }
         let kind = self.kind;
-        let allowed: &[&str] = match kind {
-            Kind::List => &["path"],
-            Kind::Read => &["path", "start_line", "end_line", "scope"],
-            Kind::Search => &["path", "query"],
-            Kind::Edit => &["path", "expected_revision", "old_text", "new_text", "scope"],
-        };
-        fields(&args, allowed)?;
-        match args.get("scope") {
-            None | Some(serde_json::Value::Null) => (),
-            Some(v) if v == "workspace" => (),
-            Some(v) if v == "session" => {
-                let files = self
-                    .session
-                    .as_ref()
-                    .ok_or_else(|| failure("Session file access is unavailable."))?;
-                return prepare_session(kind, &args, context, files).await;
-            }
-            _ => return Err(failure("scope must be 'workspace', 'session', or null.")),
+        if matches!(kind, Kind::Edit) {
+            return blocking(move || prepare_edit(args, path, context)).await;
         }
-        if !self.workspace_enabled || context.workspace.is_empty() {
-            return Err(failure(
-                "Workspace file access is disabled. Use scope 'session' for private conversation files.",
-            ));
-        }
-        blocking(move || {
-            let path = relative_path(&string(&args, "path", 4096)?)?;
-            let workspace = Workspace::new(&context.workspace, context.cancel)?;
-            if matches!(kind, Kind::Edit) {
-                return prepare_edit(args, path, workspace);
-            }
-            let (start, end) = if matches!(kind, Kind::Read) {
-                line_range(&args)?
-            } else {
-                (0, 0)
-            };
-            let query = if matches!(kind, Kind::Search) {
-                let q = string(&args, "query", 4096)?;
-                if q.is_empty() || q.contains(['\r', '\n']) {
-                    return Err(failure("Search requires a nonempty single-line literal."));
-                }
-                q
-            } else {
-                String::new()
-            };
-            Ok(Box::new(Action {
-                resources: vec![],
-                details: None,
-                approval: None,
-                execute: Box::new(move || {
-                    Box::pin(blocking(move || match kind {
-                        Kind::List => list(&workspace, &path),
-                        Kind::Read => read_workspace_lines(&workspace, &path, start, end),
-                        Kind::Search => search(&workspace, &path, &query),
+        Ok(Box::new(Action {
+            resources: vec![],
+            approval: None,
+            details: None,
+            execute: Box::new(move || {
+                Box::pin(blocking(move || {
+                    check_cancel(&context.cancel)?;
+                    let root = resolve(&context, &path, false)?;
+                    match kind {
+                        Kind::List => list(&root, &args, &context.cancel),
+                        Kind::Read => read(&Snapshot::open(&root)?, &args, &context.cancel),
+                        Kind::Search => search(&root, &path, &args, &context),
                         Kind::Edit => unreachable!(),
-                    }))
-                }),
-            }) as Box<dyn PreparedTool>)
-        })
-        .await
+                    }
+                }))
+            }),
+        }))
     }
 }
-fn quoted(s: &str) -> String {
-    serde_json::to_string(s).unwrap()
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Scope {
-    Workspace,
-    Session,
-}
-pub(super) struct Proposal {
-    data: Vec<u8>,
-    details: ToolDetails,
-    approval: String,
-}
-impl Proposal {
-    pub(super) fn new(label: String, before: &str, after: String, approval: String) -> Self {
-        let (diff, truncated) = edit_diff(&label, before, &after);
-        Self {
-            data: after.into_bytes(),
-            details: ToolDetails::Edit {
-                path: label,
-                diff,
-                truncated,
-            },
-            approval,
-        }
+
+fn take_string(args: &mut Arguments, name: &str) -> Result<String> {
+    match args.remove(name) {
+        Some(Value::String(s)) => Ok(s),
+        _ => Err(failure(format!("{name} must be a string."))),
     }
 }
-/// Both scopes use the same revision precondition, unique replacement and approval preview.
-fn propose(args: &Arguments, path: &str, before: Option<&str>, scope: Scope) -> Result<Proposal> {
-    let expected = string(args, "expected_revision", 64)?;
-    let limit = match scope {
-        Scope::Workspace => 32768,
-        Scope::Session => MAX_SESSION_FILE_BYTES,
+
+fn read(file: &Snapshot, args: &Arguments, cancel: &CancellationToken) -> Result<String> {
+    let len = file.info.len();
+    let mut offset = integer(args, "offset", 0, u64::MAX, Some(0))?;
+    let length = integer(args, "length", 1, u64::MAX, Some(u64::MAX))?;
+    let explicit_base64 = match args.get("encoding") {
+        None => false,
+        Some(v) if v == "utf8" => false,
+        Some(v) if v == "base64" => true,
+        _ => return Err(failure("encoding must be utf8 or base64.")),
     };
-    let old = string(args, "old_text", limit)?;
-    let new = string(args, "new_text", limit)?;
-    if let Some(before) = before {
-        if expected != revision(before.as_bytes()) {
-            return Err(failure(
-                "Revision mismatch. Read the file again before proposing an edit. Nothing was written.",
-            ));
+    let mut lines = None;
+    if args.contains_key("start_line") || args.contains_key("end_line") {
+        if args.contains_key("offset") {
+            return Err(failure("Choose offset or line numbers, not both."));
         }
-    } else if expected != "new" || !old.is_empty() {
-        return Err(failure(
-            "Creation requires expected_revision 'new' and empty old_text.",
-        ));
+        let start = integer(args, "start_line", 1, u64::MAX, Some(1))?;
+        let end = integer(args, "end_line", start, u64::MAX, Some(u64::MAX))?;
+        lines = Some(end - start + 1);
+        let mut line = 1;
+        let mut buf = vec![0; 64 * 1024];
+        while line < start && offset < len {
+            check_cancel(cancel)?;
+            let n = (len - offset).min(buf.len() as u64) as usize;
+            file.read(offset, &mut buf[..n])?;
+            for b in &buf[..n] {
+                offset += 1;
+                if *b == b'\n' {
+                    line += 1;
+                    if line == start {
+                        break;
+                    }
+                }
+            }
+        }
     }
-    let original = before.unwrap_or_default();
-    let after = if old.is_empty() {
-        if !original.is_empty() {
-            return Err(failure(
-                "old_text must match one nonempty block in an existing file.",
-            ));
+    check_cancel(cancel)?;
+    if offset > len {
+        return Err(failure(format!(
+            "Offset {offset} is past end of file ({len} bytes)."
+        )));
+    }
+    let count = length.min(len - offset).min((PAGE / 4 * 3) as u64) as usize;
+    let mut bytes = vec![0; count];
+    file.read(offset, &mut bytes)?;
+    file.verify("during reading")?;
+    if let Some(mut left) = lines {
+        for (i, b) in bytes.iter().enumerate() {
+            if *b == b'\n' {
+                left -= 1;
+                if left == 0 {
+                    bytes.truncate(i + 1);
+                    break;
+                }
+            }
         }
-        new.clone()
+    }
+    // Don't split a UTF-8 character at a page boundary. An explicit range
+    // cutting a character, or invalid text, is still available byte-for-byte.
+    let text = if explicit_base64 || bytes.contains(&0) {
+        None
     } else {
-        let Some(index) = original.find(&old) else {
-            return Err(failure(
-                "old_text must match exactly once, including overlapping matches.",
-            ));
-        };
-        // Include overlapping matches, without scanning large byte windows one by one.
-        let next = original.ceil_char_boundary(index + 1);
-        if original[next..].contains(&old) {
-            return Err(failure(
-                "old_text must match exactly once, including overlapping matches.",
-            ));
+        match std::str::from_utf8(&bytes) {
+            Ok(s) => Some(s),
+            Err(e)
+                if e.error_len().is_none()
+                    && e.valid_up_to() > 0
+                    && (count as u64) < length.min(len - offset) =>
+            {
+                std::str::from_utf8(&bytes[..e.valid_up_to()]).ok()
+            }
+            Err(_) => None,
         }
-        format!(
-            "{}{}{}",
-            &original[..index],
-            new,
-            &original[index + old.len()..]
-        )
     };
-    if before == Some(after.as_str()) {
+    let (encoding, body, read) = match text {
+        Some(s) => ("utf8", s.to_owned(), s.len()),
+        None => ("base64", STANDARD.encode(&bytes), bytes.len()),
+    };
+    let next = offset + read as u64;
+    Ok(format!(
+        "offset: {offset}; bytes: {read}; size: {len}; encoding: {encoding}; next_offset: {next}; eof: {}\n{body}",
+        next == len
+    ))
+}
+
+// Select the smallest page *after* the cursor from all entries, not a
+// filesystem-order prefix. Bounded even for very wide directories.
+fn names(
+    dir: &Path,
+    after: Option<&OsStr>,
+    cancel: &CancellationToken,
+) -> Result<(BTreeSet<OsString>, bool)> {
+    let mut names = BTreeSet::new();
+    let mut more = false;
+    for entry in fs::read_dir(dir).map_err(io_error("List", dir))? {
+        check_cancel(cancel)?;
+        let name = entry.map_err(io_error("List", dir))?.file_name();
+        if after.is_some_and(|s| name.as_os_str() <= s) {
+            continue;
+        }
+        names.insert(name);
+        if names.len() > 512 {
+            names.pop_last();
+            more = true;
+        }
+    }
+    Ok((names, more))
+}
+fn list(dir: &Path, args: &Arguments, cancel: &CancellationToken) -> Result<String> {
+    let after = args
+        .get("cursor")
+        .map(|v| {
+            v.as_str()
+                .and_then(|s| URL_SAFE_NO_PAD.decode(s).ok())
+                .map(OsString::from_vec)
+                .ok_or_else(|| failure("Invalid list cursor."))
+        })
+        .transpose()?;
+    let (names, mut more) = names(dir, after.as_deref(), cancel)?;
+    let mut out = String::new();
+    let mut last = OsString::new();
+    for name in names {
+        check_cancel(cancel)?;
+        let suffix = match fs::symlink_metadata(dir.join(&name)) {
+            Ok(info) if info.is_dir() => "/".into(),
+            Ok(info) if info.is_symlink() => " [symlink; not followed]".into(),
+            Ok(_) => String::new(),
+            Err(e) => format!(" [stat failed: {e}]"),
+        };
+        let line = format!("{name:?}{suffix}\n");
+        if out.len() + line.len() > PAGE {
+            more = true;
+            break;
+        }
+        out.push_str(&line);
+        last = name;
+    }
+    if more {
+        out.push_str(&format!(
+            "next_cursor: {}",
+            URL_SAFE_NO_PAD.encode(last.as_bytes())
+        ));
+    } else {
+        out.push_str("end: true");
+    }
+    Ok(out)
+}
+
+/// Shared literal scanner. Prefix links retain matches across I/O chunks
+/// and detect overlapping occurrences without buffering the current line.
+struct Literal<'a> {
+    needle: &'a [u8],
+    prefix: Vec<usize>,
+}
+impl<'a> Literal<'a> {
+    fn new(needle: &'a str) -> Self {
+        let needle = needle.as_bytes();
+        let mut prefix = vec![0; needle.len()];
+        for i in 1..needle.len() {
+            let mut j = prefix[i - 1];
+            while j > 0 && needle[j] != needle[i] {
+                j = prefix[j - 1];
+            }
+            prefix[i] = j + usize::from(needle[j] == needle[i]);
+        }
+        Self { needle, prefix }
+    }
+    fn scan(
+        &self,
+        input: &Input,
+        cancel: &CancellationToken,
+        mut hit: impl FnMut(u64, u64) -> Result<bool>,
+    ) -> Result<()> {
+        let (mut matched, mut offset, mut line) = (0, 0u64, 1u64);
+        input.visit(0..input.len(), cancel, |bytes| {
+            for &b in bytes {
+                while matched > 0 && self.needle[matched] != b {
+                    matched = self.prefix[matched - 1];
+                }
+                matched += usize::from(self.needle[matched] == b);
+                offset += 1;
+                if matched == self.needle.len() {
+                    if !hit(offset - matched as u64, line)? {
+                        return Ok(false);
+                    }
+                    matched = self.prefix[matched - 1];
+                }
+                line += u64::from(b == b'\n');
+            }
+            Ok(true)
+        })
+    }
+}
+
+fn search(root: &Path, label: &str, args: &Arguments, ctx: &ToolContext) -> Result<String> {
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && !s.contains(['\n', '\r']))
+        .ok_or_else(|| failure("Search requires a nonempty single-line literal."))?;
+    let literal = Literal::new(query);
+    let cursor = integer(args, "cursor", 0, u64::MAX, Some(0))?;
+    let mut seen = 0;
+    let mut output = String::new();
+    let mut full = false;
+    // A name page at a time, depth-first; don't hold directory descriptors
+    // open while walking children. Cursors count hits and reported skips.
+    let mut pending = vec![(root.to_owned(), None::<OsString>)];
+    while let Some((path, after)) = pending.pop() {
+        check_cancel(&ctx.cancel)?;
+        let mut emit = |line: String| {
+            if seen >= cursor {
+                if !output.is_empty() && output.len() + line.len() > PAGE {
+                    full = true;
+                    return false;
+                }
+                output.push_str(&line);
+            }
+            seen += 1;
+            true
+        };
+        let rel = path.strip_prefix(root).unwrap();
+        let display = if rel.as_os_str().is_empty() {
+            PathBuf::from(label)
+        } else if label == "." {
+            rel.to_owned()
+        } else {
+            Path::new(label).join(rel)
+        };
+        let scan = (|| -> Result<()> {
+            let info = fs::symlink_metadata(&path).map_err(io_error("Stat", &path))?;
+            if info.is_symlink() {
+                return Err(failure("symlink; not followed"));
+            }
+            if !ctx.shell_enabled {
+                resolve(
+                    ctx,
+                    path.to_str().ok_or_else(|| failure("non-UTF-8 path"))?,
+                    false,
+                )?;
+            }
+            if info.is_dir() {
+                let (entries, more) = names(&path, after.as_deref(), &ctx.cancel)?;
+                if more {
+                    pending.push((path.clone(), entries.last().cloned()));
+                }
+                pending.extend(
+                    entries
+                        .into_iter()
+                        .rev()
+                        .map(|name| (path.join(name), None)),
+                );
+                return Ok(());
+            }
+            let input = Input::File(Snapshot::open(&path)?);
+            let mut previous = 0;
+            literal.scan(&input, &ctx.cancel, |offset, line| {
+                if line == previous {
+                    return Ok(true);
+                }
+                previous = line;
+                let Input::File(file) = &input else {
+                    unreachable!()
+                };
+                let start = offset.saturating_sub(100);
+                let mut buf = vec![0; (input.len() - start).min(360) as usize];
+                file.read(start, &mut buf)?;
+                let mid = (offset - start) as usize;
+                let left = buf[..mid]
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .map_or(0, |i| i + 1);
+                let right = buf[mid..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(buf.len(), |i| mid + i);
+                let text = String::from_utf8_lossy(&buf[left..right]);
+                Ok(emit(format!(
+                    "{display:?}:{line}: {text} [byte {offset}]\n"
+                )))
+            })?;
+            input.verify("during search")
+        })();
+        if let Err(e) = scan {
+            check_cancel(&ctx.cancel)?;
+            emit(format!("Skipped {display:?}: {e}\n"));
+        }
+        if full {
+            break;
+        }
+    }
+    if full {
+        output.push_str(&format!("next_cursor: {seen}"));
+    } else {
+        if seen == 0 {
+            output.push_str("No matches.\n");
+        }
+        output.push_str("end: true");
+    }
+    Ok(output)
+}
+
+fn prepare_edit(
+    mut args: Arguments,
+    name: String,
+    context: ToolContext,
+) -> Result<Box<dyn PreparedTool>> {
+    let target = resolve(&context, &name, true)?;
+    let before = match fs::symlink_metadata(&target) {
+        Ok(info) => {
+            if info.mode() & 0o6000 != 0 || info.nlink() != 1 {
+                return Err(failure(format!(
+                    "Cannot edit set-ID or multiply linked file {name:?}."
+                )));
+            }
+            Input::File(Snapshot::open(&target)?)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Input::Text(String::new()),
+        Err(e) => return Err(io_error("Stat", &target)(e)),
+    };
+    let create = matches!(before, Input::Text(_));
+    let insert = match (
+        args.contains_key("new_text"),
+        args.contains_key("source_path"),
+    ) {
+        (true, false) => Input::Text(take_string(&mut args, "new_text")?),
+        (false, true) => {
+            let source = resolve(&context, &take_string(&mut args, "source_path")?, false)?;
+            Input::File(Snapshot::open(&source)?)
+        }
+        _ => return Err(failure("Supply exactly one of new_text or source_path.")),
+    };
+    let replaced = if args.contains_key("offset") {
+        if args.contains_key("old_text") {
+            return Err(failure("Specify either old_text or offset."));
+        }
+        let at = integer(&args, "offset", 0, before.len(), None)?;
+        let delete = integer(&args, "delete_bytes", 0, before.len() - at, Some(0))?;
+        at..at + delete
+    } else {
+        if args.contains_key("delete_bytes") {
+            return Err(failure("delete_bytes requires an offset."));
+        }
+        let old = if args.contains_key("old_text") {
+            take_string(&mut args, "old_text")?
+        } else {
+            String::new()
+        };
+        if old.is_empty() {
+            if before.len() != 0 {
+                return Err(failure(format!(
+                    "{name:?} already exists. Supply old_text or offset."
+                )));
+            }
+            0..0
+        } else {
+            let mut found = None;
+            let mismatch = || {
+                failure(format!(
+                    "{name:?}: old_text must match exactly once, including overlapping matches."
+                ))
+            };
+            Literal::new(&old).scan(&before, &context.cancel, |at, _| {
+                if found.replace(at).is_some() {
+                    return Err(mismatch());
+                }
+                Ok(true)
+            })?;
+            let at = found.ok_or_else(mismatch)?;
+            if matches!(&insert,Input::Text(s) if *s==old) {
+                return Err(failure("Edit is unchanged."));
+            }
+            at..at + old.len() as u64
+        }
+    };
+    if !create && replaced.is_empty() && insert.len() == 0 {
         return Err(failure("Edit is unchanged."));
     }
-    let label = match scope {
-        Scope::Workspace => {
-            if after.len() > FILE_LIMIT {
-                return Err(failure("Edit exceeds 1 MiB."));
-            }
-            path.to_owned()
-        }
-        Scope::Session => {
-            if after.len() > MAX_SESSION_FILE_BYTES {
-                return Err(failure("Session file exceeds 256 KiB."));
-            }
-            if valid_html_name(path) && after.trim().is_empty() {
-                return Err(failure("An HTML session file must not be blank."));
-            }
-            format!("session:{path}")
-        }
-    };
-    let approval = format!(
-        "{}{} {}\nRevision: {expected}\nReplace exact text:\n{}\nWith:\n{}{}",
-        if before.is_some() { "Edit" } else { "Create" },
-        if scope == Scope::Session {
-            " session file"
-        } else {
-            ""
-        },
-        quoted(path),
-        quoted(&old),
-        quoted(&new),
-        if before.is_some() && scope == Scope::Workspace {
-            "\nMetadata: preserves POSIX owner/group/mode only; ACLs and extended attributes are not retained."
-        } else {
-            ""
-        }
-    );
-    // Session review is bounded by the two byte-limited, JSON-quoted fields above.
-    if scope == Scope::Workspace && approval.len() > 65536 {
-        return Err(failure("Approval exceeds 64 KiB. Propose a smaller edit."));
-    }
-    Ok(Proposal::new(label, original, after, approval))
-}
-fn prepare_edit(
-    args: Arguments,
-    path: String,
-    workspace: Workspace,
-) -> Result<Box<dyn PreparedTool>> {
-    if path == "." {
-        return Err(failure("Choose a file, not the workspace root."));
-    }
-    let (_, initial) = workspace.path(&path, true)?;
-    let before = if initial.is_some() {
-        let before = workspace.read(&path)?;
-        if before.info.mode() & 0o6000 != 0 || before.info.nlink() != 1 {
-            return Err(failure("Cannot edit set-ID or multiply linked files."));
-        }
-        Some(before)
+    let label = if target.starts_with(&context.session_dir) && context.session_dir.is_absolute() {
+        context.portable_path(&target)
     } else {
-        None
+        name.clone()
     };
-    let Proposal {
-        data,
-        details,
-        approval,
-    } = propose(
-        &args,
-        &path,
-        before.as_ref().map(|b| text(&b.data)).transpose()?,
-        Scope::Workspace,
-    )?;
+    let patch = Patch {
+        before,
+        replaced,
+        insert,
+    };
+    let mut review = patch.review(&context, &label)?;
+    patch.before.verify("during preparation")?;
+    patch.insert.verify("during preparation")?;
+    let (diff, truncated) = review.summary(&context);
+    let mut approval = format!(
+        "{} {label:?}\nReplace bytes {}..{} with {} bytes.\n{diff}",
+        if create { "Create" } else { "Edit" },
+        patch.replaced.start,
+        patch.replaced.end,
+        patch.insert.len()
+    );
+    if let Some(full) = review.full_path() {
+        approval.push_str(&format!("\nOpen full diff: {}", full.display()));
+    }
     Ok(Box::new(Action {
         resources: vec![],
-        details: Some(details),
         approval: Some(approval),
+        details: Some(ToolDetails::Edit {
+            path: label.clone(),
+            diff,
+            truncated,
+        }),
         execute: Box::new(move || {
             Box::pin(blocking(move || {
-                let _guard = WRITES.lock().map_err(|_| Error::Internal)?;
-                check_cancel(&workspace.cancel)?;
-                let parent_relative = Path::new(&path)
-                    .parent()
-                    .and_then(|p| p.to_str())
-                    .filter(|p| !p.is_empty())
-                    .unwrap_or(".");
-                let (parent, parent_info) = workspace.path(parent_relative, false)?;
-                let staged = parent.join(format!(".exec-edit-{}", new_id()));
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .mode(0o600)
-                    .open(&staged)?;
-                let result = (|| {
-                    file.write_all(&data)?;
-                    if let Some(before) = &before {
-                        std::os::unix::fs::chown(
-                            &staged,
-                            Some(before.info.uid()),
-                            Some(before.info.gid()),
-                        )?;
-                        file.set_permissions(Permissions::from_mode(before.info.mode() & 0o777))?;
-                    }
-                    file.sync_all()?;
-                    let (target, current) = workspace.path(&path, true)?;
-                    if let Some(before) = &before {
-                        if current.is_none() {
-                            return Err(failure(
-                                "File disappeared while approval was pending. Nothing was written to the target.",
-                            ));
-                        }
-                        let latest = workspace.read(&path)?;
-                        if !unchanged(&before.info, &latest.info) || before.data != latest.data {
-                            return Err(failure(
-                                "File changed while approval was pending. Nothing was written to the target; read it again.",
-                            ));
-                        }
-                    } else if current.is_some() {
-                        return Err(failure(
-                            "New file path is no longer available. Nothing was overwritten.",
-                        ));
-                    }
-                    let (_, latest_parent) = workspace.path(parent_relative, false)?;
-                    if !same_file(
-                        parent_info.as_ref().unwrap(),
-                        latest_parent.as_ref().unwrap(),
-                    ) {
-                        return Err(failure(
-                            "Parent directory changed. Nothing was written to the target.",
-                        ));
-                    }
-                    check_cancel(&workspace.cancel)?;
-                    if before.is_some() {
-                        fs::rename(&staged, &target)?;
-                    } else {
-                        fs::hard_link(&staged, &target)?;
-                    }
-                    Ok(format!(
-                        "Edited {}. Revision: {}",
-                        quoted(&path),
-                        revision(&data)
-                    ))
-                })();
-                let _ = fs::remove_file(staged);
-                result
+                commit(&context, &name, &target, &patch)?;
+                let mut result = format!("Edited {label:?}.");
+                if let Some(full) = review.full_path()
+                    && context.session_dir.is_absolute()
+                {
+                    result.push_str(&format!(" Full diff: {}", context.portable_path(full)));
+                    review.retain();
+                }
+                Ok(result)
             }))
         }),
     }))
 }
-// Resolve only completed, owned file results. Never join a session path onto a host directory.
-pub(super) async fn load_session_source(
-    files: &FileStore,
-    file: &SessionFileRef,
-) -> Result<String> {
-    files
-        .load_session_file(file.clone())
-        .await
-        .map_err(|_| failure("Session file is unreadable or failed integrity checks."))
-}
-async fn prepare_session(
-    kind: Kind,
-    args: &Arguments,
-    context: ToolContext,
-    files: &Arc<FileStore>,
-) -> Result<Box<dyn PreparedTool>> {
-    check_cancel(&context.cancel)?;
-    let name = string(args, "path", 255)?;
-    if !valid_session_file_name(&name) {
-        return Err(failure(
-            "Use a single safe ASCII basename for a session file.",
-        ));
-    }
-    let current = context.session_files.current(&name);
-    match kind {
-        Kind::Read => {
-            let (start, end) = line_range(args)?;
-            let file = current
-                .ok_or_else(|| failure("No session file with that name in this conversation."))?
-                .clone();
-            let files = files.clone();
-            Ok(Box::new(Action {
-                resources: vec![],
-                details: None,
-                approval: None,
-                execute: Box::new(move || {
-                    Box::pin(async move {
-                        check_cancel(&context.cancel)?;
-                        let source = load_session_source(&files, &file).await?;
-                        check_cancel(&context.cancel)?;
-                        Ok(read_lines(&source, &file.revision, start, end))
-                    })
-                }),
-            }))
+
+fn commit(ctx: &ToolContext, name: &str, target: &Path, patch: &Patch) -> Result<()> {
+    let validate = || -> Result<()> {
+        check_cancel(&ctx.cancel)?;
+        if resolve(ctx, name, true)? != target {
+            return Err(failure(format!(
+                "{name:?} changed while approval was pending."
+            )));
         }
-        Kind::Edit => {
-            let before = match current {
-                None => None,
-                Some(file) => Some(load_session_source(files, file).await?),
-            };
-            let proposal = propose(args, &name, before.as_deref(), Scope::Session)?;
-            prepare_session_write(files, context, name, proposal).await
+        match &patch.before {
+            Input::File(file) => file.verify("while approval was pending")?,
+            Input::Text(_) => match fs::symlink_metadata(target) {
+                Ok(_) => {
+                    return Err(failure(format!(
+                        "New file path {name:?} is no longer available. Nothing was overwritten."
+                    )));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(io_error("Stat", target)(e)),
+            },
         }
-        Kind::List | Kind::Search => unreachable!(),
-    }
+        patch.insert.verify("while approval was pending")
+    };
+    validate()?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| failure("Choose a file, not a filesystem root."))?;
+    fs::create_dir_all(parent).map_err(io_error("Create directories", parent))?;
+    validate()?;
+    let directory = fs::metadata(parent).map_err(io_error("Stat", parent))?;
+    let staged = parent.join(format!(".exec-edit-{}", new_id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staged)
+        .map_err(io_error("Stage", target))?;
+    let result = (|| {
+        patch.write(0..patch.before.len(), &mut file, &ctx.cancel, target)?;
+        if let Input::File(before) = &patch.before {
+            preserve_metadata(before, &file).map_err(io_error("Preserve metadata", target))?;
+        }
+        file.sync_all().map_err(io_error("Sync", target))?;
+        // Serialize only the final check and atomic publish, not the copy.
+        let _guard = WRITES.lock().map_err(|_| Error::Internal)?;
+        validate()?;
+        if !same_file(
+            &directory,
+            &fs::metadata(parent).map_err(io_error("Stat", parent))?,
+        ) {
+            return Err(failure(format!("Parent directory of {name:?} changed.")));
+        }
+        check_cancel(&ctx.cancel)?;
+        if matches!(patch.before, Input::File(_)) {
+            fs::rename(&staged, target).map_err(io_error("Replace", target))
+        } else {
+            fs::hard_link(&staged, target).map_err(io_error("Create", target))
+        }
+    })();
+    let _ = fs::remove_file(staged);
+    result
 }
 
-/// Prepare in memory only. The runner must accept approval and checkpoint this
-/// resource before execute_output can store the immutable version.
-pub(super) async fn prepare_session_write(
-    files: &Arc<FileStore>,
-    context: ToolContext,
-    name: String,
-    proposal: Proposal,
-) -> Result<Box<dyn PreparedTool>> {
-    check_cancel(&context.cancel)?;
-    let resource = ResourceRef {
-        id: new_id(),
-        kind: ResourceKind::File,
-        call_id: context.call_id,
-    };
-    let prepared = files
-        .prepare(
-            context.conversation_id,
-            resource.id.clone(),
-            name,
-            proposal.data,
-        )
-        .await?;
-    Ok(Box::new(SessionEdit {
-        files: files.clone(),
-        prepared,
-        details: proposal.details,
-        approval: proposal.approval,
-        resource,
-        cancel: context.cancel,
-    }))
+fn preserve_metadata(before: &Snapshot, staged: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: both descriptors remain open for the duration of fcopyfile.
+        if unsafe {
+            libc::fcopyfile(
+                before.file.as_raw_fd(),
+                staged.as_raw_fd(),
+                std::ptr::null_mut(),
+                libc::COPYFILE_ACL | libc::COPYFILE_XATTR,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    // SAFETY: the freshly created descriptor is owned by this operation.
+    if unsafe { libc::fchown(staged.as_raw_fd(), before.info.uid(), before.info.gid()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    staged.set_permissions(Permissions::from_mode(before.info.mode() & 0o777))?;
+    #[cfg(target_os = "linux")]
+    copy_attributes(&before.file, staged)?;
+    Ok(())
 }
-struct SessionEdit {
-    files: Arc<FileStore>,
-    prepared: PreparedFile,
-    details: ToolDetails,
-    approval: String,
-    resource: ResourceRef,
-    cancel: tokio_util::sync::CancellationToken,
-}
-#[async_trait]
-impl PreparedTool for SessionEdit {
-    fn details(&self) -> Option<ToolDetails> {
-        Some(self.details.clone())
-    }
-    fn approval(&self) -> Option<&str> {
-        Some(&self.approval)
-    }
-    fn resources(&self) -> Vec<ResourceRef> {
-        vec![self.resource.clone()]
-    }
-    async fn execute(self: Box<Self>) -> Result<String> {
-        Ok(self.execute_output().await?.text)
-    }
-    async fn execute_output(self: Box<Self>) -> Result<ToolOutput> {
-        check_cancel(&self.cancel)?;
-        let file = self.files.put_prepared(self.prepared).await?;
-        Ok(ToolOutput {
-            media: None,
-            text: format!(
-                "Edited session file {}. Revision: {}",
-                quoted(&file.name),
-                file.sha256
-            ),
-            details: Some(ToolDetails::SessionFile {
-                file: SessionFileRef {
-                    name: file.name,
-                    revision: file.sha256,
-                    file_id: file.id,
-                },
-            }),
-        })
-    }
-}
-fn list(workspace: &Workspace, path: &str) -> Result<String> {
-    let (names, mut truncated) = workspace.entries(path)?;
-    let (directory, _) = workspace.path(path, false)?;
-    let mut output = String::new();
-    for name in names {
-        check_cancel(&workspace.cancel)?;
-        let info = fs::symlink_metadata(directory.join(&name))?;
-        let line = format!(
-            "{}{}\n",
-            quoted(&name),
-            if info.is_dir() {
-                "/"
-            } else if info.file_type().is_symlink() {
-                " [symlink; not followed]"
+
+/// Linux stores the access ACL with xattrs. Do not copy privilege-bearing
+/// attributes (notably security.capability) onto edited code.
+#[cfg(target_os = "linux")]
+fn copy_attributes(source: &File, dest: &File) -> io::Result<()> {
+    use std::{ffi::CStr, os::fd::AsRawFd};
+    let fd = source.as_raw_fd();
+    // SAFETY: descriptors remain open, attribute names are NUL-terminated,
+    // and each buffer is writable for exactly the length passed to libc.
+    unsafe {
+        let size = libc::flistxattr(fd, std::ptr::null_mut(), 0);
+        if size < 0 {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(libc::ENOTSUP) {
+                Ok(())
             } else {
-                ""
-            }
-        );
-        if output.len() + line.len() > OUTPUT_LIMIT - 256 {
-            truncated = true;
-            break;
-        }
-        output.push_str(&line);
-    }
-    if output.is_empty() {
-        output.push_str("(empty directory)\n");
-    }
-    if truncated {
-        output.push_str("[Listing truncated; choose a narrower directory.]");
-    }
-    Ok(output)
-}
-fn line_range(args: &Arguments) -> Result<(usize, usize)> {
-    const MAX_LINE: u64 = 9_007_199_254_740_991;
-    let start = integer(args, "start_line", 1, MAX_LINE, None)?;
-    let end = integer(args, "end_line", start, (start + 399).min(MAX_LINE), None)?;
-    Ok((start as usize, end as usize))
-}
-fn read_workspace_lines(
-    workspace: &Workspace,
-    path: &str,
-    start: usize,
-    end: usize,
-) -> Result<String> {
-    let mut number = 1;
-    let mut selected = String::new();
-    let hash = workspace.stream_text(path, |chunk| {
-        if number > end {
-            return;
-        }
-        for part in chunk.split_inclusive('\n') {
-            if number >= start {
-                // A prefix this large already forces the formatter to truncate.
-                let remaining = OUTPUT_LIMIT - selected.len();
-                let keep = part.floor_char_boundary(remaining.min(part.len()));
-                selected.push_str(&part[..keep]);
-                if keep < part.len() {
-                    number = end + 1;
-                    break;
-                }
-            }
-            if part.ends_with('\n') {
-                number += 1;
-                if number > end {
-                    break;
-                }
-            }
-        }
-    })?;
-    Ok(render_lines(
-        selected.split('\n'),
-        &hash,
-        start,
-        end,
-        number,
-    ))
-}
-fn read_lines(source: &str, revision: &str, start: usize, end: usize) -> String {
-    let lines: Vec<_> = source.split('\n').collect(); // session text is capped at 256 KiB
-    render_lines(
-        lines.iter().copied().skip(start - 1),
-        revision,
-        start,
-        end,
-        lines.len(),
-    )
-}
-fn render_lines<'a>(
-    lines: impl Iterator<Item = &'a str>,
-    revision: &str,
-    start: usize,
-    end: usize,
-    last: usize,
-) -> String {
-    if start > last {
-        return format!(
-            "Revision: {revision}\nRequested range is past end of file ({last} lines)."
-        );
-    }
-    let mut output = format!("Revision: {revision}\n");
-    for (number, line) in (start..=end).zip(lines) {
-        let line = format!("{number}: {line}\n");
-        if output.len() + line.len() > OUTPUT_LIMIT - 128 {
-            output.push_str("[Output truncated at 32 KiB.]");
-            break;
-        }
-        output.push_str(&line);
-    }
-    output
-}
-fn search(workspace: &Workspace, path: &str, query: &str) -> Result<String> {
-    if !workspace.path(path, false)?.1.unwrap().is_dir() {
-        return Err(failure("Choose a search directory."));
-    }
-    let mut pending = vec![(path.to_owned(), 0)];
-    let mut visited = 0;
-    let mut matches = 0;
-    let mut output = String::new();
-    let mut incomplete = false;
-    let start = Instant::now();
-    'scan: while let Some((directory, depth)) = pending.pop() {
-        check_cancel(&workspace.cancel)?;
-        if visited >= 2000 || start.elapsed() >= Duration::from_secs(5) {
-            incomplete = true;
-            break;
-        }
-        let (names, truncated) = match workspace.entries(&directory) {
-            Ok(v) => v,
-            Err(_) => {
-                check_cancel(&workspace.cancel)?;
-                incomplete = true;
-                continue;
-            }
-        };
-        incomplete |= truncated;
-        for name in names {
-            check_cancel(&workspace.cancel)?;
-            visited += 1;
-            if visited > 2000 || start.elapsed() >= Duration::from_secs(5) {
-                incomplete = true;
-                break 'scan;
-            }
-            if name.starts_with('.') || name == "node_modules" || name == "dist" {
-                continue;
-            }
-            let child = if directory == "." {
-                name
-            } else {
-                format!("{directory}/{name}")
+                Err(error)
             };
-            let scan = (|| -> Result<bool> {
-                if workspace.path(&child, false)?.1.unwrap().is_dir() {
-                    if depth < 16 {
-                        pending.push((child, depth + 1));
-                    } else {
-                        incomplete = true;
-                    }
-                    return Ok(false);
-                }
-                let file = workspace.read(&child)?;
-                for (index, line) in text(&file.data)?.split('\n').enumerate() {
-                    if !line.contains(query) {
-                        continue;
-                    }
-                    let line = format!("{}:{}: {line}\n", quoted(&child), index + 1);
-                    if matches >= 100 || output.len() + line.len() > OUTPUT_LIMIT - 256 {
-                        return Ok(true);
-                    }
-                    output.push_str(&line);
-                    matches += 1;
-                }
-                Ok(false)
-            })();
-            match scan {
-                Ok(true) => {
-                    incomplete = true;
-                    break 'scan;
-                }
-                Err(_) => {
-                    check_cancel(&workspace.cancel)?;
-                    incomplete = true;
-                }
-                _ => {}
+        }
+        if size == 0 {
+            return Ok(());
+        }
+        let mut names = vec![0u8; size as usize];
+        let size = libc::flistxattr(fd, names.as_mut_ptr().cast(), names.len());
+        if size < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for name in names[..size as usize].split_inclusive(|&b| b == 0) {
+            if !name.starts_with(b"user.") && name != b"system.posix_acl_access\0" {
+                continue;
+            }
+            let name = CStr::from_bytes_with_nul(name).map_err(|_| io::ErrorKind::InvalidData)?;
+            let n = libc::fgetxattr(fd, name.as_ptr(), std::ptr::null_mut(), 0);
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut value = vec![0u8; (n as usize).max(1)];
+            let n = libc::fgetxattr(fd, name.as_ptr(), value.as_mut_ptr().cast(), value.len());
+            if n < 0
+                || libc::fsetxattr(
+                    dest.as_raw_fd(),
+                    name.as_ptr(),
+                    value.as_ptr().cast(),
+                    n as usize,
+                    0,
+                ) != 0
+            {
+                return Err(io::Error::last_os_error());
             }
         }
     }
-    if output.is_empty() {
-        output.push_str("No matches in searched files.\n");
-    }
-    if incomplete {
-        output.push_str("[Search incomplete: limits reached or unreadable, oversized, binary, or linked files skipped.]");
-    }
-    Ok(output)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    async fn prepare(ctx: &ToolContext, kind: Kind, args: Value) -> Result<Box<dyn PreparedTool>> {
+        FileTool {
+            kind,
+            workspace_enabled: true,
+        }
+        .prepare(args.as_object().unwrap().clone(), ctx.clone())
+        .await
+    }
+
     #[tokio::test]
-    async fn standalone_scopes_never_fall_back_on_invalid_input() {
-        let root = tempfile::tempdir().unwrap();
-        let context = ToolContext::idle(
+    async fn streamed_session_review_and_source_are_pinned_until_approval() {
+        let session = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut ctx = ToolContext::idle(
             new_id(),
             "fake".into(),
             None,
-            root.path().to_str().unwrap().into(),
+            workspace.path().display().to_string(),
             None,
         );
-        for tool in create_file_tools() {
-            let mut args = match tool.definition().name.as_str() {
-                "read_file" => json!({"path":"file","start_line":1,"end_line":1}),
-                "edit_file" => {
-                    json!({"path":"file","expected_revision":"new","old_text":"","new_text":"x"})
-                }
-                _ => continue,
-            };
-            let prepare = |args: &serde_json::Value| {
-                tool.prepare(args.as_object().unwrap().clone(), context.clone())
-            };
-            assert!(prepare(&args).await.is_ok());
-            for scope in [json!(null), json!("workspace")] {
-                args["scope"] = scope;
-                assert!(prepare(&args).await.is_ok());
-            }
-            for scope in [
-                json!("session"),
-                json!(""),
-                json!("other"),
-                json!(false),
-                json!(0),
-                json!([]),
-            ] {
-                args["scope"] = scope;
-                assert!(
-                    prepare(&args).await.is_err(),
-                    "unexpected scope accepted: {args}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn session_proposal_labels_exact_text_and_allows_only_non_html_to_be_empty() {
-        let before = "line 1\n\"line 2\"\n";
-        let args = json!({"expected_revision": revision(before.as_bytes()), "old_text":before, "new_text":""});
-        let args = args.as_object().unwrap();
-        let edit = propose(args, "notes.txt", Some(before), Scope::Session).unwrap();
-        assert!(edit.data.is_empty());
-        assert!(
-            edit.approval
-                .starts_with("Edit session file \"notes.txt\"\n")
-        );
-        assert!(edit.approval.ends_with(&format!(
-            "Replace exact text:\n{}\nWith:\n\"\"",
-            quoted(before)
-        )));
-        assert!(
-            matches!(edit.details, ToolDetails::Edit { path, .. } if path == "session:notes.txt")
-        );
-        assert!(propose(args, "widget.html", Some(before), Scope::Session).is_err());
-        let create = json!({"expected_revision":"new", "old_text":"", "new_text":""});
-        assert!(
-            propose(
-                create.as_object().unwrap(),
-                "notes.txt",
-                None,
-                Scope::Session
+        ctx.session_dir = session.path().to_owned();
+        let src = workspace.path().join("big");
+        let dest = session.path().join("dossier/猫 1.ts");
+        let data = "1234567890\n".repeat(105_000);
+        fs::write(&src, &data).unwrap();
+        let create = || {
+            prepare(
+                &ctx,
+                Kind::Edit,
+                json!({"path":"$SESSION/dossier/猫 1.ts","source_path":"big"}),
             )
-            .is_ok()
+        };
+        let refused = create().await.unwrap();
+        assert!(refused.resources().is_empty());
+        assert!(!dest.parent().unwrap().exists());
+        let review = PathBuf::from(
+            refused
+                .approval()
+                .unwrap()
+                .split_once("Open full diff: ")
+                .unwrap()
+                .1,
+        );
+        assert!(review.starts_with(session.path()));
+        assert!(
+            fs::read_to_string(&review)
+                .unwrap()
+                .ends_with("+1234567890\n")
+        );
+        drop(refused);
+        assert!(!review.exists());
+        let stale = create().await.unwrap();
+        fs::write(&src, "changed").unwrap();
+        assert!(stale.execute().await.is_err());
+        assert!(!dest.exists());
+        fs::write(&src, &data).unwrap();
+        let result = create().await.unwrap().execute().await.unwrap();
+        let diff = result.split_once("Full diff: ").unwrap().1;
+        assert!(ctx.resolve_path(diff, false).unwrap().is_file());
+        assert_eq!(fs::read_to_string(&dest).unwrap(), data);
+        ctx.workspace.clear();
+        prepare(
+            &ctx,
+            Kind::Edit,
+            json!({"path":"dossier/猫 1.ts","offset":3,"delete_bytes":3,"new_text":"XYZ"}),
+        )
+        .await
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+        for (kind, args, expected) in [
+            (
+                Kind::Read,
+                json!({"path":"dossier/猫 1.ts","length":10}),
+                "123XYZ7890",
+            ),
+            (Kind::List, json!({"path":"dossier"}), "猫 1.ts"),
+            (
+                Kind::Search,
+                json!({"path":"dossier","query":"XYZ"}),
+                "[byte 3]",
+            ),
+        ] {
+            let out = prepare(&ctx, kind, args)
+                .await
+                .unwrap()
+                .execute()
+                .await
+                .unwrap();
+            assert!(out.contains(expected));
+        }
+        let absolute = json!({"path":src,"length":3});
+        assert!(
+            prepare(&ctx, Kind::Read, absolute.clone())
+                .await
+                .unwrap()
+                .execute()
+                .await
+                .is_err()
+        );
+        ctx.shell_enabled = true;
+        assert!(
+            prepare(&ctx, Kind::Read, absolute)
+                .await
+                .unwrap()
+                .execute()
+                .await
+                .unwrap()
+                .ends_with("123")
         );
     }
 }

@@ -25,6 +25,7 @@ struct Prefix {
     // SHA state after '[' and the first n comma-separated messages, before ']'.
     hash: Sha256,
     proof: String,
+    bytes: usize,
 }
 #[derive(Default)]
 pub(super) struct PrefixCache {
@@ -32,10 +33,11 @@ pub(super) struct PrefixCache {
     #[cfg(test)]
     pub serialized: usize,
 }
-struct HashWriter<'a>(&'a mut Sha256);
+struct HashWriter<'a>(&'a mut Sha256, usize);
 impl Write for HashWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.0.update(bytes);
+        self.1 += bytes.len();
         Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -47,6 +49,28 @@ impl PrefixCache {
     /// A tail edit cannot invalidate the prefix excluding that tail.
     pub fn invalidate(&mut self, index: usize) {
         self.prefixes.truncate(index);
+    }
+    /// Keep a suffix of the requested page. Even an oversized message must
+    /// make progress. Historical sizes are already known from the prefix proof.
+    pub fn page_start(&self, messages: &[Message], start: usize, end: usize) -> usize {
+        let mut budget = 8 * 1024 * 1024;
+        for index in (start..end).rev() {
+            let size = self.prefixes.get(index).map_or_else(
+                || {
+                    let mut hash = Sha256::new();
+                    let mut writer = HashWriter(&mut hash, 0);
+                    serde_json::to_writer(&mut writer, &messages[index])
+                        .expect("serializable message");
+                    writer.1
+                },
+                |p| p.bytes,
+            );
+            if size >= budget {
+                return (index + 1).min(end - 1);
+            }
+            budget -= size + 1;
+        }
+        start
     }
     pub fn proof(&mut self, messages: &[Message], end: usize) -> String {
         if end == 0 {
@@ -71,13 +95,15 @@ impl PrefixCache {
                 if index != 0 {
                     hash.update(b",");
                 }
-                serde_json::to_writer(HashWriter(&mut hash), message)
-                    .expect("serializable message");
+                let mut writer = HashWriter(&mut hash, 0);
+                serde_json::to_writer(&mut writer, message).expect("serializable message");
+                let bytes = writer.1;
                 let mut closed = hash.clone();
                 closed.update(b"]");
                 self.prefixes.push(Prefix {
                     hash: hash.clone(),
                     proof: format!("{:x}", closed.finalize()),
+                    bytes,
                 });
                 #[cfg(test)]
                 {
@@ -92,6 +118,22 @@ impl PrefixCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn large_messages_page_back_without_gaps() {
+        let messages: Vec<_> = (0..5)
+            .map(|i| Message::Tool {
+                id: i.to_string(),
+                call_id: i.to_string(),
+                text: "a".repeat(2 * 1024 * 1024),
+                outcome: super::super::ToolOutcome::Completed,
+                details: None,
+            })
+            .collect();
+        let mut cache = PrefixCache::default();
+        cache.proof(&messages, 4);
+        assert_eq!(cache.page_start(&messages, 0, 5), 2);
+        assert_eq!(cache.page_start(&messages, 0, 2), 0);
+    }
     #[test]
     fn proofs_match_old_arrays_and_only_serialize_dirty_suffixes() {
         let mut messages: Vec<_> = (0..200)

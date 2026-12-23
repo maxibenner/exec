@@ -1,4 +1,4 @@
-use super::{ILLUSTRATION_TOOL_NAME, SessionSettings, valid_id};
+use super::{SessionSettings, valid_id};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -79,152 +79,33 @@ fn has_permission(contains: &impl Fn(&str) -> bool, name: &str) -> bool {
     }
 }
 
-// The previous migration already retired HTML opt-outs to these file permissions.
-// A retired write additionally denies create_illustration; neither current name aliases the other.
-const HTML_TO_FILE: [(&str, &str); 4] = [
-    ("write_html", "edit_file"),
-    ("read_html", "read_file"),
-    ("inspect_html", "show_file"),
-    ("show_html", "show_file"),
-];
-
-/// Resolve each retirement against registered names, not transient runtime availability.
-#[derive(Default, Clone, Copy)]
-pub(crate) struct VisualPolicyMigration {
-    show_visual: bool,
-    retired_html: [bool; HTML_TO_FILE.len()],
+pub(crate) fn normalize_permissions(
+    names: &mut Vec<String>,
+    contains: impl Fn(&str) -> bool,
+) -> Result<()> {
+    validate_disabled_tools(names)?;
+    if names.iter().any(|name| !has_permission(&contains, name)) {
+        return Err(Error::Invalid("Unknown disabled tool."));
+    }
+    for name in names.iter_mut() {
+        if name == "inspect_file" {
+            *name = "show_file".into();
+        }
+    }
+    names.sort_unstable();
+    names.dedup();
+    Ok(())
 }
-
-impl VisualPolicyMigration {
-    pub fn for_catalog(contains: impl Fn(&str) -> bool) -> Self {
-        let has_successor = |old: &str, file: &str| {
-            has_permission(&contains, file)
-                || (old == "write_html" && contains(ILLUSTRATION_TOOL_NAME))
-        };
-        Self {
-            show_visual: !contains("show_visual")
-                && HTML_TO_FILE
-                    .iter()
-                    .any(|(old, new)| contains(old) || has_successor(old, new)),
-            // A registered legacy executor still has its own schema and selection.
-            retired_html: HTML_TO_FILE.map(|(old, new)| !contains(old) && has_successor(old, new)),
-        }
-    }
-
-    pub fn for_tools(tools: &[std::sync::Arc<dyn super::Tool>]) -> Self {
-        let names: std::collections::HashSet<_> =
-            tools.iter().map(|t| t.definition().name).collect();
-        Self::for_catalog(|name| names.contains(name))
-    }
-
-    fn file_successor(self, name: &str) -> Option<&'static str> {
-        HTML_TO_FILE
-            .into_iter()
-            .zip(self.retired_html)
-            .find_map(|((old, new), retired)| (retired && name == old).then_some(new))
-    }
-
-    fn retires(self, name: &str) -> bool {
-        (self.show_visual && name == "show_visual") || self.file_successor(name).is_some()
-    }
-
-    pub fn apply_explicit(names: &mut Vec<String>, contains: impl Fn(&str) -> bool) -> Result<()> {
-        let migration = Self::for_catalog(&contains);
-        // Validate the client's names, not the extra denies introduced by migration.
-        if names
-            .iter()
-            .any(|name| !has_permission(&contains, name) && !migration.retires(name))
-        {
-            return Err(Error::Invalid("Unknown disabled tool."));
-        }
-        migration.apply(names)?;
-        Ok(())
-    }
-
-    pub fn needed(self, names: &[String]) -> bool {
-        names
-            .iter()
-            .any(|name| self.retires(name) || permission_name(name) != name)
-    }
-
-    pub fn apply(self, names: &mut Vec<String>) -> Result<bool> {
-        if !self.needed(names) {
-            return Ok(false);
-        }
-        // Reject invalid input before collapsing any overlap with the successors.
-        validate_disabled_tools(names)?;
-        let visual = self.show_visual && names.iter().any(|name| name == "show_visual");
-        if visual {
-            // Preserve the whole family's opt-out, including currently absent tools.
-            names.retain(|name| name != "show_visual");
-            names.extend(HTML_TO_FILE.map(|(old, _)| old.to_owned()));
-        }
-        if visual || (self.retires("write_html") && names.iter().any(|name| name == "write_html")) {
-            // Only a recognizable legacy opt-out fans out. Already-canonical edit_file
-            // is indistinguishable from an intentional modern edit-only selection.
-            names.push(ILLUSTRATION_TOOL_NAME.to_owned());
-        }
-        for name in names.iter_mut() {
-            let canonical = self
-                .file_successor(name)
-                .unwrap_or_else(|| permission_name(name));
-            if canonical != name {
-                *name = canonical.to_owned();
-            }
-        }
-        names.sort_unstable();
-        names.dedup();
-        Ok(true)
-    }
-}
-
-fn validate_disabled_tools(disabled_tools: &[String]) -> Result<()> {
-    let mut names = HashSet::new();
-    const LIMIT: usize = 256;
-    const EXPANDED_LIMIT: usize = LIMIT - 1 + HTML_TO_FILE.len();
-    // A previous migration could retain four HTML names and three file permissions.
-    const LEGACY_MAX: usize = LIMIT - 2 + HTML_TO_FILE.len() + 3;
-    if disabled_tools.len() > LEGACY_MAX + 1
-        || disabled_tools.iter().any(|name| {
+fn validate_disabled_tools(names: &[String]) -> Result<()> {
+    let mut seen = HashSet::new();
+    if names.len() > 256
+        || names.iter().any(|name| {
             name.is_empty()
                 || name.len() > 128
                 || name.chars().any(|c| c.is_control() || c.is_whitespace())
-                || !names.insert(name.as_str())
+                || !seen.insert(name)
         })
     {
-        return Err(Error::Invalid("Invalid disabled tools."));
-    }
-    // Count only: authoring can occupy the old write slot, alone or with edits.
-    // In particular, re-enabling either writer after a full legacy expansion
-    // must not force users to drop an unrelated deny to get back under the cap.
-    if names.remove(ILLUSTRATION_TOOL_NAME) && !names.contains("write_html") {
-        names.insert("edit_file");
-    }
-    if names.len() <= LIMIT {
-        return Ok(());
-    }
-    let has = |name: &str| names.contains(name);
-    // One slot could have held show_visual before expansion. Require its whole
-    // family in some spelling; a shared preview permission covers both HTML denies.
-    let full_family = HTML_TO_FILE
-        .iter()
-        .all(|(old, new)| has(old) || has_permission(&has, new));
-    let other_names = names
-        .iter()
-        .filter(|name| {
-            !HTML_TO_FILE
-                .iter()
-                .any(|(old, new)| *name == old || permission_name(name) == *new)
-        })
-        .count();
-    // Switching catalogs with a separately denied custom show_visual can retain
-    // generic names AND reintroduce HTML names. That case used two legacy slots.
-    let fits = if names.len() <= EXPANDED_LIMIT {
-        other_names < LIMIT
-    } else {
-        names.len() <= LEGACY_MAX && !has("show_visual") && other_names <= LIMIT - 2
-    };
-    if !full_family || !fits {
         return Err(Error::Invalid("Invalid disabled tools."));
     }
     Ok(())

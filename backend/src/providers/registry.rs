@@ -898,13 +898,21 @@ impl ChatProvider for ProviderRegistry {
             let (id, model, provider) = self.route(&request.model)?;
             let access = self.read_access(&id)?;
             let contexts = self.contexts(request.provider_state.take())?;
-            Ok::<_, Error>((id, model, provider, contexts, access))
+            let window = (contexts.summaries.contains_key(&id)
+                && !provider.supports_compaction(&model)
+                && provider.supports_summary_compaction(&model))
+            .then(|| self.context_window(&request.model));
+            Ok::<_, Error>((id, model, provider, contexts, access, window))
         })();
         Box::pin(async_stream::try_stream! {
-            let (id,model,provider,mut contexts,_access) = prepared?;
+            let (id,model,provider,mut contexts,_access,window) = prepared?;
+            let summary = contexts.summaries.get(&id);
             request.model = model; request.provider_state = contexts.contexts.get(&id).cloned();
-            let request = summary_compaction::project(request, contexts.summaries.get(&id))?.request;
+            let request = summary_compaction::project(request, summary)?.request;
             let cancel = request.cancel.clone(); check_cancel(&cancel)?;
+            if let Some(window) = window {
+                summary_compaction::check_continuation(&request, window)?;
+            }
             let mut source = provider.stream(request);
             while let Some(event) = source.next().await {
                 check_cancel(&cancel)?;
