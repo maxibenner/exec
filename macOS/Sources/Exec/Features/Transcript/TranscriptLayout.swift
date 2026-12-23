@@ -124,7 +124,7 @@ struct TranscriptLayout {
 
     private static func estimate(_ message: Message, width: CGFloat) -> CGFloat {
         // Avoid mounting a screenful of browsers based on the short tool row estimate.
-        if case .site(let site) = message.transcriptToolOutput { return site.viewportHeight + 32 }
+        if case .site(let site) = message.transcriptToolOutput { return site.estimatedHeight + 39 }
         if message.toolResult != nil || message.pendingTool != nil { return 80 }
         // Match the bubble's 40pt spacer, 600pt cap and 24pt horizontal padding.
         // Count graphemes rather than UTF-8 bytes, and never cap explicit lines.

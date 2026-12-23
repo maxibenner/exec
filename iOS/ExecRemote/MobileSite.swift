@@ -1,24 +1,19 @@
 import SwiftUI
 import WebKit
 import ExecRemote
+import ExecTranscript
 
 struct MobileSite: View {
     let site: RemoteTranscriptRow.Site
     let browser: MobileSiteBrowser
-    @State private var expanded = false
 
     var body: some View {
-        let height = CGFloat(min(600, max(160, site.preferredHeight ?? 320)))
-        VStack(spacing: 4) {
-            HStack(spacing: 18) {
-                if let host = site.onlineURL?.host { Text(verbatim: host).lineLimit(1).foregroundStyle(.secondary) }
-                Spacer()
-                Button("Reload site", systemImage: "arrow.clockwise") { browser.open() }
-                Button(expanded ? "Collapse site" : "Expand site", systemImage: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") {
-                    expanded.toggle()
-                }
+        VStack(alignment: .leading, spacing: 0) {
+            if let url = site.onlineURL, let host = url.host {
+                ToolHeaderLink(text: host, color: .accentColor, url: url)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12).background(ToolCardAppearance.fill)
             }
-            .font(.subheadline).labelStyle(.iconOnly).buttonStyle(.borderless)
             ZStack {
                 Browser(browser: browser)
                 if let error = browser.error {
@@ -26,7 +21,7 @@ struct MobileSite: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity).background(.background)
                 }
             }
-            .frame(maxWidth: .infinity).frame(height: expanded ? max(680, height * 1.5) : height)
+            .frame(maxWidth: .infinity).frame(height: browser.surface.height ?? CGFloat(min(600, max(160, site.preferredHeight ?? 320))))
             .clipped()
         }
     }
@@ -40,6 +35,7 @@ private struct Browser: UIViewRepresentable {
 
 /// The transcript owns visited browsers, not the table's reusable cells.
 @MainActor @Observable final class MobileSiteBrowser: NSObject, WKNavigationDelegate {
+    let surface = InlineSiteSurface()
     let webView: WKWebView
     private let onlineURL: URL?
     private let read: RemoteSiteServer.Reader
@@ -50,19 +46,12 @@ private struct Browser: UIViewRepresentable {
     init(site: RemoteTranscriptRow.Site, read: @escaping RemoteSiteServer.Reader) {
         self.onlineURL = site.onlineURL
         self.read = read
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
-        config.allowsInlineMediaPlayback = true
-        config.preferences.inactiveSchedulingPolicy = .none
-        webView = WKWebView(frame: .zero, configuration: config)
+        webView = surface.makeWebView()
         super.init()
-        webView.allowsBackForwardNavigationGestures = true
         open()
     }
 
-    func open() {
-        stop()
-        error = nil
+    private func open() {
         webView.navigationDelegate = self
         if let onlineURL {
             webView.load(URLRequest(url: onlineURL, cachePolicy: .reloadIgnoringLocalCacheData))

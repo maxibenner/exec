@@ -96,7 +96,7 @@ import ExecTranscript
         XCTAssertEqual(footer.frame.height, height, accuracy: 0.5, "A long status must remain on one line")
     }
 
-    func testScrollableSiteLoadsRelativeModuleAndManyAssetsFromLoopback() async throws {
+    func testInlineSiteFitsDocumentAndLoadsRelativeModuleAndManyAssetsFromLoopback() async throws {
         let (window, table, coordinator) = mount()
         defer { coordinator.detach(table); window.isHidden = true }
         let mid = UUID(), entry = "/deck%20one/index.html"
@@ -138,9 +138,19 @@ import ExecTranscript
         XCTAssertEqual(web.url?.host, "127.0.0.1")
         XCTAssertEqual(web.url?.path(percentEncoded: true), entry)
         XCTAssertEqual(web.title, "/deck%20one/149.txt")
-        XCTAssertEqual(web.bounds.height, 310, accuracy: 1)
-        XCTAssertTrue(web.scrollView.isScrollEnabled)
-        XCTAssertGreaterThan(web.scrollView.contentSize.height, web.bounds.height)
+        XCTAssertFalse(web.scrollView.isScrollEnabled)
+        while ContinuousClock.now < deadline, web.bounds.height < 6000 {
+            table.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(web.bounds.height, 6016, accuracy: 1)
+        XCTAssertGreaterThan(table.contentSize.height, 6000)
+        _ = try await web.evaluateJavaScript("document.querySelector('main').style.height='120px'")
+        while ContinuousClock.now < deadline, web.bounds.height > 150 {
+            table.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(web.bounds.height, 136, accuracy: 1)
         XCTAssertFalse(web.configuration.websiteDataStore.isPersistent)
     }
 

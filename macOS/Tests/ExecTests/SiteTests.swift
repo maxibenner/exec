@@ -84,12 +84,12 @@ import WebKit
     func browserLoadsSite() async throws {
         let peer = try HTTPTestPeer { request in
             if request.hasPrefix("GET /deck/ ") {
-                return HTTPTestPeer.reply("<style>body{height:4000px}</style><script type=module src='./app.js'></script>")
+                return HTTPTestPeer.reply("<!doctype html><style>body{margin:0;height:4000px}</style><script type=module src='./app.js'></script>")
             }
             if request.hasPrefix("GET /deck/app.js ") {
                 return HTTPTestPeer.reply("""
                     const data = await (await fetch('./data.json')).json();
-                    if (top === self && !window.webkit?.messageHandlers?.exec) document.title = data.title;
+                    if (top === self && !window.webkit?.messageHandlers?.pageSize) document.title = data.title;
                     """, type: "text/javascript")
             }
             if request.hasPrefix("GET /deck/data.json ") { return HTTPTestPeer.reply(#"{"title":"Loaded"}"#, type: "application/json") }
@@ -97,15 +97,51 @@ import WebKit
         }
         defer { peer.close() }
         let url = URL(string: "http://127.0.0.1:\(try await peer.port())/deck/")!
-        let browser = SiteBrowser(), web = browser.webView
-        web.frame = NSRect(x: 0, y: 0, width: 500, height: 300)
-        try expect(!web.configuration.websiteDataStore.isPersistent && web.configuration.userContentController.userScripts.isEmpty)
-        await browser.open { url }
-        try await SessionLifecycleTests.wait("WebKit module and fetch") { web.title == "Loaded" }
+        let state = TranscriptState(), site = SitePublication(messageID: UUID(), path: "$SESSION/deck/index.html",
+                                                              root: "$SESSION/deck", preferredHeight: 300)
+        state.siteURL = { _ in url }
+        let call = ToolCall(id: "show", name: "show_file", arguments: "{}")
+        let message = Message(role: .tool, text: "", toolResult: .init(call: call, text: "", site: site, outcome: "completed"))
+        let transcript = TranscriptScrollView(state: state)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 360),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = transcript
+        defer { transcript.detach(); window.contentView = nil }
+        transcript.update(messages: [message], jumpRequest: 0)
+        func findWebView(in view: NSView) -> WKWebView? {
+            (view as? WKWebView) ?? view.subviews.lazy.compactMap { findWebView(in: $0) }.first
+        }
+        try await SessionLifecycleTests.wait("WebKit module and fetch") {
+            transcript.layoutSubtreeIfNeeded()
+            return findWebView(in: transcript)?.title == "Loaded"
+        }
+        guard let web = findWebView(in: transcript), let browser = web.navigationDelegate as? SiteBrowser else {
+            throw CheckFailure(description: "Missing site browser")
+        }
+        try expect(!web.configuration.websiteDataStore.isPersistent && web.uiDelegate === browser.surface)
         try expect(browser.error == nil && web.url == url)
         try expect(peer.requests.allSatisfy { !$0.lowercased().contains("authorization:") && !$0.lowercased().contains("x-exec-native-token:") })
-        let scrolled = try await web.evaluateJavaScript("scrollTo(0, 400); scrollY > 0")
-        try expect(scrolled as? Bool == true)
+        let features = try await web.evaluateJavaScript("[isSecureContext, typeof navigator.mediaDevices?.getUserMedia, typeof navigator.geolocation].join(',')") as? String
+        try expect(features?.hasPrefix("true,") == true)
+        if Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") != nil {
+            try expect(features == "true,function,object")
+        }
+        func waitForHeight(_ height: CGFloat) async throws {
+            try await SessionLifecycleTests.wait("Inline page height \(height)") {
+                transcript.layoutSubtreeIfNeeded()
+                return web.bounds.height == height && (state.layout.heights.first ?? 0) > height
+            }
+        }
+        try await waitForHeight(4000)
+        try expect(state.followsLatest)
+        let wheel = NSEvent(cgEvent: CGEvent(scrollWheelEvent2Source: nil, units: .pixel,
+                                            wheelCount: 2, wheel1: 18, wheel2: 2, wheel3: 0)!)!
+        web.scrollWheel(with: wheel)
+        try expect(!state.followsLatest)
+        _ = try await web.evaluateJavaScript("document.body.style.height = '140px'")
+        try await waitForHeight(140)
+        _ = try await web.evaluateJavaScript("document.body.style.height = '970px'")
+        try await waitForHeight(970)
         await browser.open { url.appendingPathComponent("missing") }
         try await SessionLifecycleTests.wait("HTTP error") { browser.error?.contains("404") == true }
         await browser.open { url }

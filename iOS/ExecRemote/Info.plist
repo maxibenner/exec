@@ -11,8 +11,11 @@
 <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
 <key>LSRequiresIPhoneOS</key><true/>
 <key>NSPhotoLibraryAddUsageDescription</key><string>Save transcript images you choose to your photo library.</string>
-<key>NSCameraUsageDescription</key><string>Scan a pairing QR code or take a photo to attach to a message.</string>
-<key>NSLocalNetworkUsageDescription</key><string>Connect directly to your Exec agent or development relay on the local network.</string>
+<key>NSLocationWhenInUseUsageDescription</key><string>Allow sites you open in the transcript to use your current location, for example to center a map.</string>
+<key>NSMotionUsageDescription</key><string>Allow sites you open in the transcript to respond to motion and device orientation.</string>
+<key>NSMicrophoneUsageDescription</key><string>Allow sites you open in the transcript to use the microphone, for example to tune an instrument.</string>
+<key>NSCameraUsageDescription</key><string>Scan a pairing QR code, take an attachment photo, or let a site you open in the transcript use the camera.</string>
+<key>NSLocalNetworkUsageDescription</key><string>Connect to your Exec agent, development relay, or sites you open on the local network.</string>
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/><key>NSAllowsArbitraryLoadsInWebContent</key><true/></dict>
 <key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
 <key>UILaunchScreen</key><dict/>

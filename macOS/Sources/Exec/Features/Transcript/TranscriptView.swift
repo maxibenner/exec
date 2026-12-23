@@ -21,6 +21,10 @@ import ExecTranscript
     private(set) var preview: ChatMediaPreview?
     var imagePreview: ChatImagePreview? { preview?.content }
     @ObservationIgnored var sessionID: (@MainActor () -> UUID?)?
+    var sessionDirectory: URL? {
+        guard let id = sessionID?() else { return nil }
+        return AgentService.profile?.appendingPathComponent("sessions").appendingPathComponent(id.uuidString.lowercased())
+    }
     @ObservationIgnored var siteURL: (@MainActor (SitePublication) async throws -> URL)?
     @ObservationIgnored private weak var pendingFocusReturn: ChatMediaPreview?
     @ObservationIgnored weak var scrollView: TranscriptScrollView?

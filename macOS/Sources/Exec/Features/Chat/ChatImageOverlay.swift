@@ -329,9 +329,7 @@ struct ImageQuickLook: NSViewRepresentable {
             preview = item
             let images = item.availableImages(), index = item.index, video = item.video
             let profile = AgentService.profile
-            let session = item.owner?.sessionID?().flatMap {
-                profile?.appendingPathComponent("sessions").appendingPathComponent($0.uuidString.lowercased())
-            }
+            let session = item.owner?.sessionDirectory
             preparation = Task { [weak self] in
                 do {
                     let task = Task.detached(priority: .userInitiated) {

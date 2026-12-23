@@ -31,26 +31,8 @@ struct ToolHistoryCard: View {
         default:
             return nil
         }
-        // Session-scoped files are not children of the selected workspace.
         guard let path, presentation.summary == path, let target = ToolFileTarget(path: path) else { return nil }
-        return ToolHeaderLink(prefix: target.directory, text: target.filename, color: AppColors.systemAccent) {
-            let workspace = NSWorkspace.shared
-            switch target.openAction(in: root) {
-            case .defaultApp(let file):
-                if !workspace.open(file) { NSSound.beep() }
-            case .textEditor(let file):
-                // The file's own default app might run it. Ask for the plain-text handler instead.
-                guard let editor = workspace.urlForApplication(toOpen: .plainText) else {
-                    NSSound.beep()
-                    return
-                }
-                workspace.open([file], withApplicationAt: editor, configuration: .init()) { @Sendable _, error in
-                    if error != nil { DispatchQueue.main.async { NSSound.beep() } }
-                }
-            case nil:
-                NSSound.beep()
-            }
-        }
+        return target.headerLink(in: root)
     }
 
     var body: some View {

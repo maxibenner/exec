@@ -725,14 +725,20 @@ it loads. Scripts may send that data over the network. The default root is the e
 parent, not a list of referenced assets. A read-only loopback origin serves regular files
 without following symlinks, with MIME types, GET, HEAD and byte ranges. It has no agent
 credentials, admin routes or native command bridge. The browser requests dependencies
-as needed. CSS, fonts, modules, workers, `fetch`, scrolling and media use WebKit rules.
+as needed. CSS, fonts, modules, workers, `fetch` and media use WebKit rules.
 For an HTTP(S) URL omit `root`; WebKit navigates directly, including normal redirects.
-Browser security policy, service availability, codecs and OS scheduling still apply.
+Eligible pages, including loopback sites, can request microphone, camera and location
+access. WebKit and the OS handle consent. Publishing a page never grants access.
+
+The viewer fits the document as it changes. Vertical scrolling stays with the transcript.
+For predictable sizing, let content determine page height rather than using `100vh`.
+On the Mac, click the filename in the header to open the local file in its default app.
+Executable files and launchers open in a text editor instead.
 
 The transcript stores `details:{type:"site",path,root,preferredHeight}`, not the document.
 A mounted browser is not discarded when its row scrolls away or the app loses focus.
-Expand or reload in place. Reopening reads current content; moved or deleted files can
-fail. Save a separate directory if an earlier version needs to survive edits.
+Reopening reads current content; moved or deleted files can fail. Save a separate
+directory if an earlier version needs to survive edits.
 
 - Desktop: `POST /v1/conversations/:id/site` with `{"messageId":"…"}` returns `{url}`
   for a completed local publication. Resolve again after backend restart. The origin is

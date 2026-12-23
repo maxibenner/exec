@@ -120,7 +120,7 @@ codesign "${options[@]}" --sign "$identity" --preserve-metadata=entitlements "$f
 codesign "${options[@]}" --sign "$identity" "$framework/Versions/B/Autoupdate"
 codesign "${options[@]}" --sign "$identity" "$framework/Versions/B/Updater.app"
 codesign "${options[@]}" --sign "$identity" "$framework"
-codesign "${options[@]}" --sign "$identity" --identifier "$bundle_id" "$built"
+codesign "${options[@]}" --sign "$identity" --identifier "$bundle_id" --entitlements Resources/Exec.entitlements "$built"
 codesign --verify --deep --strict "$built"
 # Never truncate a running, signed executable: macOS can kill it for invalid code pages.
 # Publish only after signing succeeds; old processes keep their original executable inode.

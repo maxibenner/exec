@@ -1,4 +1,5 @@
-import Foundation
+import AppKit
+import ExecTranscript
 import UniformTypeIdentifiers
 
 /// Validates local file targets separately from the provider-controlled display text.
@@ -43,4 +44,46 @@ struct ToolFileTarget {
     private static let launcherExtensions: Set<String> = [
         "command", "terminal", "workflow", "shortcut", "scpt", "webloc", "inetloc", "url"
     ]
+}
+
+extension ToolFileTarget {
+    /// A site is a completed publication. Resolve its portable session path
+    /// locally, or bind an absolute entry to the directory it published.
+    static func published(_ site: SitePublication, session: URL?) -> (target: Self, root: URL, prefix: String)? {
+        guard let directory = site.root, !directory.isEmpty,
+              site.path.hasPrefix(directory.hasSuffix("/") ? directory : directory + "/") else { return nil }
+        let prefix: String, root: URL
+        if site.path.hasPrefix("$SESSION/"), let session {
+            prefix = "$SESSION/"
+            root = session
+        } else if site.path.hasPrefix("/") {
+            prefix = "/"
+            root = URL(fileURLWithPath: "/", isDirectory: true)
+        } else {
+            return nil
+        }
+        guard let target = Self(path: String(site.path.dropFirst(prefix.count))) else { return nil }
+        return (target, root, prefix)
+    }
+
+    @MainActor func headerLink(in root: URL, prefix: String = "") -> ToolHeaderLink {
+        ToolHeaderLink(prefix: prefix + directory, text: filename, color: AppColors.systemAccent) {
+            let workspace = NSWorkspace.shared
+            switch self.openAction(in: root) {
+            case .defaultApp(let file):
+                if !workspace.open(file) { NSSound.beep() }
+            case .textEditor(let file):
+                // The file's own default app might run it. Ask for the plain-text handler instead.
+                guard let editor = workspace.urlForApplication(toOpen: .plainText) else {
+                    NSSound.beep()
+                    return
+                }
+                workspace.open([file], withApplicationAt: editor, configuration: .init()) { @Sendable _, error in
+                    if error != nil { DispatchQueue.main.async { NSSound.beep() } }
+                }
+            case nil:
+                NSSound.beep()
+            }
+        }
+    }
 }

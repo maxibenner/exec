@@ -27,6 +27,14 @@
 		<key>NSAllowsArbitraryLoadsInWebContent</key>
 		<true/>
 	</dict>
+	<key>NSCameraUsageDescription</key>
+	<string>Allow sites you open in the transcript to use the camera, for example to scan a code.</string>
+	<key>NSLocationUsageDescription</key>
+	<string>Allow sites you open in the transcript to use your current location, for example to center a map.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Connect to local devices for paired sessions and sites you open in the transcript.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Allow sites you open in the transcript to use the microphone, for example to tune an instrument.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSServices</key>

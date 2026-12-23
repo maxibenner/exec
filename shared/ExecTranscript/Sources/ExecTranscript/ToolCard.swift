@@ -172,6 +172,17 @@ private extension VerticalAlignment {
     }
 }
 
+/// Secondary text alongside a tool title or above a published page.
+public struct ToolSummaryLabel: View {
+    private let text: String
+    public init(_ text: String) { self.text = text }
+
+    public var body: some View {
+        Text(verbatim: text).font(.callout).foregroundStyle(.secondary)
+            .lineLimit(1).truncationMode(.middle)
+    }
+}
+
 public struct ToolCallHeader: View {
     let presentation: ToolPresentation
     public init(presentation: ToolPresentation) { self.presentation = presentation }
@@ -181,7 +192,7 @@ public struct ToolCallHeader: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 title
                 if let summary = presentation.singleLineSummary {
-                    Text(verbatim: summary).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    ToolSummaryLabel(summary)
                         #if os(macOS)
                         .help(presentation.summary ?? summary)
                         #endif
@@ -297,7 +308,7 @@ private struct ToolDisclosureHeader<Label: View>: View {
                 if let anchor {
                     GeometryReader { proxy in
                         let bounds = proxy[anchor]
-                        linkControl(link)
+                        link.control
                             .frame(width: bounds.width, height: bounds.height)
                             .position(x: bounds.midX, y: bounds.midY)
                     }
@@ -315,16 +326,14 @@ private struct ToolDisclosureHeader<Label: View>: View {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     header.title
                     if !link.prefix.isEmpty {
-                        Text(verbatim: link.prefix)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1).truncationMode(.middle)
+                        ToolSummaryLabel(link.prefix)
                     }
                 }
             }
             .padding(.trailing, link.prefix.isEmpty ? 8 : 0)
 
             // Lay out the link inline; its interactive counterpart is a sibling of the disclosure.
-            linkLabel(link)
+            link.label
                 .hidden()
                 .alignmentGuide(.toolHeaderTextBaseline) { $0[.firstTextBaseline] }
                 .layoutPriority(1)
@@ -336,23 +345,35 @@ private struct ToolDisclosureHeader<Label: View>: View {
             }
         }
     }
+}
 
-    private func linkLabel(_ link: ToolHeaderLink) -> some View {
-        Text(verbatim: link.text)
-            .foregroundStyle(link.color)
+// Without a surrounding disclosure the link can be placed directly next to
+// the directory. Use the same control and hit target as the Read File header.
+@MainActor extension ToolHeaderLink: View {
+    public var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 0) {
+            if !prefix.isEmpty { ToolSummaryLabel(prefix) }
+            control.layoutPriority(1)
+        }
+        .font(.callout)
+    }
+
+    fileprivate var label: some View {
+        Text(verbatim: text)
+            .foregroundStyle(color)
             .lineLimit(1).truncationMode(.middle)
             .contentShape(Rectangle())
     }
 
-    @ViewBuilder private func linkControl(_ link: ToolHeaderLink) -> some View {
+    @ViewBuilder fileprivate var control: some View {
         let control = Group {
-            switch link.destination {
+            switch destination {
             case .action(let open):
-                Button(action: open) { linkLabel(link) }
+                Button(action: open) { label }
                     .accessibilityRemoveTraits(.isButton)
                     .accessibilityAddTraits(.isLink)
             case .website(let url):
-                Link(destination: url) { linkLabel(link) }
+                Link(destination: url) { label }
             }
         }
         .buttonStyle(.plain)

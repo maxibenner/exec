@@ -1,50 +1,45 @@
+import ExecTranscript
 import SwiftUI
 import WebKit
 
 extension SitePublication {
-    // A height hint sizes the viewport, never the document or its scroll range.
-    var viewportHeight: CGFloat { CGFloat(min(1_200, max(120, preferredHeight ?? 360))) }
+    // Used only until WebKit measures the document.
+    var estimatedHeight: CGFloat { CGFloat(min(1_200, max(120, preferredHeight ?? 360))) }
 }
 
 struct TranscriptSiteView: View {
     let site: SitePublication
     let state: TranscriptState
     @State private var browser = SiteBrowser()
-    @State private var reload = 0
-    @State private var expanded: Bool?
 
-    private var isExpanded: Bool { expanded ?? state.expanded[site.messageID] ?? false }
+    @ViewBuilder private var header: some View {
+        if site.root == nil, let url = SitePublication.webURL(site.path) {
+            ToolHeaderLink(text: site.path, color: AppColors.systemAccent, url: url)
+        } else if let file = ToolFileTarget.published(site, session: state.sessionDirectory) {
+            file.target.headerLink(in: file.root, prefix: file.prefix)
+        } else {
+            ToolSummaryLabel(site.path)
+        }
+    }
 
     var body: some View {
+        let outline = RoundedRectangle(cornerRadius: ToolCardAppearance.cornerRadius)
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 12) {
-                Text(verbatim: site.path).font(.caption).foregroundStyle(.secondary)
-                    .lineLimit(1).truncationMode(.middle)
-                Spacer(minLength: 0)
-                Button("Reload site", systemImage: "arrow.clockwise") { reload += 1 }
-                Button(isExpanded ? "Collapse site" : "Expand site",
-                       systemImage: isExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") {
-                    state.followsLatest = false
-                    let next = !isExpanded
-                    state.expanded[site.messageID] = next
-                    expanded = next
-                }
-            }
-            .labelStyle(.iconOnly).buttonStyle(.borderless)
-            .padding(.horizontal, 10).frame(height: 32)
+            header
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .background(ToolCardAppearance.fill)
             if let error = browser.error {
                 Text(verbatim: error).font(.callout).textSelection(.enabled)
-                    .padding(.horizontal, 10).padding(.bottom, 8)
+                    .padding(.horizontal, 12).padding(.bottom, 12)
             }
             SiteWebView(browser: browser)
                 .frame(maxWidth: .infinity)
-                .frame(height: isExpanded ? max(720, site.viewportHeight * 2) : site.viewportHeight)
+                .frame(height: browser.surface.height ?? site.estimatedHeight)
         }
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.separator).allowsHitTesting(false))
-        .task(id: reload) {
-            // Resolve again on an explicit reload: the helper may have restarted
-            // or the original file may have moved. Resizing keeps this page alive.
+        .clipShape(outline)
+        .overlay(outline.strokeBorder(ToolCardAppearance.outline).allowsHitTesting(false))
+        .task {
             await browser.open {
                 guard let resolve = state.siteURL else { throw ExecError("No conversation for this site.") }
                 return try await resolve(site)
@@ -59,21 +54,12 @@ private struct SiteWebView: NSViewRepresentable {
     func updateNSView(_ view: WKWebView, context: Context) {}
 }
 
-/// One top-level browser per mounted site. No injected scripts, native message
-/// handlers, scheme handlers, shared cookie store or agent request headers.
 @MainActor @Observable final class SiteBrowser: NSObject, WKNavigationDelegate {
+    let surface = InlineSiteSurface()
     private(set) var error: String?
     @ObservationIgnored private(set) lazy var webView: WKWebView = {
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
-        configuration.defaultWebpagePreferences.allowsContentJavaScript = true
-        configuration.preferences.inactiveSchedulingPolicy = .none
-        configuration.preferences.isElementFullscreenEnabled = true
-        configuration.mediaTypesRequiringUserActionForPlayback = []
-        let view = WKWebView(frame: .zero, configuration: configuration)
+        let view = surface.makeWebView()
         view.navigationDelegate = self
-        view.allowsBackForwardNavigationGestures = true
-        view.isInspectable = true
         return view
     }()
 
