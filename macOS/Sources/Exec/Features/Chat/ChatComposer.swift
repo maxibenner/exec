@@ -233,7 +233,6 @@ struct ChatComposer: View {
                                   if paletteVisible { close(); focused = true }
                                   else if store.isWorking { store.stop() }
                               })
-                .allowsHitTesting(!store.navigating)
                 .padding(.vertical, 8)
                 .padding(.horizontal, inset)
         }

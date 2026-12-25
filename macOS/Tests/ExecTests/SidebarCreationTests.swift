@@ -387,9 +387,6 @@ actor SidebarCreationTransport: AgentTransport {
             let library = fixture.library, windows = fixture.windows
             windows.forkConversation(library.current)
             try await fixture.waitForCreation()
-            // Navigation is blocked during a fork; rejected commands are not creation.
-            windows.newConversation()
-            windows.forkConversation(library.current)
             try expect(windows.sidebarRevealRequest == 0)
             try await fixture.finishCreation()
             await library.waitForNavigation()

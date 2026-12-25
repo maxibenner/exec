@@ -140,7 +140,6 @@ struct ConversationView: View {
                     ChatComposer(store: panel, focused: $composerFocused, focusRequest: composerFocusRequest,
                                  editingState: presentation.composerEditingState,
                                  onInputHeightChange: { composerHeight = $0 })
-                        .disabled(panel.navigating)
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
