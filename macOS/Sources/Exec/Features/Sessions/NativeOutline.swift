@@ -115,6 +115,10 @@ private final class SidebarRowView: NSTableRowView {
         return Kind.standalone.contentRect(in: area)
     }
 
+    var cellRect: NSRect {
+        kind == .heading ? kind.contentRect(in: bounds) : sessionRect
+    }
+
     var showsSelection = false {
         didSet {
             guard showsSelection != oldValue else { return }
@@ -158,7 +162,7 @@ private final class SidebarRowView: NSTableRowView {
             let x = bounds.maxX - headingInset - button.frame.width
             if button.frame.minX != x { button.frame.origin.x = x }
         }
-        let frame = kind == .heading ? kind.contentRect(in: bounds) : sessionRect
+        let frame = cellRect
         if !frame.isEmpty, cell.frame != frame { cell.frame = frame }
         (cell as? SidebarCell)?.indent = nesting * SidebarLayoutMetrics.folderIndent
     }
@@ -179,6 +183,17 @@ private final class FolderOutline: NSOutlineView {
             }
         }
     }
+
+    #if BLUE_SELECTION_PREVIEW
+    // AppKit uses this frame to start a native drag. Report the same geometry
+    // that the row uses to lay out its cell, including custom folder insets.
+    override func frameOfCell(atColumn column: Int, row: Int) -> NSRect {
+        let frame = super.frameOfCell(atColumn: column, row: row)
+        guard column == 0, !frame.isEmpty,
+              let view = rowView(atRow: row, makeIfNecessary: false) as? SidebarRowView else { return frame }
+        return convert(view.cellRect, from: view)
+    }
+    #endif
 
     override func frameOfOutlineCell(atRow row: Int) -> NSRect {
         var frame = super.frameOfOutlineCell(atRow: row)
