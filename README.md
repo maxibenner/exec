@@ -2,6 +2,9 @@
   <img src="docs/assets/icon.png" alt="Exec app icon" width="80" height="80">
 </p>
 
+> [!WARNING]  
+> This Project is under heavy development. Expect frequent breaking changes.
+ 
 # Exec
 
 A minimal, cross-platform backend (agent runner and manager), and a swift frontend for macOS and iOS. The current macOS frontend comes bundled with a managed backend process.
@@ -26,10 +29,6 @@ cd macOS
 ./scripts/build-app.sh
 ```
 
-On macOS, attach a WAV, MP3 or M4A as usual: Exec [sends the clip as audio](docs/api.md#native-audio-input) when the selected model advertises support and otherwise treats it as an ordinary file.
-
-Each conversation has a [session directory](docs/api.md#session-files-and-live-sites). Drop files there or build a site in a dedicated subfolder. Open its `index.html` inline to use relative assets, JavaScript and normal browser requests. The page is live: reloading reads current files. Scripts can read the published folder and send data over the network. Fork copies session files; deleting a session leaves its workspace alone.
-
 ## Remote access
 
 The optional [relay](relay/README.md) and [minimal iOS client](iOS/README.md) let a paired phone control the same headless agent while the Mac app remains open. Configure **Settings → Remote Access** and scan the QR-code. The relay has a Dockerfile for deployment behind your own TLS reverse proxy.
@@ -38,18 +37,11 @@ The optional [relay](relay/README.md) and [minimal iOS client](iOS/README.md) le
 
 Exec uses a headless rust backend that [can be run in a docker container](backend/README.md). Once running, you can connect to it e.g. through the iOS client.
 
-## Permissions
-
-Use the sliders in chat to set **Off**, **Ask**, or **Allow** for each capability. Settings → Permissions changes the defaults for new sessions. With **Ask**, choose **Allow once**, **Allow for session**, or **Always deny**. The last two change only the current session.
-
-The default configuration allows reading files and browsing the web. It asks before edits, live previews, image generation, and screen recording. Terminal starts off. Screen annotations never grant access to screen contents. See [permission details](docs/api.md#per-session-tool-selection).
-
 ## Keyboard controls
 
 | Action                          | Shortcut            |
 | ------------------------------- | ------------------- |
 | New session with workspace      | ⌘T                  |
-| Change current workspace        | `/workspace`        |
 | New session without workspace   | ⌘⇧T                 |
 | Create folder                   | ⌘⇧N                 |
 | Switch standalone sessions      | ⌘1 - ⌘9             |
@@ -60,7 +52,7 @@ The default configuration allows reading files and browsing the web. It asks bef
 | Next sent message               | ⌘↓                  |
 | Interrupt turn                  | Esc              |
 
-Slash commands: `/model`, `/reasoning`, `/compact`, `/fork`, `/clear`, `/finder`, `/terminal`.
+Slash commands: `/model`, `/reasoning`, `/compact`, `/fork`, `/clear`, `/finder`, `/terminal`, `/workspace`.
 
 ## Development
 
