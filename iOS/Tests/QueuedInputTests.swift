@@ -117,6 +117,41 @@ private struct QueuedInputTransport: RemoteTransport {
         XCTAssertEqual(commands.last?.body, .object(["operationID": .string(operation), "messageID": .string(transport.sentID)]))
     }
 
+    func testDistinctCancellationsCanOverlapButSameMessageAndStopCannotRepeat() async throws {
+        let transport = QueuedInputTransport(), store = try makeStore(transport)
+        let second = transport.sentID, stop = "/v1/conversations/session/cancel"
+        await transport.base.setSnapshot(snapshot(pending: [existingID, second]))
+        await store.connect()
+        await store.open(id).value
+        await transport.base.hold("POST", cancel)
+        let first = Task { await store.cancelQueuedMessage(rowID: existingID, conversationID: id) }
+        try await untilWaiting(transport, "POST", cancel)
+        XCTAssertFalse(store.canCancelQueuedMessage(rowID: existingID, conversationID: id))
+        XCTAssertTrue(store.canCancelQueuedMessage(rowID: second, conversationID: id))
+        let duplicate = Task { await store.cancelQueuedMessage(rowID: existingID, conversationID: id) }
+        let next = Task { await store.cancelQueuedMessage(rowID: second, conversationID: id) }
+        for _ in 0..<10_000 {
+            if await transport.base.commands.count >= 2 { break }
+            await Task.yield()
+        }
+        let held = await transport.base.commands
+        XCTAssertEqual(held.map { $0.body?["messageID"].string }, [existingID, second])
+        XCTAssertFalse(store.canCancelQueuedMessage(rowID: second, conversationID: id))
+        XCTAssertTrue(store.canStop)
+        await transport.base.hold("POST", stop)
+        let stopping = Task { await store.stop() }
+        try await untilWaiting(transport, "POST", stop)
+        XCTAssertFalse(store.canStop)
+        let duplicateStop = Task { await store.stop() }
+        await transport.base.setSnapshot(snapshot(pending: [], state: "cancelling"))
+        await transport.base.releaseAll()
+        await first.value; await next.value; await duplicate.value
+        await stopping.value; await duplicateStop.value
+        let commands = await transport.base.commands
+        XCTAssertEqual(commands.map(\.path), [cancel, cancel, stop])
+        XCTAssertTrue(store.queuedMessages(for: id).isEmpty)
+    }
+
     func testDirectSteerPromotionKeepsReadingAndReusesTheQueueRow() async throws {
         let transport = QueuedInputTransport(), store = try makeStore(transport)
         await transport.base.setSnapshot(snapshot(pending: [], committed: [existingID], state: "running"))

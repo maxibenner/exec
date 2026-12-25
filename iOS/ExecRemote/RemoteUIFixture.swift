@@ -84,7 +84,6 @@ import ExecRemote
         let offlineActions = arguments.contains("--offline-actions-fixture")
         let recovering = arguments.contains("--recovering-host-fixture")
         let queuedRecovery = arguments.contains("--offline-reconnect-fixture")
-        let shortDeadline = arguments.contains("--offline-expiry-fixture")
         let coldOffline = arguments.contains("--cold-offline-fixture")
         let delayedStartup = arguments.contains("--delayed-startup-fixture")
         let transport = FixtureTransport(fixture: self)
@@ -96,10 +95,6 @@ import ExecRemote
             let connected = await transport.isConnected
             let interval = recovering && !connected ? (queuedRecovery ? 20.0 : 30.0) : delay
             try await Task.sleep(for: .seconds(interval))
-        }, bufferSleep: {
-            // Short deadlines are injected only in explicit expiry UI fixtures.
-            // Explicit-cancel checks must not race the normal 30-second expiry.
-            try await Task.sleep(for: .seconds(shortDeadline ? 12 : offlineActions ? 300 : 30))
         }, hostIsActive: false)
         if !delayedStartup {
             store.conversations = conversations
@@ -395,8 +390,8 @@ import ExecRemote
                          "text": .string("Exit code: 0\n/Fixture/Workspace"), "outcome": .string("completed")])
             ]
         }
-        if ProcessInfo.processInfo.arguments.contains("--expiry-scroll-fixture") {
-            messages.append(.object(["id": .string("expiry-tail"), "role": .string("assistant"),
+        if ProcessInfo.processInfo.arguments.contains("--queue-scroll-fixture") {
+            messages.append(.object(["id": .string("queue-tail"), "role": .string("assistant"),
                                      "text": .string("Latest assistant reply."), "status": .string("completed")]))
         }
         let titlePrefix = ProcessInfo.processInfo.arguments.contains("--session-title-fixture") ? "Loaded Session" : "Session"
