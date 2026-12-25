@@ -49,6 +49,8 @@ struct SettingsView: View {
         switch store.settingsTab {
         case .modelsAndTools:
             ModelsAndToolsSettingsView(store: store)
+        case .appearance:
+            AppearanceSettingsView()
         case .tools:
             ToolsSettingsView(store: store)
         case .systemPrompt:
@@ -69,6 +71,7 @@ private extension ChatLibrary.SettingsTab {
     var title: String {
         switch self {
         case .modelsAndTools: "General"
+        case .appearance: "Appearance"
         case .tools: "Tools"
         case .systemPrompt: "System Prompt"
         case .accounts: "Providers"
@@ -81,6 +84,7 @@ private extension ChatLibrary.SettingsTab {
     var systemImage: String {
         switch self {
         case .modelsAndTools: "gearshape"
+        case .appearance: "circle.lefthalf.filled"
         case .tools: "wrench.and.screwdriver"
         case .systemPrompt: "text.alignleft"
         case .accounts: "puzzlepiece.extension"

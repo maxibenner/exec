@@ -5,7 +5,7 @@ import Observation
 @MainActor @Observable final class ChatLibrary {
     private(set) var current: ChatStore
     private(set) var models: [ChatModel] = []
-    enum SettingsTab: CaseIterable { case modelsAndTools, tools, systemPrompt, accounts, remoteAccess, usage, updates }
+    enum SettingsTab: CaseIterable { case modelsAndTools, appearance, tools, systemPrompt, accounts, remoteAccess, usage, updates }
     var settingsTab = SettingsTab.modelsAndTools
     private var accountError: String?
     private var synchronizationError: String?
