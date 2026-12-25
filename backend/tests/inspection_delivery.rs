@@ -23,7 +23,13 @@ impl Tool for Inspect {
         }
     }
     async fn prepare(&self, _: Arguments, _: ToolContext) -> Result<Box<dyn PreparedTool>> {
-        Ok(Box::new(Self(self.0)))
+        Ok(Box::new(Sample {
+            frames: self.0,
+            audio: vec![AudioInput {
+                media_type: "audio/wav".into(),
+                base64: audio(),
+            }],
+        }))
     }
 }
 fn audio() -> String {
@@ -36,8 +42,12 @@ fn frame() -> String {
         .unwrap();
     STANDARD.encode(bytes.into_inner())
 }
+struct Sample {
+    frames: usize,
+    audio: Vec<AudioInput>,
+}
 #[async_trait]
-impl PreparedTool for Inspect {
+impl PreparedTool for Sample {
     fn approval(&self) -> Option<&str> {
         None
     }
@@ -54,12 +64,9 @@ impl PreparedTool for Inspect {
                         media_type: "image/png".into(),
                         base64: frame()
                     };
-                    self.0
+                    self.frames
                 ],
-                audio: vec![AudioInput {
-                    media_type: "audio/wav".into(),
-                    base64: audio(),
-                }],
+                audio: self.audio,
             }),
         })
     }
@@ -79,6 +86,9 @@ impl Model {
         });
         let mut scripts = vec![response(vec![inspect, ProviderEvent::Done])];
         scripts.extend(responses);
+        Self::scripted(scripts)
+    }
+    fn scripted(scripts: Vec<Script>) -> Self {
         Self {
             chat: FakeProvider::new(scripts),
             switched: CancellationToken::new(),
@@ -136,6 +146,70 @@ fn no_media(request: &ProviderRequest) {
             && request.images.is_empty()
             && request.audio_admissions.is_empty()
     );
+}
+
+#[tokio::test]
+async fn only_private_show_file_results_deliver_transient_frames() {
+    // Deliberately return media for both modes to check the runner's boundary.
+    struct Preview;
+    #[async_trait]
+    impl Tool for Preview {
+        fn definition(&self) -> ToolDefinition {
+            exec_agent::tools::create_show_file_tool(true).definition()
+        }
+        async fn prepare(&self, _: Arguments, _: ToolContext) -> Result<Box<dyn PreparedTool>> {
+            Ok(Box::new(Sample {
+                frames: 1,
+                audio: vec![],
+            }))
+        }
+    }
+    let preview = |mode: &str| {
+        ProviderEvent::ToolCall(ToolCall {
+            id: mode.into(),
+            name: "show_file".into(),
+            arguments: Arguments::from_iter([
+                ("mode".into(), mode.into()),
+                ("path".into(), "deck".into()),
+            ]),
+        })
+    };
+    let model = Arc::new(Model::scripted(vec![
+        response(vec![
+            preview("show"),
+            preview("inspect"),
+            ProviderEvent::Done,
+        ]),
+        answer(),
+        answer(),
+    ]));
+    let c = conversation(model.clone(), vec![Arc::new(Preview)]);
+    for input in ["preview", "continue"] {
+        assert_eq!(
+            complete(c.submit(input.into()).unwrap()).await.state,
+            OperationState::Completed
+        );
+    }
+    let record = c.record();
+    record.validate().unwrap();
+    assert!(!serde_json::to_string(&record).unwrap().contains(&frame()));
+    let requests = model.chat.requests.lock().unwrap();
+    let request = &requests[1];
+    assert_eq!(
+        request.tools[0].parameters["properties"]["mode"]["enum"],
+        serde_json::json!(["show", "inspect"])
+    );
+    assert_eq!(request.images.len(), 1);
+    let (&index, frames) = request.images.iter().next().unwrap();
+    assert!(
+        matches!(&request.messages[index], ContextMessage::Tool { call_id, .. } if call_id == "inspect")
+    );
+    assert_eq!(frames[0].base64, frame());
+    assert_eq!(
+        request.audio_admissions[&request.message_ids[index]].account,
+        "original"
+    );
+    no_media(&requests[2]);
 }
 
 #[tokio::test]

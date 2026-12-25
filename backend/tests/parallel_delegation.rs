@@ -37,7 +37,7 @@ async fn setup(
             tools,
             Some("fake".into()),
             workspace.to_string_lossy().into_owned(),
-            None,
+            Some(SessionSettings::default()), // This fixture controls approval via autoApprove.
             Some(vec![]),
         )
         .await

@@ -133,7 +133,6 @@ pub async fn start_persistent_service_with_native(
     tools.extend(crate::tools::create_provider_tools(provider.clone()));
     tools.push(crate::tools::create_fetch_tool());
     tools.push(crate::tools::create_show_file_tool(workspace_tools));
-    tools.push(crate::tools::create_inspect_file_tool(workspace_tools));
     tools.push(crate::tools::create_media_tool(
         provider.clone(),
         files.clone(),
@@ -489,13 +488,15 @@ struct Create {
     #[serde(deserialize_with = "required_option")]
     workspace: Option<String>,
     settings: Option<SessionSettings>,
-    #[serde(default, deserialize_with = "deserialize_disabled_tools")]
+    #[serde(default, deserialize_with = "deserialize_tool_list")]
     disabled_tools: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_tool_list")]
+    ask_tools: Option<Vec<String>>,
     #[serde(default)]
     temporary: bool,
 }
 // Omission inherits library defaults; a present value must be an array, not null.
-fn deserialize_disabled_tools<'de, D>(
+fn deserialize_tool_list<'de, D>(
     deserializer: D,
 ) -> std::result::Result<Option<Vec<String>>, D::Error>
 where
@@ -561,9 +562,14 @@ impl ToolAvailabilityQuery {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct PatchSession {
-    disabled_tools: Vec<String>,
+#[serde(untagged, deny_unknown_fields, rename_all_fields = "camelCase")]
+enum PatchSession {
+    Tools {
+        #[serde(default, deserialize_with = "deserialize_tool_list")]
+        disabled_tools: Option<Vec<String>>,
+        #[serde(default, deserialize_with = "deserialize_tool_list")]
+        ask_tools: Option<Vec<String>>,
+    },
 }
 // An externally tagged newtype requires exactly one object member in JSON.
 #[derive(Deserialize)]
@@ -674,6 +680,13 @@ struct Resolve {
     #[serde(rename = "approvalID")]
     approval_id: String,
     approved: bool,
+    #[serde(default, deserialize_with = "present_decision")]
+    remember: Option<bool>,
+}
+fn present_decision<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<bool>, D::Error> {
+    bool::deserialize(deserializer).map(Some)
 }
 fn sync_cursor(query: Option<&str>) -> ApiResult<SyncCursor<'_>> {
     match query {
@@ -1202,6 +1215,7 @@ async fn handle(
                     create.workspace,
                     create.settings,
                     create.disabled_tools,
+                    create.ask_tools,
                     create.temporary,
                 )
                 .await
@@ -1412,14 +1426,17 @@ async fn handle(
     let conversation = options.manager.get(parts[0])?;
     match (method.as_str(), action) {
         ("PATCH", None) => {
-            let patch: PatchSession = body(request, &request_cancel).await?;
+            let PatchSession::Tools {
+                disabled_tools,
+                ask_tools,
+            } = body(request, &request_cancel).await?;
             if host.stop.is_cancelled() {
                 return Err(ApiError::rejected(503, "Service is stopping."));
             }
             Ok(json_response(
                 200,
                 conversation
-                    .update_disabled_tools(patch.disabled_tools)
+                    .update_tool_selection(disabled_tools, ask_tools)
                     .await?,
             ))
         }
@@ -1676,10 +1693,11 @@ async fn handle(
             let resolve: Resolve = body(request, &request_cancel).await?;
             identifier(&resolve.operation_id)?;
             identifier(&resolve.approval_id)?;
-            if !conversation.resolve_approval(
+            if !conversation.resolve_decision(
                 &resolve.operation_id,
                 &resolve.approval_id,
                 resolve.approved,
+                resolve.remember,
             ) {
                 return Err(ApiError::uncertain(
                     409,

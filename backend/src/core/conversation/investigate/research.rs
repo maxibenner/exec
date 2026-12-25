@@ -18,7 +18,11 @@ impl Conversation {
     ) -> Vec<ToolDefinition> {
         self.definitions
             .iter()
-            .filter(|d| research_tool(&d.name) && self.tool_enabled(record, &d.name, context))
+            .filter(|d| {
+                research_tool(&d.name)
+                    && !record.metadata.asks(&d.name)
+                    && self.tool_enabled(record, &d.name, context)
+            })
             .map(|d| self.tool_definition(d, context))
             .collect()
     }
@@ -35,7 +39,9 @@ impl Conversation {
             let state = self.state();
             check_cancel(session)?;
             check_cancel(&context.cancel)?;
-            if !research_tool(&call.name) || !self.tool_enabled(&state.record, &call.name, &context)
+            if !research_tool(&call.name)
+                || state.record.metadata.asks(&call.name)
+                || !self.tool_enabled(&state.record, &call.name, &context)
             {
                 return Err(Error::Invalid("Investigation tool is unavailable."));
             }

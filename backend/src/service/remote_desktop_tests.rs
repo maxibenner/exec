@@ -317,7 +317,7 @@ async fn first_remote_turn_offers_screenshot_and_binds_before_native_request() {
 }
 
 #[tokio::test]
-async fn disabled_screenshot_or_missing_opt_in_never_binds_or_executes() {
+async fn disabled_screenshot_can_bind_for_annotations_but_never_captures() {
     for (disabled, opted_in) in [(true, true), (false, false)] {
         let fixture = Fixture::new().await;
         let mut frontend = fixture.native.register(true, opted_in).unwrap();
@@ -337,7 +337,19 @@ async fn disabled_screenshot_or_missing_opt_in_never_binds_or_executes() {
             .await;
         assert_eq!(settled.operation.unwrap().state, OperationState::Completed);
         fixture.assert_first_availability(false);
-        assert!(!fixture.native.permission(&id).enabled);
+        assert_eq!(fixture.native.permission(&id).enabled, opted_in);
+        if opted_in {
+            assert!(matches!(
+                next_native(&mut frontend).await,
+                NativeEvent::ConversationBound { .. }
+            ));
+            assert!(
+                fixture.provider.requests.lock().unwrap()[0]
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name == "annotate_screen")
+            );
+        }
         assert!(!fixture.native.approved(&id));
         assert!(matches!(
             frontend.requests.try_recv(),
@@ -423,7 +435,7 @@ async fn annotations_use_the_session_adapter_without_capture_consent() {
         201,
     )
     .await;
-    let bound = post(create, json!({"model":"annotate","workspace":null}), 201).await;
+    let bound = post(create, json!({"model":"annotate","workspace":null,"disabledTools":["take_screenshot","annotate_screen"],"askTools":["annotate_screen"]}), 201).await;
     let id = bound["id"].as_str().unwrap();
     fixture
         .native

@@ -38,7 +38,7 @@ async fn desktop_sites_are_live_isolated_and_revoked_with_the_publication() {
             response(vec![
                 show(
                     "deck",
-                    json!({"path":"deck/sub/été #1.html","root":"deck","preferred_height":820}),
+                    json!({"mode":"show","path":"deck/sub/été #1.html","root":"deck","preferred_height":820,"width":null,"height":null}),
                 ),
                 show(
                     "other",
@@ -63,7 +63,10 @@ async fn desktop_sites_are_live_isolated_and_revoked_with_the_publication() {
     fs::write(&page, "x".repeat(300 * 1024)).unwrap();
     fs::write(root.join("deck/chart.mjs"), "export default 42").unwrap();
     let client = &fixture.client;
-    let c = client.create("fake", root.to_str().unwrap()).await.unwrap();
+    let c = client
+        .create_with_settings("fake", root.to_str().unwrap(), SessionSettings::default())
+        .await
+        .unwrap();
     client.submit(&c.id, "show").await.unwrap();
     let shown = terminal(client, &c.id).await;
     assert_eq!(
@@ -169,7 +172,10 @@ async fn paired_site_reads_have_a_raw_bounded_body_and_conversation_authority() 
     symlink(root.join("private"), root.join("deck/link")).unwrap();
     symlink(root, root.join("deck/out")).unwrap();
     let client = &fixture.client;
-    let c = client.create("fake", root.to_str().unwrap()).await.unwrap();
+    let c = client
+        .create_with_settings("fake", root.to_str().unwrap(), SessionSettings::default())
+        .await
+        .unwrap();
     let other = client.create("fake", root.to_str().unwrap()).await.unwrap();
     client.submit(&c.id, "show").await.unwrap();
     let shown = terminal(client, &c.id).await;
@@ -259,11 +265,27 @@ async fn session_site_needs_only_edit_approval_and_reopens_from_the_fork_after_r
                     .clone(),
             }),
             show("show", json!({"path":"$SESSION/deck/index.html"})),
+            show(
+                "inspect",
+                json!({"mode":"inspect","path":"$SESSION/deck/index.html","width":640,"preferred_height":null}),
+            ),
+            show(
+                "bad-mode",
+                json!({"mode":"private","path":"$SESSION/deck/index.html"}),
+            ),
+            show(
+                "mixed",
+                json!({"mode":"show","path":"$SESSION/deck/index.html","width":640}),
+            ),
             ProviderEvent::Done,
         ]),
         answer(),
         response(vec![
             show("disabled", json!({"path":"$SESSION/deck/index.html"})),
+            show(
+                "disabled-inspect",
+                json!({"mode":"inspect","path":"$SESSION/deck/index.html"}),
+            ),
             ProviderEvent::Done,
         ]),
         answer(),
@@ -299,6 +321,21 @@ async fn session_site_needs_only_edit_approval_and_reopens_from_the_fork_after_r
         tool_result(&shown, "show", ToolOutcome::Completed).1,
         json!({"type":"site", "path":"$SESSION/deck/index.html", "root":"$SESSION/deck", "preferredHeight":null})
     );
+    // A bare Cargo build can publish but can't privately render. Never fall back to publication.
+    let (error, details) = tool_result(&shown, "inspect", ToolOutcome::Failed);
+    assert!(error.contains("packaged macOS helper") && details.is_null());
+    for id in ["bad-mode", "mixed"] {
+        assert!(tool_result(&shown, id, ToolOutcome::Failed).1.is_null());
+    }
+    {
+        let requests = provider.requests.lock().unwrap();
+        let tools = &requests[0].tools;
+        assert!(!tools.iter().any(|tool| tool.name == "inspect_file"));
+        let preview = tools.iter().find(|tool| tool.name == "show_file").unwrap();
+        let properties = &preview.parameters["properties"];
+        assert_eq!(properties["mode"]["enum"], json!(["show"]));
+        assert!(properties.get("width").is_none() && properties.get("height").is_none());
+    }
     let fork = client.fork(&c.id).await.unwrap();
     client.delete(&c.id).await.unwrap();
     service.close().await.unwrap();
@@ -322,15 +359,15 @@ async fn session_site_needs_only_edit_approval_and_reopens_from_the_fork_after_r
         .call(
             "PATCH",
             &format!("/v1/conversations/{}", fork.id),
-            Some(json!({"disabledTools":["show_file"]})),
+            Some(json!({"disabledTools":["inspect_file"]})),
         )
         .await
         .unwrap();
     client.submit(&fork.id, "show").await.unwrap();
-    tool_result(
-        &terminal(&client, &fork.id).await,
-        "disabled",
-        ToolOutcome::NotExecuted,
-    );
+    let disabled = terminal(&client, &fork.id).await;
+    assert_eq!(disabled.metadata.disabled_tools, ["show_file"]);
+    for id in ["disabled", "disabled-inspect"] {
+        tool_result(&disabled, id, ToolOutcome::NotExecuted);
+    }
     service.close().await.unwrap();
 }

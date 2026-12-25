@@ -78,7 +78,13 @@ fn publication(conversation: &Conversation, id: &str) -> Option<LocalSite> {
             return None;
         };
         let call = calls.get(index - assistant - 1)?;
-        if call.name != "show_file" || call.id != *call_id {
+        if call.name != "show_file"
+            || call
+                .arguments
+                .get("mode")
+                .is_some_and(|mode| mode != "show")
+            || call.id != *call_id
+        {
             return None;
         }
         let session = conversation.session_dir();

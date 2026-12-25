@@ -27,6 +27,8 @@ pub(crate) enum ForkOverrides {
         #[serde(default, deserialize_with = "present")]
         disabled_tools: Option<Vec<String>>,
         #[serde(default, deserialize_with = "present")]
+        ask_tools: Option<Vec<String>>,
+        #[serde(default, deserialize_with = "present")]
         investigation: Option<InvestigationExchange>,
     },
 }
@@ -54,6 +56,7 @@ impl ForkOverrides {
             effort,
             search_model,
             disabled_tools,
+            ask_tools,
             investigation,
         } = self;
         if let Some(model) = model {
@@ -76,10 +79,7 @@ impl ForkOverrides {
         if let Some(search_model) = search_model {
             settings.search_model = search_model;
         }
-        if let Some(mut names) = disabled_tools {
-            normalize_explicit_tools(&mut names, tools)?;
-            record.metadata.disabled_tools = names;
-        }
+        apply_explicit_tools(&mut record.metadata, disabled_tools, ask_tools, tools)?;
         if let Some(investigation) = investigation {
             investigation.validate()?;
             // On an empty source this is the fork's first accepted turn. Freeze
@@ -94,9 +94,17 @@ impl ForkOverrides {
         Ok(())
     }
 }
-fn normalize_explicit_tools(names: &mut Vec<String>, tools: &[Arc<dyn Tool>]) -> Result<()> {
+fn apply_explicit_tools(
+    metadata: &mut SessionMetadata,
+    disabled_tools: Option<Vec<String>>,
+    ask_tools: Option<Vec<String>>,
+    tools: &[Arc<dyn Tool>],
+) -> Result<()> {
+    if disabled_tools.is_none() && ask_tools.is_none() {
+        return Ok(());
+    }
     let available: HashSet<_> = tools.iter().map(|tool| tool.definition().name).collect();
-    normalize_permissions(names, |name| available.contains(name))
+    metadata.apply_tool_selection(disabled_tools, ask_tools, |name| available.contains(name))
 }
 fn set_record_model(record: &mut ConversationRecord, model: String) {
     record.model = model;
@@ -233,6 +241,7 @@ impl AgentManager {
         });
         let restore = async {
             let mut library = store.load_library().await?;
+            library.normalize_tool_defaults();
             let deletions: BTreeMap<_, _> = store
                 .load_deletions()
                 .await?
@@ -869,6 +878,7 @@ impl AgentManager {
                     "automaticTitles"
                     | "defaultModel"
                     | "defaultDisabledTools"
+                    | "defaultAskTools"
                     | "order"
                     | "folders" => value[key] = replacement.clone(),
                     "settings" => {
@@ -896,7 +906,7 @@ impl AgentManager {
         &self,
         change: impl FnOnce(&LibraryConfiguration) -> Result<LibraryConfiguration>,
     ) -> Result<LibraryConfiguration> {
-        let library;
+        let mut library;
         {
             let mut c = self.catalog.lock().unwrap();
             if c.closed {
@@ -910,6 +920,7 @@ impl AgentManager {
             }
             library = change(&c.library)?;
             library.validate()?;
+            library.normalize_tool_defaults();
             if library.folders != c.library.folders {
                 let existing: HashSet<_> = c.library.folder_members().collect();
                 for id in library.folder_members().filter(|id| !existing.contains(id)) {
@@ -1103,6 +1114,7 @@ impl AgentManager {
             options.settings = parent.configuration.settings.clone();
             options.metadata.temporary = parent.metadata.temporary;
             options.metadata.disabled_tools = parent.metadata.disabled_tools.clone();
+            options.metadata.ask_tools = parent.metadata.ask_tools.clone();
             options.metadata.title = Some(title.clone());
             options.metadata.parent = Some(SessionParent {
                 session_id: context.conversation_id.clone(),
@@ -1136,6 +1148,7 @@ impl AgentManager {
             Some(workspace),
             settings,
             disabled_tools,
+            None,
             false,
         )
         .await
@@ -1149,7 +1162,8 @@ impl AgentManager {
         model: Option<String>,
         workspace: Option<String>,
         settings: Option<SessionSettings>,
-        mut disabled_tools: Option<Vec<String>>,
+        disabled_tools: Option<Vec<String>>,
+        ask_tools: Option<Vec<String>>,
         temporary: bool,
     ) -> Result<Arc<Conversation>> {
         let defaults = self.library_configuration()?;
@@ -1159,6 +1173,9 @@ impl AgentManager {
         if !valid_model_id(&model) {
             return Err(Error::Invalid("Invalid model."));
         }
+        // Supplying settings explicitly always includes autoApprove. Older clients
+        // expect that flag to apply unless they also send a per-tool selection.
+        let inherit_ask_tools = settings.is_none();
         let settings = settings.unwrap_or(defaults.settings);
         settings.validate()?;
         let workspace = match workspace {
@@ -1168,13 +1185,17 @@ impl AgentManager {
         let mut options = ConversationOptions::new(provider, model, workspace);
         options.tools = self.delegation_tools(options.provider.clone(), tools);
         options.settings = settings;
-        // Explicit selections must match the current catalog. Inherited defaults, like
-        // persisted session selections, retain names while tools are unavailable.
-        if let Some(names) = &mut disabled_tools {
-            normalize_explicit_tools(names, &options.tools)?;
-        }
         options.metadata.temporary = temporary;
-        options.metadata.disabled_tools = disabled_tools.unwrap_or(defaults.default_disabled_tools);
+        options.metadata.disabled_tools = defaults.default_disabled_tools;
+        if inherit_ask_tools {
+            options.metadata.ask_tools = defaults.default_ask_tools;
+        }
+        apply_explicit_tools(
+            &mut options.metadata,
+            disabled_tools,
+            ask_tools,
+            &options.tools,
+        )?;
         self.create(options).await
     }
     pub async fn rename(&self, id: &str, title: String) -> Result<ConversationSnapshot> {
@@ -1677,7 +1698,8 @@ impl AgentManager {
             return Err(Error::Busy);
         }
         let metadata = conversation.summary().metadata;
-        if metadata.parent.is_none() && metadata.tool_enabled("take_screenshot") {
+        // An opted-in display can receive annotations even when capture is off.
+        if metadata.parent.is_none() {
             self.native().bind_remote(id)?;
         }
         Ok(())

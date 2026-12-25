@@ -256,10 +256,12 @@ impl Conversation {
             ));
         }
         let inspect = !inspections.results.is_empty()
-            && request
-                .tools
-                .iter()
-                .any(|tool| matches!(tool.name.as_str(), INSPECT_MEDIA | "inspect_file"))
+            && request.tools.iter().any(|tool| {
+                matches!(
+                    tool.name.as_str(),
+                    INSPECT_MEDIA | "show_file" | "inspect_file"
+                )
+            })
             && inspections
                 .account
                 .as_ref()

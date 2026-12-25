@@ -13,7 +13,6 @@ mod media_decode;
 pub(crate) use media::create_media_tool;
 mod provider_search;
 mod shell;
-pub use inspect_html::create_inspect_file_tool;
 mod wait;
 mod workspace;
 use crate::{Error, Result, core::*};

@@ -293,7 +293,11 @@ async fn uploaded_and_generated_images_survive_restart_and_last_fork_owns_deleti
     library.automatic_titles = false;
     client.update_library(library).await.unwrap();
     let c = client
-        .create("test", workspace.path().to_str().unwrap())
+        .create_with_settings(
+            "test",
+            workspace.path().to_str().unwrap(),
+            SessionSettings::default(),
+        )
         .await
         .unwrap();
     let image = client
@@ -507,7 +511,11 @@ async fn native_http_requests_os_permission_on_use_and_requires_exact_result() {
         _ => panic!("missing registration"),
     };
     let c = client
-        .create("test", workspace.path().to_str().unwrap())
+        .create_with_settings(
+            "test",
+            workspace.path().to_str().unwrap(),
+            SessionSettings::default(),
+        )
         .await
         .unwrap();
     assert!(!client.desktop_permission(&c.id).await.unwrap().enabled);
@@ -759,7 +767,11 @@ async fn screenshot_consent_is_once_per_chat_and_auto_does_not_grant_manual_cons
         _ => panic!("missing registration"),
     };
     let c = client
-        .create("test", workspace.path().to_str().unwrap())
+        .create_with_settings(
+            "test",
+            workspace.path().to_str().unwrap(),
+            SessionSettings::default(),
+        )
         .await
         .unwrap();
     client

@@ -10,10 +10,27 @@ pub(super) enum Target {
     Online(String),
 }
 
-pub(super) fn parameters(mut properties: serde_json::Value) -> Arguments {
-    properties["path"] = json!({"type":"string","minLength":1,"description":"Local file, directory with index.html, or http(s) URL."});
-    properties["root"] = json!({"type":"string","minLength":1,"description":"Local site directory, default: file's parent. Scripts can read this whole directory and send its contents over the network. Use a dedicated folder."});
-    schema(properties, &["path"])
+fn definition(inspection: bool) -> ToolDefinition {
+    let mut description = String::from(
+        "show: Open a live file or URL inline. Reopening loads current content, not a snapshot. Scripts, relative URLs and network requests work.",
+    );
+    let mut properties = json!({
+        "mode":{"type":"string","enum":["show"]},
+        "path":{"type":"string","minLength":1,"description":"Local file, directory with index.html, or http(s) URL."},
+        "root":{"type":"string","minLength":1,"description":"Local site directory, default: file's parent. Scripts can read this whole directory and send its contents over the network. Use a dedicated folder."},
+        "preferred_height":{"type":"integer","minimum":1,"description":"Show only. Initial viewport height in points."}
+    });
+    if inspection {
+        description.push_str(" inspect: Sample privately in WebKit without publishing. This also runs scripts and may contact servers. Returns untrusted text, layout, sampled local HTTP failures, error counts and viewport pixels for the next vision response only. Never substitute screen capture.");
+        properties["mode"]["enum"] = json!(["show", "inspect"]);
+        properties["width"] = json!({"type":"integer","minimum":240,"maximum":1440,"default":640,"description":"Inspect only. Viewport width in CSS pixels."});
+        properties["height"] = json!({"type":"integer","minimum":180,"maximum":2160,"default":360,"description":"Inspect only. Viewport height in CSS pixels."});
+    }
+    ToolDefinition {
+        name: "show_file".into(),
+        description,
+        parameters: schema(properties, &["mode", "path"]),
+    }
 }
 
 pub(super) async fn resolve(
@@ -107,22 +124,31 @@ pub fn create_show_file_tool(workspace: bool) -> Arc<dyn Tool> {
 #[async_trait]
 impl Tool for ShowFile {
     fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: "show_file".into(),
-            description: "Open a live file or URL inline. Normal browser requests, scripts and relative URLs work. Reopening loads current content, not a snapshot.".into(),
-            parameters: parameters(json!({"preferred_height":{"type":"integer","minimum":1,"description":"Initial viewport height in points."}})),
-        }
+        definition(true)
+    }
+
+    fn contextual_definition(&self, _: &ToolContext) -> Option<ToolDefinition> {
+        (!inspect_html::available()).then(|| definition(false))
     }
 
     async fn prepare(
         &self,
-        args: Arguments,
+        mut args: Arguments,
         context: ToolContext,
     ) -> Result<Box<dyn PreparedTool>> {
+        // Strict providers send null for unused options. Older publications omit mode.
+        let mode = args.remove("mode").unwrap_or_else(|| json!("show"));
+        args.retain(|key, value| {
+            !value.is_null() || !matches!(key.as_str(), "preferred_height" | "width" | "height")
+        });
+        match mode.as_str() {
+            Some("inspect") => return inspect_html::prepare(args, context, self.workspace).await,
+            Some("show") => {}
+            _ => return Err(failure("mode must be show or inspect.")),
+        }
         fields(&args, &["path", "root", "preferred_height"])?;
         let preferred_height = args
             .get("preferred_height")
-            .filter(|v| !v.is_null())
             .map(|_| {
                 integer(&args, "preferred_height", 1, u32::MAX.into(), None)
                     .map(|height| height as u32)

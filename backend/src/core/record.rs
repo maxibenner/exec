@@ -357,6 +357,10 @@ impl ConversationRecord {
                     };
                     if let Some(ToolDetails::Site { path, root, .. }) = details {
                         if call.name != "show_file"
+                            || call
+                                .arguments
+                                .get("mode")
+                                .is_some_and(|mode| mode != "show")
                             || *outcome != ToolOutcome::Completed
                             || path.is_empty()
                             || path.contains('\0')

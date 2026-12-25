@@ -417,8 +417,11 @@ pub(crate) fn permits(method: &str, path: &str) -> bool {
     {
         return true;
     }
-    if method == "PATCH" && path == "/v1/library" {
-        return true;
+    if method == "PATCH" {
+        return path == "/v1/library"
+            || path
+                .strip_prefix("/v1/conversations/")
+                .is_some_and(valid_id);
     }
     if method == "POST"
         && matches!(
@@ -710,6 +713,18 @@ mod tests {
         assert!(validate_relay("wss://example.com", false).is_ok());
         assert!(validate_relay("wss://user:secret@example.com", false).is_err());
     }
+    #[test]
+    fn tool_selection_patches_are_scoped_to_the_library_or_one_session() {
+        let id = crate::core::new_id();
+        let route = format!("/v1/conversations/{id}");
+        assert!(permits("PATCH", "/v1/library"));
+        assert!(permits("PATCH", &route));
+        assert!(!permits("PATCH", "/v1/conversations"));
+        assert!(!permits("PATCH", &route.replace('-', "")));
+        assert!(!permits("PATCH", &format!("{route}/settings")));
+        assert!(!permits("PATCH", &format!("{route}?override=true")));
+    }
+
     #[test]
     fn workspace_updates_are_scoped_to_the_existing_conversation() {
         let route = format!("/v1/conversations/{}/workspace", crate::core::new_id());

@@ -58,6 +58,7 @@ async fn defaults_order_rename_model_and_fork_survive_restart_without_mutating_s
         automatic_titles: false,
         default_model: Some("first-model".into()),
         default_disabled_tools: vec!["shell".into()],
+        default_ask_tools: None,
         settings: SessionSettings {
             system_prompt: "default prompt".into(),
             effort: None,
@@ -202,7 +203,7 @@ async fn running_fork_overrides_are_in_the_first_save_and_first_request() {
     let route = format!("{path}/fork");
     let overrides = json!({
         "model": "fork-model", "systemPrompt": "fork prompt", "effort": "high",
-        "searchModel": "fork-search", "disabledTools": ["wait"]
+        "searchModel": "fork-search", "disabledTools": ["wait"], "askTools": ["fetch_content"]
     });
     // Inspect the first committed record, before a fork-then-update could patch it.
     let gate = store.gate(Write::Record);
@@ -225,6 +226,8 @@ async fn running_fork_overrides_are_in_the_first_save_and_first_request() {
     assert_eq!(saved.model, fork.model);
     assert_eq!(saved.configuration.as_ref(), Some(&fork.configuration));
     assert_eq!(saved.metadata.disabled_tools, fork.metadata.disabled_tools);
+    assert_eq!(saved.metadata.ask_tools, fork.metadata.ask_tools);
+    assert_eq!(fork.metadata.ask_tools, Some(vec!["fetch_content".into()]));
     assert_eq!(fork.model, "fork-model");
     assert_eq!(fork.metadata.disabled_tools, ["wait"]);
     let settings = &fork.configuration.settings;
@@ -456,6 +459,8 @@ async fn fork_distinguishes_omission_from_null_and_rejects_invalid_overrides_wit
         json!({"systemPrompt": null}),
         json!({"disabledTools": null}),
         json!({"disabledTools": ["not-in-the-catalog"]}),
+        json!({"askTools": null}),
+        json!({"askTools": ["not-in-the-catalog"]}),
         json!({"autoApprove": true}),
         json!(["fork-model"]),
         json!({"model": "fork-model", "effort": "not valid"}),

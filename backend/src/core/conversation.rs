@@ -1,6 +1,7 @@
 mod inspection;
 mod investigate;
 mod media;
+mod permissions;
 use super::*;
 use crate::{Error, ProviderFailure, Result, check_cancel};
 use async_trait::async_trait;
@@ -9,6 +10,7 @@ use inspection::{INSPECT_MEDIA, Inspections};
 pub(crate) use investigate::{InvestigationAnswer, InvestigationExchange};
 use media::ReplayMedia;
 pub(crate) use media::{AudioTarget, UNSUPPORTED_AUDIO};
+use permissions::Access;
 use std::{
     collections::{HashMap, HashSet},
     panic::AssertUnwindSafe,
@@ -94,9 +96,17 @@ struct Decision {
     offered: HashSet<String>,
     needs_continuation: bool,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Consent {
+    Denied,
+    Approved,
+    // Only older clients without a scope can request the legacy native grant.
+    LegacyGrant,
+}
 struct Pending {
     approval: Approval,
-    decision: oneshot::Sender<bool>,
+    requested: Vec<String>,
+    decision: oneshot::Sender<Consent>,
 }
 struct State {
     investigation_epoch: CancellationToken,
@@ -848,17 +858,29 @@ impl Conversation {
     /// Tool policy uses the same idle-only, durable boundary as session settings.
     pub async fn update_disabled_tools(
         self: &Arc<Self>,
-        mut disabled_tools: Vec<String>,
+        disabled_tools: Vec<String>,
     ) -> Result<ConversationSnapshot> {
+        self.update_tool_selection(Some(disabled_tools), None).await
+    }
+    pub(crate) async fn update_tool_selection(
+        self: &Arc<Self>,
+        disabled_tools: Option<Vec<String>>,
+        ask_tools: Option<Vec<String>>,
+    ) -> Result<ConversationSnapshot> {
+        if disabled_tools.is_none() && ask_tools.is_none() {
+            return Err(Error::Invalid("Expected a tool selection."));
+        }
         self.mutate_record(move |record| {
             if record.metadata.parent.is_some() {
                 return Err(Error::Invalid(
                     "Sub-agents inherit their parent's tool selection.",
                 ));
             }
-            normalize_permissions(&mut disabled_tools, |name| self.tools.contains_key(name))?;
-            record.metadata.disabled_tools = disabled_tools;
-            Ok(())
+            record
+                .metadata
+                .apply_tool_selection(disabled_tools, ask_tools, |name| {
+                    self.tools.contains_key(name)
+                })
         })
         .await
     }
@@ -889,8 +911,9 @@ impl Conversation {
             capture_preview,
         );
         context.session_dir = self.session_dir();
-        context.shell_enabled =
-            self.tools.contains_key("shell") && record.metadata.tool_enabled("shell");
+        context.shell_enabled = self.tools.contains_key("shell")
+            && record.metadata.tool_enabled("shell")
+            && !record.metadata.asks("shell");
         context
     }
     fn turn_context(&self, record: &ConversationRecord, cancel: &CancellationToken) -> ToolContext {
@@ -1792,6 +1815,24 @@ impl Conversation {
         true
     }
     pub fn resolve_approval(&self, operation_id: &str, approval_id: &str, approved: bool) -> bool {
+        self.resolve_decision(operation_id, approval_id, approved, None)
+    }
+    pub fn resolve_approval_with_scope(
+        &self,
+        operation_id: &str,
+        approval_id: &str,
+        approved: bool,
+        remember: bool,
+    ) -> bool {
+        self.resolve_decision(operation_id, approval_id, approved, Some(remember))
+    }
+    pub(crate) fn resolve_decision(
+        &self,
+        operation_id: &str,
+        approval_id: &str,
+        approved: bool,
+        remember: Option<bool>,
+    ) -> bool {
         let mut s = self.state();
         if s.active.as_ref().is_none_or(|a| a.cancel.is_cancelled())
             || s.pending.as_ref().is_none_or(|p| {
@@ -1801,7 +1842,15 @@ impl Conversation {
             return false;
         }
         if let Some(pending) = s.pending.take() {
-            let _ = pending.decision.send(approved);
+            if remember == Some(true) {
+                s.record.metadata.remember(&pending.requested, approved);
+            }
+            let decision = match (approved, remember) {
+                (false, _) => Consent::Denied,
+                (true, None) if s.record.metadata.ask_tools.is_none() => Consent::LegacyGrant,
+                _ => Consent::Approved,
+            };
+            let _ = pending.decision.send(decision);
         }
         true
     }
@@ -2094,6 +2143,7 @@ impl Conversation {
         // Bind to the recipient before the decision that can request inspection,
         // not to whichever account happens to be active after tool execution.
         let account = (self.tools.contains_key(INSPECT_MEDIA)
+            || self.tools.contains_key("show_file")
             || self.tools.contains_key("inspect_file"))
         .then(|| self.provider.audio_account(&model))
         .flatten();
@@ -2320,9 +2370,10 @@ impl Conversation {
         &self,
         call: &ToolCall,
         description: String,
+        requested: Vec<String>,
         details: Option<ToolDetails>,
         cancel: &CancellationToken,
-    ) -> Result<bool> {
+    ) -> Result<Consent> {
         check_cancel(cancel)?;
         {
             self.state().record.operation.as_mut().unwrap().state =
@@ -2345,6 +2396,7 @@ impl Conversation {
             let approval_id = Some(approval.id.clone());
             s.pending = Some(Pending {
                 approval,
+                requested,
                 decision: send,
             });
             self.set_state(&mut s, OperationState::AwaitingApproval);
@@ -2352,8 +2404,8 @@ impl Conversation {
         }
         let decision = loop {
             tokio::select! { biased;
-                _ = cancel.cancelled() => break false,
-                value = &mut receive => break value.unwrap_or(false),
+                _ = cancel.cancelled() => break Consent::Denied,
+                value = &mut receive => break value.unwrap_or(Consent::Denied),
                 _ = self.input_arrived.notified() => self.checkpoint(None).await?,
             }
         };
@@ -2415,41 +2467,49 @@ impl Conversation {
                         if !self.tool_enabled(&self.state().record, &call.name, &context) {
                             return Ok(unavailable());
                         }
-                        let prepared = tool
-                            .prepare(call.arguments.clone(), context.clone())
-                            .await?;
-                        check_cancel(cancel)?;
-                        // Read once per call: updates do not resolve an approval or revoke authorization.
-                        let auto_approve = self
-                            .state()
-                            .record
-                            .configuration
-                            .as_ref()
-                            .unwrap()
-                            .settings
-                            .auto_approve;
-                        let asks_approval = !auto_approve && prepared.approval().is_some();
-                        let approved = if let Some(description) =
-                            prepared.approval().filter(|_| !auto_approve)
-                        {
-                            self.ask(call, description.into(), prepared.details(), cancel)
-                                .await?
-                        } else {
-                            true
+                        let Some(mut access) = Access::for_call(&self.state().record.metadata, call) else {
+                            return Ok(unavailable());
                         };
-                        check_cancel(cancel)?;
-                        if !approved {
-                            return Ok((
-                                ToolOutcome::Denied,
-                                "User denied this action. Nothing was executed.".into(),
-                            ));
+                        let denied = || (ToolOutcome::Denied, "User denied this action. Nothing was executed.".into());
+                        if access.before_prepare {
+                            let description = access.description(call, None);
+                            let requested = std::mem::take(&mut access.requested);
+                            if self.ask(call, description, requested, None, cancel).await? == Consent::Denied {
+                                return Ok(denied());
+                            }
                         }
+                        let prepared = tool.prepare(call.arguments.clone(), context.clone()).await?;
+                        check_cancel(cancel)?;
+                        let legacy = {
+                            let s = self.state();
+                            s.record.metadata.ask_tools.is_none()
+                                && !s.record.configuration.as_ref().unwrap().settings.auto_approve
+                        };
+                        let description = if legacy {
+                            prepared.approval().map(|message| {
+                                access.requested.push(call.name.clone());
+                                message.to_owned()
+                            })
+                        } else if access.requested.is_empty() {
+                            None
+                        } else {
+                            Some(access.description(call, prepared.approval()))
+                        };
+                        let mut legacy_grant = false;
+                        if let Some(description) = description {
+                            match self.ask(call, description, access.requested, prepared.details(), cancel).await? {
+                                Consent::Denied => return Ok(denied()),
+                                Consent::LegacyGrant => legacy_grant = true,
+                                Consent::Approved => {}
+                            }
+                        }
+                        check_cancel(cancel)?;
                         let _boundary=tokio::select!{biased; _=cancel.cancelled()=>return Err(Error::Cancelled), guard=self.file_boundary.lock()=>guard};
                         // Capability can change while preparing or waiting for approval.
                         if !self.tool_enabled(&self.state().record, &call.name, &context) {
                             return Ok(unavailable());
                         }
-                        if asks_approval {
+                        if legacy_grant {
                             prepared.approval_granted()?;
                         }
                         {
@@ -2517,7 +2577,10 @@ impl Conversation {
                         // A known successful effect stays completed even if cancellation
                         // raced its return. The runner stops subsequent work separately.
                         let result = result.unwrap_or(Err(Error::Internal))?;
-                        if matches!(call.name.as_str(), INSPECT_MEDIA | "inspect_file") {
+                        if matches!(call.name.as_str(), INSPECT_MEDIA | "inspect_file")
+                            || (call.name == "show_file"
+                                && call.arguments.get("mode").is_some_and(|mode| mode == "inspect"))
+                        {
                             media = result.media;
                         }
                         details = result.details;

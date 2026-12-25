@@ -851,9 +851,14 @@ async fn investigate_reuses_session_only_reader_without_opening_workspace_scope(
     ]);
     let (service, client) = file_service(profile.path(), provider.clone(), false).await;
     let c = client
-        .create("fake", workspace.path().to_str().unwrap())
+        .create_with_settings(
+            "fake",
+            workspace.path().to_str().unwrap(),
+            SessionSettings::default(),
+        )
         .await
         .unwrap();
+    assert_eq!(c.metadata.ask_tools, None);
     client.submit(&c.id, "Write a session file").await.unwrap();
     let before = terminal(&client, &c.id).await;
     let route = format!("/v1/conversations/{}/investigate", c.id);
@@ -903,6 +908,23 @@ async fn session_text_edits_are_exact_and_do_not_cross_workspace_scope() {
         .await
         .unwrap();
     client.submit(&c.id, "edit").await.unwrap();
+    let approval = until_api(&client, &c.id, |s| s.approval.is_some())
+        .await
+        .approval
+        .unwrap();
+    assert_eq!(approval.call.name, "edit_file");
+    client
+        .call(
+            "POST",
+            &format!("/v1/conversations/{}/approvals", c.id),
+            Some(json!({
+                "operationID":approval.operation_id, "approvalID":approval.id,
+                "approved":true, "remember":true
+            })),
+        )
+        .await
+        .unwrap();
+    // The remaining edits should proceed without another prompt.
     let snapshot = terminal(&client, &c.id).await;
     assert!(
         tool_result(&snapshot, "check", ToolOutcome::Completed)
@@ -1132,6 +1154,10 @@ async fn approval_case(approved: bool) {
         (
             "approvals",
             json!({"operationID":a.operation_id,"approvalID":a.id,"approved":true,"unexpected":true}),
+        ),
+        (
+            "approvals",
+            json!({"operationID":a.operation_id,"approvalID":a.id,"approved":true,"remember":"true"}),
         ),
     ] {
         assert_eq!(
@@ -1798,25 +1824,35 @@ async fn api_tool_entry_reconnect_cancel_acceptance_and_settled_results() {
 #[tokio::test]
 async fn session_tool_selection_create_patch_metadata_and_validation() {
     let entered = CancellationToken::new();
-    let f = setup(FakeProvider::new(vec![waiting(entered.clone())]), vec![]).await;
+    let f = setup(
+        FakeProvider::new(vec![waiting(entered.clone())]),
+        vec![exec_agent::tools::create_show_file_tool(true)],
+    )
+    .await;
     let default = f
         .client
         .create("fake", f.root.path().to_str().unwrap())
         .await
         .unwrap();
     assert_eq!(default.metadata.disabled_tools, ["shell"]);
+    assert_eq!(
+        default.metadata.ask_tools,
+        LibraryConfiguration::default().default_ask_tools
+    );
     let created = f
         .client
         .call(
             "POST",
             "/v1/conversations",
             Some(json!({
-                "model":"fake", "workspace":f.root.path(), "disabledTools":["delegate"]
+                "model":"fake", "workspace":f.root.path(), "disabledTools":["delegate"],
+                "settings":SessionSettings::default(), "askTools":["inspect_file", "show_file"]
             })),
         )
         .await
         .unwrap();
     assert_eq!(created["metadata"]["disabledTools"], json!(["delegate"]));
+    assert_eq!(created["metadata"]["askTools"], json!(["show_file"]));
     let id = created["id"].as_str().unwrap();
     let path = format!("/v1/conversations/{id}");
     for invalid in [
@@ -1827,6 +1863,16 @@ async fn session_tool_selection_create_patch_metadata_and_validation() {
         json!("delegate"),
         json!([1]),
     ] {
+        assert_eq!(
+            f.client
+                .call(
+                    "PATCH",
+                    &path,
+                    Some(json!({"disabledTools":[], "askTools":invalid}))
+                )
+                .await,
+            Err(Error::Api(400))
+        );
         assert_eq!(
             f.client
                 .call("PATCH", &path, Some(json!({"disabledTools":invalid})))
@@ -1867,6 +1913,22 @@ async fn session_tool_selection_create_patch_metadata_and_validation() {
         .await
         .unwrap();
     assert_eq!(updated["metadata"]["disabledTools"], json!([]));
+    assert_eq!(updated["metadata"]["askTools"], json!(["show_file"]));
+    let updated = f
+        .client
+        .call(
+            "PATCH",
+            &path,
+            Some(json!({"disabledTools":["delegate"], "askTools":[]})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated["metadata"]["disabledTools"], json!(["delegate"]));
+    assert_eq!(updated["metadata"]["askTools"], json!([]));
+    f.client
+        .call("PATCH", &path, Some(json!({"askTools":["inspect_file"]})))
+        .await
+        .unwrap();
     let listed = f
         .client
         .call("GET", "/v1/conversations", None)
@@ -1878,12 +1940,21 @@ async fn session_tool_selection_create_patch_metadata_and_validation() {
         .iter()
         .find(|s| s["id"] == id)
         .unwrap();
-    assert_eq!(summary["metadata"]["disabledTools"], json!([]));
+    assert_eq!(summary["metadata"]["disabledTools"], json!(["delegate"]));
+    assert_eq!(summary["metadata"]["askTools"], json!(["show_file"]));
+    assert_eq!(
+        f.client.fork(id).await.unwrap().metadata.ask_tools,
+        Some(vec!["show_file".into()])
+    );
     f.client.submit(id, "hold").await.unwrap();
     entered.cancelled().await;
     assert_eq!(
         f.client
-            .call("PATCH", &path, Some(json!({"disabledTools":["delegate"]})))
+            .call(
+                "PATCH",
+                &path,
+                Some(json!({"disabledTools":[], "askTools":[]}))
+            )
             .await
             .unwrap_err(),
         Error::Api(409)

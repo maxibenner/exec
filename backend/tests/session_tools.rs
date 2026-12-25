@@ -597,6 +597,7 @@ async fn delegated_children_inherit_enforcement_and_cannot_change_selection() {
     let manager = Arc::new(AgentManager::default());
     let mut library = manager.library_configuration().unwrap();
     library.automatic_titles = false;
+    library.default_ask_tools = Some(vec!["read_file".into()]);
     manager.update_library(library).await.unwrap();
     let inspect = Probe::named("inspect_file");
     let show = Probe::named("show_file");
@@ -629,8 +630,12 @@ async fn delegated_children_inherit_enforcement_and_cannot_change_selection() {
         child.metadata.disabled_tools,
         ["create_illustration", "show_file"]
     );
+    assert_eq!(child.metadata.ask_tools, Some(vec!["read_file".into()]));
     let child = manager.get(&child.id).unwrap();
     release.cancel();
+    let pending = approval(&child).await;
+    assert_eq!(pending.call.id, "allowed-edit");
+    assert!(child.resolve_approval_with_scope(&pending.operation_id, &pending.id, true, false));
     tokio::time::timeout(std::time::Duration::from_secs(5), child_waiting.cancelled())
         .await
         .unwrap();
@@ -676,4 +681,57 @@ async fn delegated_children_inherit_enforcement_and_cannot_change_selection() {
         ))
     ));
     manager.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn once_then_session_decision_applies_to_the_read_group_in_the_same_batch() {
+    for allow in [true, false] {
+        let provider = FakeProvider::new(vec![
+            response(vec![
+                named_call("list_files", "one"),
+                named_call("read_file", "two"),
+                named_call("list_files", "three"),
+                ProviderEvent::Done,
+            ]),
+            answer(),
+        ]);
+        let list = Probe::named("list_files");
+        let read = Probe::named("read_file");
+        let mut opts = options(provider, vec![list.clone(), read.clone()]);
+        opts.settings.auto_approve = true;
+        opts.metadata.ask_tools = Some(vec![
+            "list_files".into(),
+            "read_file".into(),
+            "edit_file".into(),
+        ]);
+        let c = Conversation::new(opts, None).unwrap();
+        let run = c.submit("read".into()).unwrap();
+        let first = approval(&c).await;
+        assert_eq!(first.call.id, "one");
+        assert_eq!(list.preparations.load(Ordering::SeqCst), 0);
+        assert!(c.resolve_approval_with_scope(&run.operation_id, &first.id, true, false));
+        let second = approval(&c).await;
+        assert_eq!(second.call.id, "two");
+        assert!(!c.resolve_approval_with_scope(&run.operation_id, &first.id, !allow, true));
+        assert!(c.resolve_approval_with_scope(&run.operation_id, &second.id, allow, true));
+        assert_eq!(complete(run).await.state, OperationState::Completed);
+        let policy = c.snapshot().metadata;
+        assert_eq!(policy.ask_tools.unwrap(), ["edit_file"]);
+        assert_eq!(policy.disabled_tools.is_empty(), allow);
+        assert_eq!(
+            list.preparations.load(Ordering::SeqCst),
+            1 + usize::from(allow)
+        );
+        assert_eq!(read.preparations.load(Ordering::SeqCst), usize::from(allow));
+        if !allow {
+            assert_eq!(
+                outcomes(&c),
+                [
+                    ToolOutcome::Completed,
+                    ToolOutcome::Denied,
+                    ToolOutcome::NotExecuted
+                ]
+            );
+        }
+    }
 }

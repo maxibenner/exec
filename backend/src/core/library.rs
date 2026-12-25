@@ -22,13 +22,19 @@ pub struct SessionMetadata {
     /// Empty means every available tool is enabled. Retain names across tool availability changes.
     #[serde(default)]
     pub disabled_tools: Vec<String>,
+    /// None preserves legacy autoApprove; an explicit empty list asks for no tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_tools: Option<Vec<String>>,
     pub title: Option<String>,
     pub manually_named: bool,
     pub activity_at: u64,
 }
 impl SessionMetadata {
     pub fn validate(&self) -> Result<()> {
-        validate_disabled_tools(&self.disabled_tools)?;
+        validate_tool_names(&self.disabled_tools)?;
+        if let Some(names) = &self.ask_tools {
+            validate_tool_names(names)?;
+        }
         if self.parent.as_ref().is_some_and(|parent| {
             !valid_id(&parent.session_id)
                 || !valid_id(&parent.operation_id)
@@ -47,7 +53,29 @@ impl SessionMetadata {
         }
         Ok(())
     }
+    /// Only explicit selections must match the current catalog. Inherited and
+    /// persisted lists retain permissions for temporarily unavailable tools.
+    pub(crate) fn apply_tool_selection(
+        &mut self,
+        mut disabled_tools: Option<Vec<String>>,
+        mut ask_tools: Option<Vec<String>>,
+        contains: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        for names in disabled_tools.iter_mut().chain(ask_tools.iter_mut()) {
+            normalize_permissions(names, &contains)?;
+        }
+        if let Some(names) = disabled_tools {
+            self.disabled_tools = names;
+        }
+        if let Some(names) = ask_tools {
+            self.ask_tools = Some(names);
+        }
+        Ok(())
+    }
     pub fn tool_enabled(&self, name: &str) -> bool {
+        if name == "annotate_screen" {
+            return true;
+        }
         let permission = permission_name(name);
         !self
             .disabled_tools
@@ -63,9 +91,9 @@ impl SessionMetadata {
     }
 }
 
-// Two executor names, one selectable permission. This same lookup guards both
+// Legacy inspection and publication share a permission. This lookup guards both
 // the schemas sent to providers and preparation of unsolicited tool calls.
-fn permission_name(name: &str) -> &str {
+pub(crate) fn permission_name(name: &str) -> &str {
     match name {
         "inspect_file" => "show_file",
         _ => name,
@@ -75,28 +103,39 @@ fn permission_name(name: &str) -> &str {
 fn has_permission(contains: &impl Fn(&str) -> bool, name: &str) -> bool {
     match permission_name(name) {
         "show_file" => contains("show_file") || contains("inspect_file"),
+        // These executors are optional in a persistent service. The same client
+        // policy must round-trip on hosts without workspace or provider support.
+        "shell" | "web_search" | "generate_image" => true,
         name => contains(name),
     }
 }
 
-pub(crate) fn normalize_permissions(
-    names: &mut Vec<String>,
-    contains: impl Fn(&str) -> bool,
-) -> Result<()> {
-    validate_disabled_tools(names)?;
+fn normalize_permissions(names: &mut Vec<String>, contains: impl Fn(&str) -> bool) -> Result<()> {
+    validate_tool_names(names)?;
     if names.iter().any(|name| !has_permission(&contains, name)) {
-        return Err(Error::Invalid("Unknown disabled tool."));
+        return Err(Error::Invalid("Unknown tool permission."));
     }
-    for name in names.iter_mut() {
-        if name == "inspect_file" {
-            *name = "show_file".into();
-        }
-    }
+    canonicalize_permissions(names);
     names.sort_unstable();
-    names.dedup();
     Ok(())
 }
-fn validate_disabled_tools(names: &[String]) -> Result<()> {
+// Exact duplicates are invalid, but the two preview names are aliases.
+// Preserve library order when collapsing them.
+fn canonicalize_permissions(names: &mut Vec<String>) {
+    let mut preview = false;
+    names.retain_mut(|name| {
+        if permission_name(name) != "show_file" {
+            return true;
+        }
+        if preview {
+            return false;
+        }
+        preview = true;
+        *name = "show_file".into();
+        true
+    });
+}
+fn validate_tool_names(names: &[String]) -> Result<()> {
     let mut seen = HashSet::new();
     if names.len() > 256
         || names.iter().any(|name| {
@@ -106,7 +145,7 @@ fn validate_disabled_tools(names: &[String]) -> Result<()> {
                 || !seen.insert(name)
         })
     {
-        return Err(Error::Invalid("Invalid disabled tools."));
+        return Err(Error::Invalid("Invalid tool permissions."));
     }
     Ok(())
 }
@@ -131,6 +170,9 @@ pub struct LibraryConfiguration {
     /// Defaults for new top-level sessions only; retain unavailable tool names.
     #[serde(default = "default_disabled_tools")]
     pub default_disabled_tools: Vec<String>,
+    /// Missing from older libraries: continue using their autoApprove setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_ask_tools: Option<Vec<String>>,
     pub settings: SessionSettings,
     pub order: Vec<String>,
     /// Both folder order and the order of roots within each folder are explicit.
@@ -149,6 +191,12 @@ impl Default for LibraryConfiguration {
             automatic_titles: true,
             default_model: None,
             default_disabled_tools: default_disabled_tools(),
+            default_ask_tools: Some(vec![
+                "edit_file".into(),
+                "show_file".into(),
+                "generate_image".into(),
+                "take_screenshot".into(),
+            ]),
             settings: SessionSettings::default(),
             order: vec![],
             folders: vec![],
@@ -156,13 +204,23 @@ impl Default for LibraryConfiguration {
     }
 }
 impl LibraryConfiguration {
+    pub(crate) fn normalize_tool_defaults(&mut self) {
+        canonicalize_permissions(&mut self.default_disabled_tools);
+        if let Some(names) = &mut self.default_ask_tools {
+            canonicalize_permissions(names);
+        }
+    }
+
     pub(crate) fn folder_members(&self) -> impl Iterator<Item = &String> {
         self.folders.iter().flat_map(|folder| &folder.sessions)
     }
 
     pub fn validate(&self) -> Result<()> {
         self.settings.validate()?;
-        validate_disabled_tools(&self.default_disabled_tools)?;
+        validate_tool_names(&self.default_disabled_tools)?;
+        if let Some(names) = &self.default_ask_tools {
+            validate_tool_names(names)?;
+        }
         if self
             .default_model
             .as_ref()

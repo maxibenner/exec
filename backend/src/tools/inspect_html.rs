@@ -20,12 +20,8 @@ const MAX_FACTS: usize = 8192;
 const MAX_PNG: usize = 16 * 1024 * 1024;
 const MAX_RESULT: u64 = (MAX_FACTS + 1 + MAX_PNG) as u64;
 
-struct Inspect {
-    workspace: bool,
-}
-
-pub fn create_inspect_file_tool(workspace: bool) -> Arc<dyn Tool> {
-    Arc::new(Inspect { workspace })
+pub(super) fn available() -> bool {
+    packaged_helper().is_some()
 }
 
 fn packaged_helper() -> Option<PathBuf> {
@@ -47,43 +43,21 @@ fn packaged_helper() -> Option<PathBuf> {
     Some(path)
 }
 
-#[async_trait]
-impl Tool for Inspect {
-    fn availability(&self, _: &ToolContext) -> RuntimeToolAvailability {
-        if packaged_helper().is_some() {
-            RuntimeToolAvailability::available()
-        } else {
-            RuntimeToolAvailability::unavailable(UNAVAILABLE)
-        }
-    }
-
-    fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: "inspect_file".into(),
-            description: "Sample a live site privately in WebKit without publishing. This runs scripts and may contact servers. Returns untrusted text, layout, sampled local HTTP failures, error counts and viewport pixels for the next vision response only. Never substitute screen capture.".into(),
-            parameters: html::parameters(serde_json::json!({
-                "width":{"type":"integer","minimum":240,"maximum":1440,"default":640,"description":"Viewport width in CSS pixels."},
-                "height":{"type":"integer","minimum":180,"maximum":2160,"default":360,"description":"Viewport height in CSS pixels."}
-            })),
-        }
-    }
-    async fn prepare(
-        &self,
-        mut args: Arguments,
-        context: ToolContext,
-    ) -> Result<Box<dyn PreparedTool>> {
-        fields(&args, &["path", "root", "width", "height"])?;
-        args.retain(|_, value| !value.is_null());
-        let width = integer(&args, "width", 240, 1440, Some(640))? as u16;
-        let height = integer(&args, "height", 180, 2160, Some(360))? as u16;
-        Ok(Box::new(Render {
-            helper: packaged_helper().ok_or_else(|| failure(UNAVAILABLE))?,
-            target: html::resolve(&args, &context, self.workspace).await?,
-            width,
-            height,
-            cancel: context.cancel,
-        }))
-    }
+pub(super) async fn prepare(
+    args: Arguments,
+    context: ToolContext,
+    workspace: bool,
+) -> Result<Box<dyn PreparedTool>> {
+    fields(&args, &["path", "root", "width", "height"])?;
+    let width = integer(&args, "width", 240, 1440, Some(640))? as u16;
+    let height = integer(&args, "height", 180, 2160, Some(360))? as u16;
+    Ok(Box::new(Render {
+        helper: packaged_helper().ok_or_else(|| failure(UNAVAILABLE))?,
+        target: html::resolve(&args, &context, workspace).await?,
+        width,
+        height,
+        cancel: context.cancel,
+    }))
 }
 
 struct Render {
