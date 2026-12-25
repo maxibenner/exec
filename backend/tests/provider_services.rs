@@ -275,11 +275,15 @@ async fn stale_account_observations_are_rejected_after_credential_changes() {
             .await
     });
     p.entered.cancelled().await;
+    let unrelated = manager.account_balances(p.clone(), "other", CancellationToken::new());
+    tokio::pin!(unrelated);
+    assert!(futures_util::poll!(&mut unrelated).is_pending());
     manager
         .set_credential(p.clone(), "test", None)
         .await
         .unwrap();
     p.release.cancel();
+    assert_eq!(unrelated.await.unwrap()[0].amount, "1");
     assert_eq!(task.await.unwrap().unwrap_err(), Error::Cancelled);
     manager.close().await.unwrap();
 }

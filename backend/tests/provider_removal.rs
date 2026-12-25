@@ -345,7 +345,7 @@ async fn registry_waits_for_inflight_requests_and_blocks_new_target_requests_onl
 }
 
 #[tokio::test]
-async fn api_key_addition_but_not_replacement_can_overlap_an_unrelated_turn() {
+async fn api_key_addition_and_replacement_can_overlap_an_unrelated_turn() {
     use exec_agent::service::{ServiceOptions, start_service};
     use support::client::AgentClient;
 
@@ -377,16 +377,16 @@ async fn api_key_addition_but_not_replacement_can_overlap_an_unrelated_turn() {
             .await
             .unwrap();
         assert!(connections.iter().any(|c| c.id == "beta" && c.connected));
-        // Neither the streaming provider nor the newly connected one is a first add now.
-        for id in ["alpha", "beta"] {
-            assert_eq!(
-                client.connect_api_key(id, "replacement").await.unwrap_err(),
-                Error::Api(409),
-                "unexpected overwrite result for {id}"
-            );
-        }
+        client.connect_api_key("beta", "replacement").await.unwrap();
+        assert_eq!(
+            client
+                .connect_api_key("alpha", "replacement")
+                .await
+                .unwrap_err(),
+            Error::Api(409)
+        );
         assert_eq!(active.writes.load(Ordering::SeqCst), 0);
-        assert_eq!(new_account.writes.load(Ordering::SeqCst), 1);
+        assert_eq!(new_account.writes.load(Ordering::SeqCst), 2);
     })
     .await
     .expect("credential decisions must not wait for the running turn to end");
@@ -641,5 +641,156 @@ async fn failed_final_checkpoint_prevents_credential_deletion_without_replaying_
     assert_eq!(a.writes.load(Ordering::SeqCst), 0);
     assert!(a.connected.load(Ordering::SeqCst));
     assert_eq!(a.inference.count(), 1);
+    manager.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn exclusive_edit_scopes_investigations_and_fences_retained_handles() {
+    let started = CancellationToken::new();
+    let other_started = CancellationToken::new();
+    let finish = CancellationToken::new();
+    let a = Account::new("alpha", vec![waiting(started.clone())]);
+    let b = Account::new(
+        "beta",
+        vec![
+            held_answer(other_started.clone(), finish.clone()),
+            answer(),
+            answer(),
+        ],
+    );
+    let provider = registry(a.clone(), b);
+    let manager = Arc::new(AgentManager::default());
+    manager
+        .patch_library(serde_json::json!({"automaticTitles":false}))
+        .await
+        .unwrap();
+    let root = directory();
+    let target = create(&manager, provider.clone(), "chat", "/tmp", vec![]).await;
+    let other = create(
+        &manager,
+        provider.clone(),
+        "beta/chat",
+        root.path().to_str().unwrap(),
+        exec_agent::tools::create_provider_tools(provider.clone()),
+    )
+    .await;
+    let service = exec_agent::service::start_service(exec_agent::service::ServiceOptions {
+        manager: manager.clone(),
+        provider: provider.clone(),
+        tools: vec![],
+        address: "127.0.0.1:0".parse().unwrap(),
+        access: http_access(),
+    })
+    .await
+    .unwrap();
+    let client = support::client::AgentClient::new(service.address).unwrap();
+    let investigate = |session: Arc<Conversation>| {
+        tokio::spawn(async move {
+            session
+                .investigate("quote", "query", CancellationToken::new())
+                .await
+        })
+    };
+    let affected = investigate(target.clone());
+    let route = format!("/v1/conversations/{}/investigate", other.id);
+    let question = serde_json::json!({"quote":"quote", "query":"query"});
+    let unrelated = client.call("POST", &route, Some(question.clone()));
+    tokio::pin!(unrelated);
+    signal(&started).await;
+    tokio::select! {
+        result = &mut unrelated => panic!("expected a held answer, got {result:?}"),
+        _ = signal(&other_started) => (),
+    }
+    let m = manager.clone();
+    let p = provider.clone();
+    let edit = tokio::spawn(async move {
+        m.set_credential(p, "alpha", Some("replacement".into()))
+            .await
+    });
+    signal(&a.entered).await;
+    assert_eq!(affected.await.unwrap(), Err(Error::Cancelled));
+    assert_eq!(investigate(target.clone()).await.unwrap(), Err(Error::Busy));
+    assert!(matches!(target.submit("blocked".into()), Err(Error::Busy)));
+    assert!(matches!(
+        manager
+            .create(ConversationOptions::new(
+                provider.clone(),
+                "alpha/chat",
+                "/tmp"
+            ))
+            .await,
+        Err(Error::Busy)
+    ));
+    assert!(matches!(
+        manager.select_model(&other.id, "alpha/chat".into()).await,
+        Err(Error::Busy)
+    ));
+    let mut settings = other.snapshot().configuration.settings;
+    settings.search_model = Some("alpha/search".into());
+    assert!(matches!(
+        other.update_settings(settings).await,
+        Err(Error::Busy)
+    ));
+    finish.cancel();
+    assert_eq!(unrelated.await.unwrap()["answer"], "Before after");
+    assert_eq!(
+        client.call("POST", &route, Some(question)).await.unwrap()["answer"],
+        "Completed answer"
+    );
+    let fork = manager
+        .fork(&other.id, provider.clone(), vec![])
+        .await
+        .unwrap();
+    manager.delete(&fork.id).await.unwrap();
+    let run = manager.submit(&other.id, "unrelated".into()).await.unwrap();
+    assert_eq!(complete(run).await.state, OperationState::Completed);
+    a.release.cancel();
+    edit.await.unwrap().unwrap();
+    manager
+        .select_model(&other.id, "alpha/chat".into())
+        .await
+        .unwrap();
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn pending_model_change_blocks_edits_to_both_routes() {
+    let a = Account::new("alpha", vec![]);
+    a.release.cancel();
+    let b = Account::new("beta", vec![]);
+    b.release.cancel();
+    let provider = registry(a.clone(), b);
+    let manager = Arc::new(AgentManager::default());
+    let entered = CancellationToken::new();
+    let release = CancellationToken::new();
+    let mut options = ConversationOptions::new(provider.clone(), "beta/chat", "/tmp");
+    let (start, finish) = (entered.clone(), release.clone());
+    options.checkpoint = Some(checkpoint(move |_| {
+        let finish = finish.clone();
+        start.cancel();
+        async move {
+            finish.cancelled().await;
+            Ok(())
+        }
+    }));
+    let other = manager.create(options).await.unwrap();
+    let change = manager.select_model(&other.id, "alpha/chat".into());
+    tokio::pin!(change);
+    tokio::select! {
+        _ = &mut change => panic!("change bypassed checkpoint"),
+        _ = signal(&entered) => (),
+    }
+    for id in ["alpha", "beta"] {
+        assert_eq!(
+            manager
+                .disconnect_provider(provider.clone(), id, true)
+                .await
+                .unwrap_err(),
+            Error::Busy
+        );
+    }
+    release.cancel();
+    change.await.unwrap();
+    assert_eq!(a.writes.load(Ordering::SeqCst), 0);
     manager.close().await.unwrap();
 }

@@ -1151,7 +1151,7 @@ async fn handle(
     }
     if route == "/v1/library" {
         return match method.as_str() {
-            "GET" => Ok(json_response(200, options.manager.library_configuration()?)),
+            "GET" => Ok(json_response(200, options.manager.settled_library().await?)),
             "PATCH" => {
                 let patch: serde_json::Value = body(request, &request_cancel).await?;
                 Ok(json_response(
@@ -1187,7 +1187,7 @@ async fn handle(
                     .into_iter()
                     .map(|id| json!({"id":id,"unreadable":true,"title":"Unreadable conversation"})),
             );
-            if let Ok(library) = options.manager.library_configuration() {
+            if let Ok(library) = options.manager.settled_library().await {
                 summaries.sort_by_key(|value| {
                     library
                         .order

@@ -170,9 +170,19 @@ async fn active_image_uploads_queue_once_and_survive_cancellation() {
             .upload_image(&conversation.id, "queued.png", &png())
             .await
             .unwrap();
+        let unused = client
+            .upload_image(&conversation.id, "unused.png", &png())
+            .await
+            .unwrap();
+        client
+            .release_image(&conversation.id, &unused.id)
+            .await
+            .unwrap();
+        assert!(client.read_image(&unused.id).await.is_err());
         let route = format!("/v1/conversations/{}/steer", conversation.id);
         let operation = receipt.as_str();
         for (operation, images) in [
+            (operation.to_owned(), vec![unused]),
             (operation.to_owned(), vec![foreign]),
             (operation.to_owned(), vec![image.clone(); 601]),
             (new_id(), vec![image.clone()]),
@@ -196,6 +206,12 @@ async fn active_image_uploads_queue_once_and_survive_cancellation() {
             )
             .await
             .unwrap();
+        assert!(
+            client
+                .release_image(&conversation.id, &image.id)
+                .await
+                .is_err()
+        );
         assert_eq!(provider.requests.lock().unwrap().len(), 1);
         if cancel {
             client
