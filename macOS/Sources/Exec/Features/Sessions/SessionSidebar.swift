@@ -369,13 +369,21 @@ private struct ParentSessionContextMenu: View {
     let delete: () -> Void
 
     var body: some View {
-        SessionContextMenu(items: [
-            .action("Create Folder with Session…", enabled: store.canReorderSessions) { store.organizer.newFolder(with: session.id) },
-            .separator,
-            .action("Rename…", enabled: store.canRenameSession(session.id), perform: rename),
-            .separator,
-            .action("Delete Session", enabled: store.canDeleteSession(session.id), perform: delete)
-        ])
+        SessionContextMenu(items: items)
+    }
+
+    private var items: [SessionContextMenu.Item] {
+        var items: [SessionContextMenu.Item] = []
+        if store.organizer.membership[session.id] == nil {
+            items.append(.action("Create Folder with Session…", enabled: store.canReorderSessions) {
+                store.organizer.newFolder(with: session.id)
+            })
+            items.append(.separator)
+        }
+        items.append(.action("Rename…", enabled: store.canRenameSession(session.id), perform: rename))
+        items.append(.separator)
+        items.append(.action("Delete Session", enabled: store.canDeleteSession(session.id), perform: delete))
+        return items
     }
 }
 

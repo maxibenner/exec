@@ -86,8 +86,6 @@ private struct FolderActions: View {
     @Environment(SessionWindows.self) var windows
     let folder: Folder
     var body: some View {
-        Button("Create Folder…") { organizer.newFolder() }
-        Divider()
         Button("Rename Folder…") { organizer.editing = Organizer.FolderDraft(folder: folder) }
         Menu("Choose Color") {
             FolderColors(selection: Binding(
@@ -100,9 +98,9 @@ private struct FolderActions: View {
             Button("Delete Folder", role: .destructive) { organizer.remove(folder.id) }
                 .disabled(!windows.library.canReorderSessions)
         } else {
-            Button("Remove Folder and Keep Sessions") { organizer.remove(folder.id) }
+            Button("Delete Folder and Keep Sessions") { organizer.remove(folder.id) }
                 .disabled(!windows.library.canReorderSessions)
-            Button("Delete Folder and All Sessions…", role: .destructive) {
+            Button("Delete Folder and Sessions", role: .destructive) {
                 Task { await organizer.deleteFolderAndSessions(folder.id, windows: windows) }
             }
             .disabled(organizer.confirmingDeletion || !windows.library.canReorderSessions)
