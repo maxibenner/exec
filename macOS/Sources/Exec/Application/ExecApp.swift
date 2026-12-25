@@ -4,6 +4,7 @@ import SwiftUI
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     private let initiallyHasSavedSessions = AgentService.hasSavedSessions
     private let sidebarVisibility = SidebarVisibilityPreference(preferences: .standard)
+    @AppStorage(AppAppearance.preferenceKey) private var appearance = AppAppearance.system
     @State private var startup = ChatStartup()
     @StateObject private var updater = SparkleUpdater()
     @State private var windowGeometry = MainWindowGeometry()
@@ -14,6 +15,9 @@ import SwiftUI
 
     var body: some Scene {
         startupWindow
+            .onChange(of: appearance, initial: true) { _, mode in
+                NSApp.appearance = mode.appearance
+            }
 
         Settings {
             if let store = startup.store {

@@ -37,7 +37,7 @@ import SwiftUI
         var mountedIcons: [SettingsSidebarImageView]?
         // Providers uses a padded stack rather than a grouped Form; both must
         // retain the same compact native header when switching sections.
-        for section: ChatLibrary.SettingsTab in [.modelsAndTools, .tools, .systemPrompt, .accounts] {
+        for section: ChatLibrary.SettingsTab in [.modelsAndTools, .appearance, .tools, .systemPrompt, .accounts] {
             try await select(section)
             guard let content = window.contentView,
                   let split = findSplit(in: content),
