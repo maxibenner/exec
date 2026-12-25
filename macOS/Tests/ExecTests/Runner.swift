@@ -369,7 +369,7 @@ import Foundation
             ("Session folders persist membership, layout, order and shortcuts across reopen", { try await SessionFolderTests().persistAndReopen() }),
             ("Session folders preserve deletion focus and roll back failed writes", { try await SessionFolderTests().deletionAndRollback() }),
             ("Session folders preserve row geometry and selection through moves and collapse", { try await SidebarNativeReorderTests().folderMovesAndSelection() }),
-            ("Session folders use native drag feedback and transparent previews", { try await SidebarNativeReorderTests().folderDragFeedback() }),
+            ("Session folders use native drag feedback and preserve selected highlights", { try await SidebarNativeReorderTests().folderDragFeedback() }),
             ("Selected and unselected sidebar roots vend native drag payloads", { try await SidebarNativeReorderTests().selectedAndUnselectedRootsVendDragPayloads() }),
             ("Sidebar drops publish immediately and reconcile persistence without retry", { try await SessionPresentationTests().reorderPublishesBeforePersistenceAndReconciles() }),
             ("Workspace picker and creation preserve the current conversation until success", { try await SidebarCreationTests().pickerKeepsCurrentUntilCreationCompletes() }),

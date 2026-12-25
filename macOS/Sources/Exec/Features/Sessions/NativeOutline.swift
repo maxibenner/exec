@@ -35,7 +35,7 @@ private final class SidebarCell: NSTableCellView {
         // The highlight and disclosure belong to the row, not the hosted label.
         let source: NSView
         let rect: NSRect
-        if SidebarSelection.emphasized, let row = superview as? SidebarRowView, row.showsSelection {
+        if let row = superview as? SidebarRowView, row.showsSelection {
             source = row
             rect = row.sessionRect
         } else {
@@ -123,7 +123,7 @@ private final class SidebarRowView: NSTableRowView {
         didSet {
             guard showsSelection != oldValue else { return }
             needsDisplay = true
-            if SidebarSelection.emphasized && kind == .heading { needsLayout = true }
+            if kind == .heading { needsLayout = true }
         }
     }
 
@@ -134,14 +134,14 @@ private final class SidebarRowView: NSTableRowView {
 
     override var interiorBackgroundStyle: NSView.BackgroundStyle {
         // The highlight stays saturated even when the window resigns key.
-        if SidebarSelection.emphasized && kind == .heading && showsSelection { return .emphasized }
+        if kind == .heading && showsSelection { return .emphasized }
         return isTargetForDropOperation ? .emphasized : super.interiorBackgroundStyle
     }
 
     override func drawBackground(in dirtyRect: NSRect) {
         super.drawBackground(in: dirtyRect)
         guard showsSelection else { return }
-        SidebarSelection.outlineFill.setFill()
+        NSColor.selectedContentBackgroundColor.setFill()
         highlight.fill()
     }
 
@@ -155,12 +155,10 @@ private final class SidebarRowView: NSTableRowView {
         guard let cell = view(atColumn: 0) as? NSView else { return }
         // Keep the disclosure in its gutter even after moving rows.
         if kind == .heading, let button = subviews.first(where: { $0 is NSButton }) as? NSButton {
-            if SidebarSelection.emphasized {
-                // AppKit refreshes these on focus changes, but our selection is app-owned.
-                let style = interiorBackgroundStyle
-                if let cell = cell as? NSTableCellView, cell.backgroundStyle != style { cell.backgroundStyle = style }
-                if button.cell?.backgroundStyle != style { button.cell?.backgroundStyle = style }
-            }
+            // AppKit refreshes these on focus changes, but our selection is app-owned.
+            let style = interiorBackgroundStyle
+            if let cell = cell as? NSTableCellView, cell.backgroundStyle != style { cell.backgroundStyle = style }
+            if button.cell?.backgroundStyle != style { button.cell?.backgroundStyle = style }
             let x = bounds.maxX - headingInset - button.frame.width
             if button.frame.minX != x { button.frame.origin.x = x }
         }
@@ -186,7 +184,6 @@ private final class FolderOutline: NSOutlineView {
         }
     }
 
-    #if BLUE_SELECTION_PREVIEW
     // AppKit uses this frame to start a native drag. Report the same geometry
     // that the row uses to lay out its cell, including custom folder insets.
     override func frameOfCell(atColumn column: Int, row: Int) -> NSRect {
@@ -195,7 +192,6 @@ private final class FolderOutline: NSOutlineView {
               let view = rowView(atRow: row, makeIfNecessary: false) as? SidebarRowView else { return frame }
         return convert(view.cellRect, from: view)
     }
-    #endif
 
     override func frameOfOutlineCell(atRow row: Int) -> NSRect {
         var frame = super.frameOfOutlineCell(atRow: row)
@@ -456,7 +452,7 @@ struct NativeOutline: NSViewRepresentable {
         private func hostedContent(for id: UUID) -> AnyView {
             let view = owner.content(id).environment(\.sessionReflow, reflows[id])
             // A collapsed heading can represent selection without AppKit selecting its cell.
-            if SidebarSelection.emphasized, owner.tree.folders[id] != nil, owner.showsSelection(for: id) {
+            if owner.tree.folders[id] != nil, owner.showsSelection(for: id) {
                 return AnyView(view.environment(\.backgroundProminence, .increased))
             }
             return AnyView(view)

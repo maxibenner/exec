@@ -58,11 +58,9 @@ extension PreviewDemo {
             }
             outline.layoutSubtreeIfNeeded()
             guard let content = find(NSHostingView<AnyView>.self, in: cell) else { throw ExecError("Missing hosted row") }
-            #if BLUE_SELECTION_PREVIEW
             guard outline.frameOfCell(atColumn: 0, row: row) == cell.convert(cell.bounds, to: outline) else {
                 throw ExecError("Native drag frame differs from the displayed cell")
             }
-            #endif
             let frame = content.convert(content.bounds, to: outline)
             guard frame.minX == left, frame.maxX == outline.bounds.maxX - right else {
                 throw ExecError("Unexpected sidebar inset: \(frame) in \(outline.bounds)")

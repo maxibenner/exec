@@ -17,19 +17,6 @@ struct SidebarSessionGroup: Identifiable {
     }
 }
 
-// Keep the preview's selected colors consistent across List and NSOutlineView.
-enum SidebarSelection {
-    #if BLUE_SELECTION_PREVIEW
-    static let emphasized = true
-    static let outlineFill = NSColor.selectedContentBackgroundColor
-    static let fill = Color(nsColor: outlineFill)
-    #else
-    static let emphasized = false
-    static let outlineFill = NSColor.labelColor.withAlphaComponent(0.08)
-    static let fill = Color.primary.opacity(0.08)
-    #endif
-}
-
 struct SessionSidebar: View {
     @Environment(\.self) private var environment
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -40,6 +27,7 @@ struct SessionSidebar: View {
     @State private var pressedID: UUID?
     private var rowAnimation: Animation? { reduceMotion ? nil : .easeInOut(duration: 0.25) }
     // Match the native macOS 27 sidebar selection while retaining app-owned selection.
+    private let selectionFill = Color(nsColor: .selectedContentBackgroundColor)
     private let selectionShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
     private var groups: [SidebarSessionGroup] { SidebarSessionGroup.snapshot(store) }
 
@@ -71,15 +59,13 @@ struct SessionSidebar: View {
                 List {
                     ForEach(sessions) { group in
                         sessionRow(group, shortcutIDs: shortcutIDs)
-                            #if BLUE_SELECTION_PREVIEW
                             // List snapshots the content, not listRowBackground, for a native move.
                             .background {
                                 if store.sidebarSelectionID == group.id {
-                                    selectionShape.fill(SidebarSelection.fill)
+                                    selectionShape.fill(selectionFill)
                                         .padding(.horizontal, -SidebarLayoutMetrics.edgeInset)
                                 }
                             }
-                            #endif
                             .padding(.vertical, SidebarLayoutMetrics.rowGap / 2)
                     }
                     .onMove { offsets, destination in
@@ -114,10 +100,9 @@ struct SessionSidebar: View {
         // the sidebar's appearance before AppKit snapshots the row.
         let session = group.session
         let selected = store.sidebarSelectionID == session.id
-        let emphasized = SidebarSelection.emphasized && selected
         let label = Color(nsColor: .alternateSelectedControlTextColor)
-        let titleColor = Color((emphasized ? label : .primary).resolve(in: environment))
-        let detailColor = Color((emphasized ? label.opacity(0.85) : .secondary).resolve(in: environment))
+        let titleColor = Color((selected ? label : .primary).resolve(in: environment))
+        let detailColor = Color((selected ? label.opacity(0.85) : .secondary).resolve(in: environment))
         return VStack(alignment: .leading, spacing: 0) {
             SessionRow(session: session, store: store,
                        rename: { beginRenaming(session) }, delete: { delete(session) })
@@ -133,9 +118,8 @@ struct SessionSidebar: View {
             VStack(alignment: .leading, spacing: 0) {
                 SidebarChildRows(children: group.children, animation: rowAnimation) { child in
                     let childSelected = store.sidebarSelectionID == child.id
-                    let highlightChild = SidebarSelection.emphasized && childSelected
                     SessionChildRowContent(child: child, store: store)
-                        .foregroundStyle(highlightChild ? label : titleColor, highlightChild ? label : detailColor)
+                        .foregroundStyle(childSelected ? label : titleColor, childSelected ? label : detailColor)
                         // Include the native row gutters in the background, then
                         // cancel that padding so the connector/text do not move.
                         .padding(.horizontal, 16)
@@ -143,7 +127,7 @@ struct SessionSidebar: View {
                         .modifier(pressFeedback(child.id))
                         .background {
                             selectionShape
-                                .fill(childSelected ? SidebarSelection.fill : Color.clear)
+                                .fill(childSelected ? selectionFill : Color.clear)
                         }
                         .padding(.horizontal, -16)
                         .onTapGesture { activate(child.id) }
@@ -177,14 +161,6 @@ struct SessionSidebar: View {
         .fixedSize(horizontal: false, vertical: true)
         // Inset the rows, not the scroll view, so its edge effect spans the sidebar.
         .padding(.horizontal, SidebarLayoutMetrics.edgeInset)
-        #if !BLUE_SELECTION_PREVIEW
-        .listRowBackground(
-            selectionShape
-                .fill(selected ? SidebarSelection.fill : Color.clear)
-                .padding(.horizontal, SidebarLayoutMetrics.edgeInset)
-                .padding(.vertical, SidebarLayoutMetrics.rowGap / 2)
-        )
-        #endif
         .moveDisabled(!store.canReorderSessions)
     }
 }

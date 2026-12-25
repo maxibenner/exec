@@ -66,10 +66,13 @@ import SwiftUI
                   let bitmap = image.representations.first as? NSBitmapImageRep else {
                 throw CheckFailure(description: "Missing sidebar drag content at row \(row)")
             }
-            // No extra marker slot inside the first row, and no card behind the label.
+            // Only the selected row carries its highlight into the native drag.
             try expect(cell.frame.minY == SidebarLayoutMetrics.rowGap / 2)
             try expect(component.frame == cell.bounds && !component.frame.isEmpty)
-            try expect(bitmap.colorAt(x: bitmap.pixelsWide / 2, y: 1)?.alphaComponent == 0)
+            let selected = outline.item(atRow: row) as? UUID == library.sidebarSelectionID
+            let alpha = bitmap.colorAt(x: bitmap.pixelsWide / 2, y: 1)?.alphaComponent
+            try expect(alpha == (selected ? 1 : 0))
+            try expect(outline.frameOfCell(atColumn: 0, row: row) == cell.convert(cell.bounds, to: outline))
             let hasContent = (0..<bitmap.pixelsHigh).contains { y in
                 (0..<bitmap.pixelsWide).contains { x in (bitmap.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.5 }
             }
