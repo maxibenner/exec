@@ -140,7 +140,7 @@ impl Conversation {
             if state.disposed {
                 return Err(Error::Closed);
             }
-            if state.updating {
+            if state.updating || self.editing_investigation_provider(&state) {
                 return Err(Error::Busy);
             }
             if state.storage_error.is_some() {

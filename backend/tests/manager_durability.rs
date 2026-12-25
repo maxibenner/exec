@@ -39,29 +39,18 @@ async fn detached_library_update_and_patch_publish_and_release_the_reservation()
         caller.abort();
         assert!(caller.await.unwrap_err().is_cancelled());
         assert_eq!(manager.library_configuration().unwrap_err(), Error::Busy);
-        assert_eq!(
-            manager
-                .update_library(Default::default())
-                .await
-                .unwrap_err(),
-            Error::Busy
-        );
+        let next = manager.patch_library(serde_json::json!({"automaticTitles":false}));
+        let read = manager.settled_library();
+        tokio::pin!(next, read);
+        assert!(futures_util::poll!(&mut next).is_pending());
+        assert!(futures_util::poll!(&mut read).is_pending());
         gate.release.cancel();
-        eventually(|| {
-            manager
-                .library_configuration()
-                .is_ok_and(|library| library.default_model.as_deref() == Some("accepted"))
-        })
-        .await;
+        let library = next.await.unwrap();
+        assert_eq!(library.default_model.as_deref(), Some("accepted"));
+        assert!(!library.automatic_titles);
+        assert_eq!(read.await.unwrap(), library);
         changes.changed().await.unwrap();
-        assert_eq!(
-            store.load_library().await.unwrap(),
-            manager.library_configuration().unwrap()
-        );
-        manager
-            .patch_library(serde_json::json!({"automaticTitles":false}))
-            .await
-            .unwrap();
+        assert_eq!(store.load_library().await.unwrap(), library);
         manager.close().await.unwrap();
     }
 }
@@ -262,4 +251,70 @@ async fn lost_manifest_acknowledgements_do_not_retry_mutations_and_allow_explici
             manager.close().await.unwrap();
         }
     }
+}
+
+#[tokio::test]
+async fn queued_library_work_stops_on_lost_acknowledgement() {
+    let root = directory();
+    let store = GatedStore::new(JsonConversationStore::open(root.path()).await.unwrap());
+    let manager = AgentManager::open(store.clone(), |_| (FakeProvider::new(vec![]), vec![]))
+        .await
+        .unwrap();
+    let gate = store.gate(Write::Library);
+    *store.fail_after.lock().unwrap() = Some(Write::Library);
+    let owner = manager.clone();
+    let first = tokio::spawn(async move { owner.update_library(Default::default()).await });
+    entered(&gate).await;
+    let next = manager.patch_library(serde_json::json!({"defaultModel":"rejected"}));
+    let read = manager.settled_library();
+    tokio::pin!(next, read);
+    assert!(futures_util::poll!(&mut next).is_pending());
+    assert!(futures_util::poll!(&mut read).is_pending());
+    gate.release.cancel();
+    assert_eq!(first.await.unwrap(), Err(Error::Storage));
+    assert_eq!(next.await, Err(Error::Storage));
+    assert_eq!(read.await, Err(Error::Storage));
+    assert_eq!(store.library_attempts.load(Ordering::SeqCst), 1);
+    manager.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn pending_fork_protects_only_its_source_and_copied_uploads() {
+    let root = directory();
+    let store = GatedStore::new(JsonConversationStore::open(root.path()).await.unwrap());
+    let provider = FakeProvider::new(vec![]);
+    let source = conversation(provider.clone(), vec![]);
+    let other = conversation(provider.clone(), vec![]);
+    let asset = new_id();
+    for c in [&source, &other] {
+        let mut record = c.record();
+        record.resources.push(ResourceRef {
+            id: asset.clone(),
+            kind: ResourceKind::Image,
+            call_id: String::new(),
+        });
+        store.save(record).await.unwrap();
+    }
+    let manager = AgentManager::open(store.clone(), |_| (provider.clone(), vec![]))
+        .await
+        .unwrap();
+    let gate = store.gate(Write::Record);
+    let fork = manager.fork(&source.id, provider, vec![]);
+    tokio::pin!(fork);
+    tokio::select! {
+        _ = &mut fork => panic!("fork bypassed checkpoint"),
+        _ = entered(&gate) => (),
+    }
+    assert_eq!(
+        manager.release_image(&source.id, &asset).await,
+        Err(Error::Busy)
+    );
+    assert_eq!(manager.delete(&source.id).await, Err(Error::Busy));
+    manager.release_image(&other.id, &asset).await.unwrap();
+    manager.delete(&other.id).await.unwrap();
+    gate.release.cancel();
+    let copy = fork.await.unwrap();
+    manager.delete(&source.id).await.unwrap();
+    assert_eq!(copy.resources()[0].id, asset);
+    manager.close().await.unwrap();
 }

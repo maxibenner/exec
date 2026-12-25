@@ -108,7 +108,15 @@ struct Pending {
     requested: Vec<String>,
     decision: oneshot::Sender<Consent>,
 }
+/// Owned by the catalog for the duration of a credential transaction. Even
+/// unrelated retained handles must not switch into an exclusive edit's route.
+pub(crate) struct ProviderEdit {
+    pub id: String,
+    pub exclusive: bool,
+}
 struct State {
+    provider_edit: std::sync::Weak<ProviderEdit>,
+    pending_providers: Vec<Option<String>>,
     investigation_epoch: CancellationToken,
     record: ConversationRecord,
     active: Option<Active>,
@@ -344,6 +352,8 @@ impl Conversation {
         let conversation = Arc::new(Self {
             id: record.id.clone(),
             state: Mutex::new(State {
+                provider_edit: Default::default(),
+                pending_providers: vec![],
                 investigation_epoch: CancellationToken::new(),
                 record,
                 active: None,
@@ -712,14 +722,50 @@ impl Conversation {
     pub fn record(&self) -> ConversationRecord {
         self.state().record.clone()
     }
-    pub(crate) fn uses_provider(&self, id: &str) -> bool {
-        let state = self.state();
+    fn provider_routes(&self, record: &ConversationRecord) -> Vec<Option<String>> {
+        // A removed named account can still be present in saved model IDs.
+        let route = |model: &str| {
+            self.provider
+                .provider_id(model)
+                .or_else(|| model.split_once('/').map(|(id, _)| id.to_owned()))
+        };
+        let mut routes = vec![route(&record.model)];
+        if record.metadata.tool_enabled("web_search")
+            && self.tools.contains_key("web_search")
+            && let Some(model) = record
+                .configuration
+                .as_ref()
+                .and_then(|c| c.settings.search_model.as_deref())
+        {
+            routes.push(route(model));
+        }
+        routes
+    }
+    fn includes_provider(routes: &[Option<String>], id: &str) -> bool {
+        // Missing routing information is not proof of independence.
+        routes
+            .iter()
+            .any(|route| route.as_deref().is_none_or(|route| route == id))
+    }
+    fn editing_investigation_provider(&self, state: &State) -> bool {
+        state.provider_edit.upgrade().is_some_and(|edit| {
+            Self::includes_provider(&self.provider_routes(&state.record), &edit.id)
+        })
+    }
+    /// Check both sides of any staged model/settings change under the same lock
+    /// as submission. Only matching sessions need an idle reservation.
+    pub(crate) fn reserve_provider(
+        self: &Arc<Self>,
+        edit: &Arc<ProviderEdit>,
+        removing: bool,
+    ) -> Result<Option<IdleReservation>> {
+        let mut state = self.state();
+        // Installing the route fence alone is not a visible session change.
+        state.state.provider_edit = Arc::downgrade(edit);
+        if !edit.exclusive {
+            return Ok(None);
+        }
         let record = &state.record;
-        let owns_model = |model: &str| self.provider.provider_id(model).as_deref() == Some(id);
-        let search = record
-            .configuration
-            .as_ref()
-            .and_then(|c| c.settings.search_model.as_deref());
         let image_call = state
             .pending
             .as_ref()
@@ -730,11 +776,24 @@ impl Conversation {
                         if calls.iter().any(|call| &call.id == id && call.name == "generate_image"))
                 })
             });
-        owns_model(&record.model)
-            || (record.metadata.tool_enabled("web_search")
-                && self.tools.contains_key("web_search")
-                && search.is_some_and(owns_model))
-            || (image_call && self.provider.image_generation_provider_id().as_deref() == Some(id))
+        if !Self::includes_provider(&self.provider_routes(record), &edit.id)
+            && !Self::includes_provider(&state.pending_providers, &edit.id)
+            && !(image_call
+                && self.provider.image_generation_provider_id().as_deref() == Some(&edit.id))
+        {
+            return Ok(None);
+        }
+        if state.updating || (!removing && state.active.is_some()) {
+            return Err(Error::Busy);
+        }
+        state.updating = true;
+        Ok(Some(IdleReservation(self.clone(), true)))
+    }
+    pub(crate) fn cancel_affected_investigations(&self) {
+        let mut state = self.state.lock().unwrap();
+        if self.editing_investigation_provider(&state) {
+            std::mem::take(&mut state.investigation_epoch).cancel();
+        }
     }
     pub fn busy(&self) -> bool {
         let state = self.state();
@@ -1104,6 +1163,14 @@ impl Conversation {
             let mut record = s.record.clone();
             mutate(&mut record)?;
             record.validate()?;
+            let routes = self.provider_routes(&record);
+            if s.provider_edit
+                .upgrade()
+                .is_some_and(|edit| edit.exclusive && Self::includes_provider(&routes, &edit.id))
+            {
+                return Err(Error::Busy);
+            }
+            s.pending_providers = routes;
             std::mem::take(&mut s.investigation_epoch).cancel();
             if reserved {
                 // Transfer the root reservation to this mutation; release it under
@@ -1126,6 +1193,7 @@ impl Conversation {
             .unwrap_or(Err(Error::Internal));
             let snapshot = {
                 let mut state = conversation.state();
+                state.pending_providers.clear();
                 state.updating = false;
                 if saved.is_ok() {
                     state.prefixes.invalidate(0);
@@ -1853,6 +1921,41 @@ impl Conversation {
             let _ = pending.decision.send(decision);
         }
         true
+    }
+    /// Called by an owned task under a live mutation reservation. Revoke
+    /// ownership under the same lock as steering, before awaiting the runner's
+    /// ordered checkpoint. Never unlink the bytes on an uncertain acknowledgement.
+    pub(crate) async fn release_upload(&self, asset: &str) -> Result<()> {
+        {
+            let mut state = self.state();
+            let record = &mut state.record;
+            if record
+                .messages
+                .iter()
+                .chain(&record.pending_input)
+                .any(|message| message.images().iter().any(|image| image.id == asset))
+            {
+                return Err(Error::Invalid(
+                    "Images in conversation history cannot be removed independently. Delete the conversation instead.",
+                ));
+            }
+            let index = record
+                .resources
+                .iter()
+                .position(|resource| {
+                    resource.id == asset
+                        && resource.kind == ResourceKind::Image
+                        && resource.call_id.is_empty()
+                })
+                .ok_or(Error::Invalid("Unused uploaded image not found."))?;
+            record.resources.remove(index);
+        }
+        let saved = AssertUnwindSafe(self.checkpoint(None)).catch_unwind().await;
+        if !matches!(saved, Ok(Ok(()))) {
+            self.state().storage_failed();
+            return Err(Error::Storage);
+        }
+        Ok(())
     }
     /// Reserve upload ownership without replacing a concurrently changing transcript.
     pub(crate) async fn store_resource<T: Send + 'static>(
