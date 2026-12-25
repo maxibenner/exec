@@ -7,13 +7,8 @@ import ExecTranscript
 public enum RemoteSessionCreation {
     public typealias Tool = ToolDisplayMetadata
 
-    /// Flat configuration order matching macOS's visible Inspect/Modify/Execute
-    /// groups. Display metadata does not grant capabilities or bypass approvals.
-    public static let tools: [Tool] = [
-        "list_files", "read_file", "inspect_media", "search_text", "web_search", "fetch_content",
-        "show_file", "take_screenshot",
-        "edit_file", "generate_image", "annotate_screen", "shell"
-    ].map { ToolDisplayMetadata(name: $0) }
+    /// Underlying wire names for availability queries, not permission rows.
+    public static let tools: [Tool] = ToolCapability.allCases.flatMap(\.tools).map { ToolDisplayMetadata(name: $0) }
 
     /// The prospective configuration actually sent by `body`, with no provider
     /// inference or frontend binding. Availability never changes tool selection.
@@ -48,7 +43,7 @@ public enum RemoteSessionCreation {
         return statuses
     }
 
-    private static let alwaysEnabledTools: Set<String> = ["delegate", "wait"]
+    static let alwaysEnabledTools: Set<String> = ["delegate", "wait", "annotate_screen"]
 
     /// Inspection and publication share the Show File permission.
     public static func normalizedDisabledTools(_ names: [String]) -> [String] {
@@ -58,27 +53,26 @@ public enum RemoteSessionCreation {
 
     public struct ToolSelection: Sendable {
         private let supported: Set<String>
-        private let initialDisabled: Set<String>
+        public let defaults: ToolPermissions
+        public var permissions: ToolPermissions
+        public var disabledTools: Set<String> { permissions.disabled.intersection(supported) }
+
         private let inheritanceOverride: [String]?
-        public private(set) var disabledTools: Set<String>
+        private let explicitAsk: Bool
+        private let askWhenEnabled: Set<String>
 
         public init(library: RemoteJSON, supportedTools: [String] = RemoteSessionCreation.tools.map(\.id)) {
             supported = Set(supportedTools).subtracting(RemoteSessionCreation.alwaysEnabledTools).subtracting(["inspect_file"])
             // Missing legacy defaults disable shell; an explicit [] enables all.
-            let defaults: [String]
-            if case .array(let names) = library["defaultDisabledTools"] {
-                defaults = names.compactMap(\.string)
-            } else {
-                defaults = ["shell"]
-            }
-            let inherited = Set(defaults)
-            let sessionDefaults = Set(RemoteSessionCreation.normalizedDisabledTools(defaults))
-                .subtracting(RemoteSessionCreation.alwaysEnabledTools)
-            initialDisabled = sessionDefaults.intersection(supported)
-            disabledTools = initialDisabled
-            // Normalize inspection and keep orchestration enabled without
-            // dropping other inherited names, including unavailable tools.
-            inheritanceOverride = inherited == sessionDefaults ? nil : sessionDefaults.sorted()
+            let inherited = library["defaultDisabledTools"].toolNames ?? ["shell"]
+            let ask = library["defaultAskTools"].toolNames
+            explicitAsk = ask != nil
+            askWhenEnabled = ToolPermissions(disabled: [], ask: ask, autoApprove: library["settings"]["autoApprove"].bool).ask
+            defaults = ToolPermissions(disabled: inherited, ask: askWhenEnabled, autoApprove: false)
+            permissions = defaults
+            // Normalize inspection and keep hidden tools enabled without dropping
+            // other inherited names, including unavailable tools.
+            inheritanceOverride = inherited == defaults.disabled ? nil : defaults.disabled.sorted()
         }
 
         public func isEnabled(_ name: String) -> Bool {
@@ -88,16 +82,27 @@ public enum RemoteSessionCreation {
         }
 
         public mutating func setEnabled(_ name: String, _ enabled: Bool) {
-            guard supported.contains(name) else { return }
-            if enabled { disabledTools.remove(name) }
-            else { disabledTools.insert(name) }
+            guard supported.contains(name), enabled != isEnabled(name) else { return }
+            // Legacy Boolean callers enable a tool, not unconditional execution.
+            var disabled = permissions.disabled
+            var ask = permissions.ask
+            if enabled {
+                disabled.remove(name)
+                if askWhenEnabled.contains(name) { ask.insert(name) }
+            } else {
+                disabled.insert(name)
+            }
+            permissions = ToolPermissions(disabled: disabled, ask: ask, autoApprove: false)
         }
 
-        /// Unchanged selections inherit defaults unless inspection or orchestration needs an
-        /// override. Edited selections contain only supported names; [] is
-        /// intentional and must not become null or omission.
+        /// Disabled names keep the existing inheritance contract. Ask must be
+        /// explicit after edits (even []) so legacy autoApprove cannot undo them.
         public var creationDisabledTools: [String]? {
-            disabledTools == initialDisabled ? inheritanceOverride : disabledTools.sorted()
+            disabledTools == defaults.disabled.intersection(supported) ? inheritanceOverride : disabledTools.sorted()
+        }
+
+        public var creationAskTools: [String]? {
+            explicitAsk || permissions != defaults ? permissions.ask.sorted() : nil
         }
     }
 
@@ -117,6 +122,9 @@ public enum RemoteSessionCreation {
         var body: [String: RemoteJSON] = ["workspace": workspace.map(RemoteJSON.string) ?? .null, "model": model["id"], "settings": .object(fields)]
         if let disabled = tools?.creationDisabledTools {
             body["disabledTools"] = .array(disabled.map(RemoteJSON.string))
+        }
+        if let ask = tools?.creationAskTools {
+            body["askTools"] = .array(ask.map(RemoteJSON.string))
         }
         return .object(body)
     }

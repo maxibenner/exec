@@ -139,6 +139,7 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
                 }
                 guard let call = calls.removeValue(forKey: callID) else { continue }
                 let name = call["name"].string ?? "Tool"
+                if name == "show_file", call["arguments"]["mode"].string == "inspect" { continue }
                 if name == "compact", callID.hasPrefix("compaction:") { continue }
                 switch ToolDisplayMetadata(name: name).transcriptStyle(target: call["arguments"]["target"].string,
                                                                         resultType: message["details"]["type"].string) {

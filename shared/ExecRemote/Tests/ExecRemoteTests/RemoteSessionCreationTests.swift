@@ -3,11 +3,10 @@ import ExecTranscript
 @testable import ExecRemote
 
 final class RemoteSessionCreationTests: XCTestCase {
-    func testCreationToolsFollowVisibleMacOrderWithSharedLabelsAndIcons() {
+    func testCreationQueriesOnlyConfigurableToolsWithSharedLabelsAndIcons() {
         XCTAssertEqual(RemoteSessionCreation.tools.map(\.id), [
-            "list_files", "read_file", "inspect_media", "search_text", "web_search", "fetch_content",
-            "show_file", "take_screenshot",
-            "edit_file", "generate_image", "annotate_screen", "shell"
+            "list_files", "read_file", "search_text", "inspect_media", "edit_file", "web_search", "fetch_content",
+            "show_file", "generate_image", "take_screenshot", "shell"
         ])
         XCTAssertFalse(RemoteSessionCreation.tools.contains { ["delegate", "wait"].contains($0.id) })
         for tool in RemoteSessionCreation.tools {

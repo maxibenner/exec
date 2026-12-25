@@ -5,8 +5,8 @@ final class SiteProjectionTests: XCTestCase {
     private let publication = UUID()
 
     private func project(_ path: String, root: RemoteJSON = .null, tool: String = "show_file", planStatus: String = "completed",
-                         duplicate: Bool = false, disabled: [String] = []) -> RemoteTranscriptRow.Site? {
-        let call: RemoteJSON = .object(["id": .string("call"), "name": .string(tool), "arguments": .object(["path": .string(path)])])
+                         duplicate: Bool = false, mode: String = "show", disabled: [String] = []) -> RemoteTranscriptRow.Site? {
+        let call: RemoteJSON = .object(["id": .string("call"), "name": .string(tool), "arguments": .object(["path": .string(path), "mode": .string(mode)])])
         let plan: RemoteJSON = .object(["id": .string("plan"), "role": .string("assistant"), "status": .string(planStatus), "calls": .array([call])])
         let details: RemoteJSON = .object(["type": .string("site"), "path": .string(path), "root": root, "preferredHeight": .number(315)])
         let result: RemoteJSON = .object(["id": .string(publication.uuidString), "callID": .string("call"), "role": .string("tool"),
@@ -34,6 +34,7 @@ final class SiteProjectionTests: XCTestCase {
         XCTAssertNil(project("javascript:alert(1)"))
         XCTAssertNil(project(url, disabled: ["show_file"]))
         XCTAssertNil(project(url, tool: "show_html"))
+        XCTAssertNil(project(url, mode: "inspect"))
         XCTAssertNil(project(url, planStatus: "running"))
         XCTAssertNil(project(url, duplicate: true))
     }
