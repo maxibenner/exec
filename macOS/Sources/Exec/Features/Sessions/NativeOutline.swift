@@ -129,8 +129,9 @@ private final class SidebarRowView: NSTableRowView {
     }
 
     override var interiorBackgroundStyle: NSView.BackgroundStyle {
-        if isTargetForDropOperation || (SidebarSelection.emphasized && showsSelection) { return .emphasized }
-        return super.interiorBackgroundStyle
+        // AppKit caches this style until its own selection or drop state changes.
+        // Our selection tints the hosted heading and disclosure directly.
+        isTargetForDropOperation ? .emphasized : super.interiorBackgroundStyle
     }
 
     override func drawBackground(in dirtyRect: NSRect) {
