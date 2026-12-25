@@ -240,7 +240,7 @@ actor CatalogRecoveryTransport: AgentTransport {
         try expect(library.defaultModel == "explicit-correction" && !library.automaticTitles)
         try expect(library.connectionError == nil)
         // Busy is not an authoritative read and cannot unblock even a new explicit save.
-        library.defaultAutoApproveTools = false
+        library.setDefaultPermissions(ToolPermissions(.readOnly))
         try await SessionLifecycleTests.wait("blocked library edit after Busy") { !library.hasRunningOperations }
         let blocked = await transport.patches
         try expect(blocked.count == 1)
@@ -255,7 +255,7 @@ actor CatalogRecoveryTransport: AgentTransport {
         await clock.advance()
         try await SessionLifecycleTests.wait("settled library recovery") { library.systemPrompt == "Another device's settled prompt" }
         for _ in 0..<200 { await Task.yield() }
-        try expect(library.defaultModel == "deepseek/test" && library.automaticTitles && library.defaultAutoApproveTools)
+        try expect(library.defaultModel == "deepseek/test" && library.automaticTitles && library.defaultPermissions[.editFiles] == .allow)
         let recovered = await transport.patches, reads = await transport.reads
         try expect(recovered.count == 1 && reads == 3) // Never replay the uncertain or intervening edits.
         try expect(library.connectionError == nil)
@@ -265,7 +265,7 @@ actor CatalogRecoveryTransport: AgentTransport {
         try expect(final.count == 2 && final[1] == .object(["automaticTitles": .bool(false)]))
         try await library.refreshSharedState()
         try expect(library.systemPrompt == "Another device's settled prompt" && library.defaultModel == "deepseek/test")
-        try expect(!library.automaticTitles && library.defaultAutoApproveTools)
+        try expect(!library.automaticTitles && library.defaultPermissions[.editFiles] == .allow)
         library.closePresentations()
         await api.changes.close()
     }

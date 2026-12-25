@@ -34,9 +34,9 @@ private actor ApprovalDecisionTransport: AgentTransport {
             // Warm the incremental reader. The failure must not depend on a future
             // state change to restore an approval whose authoritative value is unchanged.
             try await store.loadSession(id)
-            store.tools.resolveApproval(id: approvalID, approved: true)
+            store.tools.resolveApproval(id: approvalID, decision: .allowOnce)
             try await SessionLifecycleTests.wait("held approval decision") { await transport.waiting }
-            store.tools.resolveApproval(id: approvalID, approved: false)
+            store.tools.resolveApproval(id: approvalID, decision: .alwaysDeny)
             let before = await transport.responses.requests.filter { $0.path.contains("/sync") }.count
             var expectedID: UUID? = approvalID
             if outcome == "restore" { try store.apply(completed.decoded(AgentSnapshot.self)) }
@@ -65,6 +65,7 @@ private actor ApprovalDecisionTransport: AgentTransport {
             let decision = try JSONDecoder().decode(AgentJSON.self, from: decisions[0].body!)
             try expect(decision["operationID"].string == AgentIntegrationTests.operationID.uuidString.lowercased())
             try expect(decision["approvalID"].string == approvalID.uuidString.lowercased() && decision["approved"].bool)
+            try expect(decision["remember"] == .bool(false))
             if outcome == "pending" {
                 try store.apply(initial.decoded(AgentSnapshot.self))
                 try expect(store.tools.pendingApproval?.id == approvalID)
@@ -72,7 +73,7 @@ private actor ApprovalDecisionTransport: AgentTransport {
                 let unchanged = await transport.responses.requests.filter { $0.path == path + "/approvals" }
                 try expect(unchanged.count == 1)
                 // Only another explicit user decision is allowed to submit again.
-                store.tools.resolveApproval(id: approvalID, approved: false)
+                store.tools.resolveApproval(id: approvalID, decision: .alwaysDeny)
                 try await SessionLifecycleTests.wait("explicit approval correction") { store.tools.pendingApproval == nil }
                 let explicit = await transport.responses.requests.filter { $0.path == path + "/approvals" }
                 try expect(explicit.count == 2)

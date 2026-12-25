@@ -35,12 +35,13 @@ private actor SessionToolTransport: AgentTransport {
 @MainActor struct SessionToolSelectionTests {
     private let names = SessionTool.names
 
-    private func snapshot(disabled: [String]? = nil, state: String = "completed", child: Bool = false) throws -> AgentJSON {
+    private func snapshot(disabled: [String]? = nil, ask: [String]? = nil, state: String = "completed", child: Bool = false) throws -> AgentJSON {
         guard case .object(var fields) = try AgentIntegrationTests.fixture(state: state, result: state != "awaiting_approval"),
               case .object(var metadata) = fields["metadata"] else {
             throw CheckFailure(description: "Invalid session tool fixture")
         }
         if let disabled { metadata["disabledTools"] = .array(disabled.map { .string($0) }) }
+        if let ask { metadata["askTools"] = .array(ask.map(AgentJSON.string)) }
         if child {
             metadata["parent"] = .object([
                 "sessionId": .string(UUID().uuidString),
@@ -68,19 +69,19 @@ private actor SessionToolTransport: AgentTransport {
         let store = ChatStore(provider: provider)
         defer { store.closePresentation() }
         try expect(store.disabledTools.isEmpty && store.canSelectTools && !store.isSubagent)
-        for name in names {
-            store.setToolEnabled(name, false)
+        for capability in ToolCapability.allCases {
+            store.setPermission(capability, .off)
             await store.waitForPendingSave()
         }
         try expect(store.disabledTools == Set(names))
-        for name in names {
-            store.setToolEnabled(name, true)
+        for capability in ToolCapability.allCases {
+            store.setPermission(capability, .allow)
             await store.waitForPendingSave()
         }
         try expect(store.disabledTools.isEmpty && store.autoApproveTools)
-        let inherited = ChatStore(provider: provider, defaultAutoApproveTools: false, disabledTools: ["shell", "delegate"])
+        let inherited = ChatStore(provider: provider, defaultAutoApproveTools: false, disabledTools: ["shell", "future_tool"])
         defer { inherited.closePresentation() }
-        try expect(inherited.disabledTools == ["shell", "delegate"] && !inherited.autoApproveTools)
+        try expect(inherited.disabledTools == ["shell", "future_tool"] && !inherited.autoApproveTools)
         let requests = await transport.requests
         try expect(requests.isEmpty) // Local choices need neither a workspace nor a live connection.
     }
@@ -94,8 +95,8 @@ private actor SessionToolTransport: AgentTransport {
         try expect(store.disabledTools.isEmpty && store.canSelectTools)
         try store.apply(snapshot(disabled: names).decoded(AgentSnapshot.self))
         try expect(store.disabledTools == Set(names))
-        try store.apply(snapshot(disabled: ["web_search"]).decoded(AgentSnapshot.self))
-        try expect(store.disabledTools == ["web_search"])
+        try store.apply(snapshot(disabled: ["show_file"]).decoded(AgentSnapshot.self))
+        try expect(store.disabledTools == ["show_file"])
         try store.apply(snapshot(disabled: []).decoded(AgentSnapshot.self))
         try expect(store.disabledTools.isEmpty)
         try store.apply(snapshot(disabled: ["shell"]).decoded(AgentSnapshot.self))
@@ -114,7 +115,7 @@ private actor SessionToolTransport: AgentTransport {
         let path = AgentAPI.path(AgentIntegrationTests.conversationID)
         let created = try snapshot(disabled: ["edit_file", "shell"])
         await transport.saveNext(created)
-        store.setToolEnabled("shell", false)
+        store.setPermission(.terminal, .off)
         await store.waitForPendingSave()
         try expect(store.currentSessionID == AgentIntegrationTests.conversationID && !store.hasUnsavedChanges)
         try expect(store.disabledTools == ["edit_file", "shell"] && store.error == nil)
@@ -123,12 +124,14 @@ private actor SessionToolTransport: AgentTransport {
         guard let create = writes.first else { throw CheckFailure(description: "Missing session creation") }
         try expect(create.method == "POST" && create.path == "/v1/conversations")
         try expect(try disabledNames(in: create) == ["edit_file", "shell"])
+        let createBody = try JSONDecoder().decode(AgentJSON.self, from: create.body!)
+        try expect(createBody["askTools"] == .array([.string("generate_image"), .string("take_screenshot")]))
 
         // Replacement preserves other disabled tools; the last re-enable sends [], not omission.
         for disabled in [["edit_file"], []] as [[String]] {
             let saved = try snapshot(disabled: disabled)
             await transport.saveNext(saved)
-            store.setToolEnabled(disabled.isEmpty ? "edit_file" : "shell", true)
+            store.setPermission(disabled.isEmpty ? .editFiles : .terminal, .ask)
             await store.waitForPendingSave()
             // A snapshot reconciliation can hand the save to the idle command drain.
             try await waitForSave(store)
@@ -137,7 +140,7 @@ private actor SessionToolTransport: AgentTransport {
             guard let patch = writes.last else { throw CheckFailure(description: "Missing selection update") }
             try expect(patch.method == "PATCH" && patch.path == path)
             try expect(try disabledNames(in: patch) == Set(disabled))
-            let reopened = ChatStore(provider: provider, disabledTools: ["delegate"])
+            let reopened = ChatStore(provider: provider, disabledTools: ["future_tool"])
             defer { reopened.closePresentation() }
             try reopened.apply(saved.decoded(AgentSnapshot.self))
             try expect(reopened.disabledTools == Set(disabled))
@@ -153,6 +156,61 @@ private actor SessionToolTransport: AgentTransport {
         throw CheckFailure(description: "Timed out saving tool selection")
     }
 
+    func rememberedApprovalsMergeWithQueuedEdits() async throws {
+        for (decision, approved, remember) in [(ToolApprovalState.Decision.allowForSession, true, true),
+                                                (.alwaysDeny, false, true), (.allowOnce, true, false)] {
+            let transport = SessionToolTransport()
+            let store = ChatStore(provider: AgentAccounts(api: AgentAPI(transport: transport)))
+            defer { store.closePresentation() }
+            let initial = try snapshot(disabled: ["future"], ask: ["shell", "read_file"], state: "awaiting_approval")
+            try store.apply(initial.decoded(AgentSnapshot.self))
+            store.setPermission(.web, .ask)
+            if remember { store.setPermission(.terminal, approved ? .off : .allow) }
+            store.tools.resolveApproval(id: AgentIntegrationTests.approvalID, decision: decision)
+            try await SessionLifecycleTests.wait("approval acknowledged") { store.tools.pendingApproval == nil }
+            let requests = await transport.responses.requests
+            try expect(requests.count == 1 && requests[0].path.hasSuffix("/approvals"))
+            let body = try JSONDecoder().decode(AgentJSON.self, from: requests[0].body!)
+            try expect(body["approved"] == .bool(approved) && body["remember"] == .bool(remember))
+
+            let disabled = approved ? ["future"] : ["future", "shell"]
+            let ask = remember ? ["read_file"] : ["read_file", "shell"]
+            let saved = try snapshot(disabled: disabled, ask: ask + ToolCapability.web.tools)
+            await transport.saveNext(saved)
+            try store.apply(snapshot(disabled: disabled, ask: ask).decoded(AgentSnapshot.self))
+            try await waitForSave(store)
+            let writes = await transport.responses.requests.filter { $0.method == "PATCH" }
+            try expect(writes.count == 1 && store.error == nil)
+            let patch = try JSONDecoder().decode(AgentJSON.self, from: writes[0].body!)
+            try expect(patch["disabledTools"] == .array(disabled.sorted().map(AgentJSON.string)))
+            try expect(patch["askTools"] == .array((ask + ToolCapability.web.tools).sorted().map(AgentJSON.string)))
+            try expect(store.permissions.isMixed(.readFiles) && store.permissions[.web] == .ask)
+        }
+    }
+
+    func rememberedPermissionsSurvivePendingSettings() async throws {
+        let transport = FakeAgentTransport()
+        let store = ChatStore(provider: AgentAccounts(api: AgentAPI(transport: transport)))
+        defer { store.closePresentation() }
+        try store.apply(snapshot(ask: ["shell"], state: "running").decoded(AgentSnapshot.self))
+        store.systemPrompt = "Pending prompt"
+        store.scheduleSave()
+        let terminal = try snapshot(ask: [])
+        guard case .object(var saved) = terminal, case .object(var config) = saved["configuration"],
+              case .object(var settings) = config["settings"] else { throw CheckFailure(description: "Invalid fixture") }
+        settings["systemPrompt"] = .string(store.systemPrompt)
+        config["settings"] = .object(settings)
+        saved["configuration"] = .object(config)
+        let path = AgentAPI.path(AgentIntegrationTests.conversationID)
+        try await transport.reply(path + "/settings", .object(saved))
+        try await transport.reply(path, .object(saved))
+        try store.apply(terminal.decoded(AgentSnapshot.self))
+        try await waitForSave(store)
+        let writes = await transport.requests.filter { $0.method != "GET" }
+        try expect(writes.count == 1 && writes[0].path == path + "/settings")
+        try expect(store.askTools.isEmpty && store.permissions[.terminal] == .allow && store.error == nil)
+    }
+
     func activeSelectionsReconcileAtIdle() async throws {
         for (active, terminal) in [("running", "completed"), ("awaiting_approval", "interrupted"), ("cancelling", "failed")] {
             let transport = SessionToolTransport()
@@ -162,26 +220,26 @@ private actor SessionToolTransport: AgentTransport {
             try store.apply(initial)
             let approval = store.tools.pendingApproval?.id
             try expect(store.canSelectTools)
-            store.setToolEnabled("shell", true)
-            store.setToolEnabled("web_search", false)
-            store.setToolEnabled("shell", false) // Reconciles to disabled, not two queued mutations.
-            store.setToolEnabled("read_file", false)
-            store.setToolEnabled("read_file", true)
-            try expect(store.disabledTools == ["shell", "web_search"] && store.canSelectTools)
+            store.setPermission(.terminal, .ask)
+            store.setPermission(.previews, .off)
+            store.setPermission(.terminal, .off) // Reconciles to disabled, not two queued mutations.
+            store.setPermission(.images, .off)
+            store.setPermission(.images, .ask)
+            try expect(store.disabledTools == ["shell", "show_file"] && store.canSelectTools)
             try expect(!store.hasUnsavedChanges && !store.isSaving && store.error == nil)
             try store.apply(initial) // Streaming/approval snapshots must not overwrite the selection.
             await store.waitForPendingSave()
             let before = await transport.responses.requests
-            try expect(before.isEmpty && store.disabledTools == ["shell", "web_search"])
+            try expect(before.isEmpty && store.disabledTools == ["shell", "show_file"])
             try expect(store.tools.pendingApproval?.id == approval)
 
-            let saved = try snapshot(disabled: ["shell", "web_search"], state: terminal)
+            let saved = try snapshot(disabled: ["shell", "show_file"], state: terminal)
             await transport.saveNext(saved)
             var commandSawSelection = false
             store.whenIdle("after-selection") {
                 let writes = await transport.responses.requests.filter { $0.method == "PATCH" }
                 if writes.count == 1 {
-                    commandSawSelection = try self.disabledNames(in: writes[0]) == ["shell", "web_search"]
+                    commandSawSelection = try self.disabledNames(in: writes[0]) == ["shell", "show_file"]
                 }
             }
             try store.apply(snapshot(disabled: ["shell"], state: terminal).decoded(AgentSnapshot.self))
@@ -189,8 +247,8 @@ private actor SessionToolTransport: AgentTransport {
             let writes = await transport.responses.requests.filter { $0.method != "GET" }
             try expect(writes.count == 1 && commandSawSelection)
             try expect(writes[0].method == "PATCH" && writes[0].path == AgentAPI.path(initial.id))
-            try expect(try disabledNames(in: writes[0]) == ["shell", "web_search"])
-            try expect(store.disabledTools == ["shell", "web_search"] && !store.hasUnsavedChanges && store.error == nil)
+            try expect(try disabledNames(in: writes[0]) == ["shell", "show_file"])
+            try expect(store.disabledTools == ["shell", "show_file"] && !store.hasUnsavedChanges && store.error == nil)
         }
     }
 
@@ -199,10 +257,10 @@ private actor SessionToolTransport: AgentTransport {
         let store = ChatStore(provider: AgentAccounts(api: AgentAPI(transport: transport)))
         defer { store.closePresentation() }
         try store.apply(snapshot(disabled: ["shell"], state: "running").decoded(AgentSnapshot.self))
-        store.setToolEnabled("shell", true)
-        store.setToolEnabled("shell", false)
-        store.setToolEnabled("read_file", false)
-        store.setToolEnabled("read_file", true)
+        store.setPermission(.terminal, .ask)
+        store.setPermission(.terminal, .off)
+        store.setPermission(.images, .off)
+        store.setPermission(.images, .ask)
         let terminal = try snapshot(disabled: ["shell"])
         try await transport.reply(AgentAPI.path(AgentIntegrationTests.conversationID), terminal)
         try store.apply(terminal.decoded(AgentSnapshot.self))
@@ -217,26 +275,26 @@ private actor SessionToolTransport: AgentTransport {
         defer { store.closePresentation() }
         try store.apply(snapshot().decoded(AgentSnapshot.self))
         await transport.saveNext(try snapshot(disabled: ["shell"]), pause: true)
-        store.setToolEnabled("shell", false)
+        store.setPermission(.terminal, .off)
         for _ in 0..<200 {
             if await transport.isSavePaused { break }
             try await Task.sleep(for: .milliseconds(5))
         }
         let paused = await transport.isSavePaused
         let selectableWhileSaving = store.isSaving && store.canSelectTools
-        store.setToolEnabled("web_search", false)
-        store.setToolEnabled("shell", true)
-        store.setToolEnabled("read_file", false)
-        store.setToolEnabled("read_file", true)
-        await transport.saveNext(try snapshot(disabled: ["web_search"]))
+        store.setPermission(.previews, .off)
+        store.setPermission(.terminal, .ask)
+        store.setPermission(.images, .off)
+        store.setPermission(.images, .ask)
+        await transport.saveNext(try snapshot(disabled: ["show_file"]))
         await transport.resumeSave()
         await store.waitForPendingSave()
         try expect(paused && selectableWhileSaving)
         let writes = await transport.responses.requests.filter { $0.method != "GET" }
         try expect(writes.count == 2)
         try expect(try disabledNames(in: writes[0]) == ["shell"])
-        try expect(try disabledNames(in: writes[1]) == ["web_search"])
-        try expect(store.disabledTools == ["web_search"] && store.error == nil && !store.hasUnsavedChanges)
+        try expect(try disabledNames(in: writes[1]) == ["show_file"])
+        try expect(store.disabledTools == ["show_file"] && store.error == nil && !store.hasUnsavedChanges)
     }
 
     func failedSelectionSaveIsNotRetried() async throws {
@@ -244,14 +302,14 @@ private actor SessionToolTransport: AgentTransport {
         let store = ChatStore(provider: AgentAccounts(api: AgentAPI(transport: transport)))
         defer { store.closePresentation() }
         try store.apply(snapshot(state: "running").decoded(AgentSnapshot.self))
-        store.setToolEnabled("shell", false)
+        store.setPermission(.terminal, .off)
         await transport.fail(AgentAPI.path(AgentIntegrationTests.conversationID))
         let terminal = try snapshot().decoded(AgentSnapshot.self)
         try store.apply(terminal)
         try await waitForSave(store)
         try expect(store.hasUnsavedChanges && !store.canSelectTools && store.error != nil)
         try store.apply(terminal)
-        store.setToolEnabled("read_file", false)
+        store.setPermission(.images, .off)
         for _ in 0..<5 { await Task.yield() }
         let writes = await transport.requests.filter { $0.method != "GET" }
         try expect(writes.count == 1 && store.disabledTools == ["shell"])
@@ -264,8 +322,8 @@ private actor SessionToolTransport: AgentTransport {
             defer { store.closePresentation() }
             try store.apply(snapshot(disabled: ["shell"], state: state, child: true).decoded(AgentSnapshot.self))
             try expect(store.isSubagent && !store.canSelectTools)
-            store.setToolEnabled("shell", true)
-            store.setToolEnabled("web_search", false)
+            store.setPermission(.terminal, .ask)
+            store.setPermission(.previews, .off)
             await store.waitForPendingSave()
             try expect(store.disabledTools == ["shell"])
             let writes = await transport.requests.filter { $0.method != "GET" }
@@ -281,21 +339,21 @@ private actor SessionToolTransport: AgentTransport {
         let library = ChatLibrary(provider: AgentAccounts(api: AgentAPI(transport: transport)), preferences: preferences)
         defer { library.closePresentations() }
         let source = library.current
-        try source.apply(snapshot(disabled: ["shell", "delegate"]).decoded(AgentSnapshot.self))
+        try source.apply(snapshot(disabled: ["shell", "future_tool"]).decoded(AgentSnapshot.self))
         source.draft = "Keep this source draft"
         library.newConversation()
         let next = library.pendingNewConversation!
         await source.waitForPendingSave()
         await next.waitForPendingSave()
         try expect(library.current === source && next !== source && next.disabledTools == ["shell"] && next.canSelectTools)
-        next.setToolEnabled("read_file", false)
+        next.setPermission(.images, .off)
         await next.waitForPendingSave()
-        try expect(next.disabledTools == ["shell", "read_file"] && source.disabledTools == ["shell", "delegate"])
+        try expect(next.disabledTools == ["shell", "generate_image"] && source.disabledTools == ["shell", "future_tool"])
         library.newConversation()
         let fresh = library.pendingNewConversation!
         await fresh.waitForPendingSave()
         try expect(library.current === source && fresh !== next && fresh.disabledTools == ["shell"])
-        try expect(next.disabledTools == ["shell", "read_file"] && source.disabledTools == ["shell", "delegate"])
+        try expect(next.disabledTools == ["shell", "generate_image"] && source.disabledTools == ["shell", "future_tool"])
         try expect(source.workspace?.root.path == "/tmp" && source.currentSessionID == AgentIntegrationTests.conversationID)
         try expect(source.draft == "Keep this source draft" && source.error == nil && library.error == nil)
         try expect(library.openConversations.contains { $0 === source })

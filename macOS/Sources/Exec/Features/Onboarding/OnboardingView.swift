@@ -14,7 +14,7 @@ struct OnboardingView: View {
         var title: String {
             switch self {
             case .provider: "Connect a Provider"
-            case .tools: "Choose your default tools"
+            case .tools: "Choose default permissions"
             case .shortcuts: "Keyboard shortcuts"
             case .hint: "Hints"
             }

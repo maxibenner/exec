@@ -1,3 +1,6 @@
+#if canImport(ExecRemote)
+import ExecRemote
+#endif
 import Foundation
 import Observation
 
@@ -82,12 +85,17 @@ import Observation
     var defaultModel = "" { didSet { if defaultModel != oldValue { defaultEffort = nil }; saveDefaults() } }
     var defaultEffort: String? { didSet { saveDefaults() } }
     var automaticTitles = true { didSet { saveDefaults() } }
-    var defaultAutoApproveTools = true { didSet { saveDefaults() } }
-    private(set) var defaultDisabledTools: Set<String> = ["shell"] { didSet { saveDefaults() } }
-    func setDefaultToolEnabled(_ name: String, _ enabled: Bool) {
-        guard SessionTool.names.contains(name), defaultDisabledTools.contains(name) == enabled else { return }
-        if enabled { defaultDisabledTools.remove(name) }
-        else { defaultDisabledTools.insert(name) }
+    private(set) var defaultAutoApproveTools = true
+    private(set) var defaultDisabledTools: Set<String> = ["shell"]
+    private(set) var defaultAskTools: Set<String>?
+    var defaultPermissions: ToolPermissions {
+        ToolPermissions(disabled: defaultDisabledTools, ask: defaultAskTools, autoApprove: defaultAutoApproveTools)
+    }
+    func setDefaultPermissions(_ permissions: ToolPermissions) {
+        guard permissions != defaultPermissions else { return }
+        defaultDisabledTools = permissions.disabled
+        defaultAskTools = permissions.ask
+        saveDefaults()
     }
     var defaultSessionModel: ChatModel? { models.first { $0.id == defaultModel } ?? models.first }
     private var newConversationModel: String { defaultSessionModel?.id ?? defaultModel }
@@ -140,6 +148,7 @@ import Observation
         systemPrompt = config.settings.systemPrompt
         defaultAutoApproveTools = config.settings.autoApprove
         defaultDisabledTools = Set(config.defaultDisabledTools)
+        defaultAskTools = config.defaultAskTools.map(Set.init)
         restoringDefaults = false
         current = try makeConversation()
         openConversations = [current]
@@ -175,16 +184,16 @@ import Observation
                 let revision = defaultsRevision
                 let model = defaultModel.isEmpty ? nil : defaultModel
                 let effort = defaultEffort
-                let autoApprove = defaultAutoApproveTools
                 let titles = automaticTitles
                 let disabledTools = defaultDisabledTools.sorted()
+                let askTools = defaultAskTools?.sorted()
                 do {
                     try await sessions.update {
                         $0.defaultModel = model
                         $0.automaticTitles = titles
                         $0.defaultDisabledTools = disabledTools
                         $0.settings.effort = effort
-                        $0.settings.autoApprove = autoApprove
+                        $0.defaultAskTools = askTools
                     }
                 }
                 catch {
@@ -237,6 +246,9 @@ import Observation
 
     func completeOnboarding() -> Bool {
         guard hasConnectedProvider else { return false }
+        if current.currentSessionID == nil && !current.hasWorkspaceSelection && !current.hasUnsentDraft {
+            current.setPermissions(defaultPermissions)
+        }
         preferences.set(true, forKey: Self.onboardingKey)
         return true
     }
@@ -407,6 +419,7 @@ import Observation
         systemPrompt = config.settings.systemPrompt
         defaultAutoApproveTools = config.settings.autoApprove
         defaultDisabledTools = Set(config.defaultDisabledTools)
+        defaultAskTools = config.defaultAskTools.map(Set.init)
         restoringDefaults = false
         guard try await refreshCatalog() else { return false }
         guard !navigating else { return false }
@@ -1005,10 +1018,8 @@ import Observation
     }
 
     private func makeConversation(temporary: Bool = false) throws -> ChatStore {
-        // Keep unavailable names in shared defaults, but only submit this client's
-        // selectable tools when creating a session with an explicit selection.
         let conversation = ChatStore(provider: provider, defaultAutoApproveTools: defaultAutoApproveTools,
-                                     disabledTools: defaultDisabledTools.intersection(SessionTool.names), isTemporary: temporary)
+                                     disabledTools: defaultDisabledTools, askTools: defaultAskTools, isTemporary: temporary)
         conversation.installModels(models)
         conversation.selectedModel = newConversationModel
         conversation.selectedEffort = effectiveDefaultEffort

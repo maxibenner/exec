@@ -43,10 +43,7 @@ import Foundation
         try await transport.reply("/v1/conversations", .array([]))
         try await library.restore()
         try expect(library.defaultDisabledTools == ["shell"] && library.current.disabledTools == ["shell"])
-        library.setDefaultToolEnabled("inspect_file", false) // No independent setting.
-        library.setDefaultToolEnabled("not-a-tool", false)
-        library.setDefaultToolEnabled("shell", false)
-        library.setDefaultToolEnabled("read_file", true)
+        library.setDefaultPermissions(library.defaultPermissions)
         try expect(!library.accountBusy && library.defaultDisabledTools == ["shell"])
         library.newConversation()
         try expect(library.pendingNewConversation?.disabledTools == ["shell"])
@@ -75,7 +72,9 @@ import Foundation
         let roundtrip = try JSONDecoder().decode(AgentLibraryConfiguration.self, from: JSONEncoder().encode(decoded))
         try expect(roundtrip.defaultDisabledTools.isEmpty)
         try await transport.reply("/v1/library", allEnabled)
-        library.setDefaultToolEnabled("shell", true)
+        var permissions = library.defaultPermissions
+        permissions[.terminal] = .allow
+        library.setDefaultPermissions(permissions)
         try await waitForDefaults(library)
         try expect(library.defaultDisabledTools.isEmpty)
         try expect(existing.disabledTools == ["shell"] && pending.disabledTools == ["shell"])
@@ -83,7 +82,7 @@ import Foundation
         try expect(writes.count == 1)
         guard let patch = writes.first, let body = patch.body else { throw CheckFailure(description: "Missing library patch") }
         try expect(patch.method == "PATCH" && patch.path == "/v1/library")
-        try expect(try JSONDecoder().decode(AgentJSON.self, from: body) == .object(["defaultDisabledTools": .array([])]))
+        try expect(try JSONDecoder().decode(AgentJSON.self, from: body) == .object(["defaultDisabledTools": .array([]), "defaultAskTools": .array([])]))
         library.newConversation()
         try expect(library.pendingNewConversation?.disabledTools.isEmpty == true)
 
@@ -94,15 +93,16 @@ import Foundation
         reopened.newConversation()
         try expect(reopened.pendingNewConversation?.disabledTools.isEmpty == true)
 
-        for (name, enabled, disabled) in [
-            ("edit_file", false, ["edit_file"]),
-            ("show_file", false, ["edit_file", "show_file"]),
-            ("edit_file", true, ["show_file"]),
-            ("inspect_media", false, ["inspect_media", "show_file"]),
-            ("inspect_media", true, ["show_file"])
+        for (capability, permission, disabled) in [
+            (ToolCapability.editFiles, ToolPermission.off, ["edit_file"]),
+            (.previews, .off, ["edit_file", "show_file"]),
+            (.editFiles, .allow, ["show_file"]),
+            (.images, .off, ["generate_image", "show_file"]),
+            (.images, .allow, ["show_file"])
         ] {
             try await transport.reply("/v1/library", configuration(disabled))
-            reopened.setDefaultToolEnabled(name, enabled)
+            permissions[capability] = permission
+            reopened.setDefaultPermissions(permissions)
             try await waitForDefaults(reopened)
             guard let body = await transport.requests.last(where: { $0.method == "PATCH" })?.body else {
                 throw CheckFailure(description: "Missing default selection patch")
@@ -113,11 +113,41 @@ import Foundation
             try expect(reopened.pendingNewConversation?.disabledTools == Set(disabled))
         }
         let session = reopened.pendingNewConversation!
-        session.setToolEnabled("edit_file", false)
-        session.setToolEnabled("show_file", true)
+        session.setPermission(.editFiles, .off)
+        session.setPermission(.previews, .allow)
         await session.waitForPendingSave()
         try expect(session.disabledTools == ["edit_file"] && reopened.defaultDisabledTools == ["show_file"])
         try expect(reopened.current.disabledTools.isEmpty) // Existing session selection is independent.
+    }
+
+    func askDefaultsRoundTripWithoutChangingMixedTools() async throws {
+        let transport = FakeAgentTransport()
+        let suite = "exec-ask-defaults-\(UUID())", preferences = UserDefaults(suiteName: suite)!
+        let library = ChatLibrary(provider: AgentAccounts(api: AgentAPI(transport: transport)), preferences: preferences)
+        defer { library.closePresentations(); preferences.removePersistentDomain(forName: suite) }
+        var config = AgentLibraryConfiguration()
+        config.settings.autoApprove = false
+        config.defaultDisabledTools = ["future", "read_file", "shell"]
+        config.defaultAskTools = ["fetch_content", "future_ask"]
+        try await transport.reply("/v1/library", try JSONDecoder().decode(AgentJSON.self, from: JSONEncoder().encode(config)))
+        try await transport.reply("/v1/providers", .array([]))
+        try await transport.reply("/v1/conversations", .array([]))
+        try await library.restore()
+        var desired = library.defaultPermissions
+        try expect(desired.isMixed(.readFiles) && desired.isMixed(.web) && desired[.editFiles] == .allow)
+        desired[.previews] = .ask
+        config.defaultAskTools = ["fetch_content", "future_ask", "show_file"]
+        try await transport.reply("/v1/library", try JSONDecoder().decode(AgentJSON.self, from: JSONEncoder().encode(config)))
+        library.setDefaultPermissions(desired)
+        try await waitForDefaults(library)
+        let writes = await transport.requests.filter { $0.method == "PATCH" }
+        try expect(writes.count == 1)
+        let patch = try JSONDecoder().decode(AgentJSON.self, from: writes[0].body!)
+        try expect(patch == .object(["defaultAskTools": .array(desired.ask.sorted().map(AgentJSON.string))]))
+        try await library.refreshSharedState()
+        library.newConversation()
+        try expect(library.pendingNewConversation?.permissions == desired)
+        try expect(library.current.permissions[.previews] == .allow)
     }
 
     func sharedDefaultsOnlyAffectFutureConversations() async throws {
@@ -145,7 +175,7 @@ import Foundation
             try expect(library.current === existing && existing.disabledTools.isEmpty)
             try expect(existing.draft == "Keep my draft" && pending.disabledTools == ["shell"])
             library.newConversation()
-            try expect(library.pendingNewConversation?.disabledTools == Set(disabled).intersection(SessionTool.names))
+            try expect(library.pendingNewConversation?.disabledTools == Set(disabled).subtracting(["delegate"]))
         }
         let writes = await transport.requests.filter { $0.method != "GET" }
         try expect(writes.isEmpty)

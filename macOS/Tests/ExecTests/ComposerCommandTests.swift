@@ -4,8 +4,8 @@ struct ComposerCommandTests {
     func recognizesOnlyLeadingCommands() throws {
         let root = try unwrap(ComposerCommand("/"))
         try expect(root.page == nil && root.query.isEmpty)
-        let partial = try unwrap(ComposerCommand("/app"))
-        try expect(partial.page == nil && partial.query == "app")
+        let partial = try unwrap(ComposerCommand("/com"))
+        try expect(partial.page == nil && partial.query == "com")
         let model = try unwrap(ComposerCommand("/model gpt"))
         try expect(model.page == .model && model.query == "gpt")
         let effort = try unwrap(ComposerCommand("/effort"))
@@ -24,12 +24,10 @@ struct ComposerCommandTests {
             }
         }
         try expect(ComposerCommand.Page.effort.matches("r"))
-        try expect(ComposerCommand.Page.approve.matches("auto"))
         try expect(ComposerCommand("/compact")?.page == .compact)
-        try expect(!ComposerCommand.Page.approve.hasOptions && !ComposerCommand.Page.compact.hasOptions)
+        try expect(!ComposerCommand.Page.compact.hasOptions)
         try expect(ComposerCommand.Page.model.hasOptions && ComposerCommand.Page.effort.hasOptions)
-        let approve = try unwrap(ComposerCommand("/approve off"))
-        try expect(approve.page == .approve && approve.query == "off")
+        try expect(ComposerCommand("/approve off") == nil && ComposerCommand("/auto-approve") == nil)
         for draft in ["/clear", "/CLEAR", "/clear   "] {
             let clear = try unwrap(ComposerCommand(draft))
             try expect(clear.page == .clear && clear.query.isEmpty)

@@ -3,6 +3,14 @@ import Observation
 
 /// Presentation of a single Rust-owned approval. No tool execution or local auto-approval.
 @MainActor @Observable final class ToolApprovalState {
+    enum Decision: String {
+        case alwaysDeny = "Always deny"
+        case allowForSession = "Allow for session"
+        case allowOnce = "Allow once"
+
+        var approved: Bool { self != .alwaysDeny }
+        var remember: Bool { self != .allowOnce }
+    }
     struct Approval: Identifiable {
         let id: UUID
         enum Kind { case shell, edit, screenshot, other }
@@ -15,7 +23,7 @@ import Observation
     private(set) var pendingApproval: Approval?
     private var operationID: UUID?
     private var resolving = false
-    var resolve: ((UUID, UUID, Bool) async throws -> Void)?
+    var resolve: ((UUID, UUID, Bool, Bool) async throws -> Void)?
     var reportError: ((String) -> Void)?
 
     func apply(_ approval: AgentApproval?) throws {
@@ -47,13 +55,13 @@ import Observation
                                    directory: approval.workspace.map { URL(fileURLWithPath: $0) },
                                    filePath: filePath, timeoutSeconds: timeout)
     }
-    func resolveApproval(id: UUID, approved: Bool) {
+    func resolveApproval(id: UUID, decision: Decision) {
         guard !resolving, pendingApproval?.id == id, let operationID, let resolve else { return }
         resolving = true
         Task {
             defer { resolving = false }
             do {
-                try await resolve(operationID, id, approved)
+                try await resolve(operationID, id, decision.approved, decision.remember)
                 // Hide only an acknowledged decision, without fabricating a tool outcome.
                 if pendingApproval?.id == id { pendingApproval = nil }
             } catch {

@@ -1,3 +1,6 @@
+#if canImport(ExecRemote)
+import ExecRemote
+#endif
 import Foundation
 import Observation
 import CryptoKit
@@ -179,7 +182,9 @@ import CryptoKit
             !workspaceChosen && currentSessionID == nil && messages.isEmpty
     }
     private(set) var autoApproveTools: Bool
-    private(set) var disabledTools: Set<String>
+    private(set) var permissions: ToolPermissions
+    var disabledTools: Set<String> { permissions.disabled }
+    var askTools: Set<String> { permissions.ask }
     var isSubagent: Bool { snapshot?.metadata.parent != nil }
     var canSelectTools: Bool {
         canRequestCommands && !isSubagent && !deletedRemotely && !deletionPending && !hasUnsavedChanges
@@ -305,20 +310,21 @@ import CryptoKit
     private var sleepActivity: NSObjectProtocol?
 
     init(provider: any ChatProvider, workspace: Workspace? = nil, defaultAutoApproveTools: Bool = true, disabledTools: Set<String> = [],
-         isTemporary: Bool = false, sleepPrevention: SessionSleepPrevention = .system,
+         askTools: Set<String>? = nil, isTemporary: Bool = false, sleepPrevention: SessionSleepPrevention = .system,
          observationSleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
         self.provider = provider
         self.isTemporary = isTemporary
         self.workspace = workspace
         self.autoApproveTools = defaultAutoApproveTools
-        self.disabledTools = disabledTools
+        self.permissions = ToolPermissions(disabled: disabledTools, ask: askTools, autoApprove: defaultAutoApproveTools)
         self.sleepPrevention = sleepPrevention
         self.observationSleep = observationSleep
-        tools.resolve = { [weak self] operation, approval, approved in
+        tools.resolve = { [weak self] operation, approval, approved, remember in
             guard let self, let id = self.currentSessionID else { return }
             do {
                 _ = try await self.api.request("POST", AgentAPI.path(id, "/approvals"), .object([
-                    "operationID": .string(operation.uuidString.lowercased()), "approvalID": .string(approval.uuidString.lowercased()), "approved": .bool(approved)]))
+                    "operationID": .string(operation.uuidString.lowercased()), "approvalID": .string(approval.uuidString.lowercased()),
+                    "approved": .bool(approved), "remember": .bool(remember)]))
             } catch {
                 // The decision may have committed. Refresh even an unchanged approval
                 // through a fresh authoritative reader; never resend the decision.
@@ -350,40 +356,19 @@ import CryptoKit
         AgentSettings(systemPrompt: systemPrompt, autoApprove: autoApproveTools,
                       effort: selectedEffort, searchModel: effectiveSearchModel)
     }
-    func setToolEnabled(_ name: String, _ enabled: Bool) {
-        guard canSelectTools, SessionTool.names.contains(name), disabledTools.contains(name) == enabled else { return }
-        // Keep the latest selection, not a queue of toggles. The existing configuration
-        // drain persists it after the active operation and before the next command/turn.
-        if enabled { disabledTools.remove(name) }
-        else { disabledTools.insert(name) }
+    func setPermissions(_ value: ToolPermissions) {
+        guard canSelectTools, permissions != value else { return }
+        permissions = value
         scheduleSave()
     }
-    var canSetAutoApproveTools: Bool {
-        canRequestCommands && !deletedRemotely && !deletionPending && !hasUnsavedChanges &&
-            !submitting && !isStopping && !isSaving && saveTask == nil && commandTask == nil && clearTask == nil
+    func setPermission(_ capability: ToolCapability, _ permission: ToolPermission) {
+        var edited = permissions
+        edited[capability] = permission
+        setPermissions(edited)
     }
-    func setAutoApproveTools(_ enabled: Bool) {
-        guard canSetAutoApproveTools, enabled != autoApproveTools else { return }
-        guard let id = currentSessionID else {
-            autoApproveTools = enabled
-            scheduleSave()
-            return
-        }
-        isSaving = true
-        saveTask = Task {
-            defer { isSaving = false; saveTask = nil; drainCommands() }
-            do {
-                _ = try await api.request("PUT", AgentAPI.path(id, "/auto-approve"), .object(["autoApprove": .bool(enabled)]))
-            } catch {
-                self.error = "Could not change Auto mode: \(error.localizedDescription)"
-            }
-            // The response (or a lost acknowledgement) never replaces live tool or
-            // transcript state. Confirm by reading; never resend the mutation.
-            guard !commandsClosed, !deletedRemotely, !deletionPending, !isStopping, !isRestoringSession,
-                  currentSessionID == id else { return }
-            do { try await resynchronize(id) }
-            catch { self.error = self.error ?? "Could not confirm Auto mode: \(error.localizedDescription)" }
-        }
+    private var permissionOverrides: [String: AgentJSON] {
+        guard let snapshot, snapshot.permissions != permissions, case .object(let patch) = permissions.patch else { return [:] }
+        return patch
     }
     private var canReconcileQueuedInput: Bool {
         canRequestCommands && !deletedRemotely && !deletionPending && !isStopping
@@ -448,7 +433,6 @@ import CryptoKit
         guard currentSessionID != nil || workspaceChosen || commitInheritedWorkspace || allowInheritedWorkspace else { return }
         var desiredSettings = settings
         let desiredModel = selectedModel
-        let desiredDisabledTools = disabledTools
         pauseObservation()
         transcriptReader = nil
         defer { observe() }
@@ -458,16 +442,17 @@ import CryptoKit
                     let value = try await api.request("PUT", AgentAPI.path(id, "/model"), .object(["model": .string(desiredModel)]))
                     try apply(value.decoded(AgentSnapshot.self), preserveSettings: true)
                 }
-                // Auto is not a queued local preference for an existing session.
+                // Keep the backend’s legacy fallback; permission changes belong in metadata.
                 desiredSettings.autoApprove = autoApproveTools
                 if snapshot?.configuration.settings != desiredSettings {
                     let value = try await api.send("PUT", AgentAPI.path(id, "/settings"), body: desiredSettings)
                     try apply(value.decoded(AgentSnapshot.self), preserveSettings: true)
                 }
-                if Set(snapshot?.metadata.disabledTools ?? []) != desiredDisabledTools {
-                    let value = try await api.request("PATCH", AgentAPI.path(id), .object([
-                        "disabledTools": .array(desiredDisabledTools.sorted().map { .string($0) })]))
-                    try apply(value.decoded(AgentSnapshot.self), preserveSettings: true)
+                let overrides = permissionOverrides
+                if !overrides.isEmpty {
+                    let submitted = permissions
+                    let value = try await api.request("PATCH", AgentAPI.path(id), .object(overrides))
+                    try apply(.direct(value.decoded(AgentSnapshot.self)), preserveSettings: true, submitted: submitted)
                 }
             } else {
                 struct Create: Encodable {
@@ -475,16 +460,18 @@ import CryptoKit
                     let workspace: AgentJSON // Encode an explicit null, never omit the key.
                     let settings: AgentSettings
                     let disabledTools: [String]
+                    let askTools: [String]
                     let temporary: Bool?
                 }
+                let submitted = permissions
                 let value = try await api.send("POST", "/v1/conversations", body: Create(
                     model: desiredModel, workspace: workspace.map { .string($0.root.path) } ?? .null, settings: desiredSettings,
-                    disabledTools: desiredDisabledTools.sorted(), temporary: isTemporary ? true : nil))
-                try apply(value.decoded(AgentSnapshot.self), preserveSettings: true)
+                    disabledTools: submitted.disabled.sorted(), askTools: submitted.ask.sorted(), temporary: isTemporary ? true : nil))
+                try apply(.direct(value.decoded(AgentSnapshot.self)), preserveSettings: true, submitted: submitted)
             }
             // Auto follows the acknowledgement, so it isn't a local edit to save again.
             desiredSettings.autoApprove = autoApproveTools
-            settingsDirty = settings != desiredSettings || selectedModel != desiredModel || disabledTools != desiredDisabledTools
+            settingsDirty = settings != desiredSettings || selectedModel != desiredModel || !permissionOverrides.isEmpty
             hasUnsavedChanges = false
             if settingsDirty { try await persistConfiguration() }
         } catch {
@@ -635,7 +622,7 @@ import CryptoKit
     @discardableResult func apply(_ state: AgentTranscriptState) throws -> ProjectionChange {
         try apply(.sync(state), preserveSettings: false)
     }
-    private func apply(_ source: SnapshotSource, preserveSettings: Bool) throws -> ProjectionChange {
+    @discardableResult private func apply(_ source: SnapshotSource, preserveSettings: Bool, submitted: ToolPermissions? = nil) throws -> ProjectionChange {
         let value = source.value, predecessor = projectedVersion
         projectedVersion = nil // Never bless a rejected, partial, or only partially projected snapshot.
         if let id = currentSessionID, id != value.id { throw ExecError("The backend returned a different conversation.") }
@@ -656,6 +643,13 @@ import CryptoKit
             if !value.pendingInput.isEmpty || !queuedMessages.isEmpty { updateQueuedMessages(from: value) }
             change = .reconstructed
         }
+        // Compare with the submitted value on acknowledgements so a second edit
+        // (including a reversion) made during the request is not lost.
+        if let base = submitted ?? (settingsDirty ? snapshot?.permissions : nil) {
+            permissions = value.permissions.mergingEdits(from: base, to: permissions)
+        } else {
+            permissions = value.permissions
+        }
         received = source
         currentSessionID = value.id
         if !commandsClosed { conversationImages.direct.connect(value.id, transport: api.transport) }
@@ -665,7 +659,6 @@ import CryptoKit
             selectedEffort = value.configuration.settings.effort
             systemPrompt = value.configuration.settings.systemPrompt
             searchModel = value.configuration.settings.searchModel ?? ""
-            disabledTools = Set(value.metadata.disabledTools ?? [])
         }
         // Live policy follows authoritative state even while idle-only edits are queued.
         autoApproveTools = value.configuration.settings.autoApprove
@@ -1071,20 +1064,17 @@ import CryptoKit
     }
     var canRequestFork: Bool { canFork }
     var canFork: Bool { canRequestCommands && !deletedRemotely && !isSaving && !hasUnsavedChanges && currentSessionID != nil }
-    // Omit unchanged fields so the backend inherits its current source snapshot, including live Auto mode.
+    // Omit unchanged fields so the backend inherits its latest source snapshot.
     private var pendingForkOverrides: [String: AgentJSON] {
         guard let snapshot else { return [:] }
         let saved = snapshot.configuration.settings
-        var overrides: [String: AgentJSON] = [:]
+        var overrides = permissionOverrides
         let modelChanged = selectedModel != snapshot.model
         if modelChanged { overrides["model"] = .string(selectedModel) }
         if selectedEffort != saved.effort { overrides["effort"] = selectedEffort.map { .string($0) } ?? .null }
         if systemPrompt != saved.systemPrompt { overrides["systemPrompt"] = .string(systemPrompt) }
         if modelChanged || searchModel != (saved.searchModel ?? ""), effectiveSearchModel != saved.searchModel {
             overrides["searchModel"] = effectiveSearchModel.map { .string($0) } ?? .null
-        }
-        if disabledTools != Set(snapshot.metadata.disabledTools ?? []) {
-            overrides["disabledTools"] = .array(disabledTools.sorted().map { .string($0) })
         }
         return overrides
     }

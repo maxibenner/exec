@@ -244,7 +244,6 @@ struct ComposerEventTests {
             return (editor, footer, rowTop - lineHeight / 2)
         }
 
-        var footerBounds: CGRect? { findEditor(host).map { composerFrames(for: $0).footer } }
 
         func clickFooter(_ title: String, after preceding: [String] = []) async throws {
             let frames = composerFrames(for: try editor())
@@ -436,28 +435,7 @@ struct ComposerEventTests {
         panel.draft = draft
         try await h.settle()
 
-        // Auto uses the mode mutation directly, without touching the draft or opening a page.
-        let snapshot = try AgentIntegrationTests.fixture(state: "running", result: true)
-        guard case .object(var enabled) = snapshot, case .object(var config) = enabled["configuration"],
-              case .object(var settings) = config["settings"] else { throw CheckFailure(description: "Expected fixture settings") }
-        settings["autoApprove"] = .bool(true)
-        config["settings"] = .object(settings)
-        enabled["configuration"] = .object(config)
-        let path = AgentAPI.path(AgentIntegrationTests.conversationID)
         try await h.blur()
-        let footerBounds = h.footerBounds
-        try await h.transport.reply(path, .object(enabled))
-        try await h.clickFooter("Auto off", after: ["Active model", "Medium"])
-        await panel.current.waitForPendingSave()
-        try h.check(panel.autoApproveTools && panel.draft == draft && !h.model.focused && h.paletteFrame == nil,
-                    "Auto should turn on without opening the palette or replacing the draft")
-        try h.check(h.footerBounds == footerBounds, "The system-arrow region must not change when Auto turns on")
-        try await h.transport.reply(path, snapshot)
-        try await h.clickFooter("Auto on", after: ["Active model", "Medium"])
-        await panel.current.waitForPendingSave()
-        try h.check(!panel.autoApproveTools && panel.draft == draft && h.paletteFrame == nil, "Auto should toggle back off")
-        try h.check(h.footerBounds == footerBounds, "The system-arrow region must not change when Auto turns off")
-
         // Open from a genuinely unfocused editor and press Return on the active model, which starts offscreen.
         try await h.openFooterPicker("Active model")
         let modelIDs = h.paletteOptionIDs

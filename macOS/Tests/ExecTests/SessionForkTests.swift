@@ -92,15 +92,15 @@ private actor ForkSnapshotTransport: AgentTransport {
         try expect(store.systemPrompt == expected.configuration.settings.systemPrompt)
         try expect(store.searchModel == (expected.configuration.settings.searchModel ?? ""))
         try expect(store.autoApproveTools == expected.configuration.settings.autoApprove)
-        try expect(store.disabledTools == Set(expected.metadata.disabledTools ?? []))
+        try expect(store.permissions == expected.permissions)
         try expect(store.messages == expected.transcript(images: [:], pendingIDs: &pendingIDs))
         try expect(store.contextUsage == expected.contextUsage && !store.needsInitialWorkspaceSelection)
         try expect(store.error == nil && !store.hasUnsavedChanges)
     }
 
     func forkPreservesReturnedSnapshotInsteadOfDefaults() async throws {
-        let sourceSnapshot = try snapshot(id: sourceID, settings: sourceSettings, disabled: ["shell", "delegate"])
-        let forkSnapshot = try snapshot(id: forkID, settings: sourceSettings, disabled: ["shell", "delegate"])
+        let sourceSnapshot = try snapshot(id: sourceID, settings: sourceSettings, disabled: ["shell", "show_file"])
+        let forkSnapshot = try snapshot(id: forkID, settings: sourceSettings, disabled: ["shell", "show_file"])
         let sourcePath = AgentAPI.path(sourceID), forkPath = AgentAPI.path(forkID)
         let transport = ForkSnapshotTransport(sourcePath: sourcePath, forkPath: forkPath, source: sourceSnapshot, fork: forkSnapshot)
         let suite = "exec-fork-snapshot-\(UUID())"
@@ -182,7 +182,7 @@ private actor ForkSnapshotTransport: AgentTransport {
             settings.effort = "high"
             settings.systemPrompt = "Pending session prompt"
             settings.searchModel = "openai/pending-search"
-            let disabled = scheduled ? ["shell", "delegate"] : ["shell"]
+            let disabled = scheduled ? ["shell", "show_file"] : ["shell"]
             let saved = try snapshot(id: sourceID, model: "openai/updated", settings: settings, disabled: disabled)
             let copied = try snapshot(id: forkID, model: "openai/updated", settings: settings, disabled: disabled)
             let sourcePath = AgentAPI.path(sourceID), forkPath = AgentAPI.path(forkID)
@@ -201,7 +201,7 @@ private actor ForkSnapshotTransport: AgentTransport {
             source.selectedEffort = settings.effort
             source.systemPrompt = settings.systemPrompt
             source.searchModel = settings.searchModel!
-            if scheduled { source.setToolEnabled("delegate", false) }
+            if scheduled { source.setPermission(.previews, .off) }
             // Also cover direct model/effort edits with no scheduled save task to await.
             library.forkConversation(source)
             await library.waitForNavigation()
@@ -226,7 +226,7 @@ private actor ForkSnapshotTransport: AgentTransport {
 
     private func withActiveSource(returning fork: AgentJSON,
                                   _ run: @MainActor (ChatLibrary, ForkSnapshotTransport) async throws -> Void) async throws {
-        let initial = try snapshot(id: sourceID, settings: sourceSettings, disabled: ["delegate"], state: "awaiting_approval")
+        let initial = try snapshot(id: sourceID, settings: sourceSettings, disabled: ["show_file"], state: "awaiting_approval")
         let transport = ForkSnapshotTransport(sourcePath: AgentAPI.path(sourceID), forkPath: AgentAPI.path(forkID), source: initial, fork: fork)
         let suite = "exec-fork-active-\(UUID())"
         let preferences = UserDefaults(suiteName: suite)!
@@ -253,7 +253,7 @@ private actor ForkSnapshotTransport: AgentTransport {
     func activeForkInheritsCurrentSettingsWhenPickerEditsAreReverted() async throws {
         var current = sourceSettings
         current.autoApprove = true // The policy changed on the backend since the source's last read.
-        let copied = try snapshot(id: forkID, settings: current, disabled: ["delegate"])
+        let copied = try snapshot(id: forkID, settings: current, disabled: ["show_file"])
         try await withActiveSource(returning: copied) { library, transport in
             let panel = ChatPanel(library: library, conversation: library.current)
             panel.selectedEffort = "high"
@@ -265,9 +265,9 @@ private actor ForkSnapshotTransport: AgentTransport {
 
     func activeForkCopiesQueuedPickerSettingsWithoutSavingSource() async throws {
         let model = "openai/updated", search = "openai/queued-search"
-        // The reply, not the source picker, supplies the fork's live Auto policy.
+        // The reply supplies the fork’s legacy fallback.
         let settings = AgentSettings(systemPrompt: "Queued prompt", autoApprove: true, effort: "high", searchModel: search)
-        let copied = try snapshot(id: forkID, model: model, settings: settings, disabled: ["read_file"])
+        let copied = try snapshot(id: forkID, model: model, settings: settings, disabled: ["generate_image"])
         try await withActiveSource(returning: copied) { library, transport in
             let source = library.current
             let panel = ChatPanel(library: library, conversation: source)
@@ -277,12 +277,13 @@ private actor ForkSnapshotTransport: AgentTransport {
             panel.selectedEffort = settings.effort
             source.systemPrompt = settings.systemPrompt
             source.searchModel = search
-            source.setToolEnabled("delegate", true)
-            source.setToolEnabled("read_file", false)
+            source.setPermission(.previews, .allow)
+            source.setPermission(.images, .off)
 
             let fork = try await forkActiveSource(in: library, transport: transport, expecting: [
                 "model": .string(model), "effort": .string("high"), "systemPrompt": .string(settings.systemPrompt),
-                "searchModel": .string(search), "disabledTools": .array([.string("read_file")])])
+                "searchModel": .string(search), "disabledTools": .array([.string("generate_image")]),
+                "askTools": .array([.string("edit_file"), .string("shell"), .string("take_screenshot")])])
             try expectSnapshot(fork, copied)
             try expect(!fork.hasUnsentDraft && fork.tools.pendingApproval == nil)
             try expect(library.openConversations.contains { $0 === source } && source.currentSessionID == sourceID)
@@ -290,7 +291,7 @@ private actor ForkSnapshotTransport: AgentTransport {
             try expect(source.messages == messages && source.draft == "Continue in the source" && source.error == nil)
             try expect(source.selectedModel == model && source.selectedEffort == settings.effort)
             try expect(source.systemPrompt == settings.systemPrompt && source.searchModel == search)
-            try expect(source.disabledTools == ["read_file"] && source.autoApproveTools == sourceSettings.autoApprove)
+            try expect(source.disabledTools == ["generate_image"] && source.autoApproveTools == sourceSettings.autoApprove)
         }
     }
 
@@ -298,20 +299,20 @@ private actor ForkSnapshotTransport: AgentTransport {
         var cleared = sourceSettings
         cleared.effort = nil
         cleared.searchModel = nil
-        let copied = try snapshot(id: forkID, settings: cleared, disabled: ["delegate"])
+        let copied = try snapshot(id: forkID, settings: cleared, disabled: ["show_file"])
         try await withActiveSource(returning: copied) { library, transport in
             let source = library.current
             ChatPanel(library: library, conversation: source).selectedEffort = nil
             source.searchModel = ""
-            source.setToolEnabled("delegate", true)
-            source.setToolEnabled("delegate", false) // Back to the saved selection; omit it from the patch.
+            source.setPermission(.previews, .allow)
+            source.setPermission(.previews, .off) // Back to the saved selection; omit it from the patch.
             let fork = try await forkActiveSource(in: library, transport: transport, expecting: ["effort": .null, "searchModel": .null])
             try expectSnapshot(fork, copied)
 
             // Finishing the original turn, without any further picker action, drains the same clears once.
             let settingsPath = AgentAPI.path(sourceID, "/settings")
-            await transport.save(try snapshot(id: sourceID, settings: cleared, disabled: ["delegate"]), at: settingsPath)
-            try source.apply(snapshot(id: sourceID, settings: sourceSettings, disabled: ["delegate"]).decoded(AgentSnapshot.self))
+            await transport.save(try snapshot(id: sourceID, settings: cleared, disabled: ["show_file"]), at: settingsPath)
+            try source.apply(snapshot(id: sourceID, settings: sourceSettings, disabled: ["show_file"]).decoded(AgentSnapshot.self))
             let clock = ContinuousClock()
             let deadline = clock.now.advanced(by: .seconds(2))
             while source.busy && clock.now < deadline { await Task.yield() }

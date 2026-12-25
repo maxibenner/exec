@@ -126,13 +126,13 @@ import os
         try await transport.reply(path, response(true, reason: "Video requires FFmpeg and ffprobe.", names: [media]))
         let statuses = try await api.toolAvailability(query)
         try expect(statuses[media]?.available == true && statuses[media]?.videoRequiresFFmpeg == true)
-        store.setToolEnabled(media, false)
+        store.setPermission(.readFiles, .off)
         await store.waitForPendingSave()
-        try expect(store.disabledTools == [media])
+        try expect(store.disabledTools == Set(ToolCapability.readFiles.tools))
         for reason in [nil, "Unrelated advisory"] as [String?] {
             try await transport.reply(path, response(true, reason: reason, names: [media]))
             let refreshed = try await api.toolAvailability(query)
-            try expect(refreshed[media]?.videoRequiresFFmpeg == false && store.disabledTools == [media])
+            try expect(refreshed[media]?.videoRequiresFFmpeg == false && store.disabledTools == Set(ToolCapability.readFiles.tools))
         }
     }
 
@@ -207,12 +207,12 @@ import os
             // Metadata does not rewrite saved choices. These are programmatic
             // settings changes, not UI clicks: unavailable session rows are disabled.
             // No conversation is created merely to inspect or change a local choice.
-            store.setToolEnabled("web_search", false)
-            store.setToolEnabled("shell", true)
+            store.setPermission(.web, .off)
+            store.setPermission(.terminal, .ask)
             await store.waitForPendingSave()
-            try expect(store.disabledTools == ["web_search"] && store.canSelectTools)
+            try expect(store.disabledTools == Set(ToolCapability.web.tools) && store.canSelectTools)
             try expect(observer.status(for: "web_search", query: query)?.available == false)
-            store.setToolEnabled("web_search", true)
+            store.setPermission(.web, .allow)
             await store.waitForPendingSave()
             try expect(store.disabledTools.isEmpty)
             let requests = await transport.responses.requests
@@ -336,15 +336,15 @@ import os
             } onChange: { published.withLock { $0 = true } }
 
             await transport.hold(path)
-            store.setToolEnabled("web_search", false)
+            store.setPermission(.web, .off)
             await store.waitForPendingSave()
             try await transport.emit(notice("2"))
             try await wait { await transport.isHolding }
-            try expect(store.disabledTools == ["shell", "web_search"] && store.toolAvailabilityQuery == query)
+            try expect(store.disabledTools == ["shell", "web_search", "fetch_content"] && store.toolAvailabilityQuery == query)
             try expect(observer.statuses == cached)
             try expect(observer.status(for: "web_search", query: query)?.available == true)
             try expect(observer.status(for: "shell", query: query)?.available == false)
-            store.setToolEnabled("web_search", true)
+            store.setPermission(.web, .allow)
             await store.waitForPendingSave()
             try expect(store.disabledTools == ["shell"] && store.toolAvailabilityQuery == query)
             try expect(observer.statuses == cached && !published.withLock { $0 })
@@ -380,7 +380,7 @@ import os
         let query = library.defaultToolAvailabilityQuery
         try await transport.responses.reply(path, response(false, reason: "Synthetic backend reason", names: ["shell", "read_file"]))
         var config = AgentLibraryConfiguration()
-        config.defaultDisabledTools = ["shell", "read_file"]
+        config.defaultDisabledTools = ["shell"] + ToolCapability.readFiles.tools
         try await transport.responses.reply("/v1/library", json(config))
         try await observing(query, transport: transport) { observer, _ in
             try await wait { observer.status(for: "read_file", query: query)?.available == false }
@@ -397,9 +397,11 @@ import os
             await transport.hold(path)
             try await transport.emit(notice("2"))
             try await wait { await transport.isHolding }
-            library.setDefaultToolEnabled("read_file", false) // Unavailable defaults remain user-editable.
+            var permissions = library.defaultPermissions
+            permissions[.readFiles] = .off // Unavailable defaults remain user-editable.
+            library.setDefaultPermissions(permissions)
             try await wait { !library.accountBusy }
-            try expect(library.defaultDisabledTools == ["shell", "read_file"])
+            try expect(library.defaultDisabledTools == Set(config.defaultDisabledTools))
             try expect(library.current.disabledTools == ["shell"] && library.defaultToolAvailabilityQuery == query)
             try expect(observer.statuses == cached && observer.status(for: "read_file", query: query)?.available == false)
             try expect(!published.withLock { $0 })
@@ -410,35 +412,10 @@ import os
             try expect(writes.count == 1 && writes[0].method == "PATCH" && writes[0].path == "/v1/library")
             guard let body = writes[0].body else { throw CheckFailure(description: "Missing default tool selection body") }
             let saved = try JSONDecoder().decode(AgentJSON.self, from: body)
-            try expect(Set(saved["defaultDisabledTools"].array.compactMap(\.string)) == ["shell", "read_file"])
+            try expect(Set(saved["defaultDisabledTools"].array.compactMap(\.string)) == Set(config.defaultDisabledTools))
             library.newConversation()
-            try expect(library.pendingNewConversation?.disabledTools == ["shell", "read_file"])
+            try expect(library.pendingNewConversation?.disabledTools == Set(config.defaultDisabledTools))
             try expect(library.current.disabledTools == ["shell"] && library.error == nil)
         }
-    }
-
-    func selectorSourcesKeepMetadataOutOfGeometryAndGateOnlySessionRows() throws {
-        // Structural guard only: Form does not expose reliable checkbox AX elements.
-        // Native hit testing and rendered geometry still require a manual check.
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let session = try String(contentsOf: root.appendingPathComponent("Sources/Exec/Features/Chat/SessionToolMenu.swift"), encoding: .utf8)
-        let defaults = try String(contentsOf: root.appendingPathComponent("Sources/Exec/Features/Settings/ToolsSettingsView.swift"), encoding: .utf8)
-        for source in [session, defaults] {
-            try expect(!source.contains(".reason") && !source.contains(".description"))
-            try expect(source.contains(".opacity(unavailable ? 0.35 : 1)"))
-        }
-        try expect(session.contains(".frame(width: 280)") && session.contains("Text(verbatim: tool.label)"))
-        try expect(session.contains("let unavailable = status?.available != true") && session.contains(".disabled(unavailable)"))
-        try expect(session.contains("if !unavailable { conversation.setToolEnabled(tool.name, $0) }"))
-        try expect(!session.replacingOccurrences(of: ".help(\"Session tools\")", with: "").contains(".help("))
-        let onboarding = try String(contentsOf: root.appendingPathComponent("Sources/Exec/Features/Onboarding/OnboardingToolsPage.swift"), encoding: .utf8)
-        for selector in [defaults, onboarding] {
-            try expect(selector.contains("status: availability.status(for: tool.name, query: query)"))
-        }
-        try expect(defaults.contains("let unavailable = status?.available == false"))
-        let compactDefaults = defaults.filter { !$0.isWhitespace }
-        try expect(compactDefaults.contains("Label(tool.label,systemImage:tool.icon).opacity(unavailable?0.35:1)"))
-        try expect(defaults.contains("set: { store.setDefaultToolEnabled(tool.name, $0) }"))
-        try expect(!defaults.contains(".disabled(") && !defaults.contains(".help("))
     }
 }

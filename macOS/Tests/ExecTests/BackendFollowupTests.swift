@@ -167,7 +167,7 @@ import Foundation
             try expect(source.messages == messages && source.draft == "Keep this unsubmitted draft")
             try expect(source.selectedModel == "openai/test" && source.selectedEffort == "low")
             try expect(source.systemPrompt == "Source prompt" && source.searchModel == "openai/source-search")
-            try expect(source.autoApproveTools && source.disabledTools == ["shell", "delegate"])
+            try expect(source.autoApproveTools && source.disabledTools == ["shell"])
             try expect(source.error == nil && fresh.error == nil && library.error == nil)
         }
         let writes = await transport.requests.filter { $0.method != "GET" }

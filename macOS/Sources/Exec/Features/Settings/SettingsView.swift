@@ -72,7 +72,7 @@ private extension ChatLibrary.SettingsTab {
         switch self {
         case .modelsAndTools: "General"
         case .appearance: "Appearance"
-        case .tools: "Tools"
+        case .tools: "Permissions"
         case .systemPrompt: "System Prompt"
         case .accounts: "Providers"
         case .remoteAccess: "Remote Access"
@@ -85,7 +85,7 @@ private extension ChatLibrary.SettingsTab {
         switch self {
         case .modelsAndTools: "gearshape"
         case .appearance: "circle.lefthalf.filled"
-        case .tools: "wrench.and.screwdriver"
+        case .tools: "slider.horizontal.3"
         case .systemPrompt: "text.alignleft"
         case .accounts: "puzzlepiece.extension"
         case .remoteAccess: "iphone.and.arrow.forward"

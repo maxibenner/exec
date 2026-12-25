@@ -107,7 +107,12 @@ import SwiftUI
         ])]))
         try await provider.refreshConnections()
         try await Task.sleep(for: .milliseconds(100))
-        for id in ["welcome-next", "welcome-previous", "welcome-next", "welcome-next", "welcome-next"] {
+        var config = AgentLibraryConfiguration()
+        let preset = ToolPermissions(.readOnly)
+        config.defaultDisabledTools = preset.disabled.sorted()
+        config.defaultAskTools = preset.ask.sorted()
+        try await transport.reply("/v1/library", try JSONDecoder().decode(AgentJSON.self, from: JSONEncoder().encode(config)))
+        for id in ["welcome-next", "preset-readOnly", "welcome-previous", "welcome-next", "welcome-next", "welcome-next"] {
             try await click(id)
             try expect(startup.showsWelcome && !chatVisible && !store.isOnboarded)
         }
@@ -118,5 +123,6 @@ import SwiftUI
         let reopened = ChatLibrary(provider: provider, preferences: prefs)
         defer { reopened.closePresentations() }
         try expect(store.isOnboarded && reopened.isOnboarded)
+        try expect(store.defaultPermissions == preset && store.current.permissions == preset)
     }
 }

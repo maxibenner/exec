@@ -183,8 +183,8 @@ actor FakeAgentTransport: AgentTransport {
         let rowID = store.messages[2].id
         try store.apply(first)
         try expect(store.messages.count == 3 && store.messages[2].id == rowID)
-        store.tools.resolveApproval(id: Self.approvalID, approved: false)
-        store.tools.resolveApproval(id: Self.approvalID, approved: true)
+        store.tools.resolveApproval(id: Self.approvalID, decision: .alwaysDeny)
+        store.tools.resolveApproval(id: Self.approvalID, decision: .allowOnce)
         for _ in 0..<100 {
             if await transport.requests.count > 0 { break }
             try await Task.sleep(for: .milliseconds(5))
@@ -194,7 +194,7 @@ actor FakeAgentTransport: AgentTransport {
         let decision = try JSONDecoder().decode(AgentJSON.self, from: requests[0].body!)
         try expect(decision["operationID"].string == Self.operationID.uuidString.lowercased())
         try expect(decision["approvalID"].string == Self.approvalID.uuidString.lowercased())
-        try expect(!decision["approved"].bool)
+        try expect(decision["approved"] == .bool(false) && decision["remember"] == .bool(true))
         let sourceApproval = store.tools.pendingApproval?.id
         let fork = ChatStore(provider: provider)
         defer { fork.closePresentation() }

@@ -53,10 +53,11 @@ struct AgentLibraryConfiguration: Codable, Sendable {
     var automaticTitles = true
     var defaultModel: String?
     var defaultDisabledTools: [String] = ["shell"]
+    var defaultAskTools: [String]?
     var settings = AgentSettings()
     var order: [UUID] = []
     var folders: [AgentSessionFolder] = []
-    private enum CodingKeys: String, CodingKey { case automaticTitles, defaultModel, defaultDisabledTools, settings, order, folders }
+    private enum CodingKeys: String, CodingKey { case automaticTitles, defaultModel, defaultDisabledTools, defaultAskTools, settings, order, folders }
 
     // Reject malformed organization as a unit rather than silently dropping entries
     // that would be lost on the next whole-array PATCH. Only the service knows the roots.
@@ -92,6 +93,7 @@ struct AgentLibraryConfiguration: Codable, Sendable {
         try values.encode(automaticTitles, forKey: .automaticTitles)
         try values.encode(defaultModel, forKey: .defaultModel)
         try values.encode(defaultDisabledTools, forKey: .defaultDisabledTools)
+        try values.encodeIfPresent(defaultAskTools, forKey: .defaultAskTools)
         try values.encode(settings, forKey: .settings)
         try values.encode(order.map { $0.uuidString.lowercased() }, forKey: .order)
         try values.encode(folders, forKey: .folders)
@@ -104,6 +106,8 @@ extension AgentLibraryConfiguration {
         defaultModel = try values.decodeIfPresent(String.self, forKey: .defaultModel)
         defaultDisabledTools = RemoteSessionCreation.normalizedDisabledTools(
             try values.decodeIfPresent([String].self, forKey: .defaultDisabledTools) ?? ["shell"])
+        defaultAskTools = try values.decodeIfPresent([String].self, forKey: .defaultAskTools)
+            .map(RemoteSessionCreation.normalizedDisabledTools)
         settings = try values.decode(AgentSettings.self, forKey: .settings)
         order = try values.decode([UUID].self, forKey: .order)
         if values.contains(.folders) { folders = try values.decode([AgentSessionFolder].self, forKey: .folders) }
@@ -168,7 +172,8 @@ struct AgentCall: Decodable, Sendable, Equatable {
     func presentation() throws -> ToolCall {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        return ToolCall(id: id, name: name, arguments: String(decoding: try encoder.encode(arguments), as: UTF8.self))
+        let displayName = name == "show_file" && arguments["mode"].string == "inspect" ? "inspect_file" : name
+        return ToolCall(id: id, name: displayName, arguments: String(decoding: try encoder.encode(arguments), as: UTF8.self))
     }
 }
 struct AgentMessage: Decodable, Sendable, Equatable {
@@ -293,9 +298,11 @@ struct AgentSessionParent: Decodable, Equatable, Sendable {
 }
 struct AgentMetadata: Decodable, Sendable, Equatable {
     private enum CodingKeys: String, CodingKey {
-        case storedDisabledTools = "disabledTools", parent, title, manuallyNamed, activityAt
+        case storedDisabledTools = "disabledTools", storedAskTools = "askTools", parent, title, manuallyNamed, activityAt
     }
     private let storedDisabledTools: [String]?
+    private let storedAskTools: [String]?
+    var askTools: [String]? { storedAskTools.map(RemoteSessionCreation.normalizedDisabledTools) }
     var disabledTools: [String]? { storedDisabledTools.map(RemoteSessionCreation.normalizedDisabledTools) }
     let parent: AgentSessionParent?
     let title: String?
@@ -304,7 +311,8 @@ struct AgentMetadata: Decodable, Sendable, Equatable {
 
     fileprivate func hasSameStrings(as other: Self) -> Bool {
         sameBytes(title, other.title) && sameBytes(parent?.toolCallId, other.parent?.toolCallId) &&
-            (storedDisabledTools ?? []).elementsEqual(other.storedDisabledTools ?? [], by: sameBytes)
+            (storedDisabledTools ?? []).elementsEqual(other.storedDisabledTools ?? [], by: sameBytes) &&
+            (storedAskTools ?? []).elementsEqual(other.storedAskTools ?? [], by: sameBytes)
     }
 }
 struct AgentSnapshot: Decodable, Sendable, Equatable {
@@ -327,6 +335,11 @@ struct AgentSnapshot: Decodable, Sendable, Equatable {
 }
 
 extension AgentSnapshot {
+    var permissions: ToolPermissions {
+        ToolPermissions(disabled: Set(metadata.disabledTools ?? []), ask: metadata.askTools.map(Set.init),
+                        autoApprove: configuration.settings.autoApprove)
+    }
+
     // Structural equality covers all fields; additionally preserve the exact bytes
     // of header strings (particularly an active/awaiting tool's binding). Warm
     // reads call this on message-free headers, never on a retained message prefix.

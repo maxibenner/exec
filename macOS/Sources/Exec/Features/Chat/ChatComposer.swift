@@ -55,16 +55,12 @@ struct ChatComposer: View {
     private var canSelectEffort: Bool {
         store.canNavigate && store.current.canRequestCommands && !efforts.isEmpty
     }
-    private var canApprove: Bool {
-        store.canNavigate && store.current.hasWorkspaceSelection && store.account != nil && store.current.canSetAutoApproveTools
-    }
     private var choices: [Choice] {
         let items: [Choice]
         switch page {
         case nil:
             items = [Choice(id: "model", title: "model", detail: modelName, enabled: canSelectModel),
                      Choice(id: "effort", title: "reasoning", detail: activeEffort?.name ?? "", enabled: canSelectEffort),
-                     Choice(id: "approve", title: "auto-approve", detail: store.autoApproveTools ? "On" : "Off", enabled: canApprove),
                      Choice(id: "compact", title: "compact", enabled: store.canCompact),
                      Choice(id: "fork", title: "fork", enabled: store.library.canRequestFork(store.current)),
                      Choice(id: "clear", title: "clear", detail: "Clear history and context", enabled: store.canClear),
@@ -84,7 +80,7 @@ struct ChatComposer: View {
             items = efforts.map {
                 Choice(id: $0.id, title: $0.name, selected: $0.id == activeID, enabled: canSelectEffort)
             }
-        case .approve, .compact, .fork, .clear, .finder, .terminal:
+        case .compact, .fork, .clear, .finder, .terminal:
             items = [] // Actions stay in the root command list.
         }
         return items.filter {
@@ -280,11 +276,6 @@ struct ChatComposer: View {
     }
 
     @ViewBuilder private var usageControls: some View {
-        let autoLabel = store.autoApproveTools ? "Auto on" : "Auto off"
-        footerButton(autoLabel, label: autoLabel, enabled: canApprove, action: toggleAutoMode)
-            .buttonStyle(ComposerButtonStyle())
-            .foregroundStyle(store.autoApproveTools ? AppColors.systemAccent : Color.secondary)
-            .layoutPriority(1)
         Spacer(minLength: 8)
         contextUsage
     }
@@ -426,21 +417,11 @@ struct ChatComposer: View {
         if let index = highlightedIndex(in: choices) { choose(choices[index]) }
     }
 
-    private func toggleAutoMode() {
-        guard canApprove else { return }
-        store.setAutoApproveTools(!store.autoApproveTools)
-    }
-
     private func choose(_ choice: Choice) {
         guard store.canNavigate, choice.enabled else { return }
         guard let page else {
             guard let destination = ComposerCommand.Page(rawValue: choice.id) else { return }
             switch destination {
-            case .approve:
-                guard canApprove else { return }
-                toggleAutoMode()
-                store.draft = ""
-                close()
             case .compact:
                 guard store.canCompact else { return }
                 store.draft = ""
@@ -476,7 +457,7 @@ struct ChatComposer: View {
         switch page {
         case .model: store.selectedModel = choice.id
         case .effort: store.selectedEffort = choice.id
-        case .approve, .compact, .fork, .clear, .finder, .terminal: return
+        case .compact, .fork, .clear, .finder, .terminal: return
         }
         // A typed command is consumed; a picker opened from the footer isn't draft text.
         if footerPage == nil { store.draft = "" }
@@ -491,7 +472,7 @@ private struct PaletteRowBounds: PreferenceKey {
     }
 }
 
-/// Auto and the palette rows show state through their label or selection, not a press tint.
+/// Palette rows show state through their label or selection, not a press tint.
 private struct ComposerButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View { configuration.label }
 }

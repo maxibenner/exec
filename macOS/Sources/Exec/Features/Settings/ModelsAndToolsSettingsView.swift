@@ -19,13 +19,11 @@ struct ModelsAndToolsSettingsView: View {
     }
 
     private var providerSettings: some View {
-        @Bindable var settings = store
-        return Group {
+        Group {
             if connected.isEmpty {
                 Section { Text("No providers connected").foregroundStyle(.secondary) }
-            }
-            Section {
-                if !connected.isEmpty {
+            } else {
+                Section("New Chats") {
                     Picker("New chat model", selection: Binding(
                         get: { store.effectiveDefaultModel }, set: { store.defaultModel = $0 }
                     )) {
@@ -44,10 +42,6 @@ struct ModelsAndToolsSettingsView: View {
                         }
                     }
                 }
-                Toggle("Auto mode", isOn: $settings.defaultAutoApproveTools)
-                    .tint(AppColors.systemAccent).accentColor(AppColors.systemAccent)
-            } header: {
-                Text("New Chats")
             }
         }
         .disabled(store.authenticating || connected.isEmpty)

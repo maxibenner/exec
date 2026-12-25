@@ -103,7 +103,7 @@ private actor ClearSnapshotTransport: AgentTransport {
         try expect(store.systemPrompt == expected.configuration.settings.systemPrompt)
         try expect(store.searchModel == expected.configuration.settings.searchModel)
         try expect(store.autoApproveTools == expected.configuration.settings.autoApprove)
-        try expect(store.disabledTools == Set(expected.metadata.disabledTools ?? []))
+        try expect(store.permissions == expected.permissions)
         try expect(store.messages == expected.transcript(images: [:], pendingIDs: &pendingIDs))
         try expect(store.contextUsage == expected.contextUsage)
     }
@@ -159,7 +159,7 @@ private actor ClearSnapshotTransport: AgentTransport {
             var settings = savedSettings
             settings.effort = "high"; settings.systemPrompt = "Pending prompt"
             settings.searchModel = "openai/pending-search"
-            let disabled = scheduled ? ["shell", "delegate"] : ["shell"]
+            let disabled = scheduled ? ["shell", "show_file"] : ["shell"]
             let cleared = try snapshot(model: "openai/updated", settings: settings, disabled: disabled, cleared: true)
             let transport = ClearSnapshotTransport(path: path, snapshot: initial)
             await transport.replyTo("PUT", path + "/model", with: try snapshot(model: "openai/updated"))
@@ -174,7 +174,7 @@ private actor ClearSnapshotTransport: AgentTransport {
             store.draft = "/clear"
             store.selectedModel = "openai/updated"; store.selectedEffort = settings.effort
             store.systemPrompt = settings.systemPrompt; store.searchModel = settings.searchModel!
-            if scheduled { store.setToolEnabled("delegate", false) }
+            if scheduled { store.setPermission(.previews, .off) }
             store.clear()
             await store.waitUntilIdle()
             try expectSnapshot(store, cleared)
