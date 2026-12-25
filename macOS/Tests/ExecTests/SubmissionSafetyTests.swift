@@ -10,7 +10,7 @@ private actor SubmissionSafetyTransport: AgentTransport {
     var waiting: Bool { release != nil }
     init(holding suffix: String) { heldSuffix = suffix }
     func request(_ method: String, _ path: String, body: Data?) async throws -> Data {
-        if method == "POST", path.hasSuffix(heldSuffix), holdRequest {
+        if method != "GET", path.hasSuffix(heldSuffix), holdRequest {
             holdRequest = false
             await withCheckedContinuation { release = $0 }
         }
@@ -44,6 +44,104 @@ private actor SubmissionSafetyTransport: AgentTransport {
         store.installModels([ChatModel(id: "deepseek/test", name: "Test")])
         try store.apply(snapshot.decoded(AgentSnapshot.self))
         return store
+    }
+
+    func rapidFollowUps() async throws {
+        let image = ImageAttachment(name: "queued.png", mediaType: "image/png", data: Data([1]))
+        let file = FileAttachment(name: "queued.txt", data: Data([2]))
+        let paste = ComposerDraft(parts: [.paste("  Second\n")])
+        let operation = AgentIntegrationTests.operationID.uuidString.lowercased()
+        for fail in [false, true] {
+            let transport = SubmissionSafetyTransport(holding: "/turns")
+            let store = try await store(transport, running: false)
+            defer { store.closePresentation() }
+            let replies = transport.responses
+            try await replies.reply(path + "/turns", .object(["operationID": .string(operation)]))
+            try await replies.reply(path + "/images", .object([
+                "id": .string(image.id.uuidString), "name": .string(image.name), "mediaType": .string(image.mediaType),
+                "width": .number(1), "height": .number(1), "byteCount": .number(1),
+                "sha256": .string(String(repeating: "0", count: 64))]))
+            try await replies.reply(path + "/files", .object([
+                "id": .string(file.id.uuidString), "name": .string(file.name), "path": .string("files/queued.txt"),
+                "byteCount": .number(1), "sha256": .string(SHA256.hash(data: file.data).map { String(format: "%02x", $0) }.joined())]))
+            if fail { await replies.failNext(path + "/steer") }
+            store.draft = "First"
+            store.send(); store.send()
+            try await SessionLifecycleTests.wait("first turn") { await transport.waiting }
+            store.composerDraft = paste
+            store.draftImages = [image]
+            store.send(); store.send()
+            store.draftFiles = [file]
+            store.send(); store.send()
+            try expect(store.draft.isEmpty && store.hasUnsentDraft)
+            store.draft = "Still editing"
+            try await replies.reply(path, AgentIntegrationTests.fixture(state: "running", result: true))
+            await transport.finish()
+            await store.waitUntilIdle()
+            let writes = await replies.requests.filter { $0.method != "GET" }
+            let routes = ["/turns", "/images", "/steer"] + (fail ? [] : ["/files", "/steer"])
+            try expect(writes.map(\.path) == routes.map { path + $0 })
+            let second = try JSONDecoder().decode(AgentJSON.self, from: writes[2].body!)
+            try expect(second["operationID"].string == operation && second["text"].string == paste.text)
+            try expect(second["images"].array.count == 1 && second["files"].array.isEmpty)
+            try expect(try second["pasteRanges"].decoded([MessagePasteRange].self) == paste.pasteRanges)
+            if fail {
+                try expect(store.error != nil && store.draftImages == [image] && store.draftFiles == [file])
+                try expect(store.draft == paste.text + "\nStill editing" && store.composerDraft.pasteRanges == paste.pasteRanges)
+            } else {
+                let third = try JSONDecoder().decode(AgentJSON.self, from: writes[4].body!)
+                try expect(third["operationID"].string == operation && third["text"].string == "")
+                try expect(third["images"].array.isEmpty && third["files"].array == [.string(file.id.uuidString.lowercased())])
+                try expect(store.error == nil && store.draft == "Still editing" && store.draftImages.isEmpty && store.draftFiles.isEmpty)
+            }
+        }
+    }
+
+    func sendWhileSaving() async throws {
+        for fail in [false, true] {
+            let transport = SubmissionSafetyTransport(holding: "/settings")
+            let store = try await store(transport, running: false)
+            defer { store.closePresentation() }
+            guard case .object(var saved) = try AgentIntegrationTests.fixture(state: "completed", result: true),
+                  case .object(var configuration) = saved["configuration"],
+                  case .object(var settings) = configuration["settings"] else { throw CheckFailure(description: "Invalid fixture") }
+            settings["systemPrompt"] = .string("Edited")
+            configuration["settings"] = .object(settings)
+            saved["configuration"] = .object(configuration)
+            try await transport.responses.reply(path + "/settings", .object(saved))
+            try await transport.responses.reply(path, .object(saved))
+            if fail { await transport.responses.failNext(path + "/settings") }
+            store.systemPrompt = "Edited"
+            store.scheduleSave()
+            try await SessionLifecycleTests.wait("held save") { await transport.waiting }
+            store.draft = "Send after saving"
+            store.send(); store.send()
+            try expect(store.isSaving && store.busy)
+            await transport.finish()
+            await store.waitUntilIdle()
+            let writes = await transport.responses.requests.filter { $0.method != "GET" }
+            try expect(writes.map(\.path) == (fail ? [path + "/settings"] : [path + "/settings", path + "/turns"]))
+            try expect(store.hasUnsavedChanges == fail && store.draft == (fail ? "Send after saving" : ""))
+        }
+    }
+
+    func overlappingImports() async throws {
+        let store = try await store(SubmissionSafetyTransport(holding: "/unused"), running: false)
+        defer { store.closePresentation() }
+        let first = FileAttachment(name: "first.txt"), last = FileAttachment(name: "last.txt")
+        let image = ImageAttachment(name: "one.png", mediaType: "image/png", data: Data([1]))
+        store.importAttachments {
+            await Task.yield()
+            return AttachmentDrop.Batch(images: [image], files: [first])
+        }
+        store.importAttachments { throw ExecError("Failed import") }
+        let tail = store.importAttachments {
+            try expect(store.isImportingAttachments && store.draftImages == [image])
+            return AttachmentDrop.Batch(files: [last])
+        }
+        try expect(store.isImportingAttachments && tail != nil)
+        await tail?.value
+        try expect(!store.isImportingAttachments && store.error != nil && store.draftFiles == [first, last])
     }
 
     func cancelledOrCorruptVideoNeverDispatches() async throws {
@@ -142,6 +240,8 @@ private actor SubmissionSafetyTransport: AgentTransport {
             store.draft = "Single request"
             store.send()
             try await SessionLifecycleTests.wait("dispatched turn") { await transport.waiting }
+            store.draft = "Unsent follow-up"
+            store.send(); store.send()
             store.stop(); store.stop()
             let beforeReceipt = await transport.responses.requests
             try expect(!beforeReceipt.contains { $0.path == path + "/cancel" })
@@ -167,7 +267,8 @@ private actor SubmissionSafetyTransport: AgentTransport {
             let cancels = requests.filter { $0.path == path + "/cancel" }
             try expect(turns.count == 1 && cancels.count == (receipt == "confirmed" ? 1 : 0))
             try expect(requests.contains { $0.path.contains("/sync") })
-            try expect(store.draft == (receipt == "lost" ? "Single request" : ""))
+            try expect(!requests.contains { $0.path == path + "/steer" })
+            try expect(store.draft == (receipt == "lost" ? "Single request\nUnsent follow-up" : "Unsent follow-up"))
             try expect((store.error == nil) == (receipt == "confirmed"))
             if let cancel = cancels.first {
                 let body = try JSONDecoder().decode(AgentJSON.self, from: cancel.body!)

@@ -80,7 +80,7 @@ private actor HeldQueuedInputTransport: AgentTransport {
         try expect(store.messages.filter { $0.id == firstID } == [projected])
     }
 
-    func cancellationWaitsForSnapshotAndIsDisabledDuringStopAndSync() async throws {
+    func cancelDistinctMessagesDuringReconciliationButNotStop() async throws {
         let transport = HeldQueuedInputTransport()
         let store = ChatStore(provider: AgentAccounts(api: AgentAPI(transport: transport)))
         defer {
@@ -94,25 +94,37 @@ private actor HeldQueuedInputTransport: AgentTransport {
         try expect(!store.isSaving)
 
         try store.apply(snapshot("interrupted", queue: queue).decoded(AgentSnapshot.self))
-        try await transport.replies.reply(path, snapshot("interrupted", queue: [input(secondID)]))
-        try await transport.replies.reply(cancelPath, .object(["messageID": .string(firstID.uuidString.lowercased())]))
+        try await transport.replies.reply(path, snapshot("interrupted", queue: []))
+        try await transport.replies.reply(cancelPath, .object(["messageID": .string(firstID.uuidString)]))
         store.cancelQueuedInput(UUID()) // Not in the queue.
         try expect(store.canCancelQueuedInput && !store.isSaving)
         await transport.hold(cancelPath)
         store.cancelQueuedInput(firstID)
-        store.cancelQueuedInput(secondID)
+        store.cancelQueuedInput(firstID)
         try await SessionLifecycleTests.wait("held queued input cancellation") { await transport.waiting }
-        try expect(store.isSaving && !store.canCancelQueuedInput && store.queuedMessages.map(\.id) == [firstID, secondID])
+        try expect(store.isSaving && store.canCancelQueuedInput && store.queuedMessages.map(\.id) == [firstID, secondID])
 
         await transport.release(thenHold: path + "/sync")
         try await SessionLifecycleTests.wait("held cancellation reconciliation") { await transport.waiting }
-        try expect(store.isSaving && !store.canCancelQueuedInput && store.queuedMessages.map(\.id) == [firstID, secondID])
+        try expect(store.isSaving && store.canCancelQueuedInput)
+        try await transport.replies.reply(cancelPath, .object(["messageID": .string(secondID.uuidString)]))
+        store.cancelQueuedInput(firstID)
         store.cancelQueuedInput(secondID)
+        store.cancelQueuedInput(secondID)
+        try await SessionLifecycleTests.wait("second cancellation before first refresh") {
+            await transport.replies.requests.filter { $0.method == "POST" }.count == 2
+        }
+        try expect(!store.canCancelQueuedInput && store.queuedMessages.map(\.id) == [firstID, secondID])
         await transport.release()
         await store.waitForPendingSave()
-        try expect(!store.isSaving && store.canCancelQueuedInput && store.error == nil)
-        try expect(store.queuedMessages.map(\.id) == [secondID] && !store.messages.contains { $0.id == firstID })
-        try expectSingleCancellation(in: await transport.replies.requests)
+        try expect(!store.isSaving && store.queuedMessages.isEmpty && store.error == nil)
+        let writes = await transport.replies.requests.filter { $0.method != "GET" }
+        try expect(writes.map(\.path) == [cancelPath, cancelPath])
+        for (request, id) in zip(writes, [firstID, secondID]) {
+            try expect(try JSONDecoder().decode(AgentJSON.self, from: request.body!) == .object([
+                "operationID": .string(AgentIntegrationTests.operationID.uuidString.lowercased()),
+                "messageID": .string(id.uuidString.lowercased())]))
+        }
     }
 
     func cancellationFailuresReconcileWithoutReplayOrDuplicatingPromotedInput() async throws {

@@ -42,8 +42,10 @@ import CryptoKit
     var draftFiles: [FileAttachment] = []
     private var uploadedFiles: [UUID: (session: UUID, file: AgentFile)] = [:]
     @ObservationIgnored private var uploadingFile = false
-    private(set) var isImportingAttachments = false
-    var hasUnsentDraft: Bool { !composerDraft.parts.isEmpty || !draftImages.isEmpty || !draftFiles.isEmpty || isImportingAttachments || (!deletedRemotely && snapshot?.pendingInput.isEmpty == false) }
+    @ObservationIgnored private var lastImport: Task<Void, Never>?
+    private var pendingImports = 0
+    var isImportingAttachments: Bool { pendingImports > 0 }
+    var hasUnsentDraft: Bool { !submissions.isEmpty || !composerDraft.parts.isEmpty || !draftImages.isEmpty || !draftFiles.isEmpty || isImportingAttachments || (!deletedRemotely && snapshot?.pendingInput.isEmpty == false) }
     var error: String?
     private(set) var currentSessionID: UUID?
     private(set) var workspace: Workspace?
@@ -58,6 +60,17 @@ import CryptoKit
     private(set) var isStopping = false { didSet { updateThinkingIndicator() } }
     private(set) var isSaving = false
     private(set) var hasUnsavedChanges = false
+    private struct Submission {
+        let draft: ComposerDraft
+        let text: String
+        let images: [ImageAttachment]
+        let files: [FileAttachment]
+        let model: String
+        let operationID: UUID?
+        let compaction: Task<UUID?, Never>?
+    }
+    private var submissions: [Submission] = []
+    @ObservationIgnored private var submissionWaitingForSave: CheckedContinuation<Void, Never>?
     private var submitting = false
     private var acceptedOperationID: UUID?
     // Keep sync provenance attached to its immutable value. Direct command/restore
@@ -373,20 +386,22 @@ import CryptoKit
     private var canReconcileQueuedInput: Bool {
         canRequestCommands && !deletedRemotely && !deletionPending && !isStopping
     }
+    private var cancellingInputIDs: Set<UUID> = []
+    @ObservationIgnored private var inputCancellations: [Task<Void, Never>] = []
     var canCancelQueuedInput: Bool {
-        canReconcileQueuedInput && !hasUnsavedChanges && !observationLost && resynchronizingGeneration != observerGeneration &&
-            task == nil && compactionTask == nil && !isSaving && saveTask == nil && commandTask == nil && clearTask == nil &&
-            currentSessionID != nil && snapshot?.operation != nil && !queuedMessages.isEmpty
+        let cancelling = !cancellingInputIDs.isEmpty
+        return canReconcileQueuedInput && !hasUnsavedChanges && !observationLost &&
+            (cancelling || (resynchronizingGeneration != observerGeneration && !isSaving && saveTask == nil)) &&
+            task == nil && compactionTask == nil && commandTask == nil && clearTask == nil &&
+            currentSessionID != nil && snapshot?.operation != nil && queuedMessages.contains { !cancellingInputIDs.contains($0.id) }
     }
     func cancelQueuedInput(_ messageID: UUID) {
         guard canCancelQueuedInput, let id = currentSessionID, let operationID = snapshot?.operation?.id,
-              queuedMessages.contains(where: { $0.id == messageID }) else { return }
-        isSaving = true
-        saveTask = Task {
-            defer { isSaving = false; saveTask = nil; drainCommands() }
+              queuedMessages.contains(where: { $0.id == messageID }), cancellingInputIDs.insert(messageID).inserted else { return }
+        // Independent, exact-ID writes can proceed even while an earlier snapshot is in flight.
+        inputCancellations.append(Task {
             guard canReconcileQueuedInput, currentSessionID == id, snapshot?.operation?.id == operationID,
                   queuedMessages.contains(where: { $0.id == messageID }) else { return }
-            var cancellationError: String?
             do {
                 let receipt = try await api.request("POST", AgentAPI.path(id, "/cancel-input"), .object([
                     "operationID": .string(operationID.uuidString.lowercased()), "messageID": .string(messageID.uuidString.lowercased())]))
@@ -394,18 +409,25 @@ import CryptoKit
                     throw ExecError("The backend did not confirm the queued message ID.")
                 }
             } catch {
-                cancellationError = "Could not cancel queued message: \(error.localizedDescription)"
+                guard canReconcileQueuedInput, currentSessionID == id else { return }
+                self.error = "Could not cancel queued message: \(error.localizedDescription)"
             }
-            // The input may have been promoted, or the reply may have been lost
-            // after cancellation. Only a snapshot changes the queue or transcript.
-            guard canReconcileQueuedInput, currentSessionID == id else { return }
-            if let cancellationError { error = cancellationError }
-            do { try await resynchronize(id) }
-            catch {
-                if canReconcileQueuedInput, currentSessionID == id {
-                    self.error = cancellationError ?? "Could not refresh queued messages: \(error.localizedDescription)"
+        })
+        guard saveTask == nil else { return }
+        isSaving = true
+        saveTask = Task {
+            defer { cancellingInputIDs.removeAll(); isSaving = false; saveTask = nil; drainCommands() }
+            // Serialize reads, not writes. Only authoritative snapshots remove or promote rows.
+            repeat {
+                while !inputCancellations.isEmpty { await inputCancellations.removeFirst().value }
+                guard canReconcileQueuedInput, currentSessionID == id else { return }
+                do { try await resynchronize(id) }
+                catch {
+                    if canReconcileQueuedInput, currentSessionID == id, self.error == nil {
+                        self.error = "Could not refresh queued messages: \(error.localizedDescription)"
+                    }
                 }
-            }
+            } while !inputCancellations.isEmpty
         }
     }
     func scheduleSave(force: Bool = false) {
@@ -421,7 +443,12 @@ import CryptoKit
     func saveIfIdle(force: Bool = false) async throws {
         guard !busy, !providerRemovalPending, !isSaving else { return }
         isSaving = true
-        defer { isSaving = false; drainCommands() }
+        defer {
+            isSaving = false
+            submissionWaitingForSave?.resume()
+            submissionWaitingForSave = nil
+            drainCommands()
+        }
         try await persistConfiguration(allowInheritedWorkspace: force)
     }
     private func persistConfiguration(allowInheritedWorkspace: Bool = false) async throws {
@@ -746,10 +773,15 @@ import CryptoKit
         }
     }
     @discardableResult func importAttachments(_ load: @escaping @MainActor () async throws -> AttachmentDrop.Batch) -> Task<Void, Never>? {
-        guard !isImportingAttachments, canEditDraft else { return nil }
-        isImportingAttachments = true
-        return Task {
-            defer { isImportingAttachments = false }
+        guard canEditDraft else { return nil }
+        pendingImports += 1
+        let previous = lastImport
+        let next = Task {
+            await previous?.value
+            defer {
+                pendingImports -= 1
+                if pendingImports == 0 { lastImport = nil }
+            }
             do {
                 let batch = try await load()
                 let original = draftImages
@@ -770,6 +802,8 @@ import CryptoKit
                 draftFiles += batch.files
             } catch { self.error = error.localizedDescription }
         }
+        lastImport = next
+        return next
     }
 
     private func uploadFile(_ file: FileAttachment, session: UUID) async throws -> AgentFile {
@@ -805,33 +839,65 @@ import CryptoKit
         return (snapshot.operation?.active == true ? snapshot.operation?.id : nil) == operationID
     }
 
-    private var canPrepareSubmission: Bool { !isStopping && !commandsClosed && !providerRemovalPending && !hasUnsavedChanges && !Task.isCancelled }
+    private var canPrepareSubmission: Bool {
+        canRequestCommands && hasUsableModel && !deletionPending && !isStopping && clearTask == nil && !Task.isCancelled
+    }
 
     func send() {
-        let originalDraft = composerDraft
-        let expanded = originalDraft.text
+        let expanded = composerDraft.text
         let trimmed = expanded.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !draftImages.isEmpty || !draftFiles.isEmpty,
+              canPrepareSubmission, !isImportingAttachments, task == nil || submitting,
+              commandTask == nil || compactionTask != nil || isSaving,
+              !isSaving || pendingCommands.isEmpty else { return }
         // Never trim a paste at the edge of a message (e.g. indented code or a final newline).
-        let text = originalDraft.hasPastes ? expanded : trimmed
-        let pendingCompaction = compactionTask
-        guard !trimmed.isEmpty || !draftImages.isEmpty || !draftFiles.isEmpty, canEditDraft, !commandsClosed, !providerRemovalPending, !isStopping, !isImportingAttachments, !submitting, !isSaving, commandTask == nil || pendingCompaction != nil, clearTask == nil, hasUsableModel else { return }
-        let steeringOperationID = operationActive ? snapshot?.operation?.id : nil
-        let inputImages = draftImages
-        let inputFiles = draftFiles
-        let modelAtSend = selectedModel
+        let text = composerDraft.hasPastes ? expanded : trimmed
+        guard !submissions.contains(where: { $0.text == text && $0.images == draftImages && $0.files == draftFiles }) else { return }
+        submissions.append(Submission(draft: composerDraft, text: text, images: draftImages, files: draftFiles,
+                                      model: selectedModel, operationID: operationActive ? snapshot?.operation?.id : nil,
+                                      compaction: compactionTask))
+        draft = ""
+        draftImages = []
+        draftFiles = []
+        guard !submitting else { return }
         submitting = true
-        if pendingCompaction == nil { acceptedOperationID = nil }
+        if compactionTask == nil { acceptedOperationID = nil }
         error = nil
         task = Task {
-            defer { submitting = false; task = nil; updateSleepActivity(); drainCommands() }
-            // Preparation can be abandoned without consuming the draft. Once dispatched,
-            // keep the single request alive for receipt reconciliation and exact-ID Stop.
+            defer {
+                if clearTask == nil { restoreUnsentSubmissions() }
+                submitting = false; task = nil; updateSleepActivity(); drainCommands()
+            }
+            await waitForPendingSave()
+            // A direct saveIfIdle (unlike scheduleSave) has no saveTask.
+            if isSaving {
+                if let commandTask { await commandTask.value }
+                else { await withCheckedContinuation { submissionWaitingForSave = $0 } }
+            }
+            await drainSubmissions()
+        }
+    }
+
+    private func restoreUnsentSubmissions() {
+        guard !submissions.isEmpty else { return }
+        // Keep paste provenance and any edits made while awaiting the receipt.
+        let parts = (submissions.map { $0.draft.parts } + [composerDraft.parts]).filter { !$0.isEmpty }
+        composerDraft = ComposerDraft(parts: Array(parts.joined(separator: [.text("\n")])))
+        draftImages = submissions.flatMap(\.images) + draftImages
+        draftFiles = submissions.flatMap(\.files) + draftFiles
+        submissions.removeAll()
+    }
+
+    private func drainSubmissions() async {
+        while let input = submissions.first, canPrepareSubmission {
+            let inputImages = input.images, inputFiles = input.files
+            let modelAtSend = input.model
+            // A follow-up sent before the first receipt can now see the accepted operation.
+            // Never replace a target that was already known at submit time.
+            var steeringOperationID = input.operationID ?? (operationActive ? snapshot?.operation?.id : nil)
             var requestDispatched = false
             do {
-                await waitForPendingSave()
-                guard canPrepareSubmission else { return }
-                var steeringOperationID = steeringOperationID
-                if let pendingCompaction {
+                if let pendingCompaction = input.compaction {
                     // Wait only for acceptance, not completion. Bind this single send to
                     // that operation; a failed/uncertain compaction must not start a turn.
                     guard let operationID = await pendingCompaction.value,
@@ -850,6 +916,7 @@ import CryptoKit
                     steeringOperationID = operation.id
                 }
                 if steeringOperationID == nil {
+                    acceptedOperationID = nil
                     try await persistConfiguration(allowInheritedWorkspace: true)
                     guard canPrepareSubmission else { return }
                 }
@@ -859,6 +926,7 @@ import CryptoKit
                     try await api.desktop.setEnabled(true, for: id)
                     guard canPrepareSubmission else { return }
                 }
+                try ImageAttachment.validate(inputImages)
                 try FileAttachment.validate(inputFiles, images: inputImages)
                 var images: [AgentImage] = []
                 for image in inputImages {
@@ -895,23 +963,21 @@ import CryptoKit
                     let audio: [String]?
                     let pasteRanges: [MessagePasteRange]?
                 }
-                let ranges = originalDraft.pasteRanges
-                let input = Input(operationID: steeringOperationID?.uuidString.lowercased(), text: text,
-                                  images: images, files: files, audio: includeAudio ? audio : nil,
-                                  pasteRanges: ranges.isEmpty ? nil : ranges)
+                let ranges = input.draft.pasteRanges
+                let body = Input(operationID: steeringOperationID?.uuidString.lowercased(), text: input.text,
+                                 images: images, files: files, audio: includeAudio ? audio : nil,
+                                 pasteRanges: ranges.isEmpty ? nil : ranges)
                 requestDispatched = true
                 if steeringOperationID != nil {
                     // Keep the original operation target even if it finishes during upload.
                     // A rejected/uncertain queue request must never become a new turn.
-                    _ = try await api.send("POST", AgentAPI.path(id, "/steer"), body: input)
+                    _ = try await api.send("POST", AgentAPI.path(id, "/steer"), body: body)
                 } else {
-                    let receipt = try await api.send("POST", AgentAPI.path(id, "/turns"), body: input)
+                    let receipt = try await api.send("POST", AgentAPI.path(id, "/turns"), body: body)
                     acceptedOperationID = receipt["operationID"].string.flatMap(UUID.init(uuidString:))
                     latestImmediateSendID = receipt["messageID"].string.flatMap(UUID.init(uuidString:))
                 }
-                if composerDraft == originalDraft { draft = "" }
-                if draftImages == inputImages { draftImages = [] }
-                if draftFiles == inputFiles { draftFiles = [] }
+                submissions.removeFirst() // A failed refresh must not restore accepted input.
                 for file in inputFiles { uploadedFiles.removeValue(forKey: file.id) }
                 // A full read reconciles even if the operation settled before HTTP acknowledgement.
                 try await resynchronize(id)
@@ -921,6 +987,7 @@ import CryptoKit
                 self.error = error.localizedDescription
                 // Never resubmit. A lost acknowledgement can follow accepted input or effects.
                 if requestDispatched, let id = currentSessionID { try? await resynchronize(id) }
+                return
             }
         }
     }
@@ -931,13 +998,16 @@ import CryptoKit
     func clear() {
         guard canClear, let id = currentSessionID else { return }
         let originalDraft = composerDraft
-        // Let a single in-flight submission resolve before resetting, so a late
-        // acknowledgement cannot create or restore work after the clear.
+        // Block further submissions and let any dispatched request settle before resetting.
         let pendingSubmission = task
         let pendingStop = stopTask
         let clearBeforeSaving = operationActive || pendingSubmission != nil || pendingStop != nil
         clearTask = Task {
-            defer { clearTask = nil; updateSleepActivity(); drainCommands() }
+            defer {
+                // Restore only after Clear has consumed its own unchanged command.
+                restoreUnsentSubmissions()
+                clearTask = nil; updateSleepActivity(); drainCommands()
+            }
             do {
                 await pendingSubmission?.value
                 await pendingStop?.value
