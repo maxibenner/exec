@@ -307,7 +307,7 @@ private actor SuspendedMarkdownImageTransport: AgentTransport {
         let hit = try unwrap(cell.reference(at: CGPoint(x: onlineTile.midX, y: onlineTile.midY), in: attachmentBounds(),
                                             container: container), "Missing HTTPS popup target")
         try expect(hit.source == onlineSource && view.canActivateMarkdownImage(hit.source))
-        // Fit a 2:1 image into a square tile and zoom from the painted pixels, not the padding.
+        // Fit a 2:1 image into a square tile without cropping.
         let square = CGRect(x: 240, y: 240, width: 160, height: 160)
         let context = try unwrap(NSGraphicsContext(bitmapImageRep: bitmap), "Missing drawing context")
         NSGraphicsContext.saveGraphicsState()
@@ -318,8 +318,7 @@ private actor SuspendedMarkdownImageTransport: AgentTransport {
         try expect(bitmap.colorAt(x: 320, y: 260)?.alphaComponent == 0 &&
                    (bitmap.colorAt(x: 320, y: 320)?.alphaComponent ?? 0) > 0,
                    "Wide images should leave padding instead of cropping the sides")
-        view.activateMarkdownImage(hit, thumbnailBounds: square)
-        try expect(state.preview?.sourceFrame == CGRect(x: 240, y: 280, width: 160, height: 80))
+        view.activateMarkdownImage(hit)
         let popup = try unwrap(state.imagePreview, "Activating the loaded HTTPS image should open the native popup")
         try expect(popup.label == "Online" && popup.data == original, "The popup must retain the original bytes for Download")
         try expect(popup.image.size == NSSize(width: 1024, height: 512), "Display must still use a downsampled thumbnail")
@@ -347,41 +346,75 @@ private actor SuspendedMarkdownImageTransport: AgentTransport {
         try await Task.sleep(for: .milliseconds(10))
         let finalRequests = try await requestedSources()
         try expect(finalRequests == [workspace, online, failed], "Redraw and popup activation must not repeat requests")
-        let files = try PreviewFiles(images: [0: (popup.data, popup.filename, popup.attachmentID)], selection: 0, session: nil)
-        let previewBytes = try Data(contentsOf: files.selected)
-        try expect(previewBytes == popup.data)
+        let download = try unwrap(ChatMediaDownloadFile(data: popup.data, filename: popup.filename), "Missing download")
+        let destination = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: destination) }
+        try download.write(to: destination)
+        try expect(try Data(contentsOf: destination) == original)
+        try checkOverlayGeometry(popup)
     }
 
-    func quickLookReusesManagedImages() throws {
-        let manager = FileManager.default
-        let profile = manager.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
-        let session = profile.appendingPathComponent("sessions").appendingPathComponent(UUID().uuidString.lowercased())
-        let folder = session.appendingPathComponent("images")
-        try manager.createDirectory(at: folder, withIntermediateDirectories: true)
-        defer { try? manager.removeItem(at: profile) }
-        let pngBytes = try png(width: 64, height: 32)
-        let bitmap = try unwrap(NSBitmapImageRep(data: pngBytes), "Invalid fixture")
-        let jpgBytes = try unwrap(bitmap.representation(using: .jpeg, properties: [:]), "Missing JPEG")
-        let first = ImageAttachment(name: "wrong.jpg", mediaType: "image/png", data: pngBytes)
-        let second = ImageAttachment(name: "second.jpeg", mediaType: "image/jpeg", data: jpgBytes)
-        let firstURL = folder.appendingPathComponent("\(first.id.uuidString.lowercased()).png")
-        let secondURL = folder.appendingPathComponent("\(second.id.uuidString.lowercased()).jpg")
-        try pngBytes.write(to: firstURL)
-        try jpgBytes.write(to: secondURL)
-        let state = TranscriptState()
-        let image = try unwrap(NSImage(data: pngBytes), "Missing preview image")
-        state.showImage(.init(attachment: first, image: image, label: "First"), origin: .attachments([first, second], index: 0))
-        let images = try unwrap(state.preview, "Missing gallery").availableImages()
-        do {
-            let files = try PreviewFiles(images: images, selection: 0, session: session)
-            try expect(files.selected == firstURL)
-            try expect(try files.prepare(1) == secondURL)
+    /// Measure the image and controls in a hosted popup, not just the aspect-fit calculation.
+    private func checkOverlayGeometry(_ landscape: ChatImagePreview) throws {
+        let enhancedUI = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = NSApp.accessibilityAttributeValue(enhancedUI)
+        NSApp.accessibilitySetValue(true, forAttribute: enhancedUI)
+        defer { NSApp.accessibilitySetValue(previous, forAttribute: enhancedUI) }
+
+        func frames(_ role: NSAccessibility.Role, in node: AnyObject) -> [CGRect] {
+            if node.accessibilityRole?() == role, let frame = node.accessibilityFrame?() { return [frame] }
+            return (node.accessibilityChildren?() ?? []).flatMap { frames(role, in: $0 as AnyObject) }
         }
-        try expect(manager.fileExists(atPath: firstURL.path) && manager.fileExists(atPath: secondURL.path))
-        // A replaced file must not become the preview of the cached attachment.
-        try jpgBytes.write(to: firstURL)
-        let fallback = try PreviewFiles(images: images, selection: 0, session: session)
-        try expect(fallback.selected != firstURL && (try Data(contentsOf: fallback.selected)) == pngBytes)
+        let state = TranscriptState()
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1200, height: 720), styleMask: .borderless,
+                              backing: .buffered, defer: false)
+        defer { window.contentView = nil }
+        func fixture(width: Int, height: Int) throws -> ChatImagePreview {
+            let bytes = try png(width: width, height: height)
+            return ChatImagePreview(image: try unwrap(NSImage(data: bytes), "Invalid fixture"), label: "Fixture",
+                                    data: bytes, filename: "Fixture.png")
+        }
+        // Measure the actual card bounds before the presenter centers it in the viewport.
+        struct CardProbe: NSViewRepresentable {
+            let view = NSView()
+            func makeNSView(context: Context) -> NSView { view }
+            func updateNSView(_ view: NSView, context: Context) {}
+        }
+        func near(_ a: CGFloat, _ b: CGFloat) -> Bool { abs(a - b) <= 1 }
+        for content in try [landscape, fixture(width: 1, height: 1), fixture(width: 1, height: 64), fixture(width: 64, height: 1)] {
+            let preview = ChatMediaPreview(content, owner: state)
+            let probe = CardProbe()
+            let host = NSHostingView(rootView: GeometryReader { geometry in
+                ChatMediaOverlay(preview: preview, availableSize: geometry.size)
+                    .background(probe)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            })
+            host.sizingOptions = []
+            window.contentView = host
+            for viewport in [CGSize(width: 1200, height: 720), CGSize(width: 400, height: 480)] {
+                window.setContentSize(viewport)
+                host.layoutSubtreeIfNeeded()
+                let bounds = window.convertToScreen(host.convert(host.bounds, to: nil))
+                let card = window.convertToScreen(probe.view.convert(probe.view.bounds, to: nil))
+                let inner = card.insetBy(dx: 16, dy: 16)
+                let image = try unwrap(frames(.image, in: host).first, "Missing accessible popup image")
+                let buttons = frames(.button, in: host).sorted { $0.minX < $1.minX }
+                try expect(buttons.count == 2 && buttons.allSatisfy { $0.width >= 44 && $0.height >= 24 && card.contains($0) }
+                           && buttons[0].maxX <= buttons[1].minX, "Both controls must fit inside the card: \(buttons)")
+                let row = buttons[0].union(buttons[1])
+                try expect(near(row.minY, inner.minY) && near(row.maxX, inner.maxX) && near(image.minY - row.maxY, 12),
+                           "Expected a trailing button row below the image, with shared padding and a 12-point gap")
+                try expect(near(card.midX, bounds.midX) && near(card.midY, bounds.midY) &&
+                           near(image.midX, inner.midX) && near(image.maxY, inner.maxY) && near(inner.width, max(image.width, row.width)),
+                           "The card must hug the fitted image or its wider controls; got \(card) for \(image) and \(row)")
+
+                let source = content.image.size
+                let fitBounds = bounds.insetBy(dx: 24 + 16, dy: 24 + 16)
+                let scale = min(fitBounds.width / source.width, (fitBounds.height - 12 - row.height) / source.height)
+                try expect(near(image.width, source.width * scale) && near(image.height, source.height * scale),
+                           "Expected an aspect fit for \(source) inside the padded window; got \(image.size)")
+            }
+        }
     }
 
     func galleryStaysInItsSourceAndUsesTranscriptOrder() throws {
@@ -473,11 +506,19 @@ private actor SuspendedMarkdownImageTransport: AgentTransport {
         guard case .loading = assets.direct.state(for: next) else {
             throw CheckFailure(description: "The next image should start loading on selection")
         }
-        try expect(preview.content == nil)
+        func cardSize() -> CGSize {
+            let overlay = ChatMediaOverlay(preview: preview, availableSize: .init(width: 440, height: 600))
+            return NSHostingView(rootView: overlay).fittingSize
+        }
+        // A 360-by-270 placeholder plus padding, gap, and gallery footer.
+        let loading = cardSize()
+        try expect(abs(loading.width - 392) < 1 && abs(loading.height - 350) < 1 && preview.content == nil,
+                   "The 4:3 loading placeholder should fit the gallery and have no download content")
         try await SessionLifecycleTests.wait("selected gallery image unavailable") {
             if case .unavailable = assets.direct.state(for: next) { true } else { false }
         }
-        try expect(preview.content == nil)
+        try expect(cardSize() == loading && preview.content == nil,
+                   "An unavailable image should keep the placeholder size and have no download content")
     }
 
     func directImagesCancelInFlightAndDropQueuedDraws() async throws {

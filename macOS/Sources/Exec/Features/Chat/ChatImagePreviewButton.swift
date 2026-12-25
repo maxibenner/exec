@@ -3,7 +3,7 @@ import SwiftUI
 
 extension ChatImagePreview {
     init(attachment: ImageAttachment, image: NSImage, label: String) {
-        self.init(image: image, label: label, data: attachment.data, filename: attachment.name, attachmentID: attachment.id)
+        self.init(image: image, label: label, data: attachment.data, filename: attachment.name)
     }
 }
 
@@ -19,23 +19,15 @@ struct ChatImagePreviewButton<Label: View>: View {
     var origin: ChatImageOrigin = .standalone
     var removeButtonSize: CGFloat = 0
     @ViewBuilder var label: Label
-    @State private var anchor = Anchor()
-    private final class Anchor { weak var view: NSView? }
     @Environment(\.showChatImage) private var showChatImage
     @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
         if let preview, let showChatImage {
-            Button {
-                var image = preview
-                if let view = anchor.view, let window = view.window {
-                    image.thumbnailBounds = window.convertToScreen(view.convert(view.bounds, to: nil))
-                }
-                showChatImage(image, origin)
-            } label: { label.contentShape(Rectangle()) }
+            Button { showChatImage(preview, origin) } label: { label.contentShape(Rectangle()) }
                 .buttonStyle(ImagePreviewButtonStyle())
                 .background {
-                    if isEnabled { ImagePreviewCursor(removeButtonSize: removeButtonSize) { anchor.view = $0 } }
+                    if isEnabled { ImagePreviewCursor(removeButtonSize: removeButtonSize) }
                 }
         } else {
             label
@@ -53,10 +45,8 @@ private struct ImagePreviewButtonStyle: ButtonStyle {
 private struct ImagePreviewCursor: NSViewRepresentable {
     let removeButtonSize: CGFloat
 
-    let attach: (NSView) -> Void
     func makeNSView(context: Context) -> CursorView { CursorView() }
     func updateNSView(_ view: CursorView, context: Context) {
-        attach(view)
         view.removeButtonSize = removeButtonSize
     }
 

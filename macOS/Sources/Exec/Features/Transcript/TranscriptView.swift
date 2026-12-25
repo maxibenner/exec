@@ -112,22 +112,22 @@ struct TranscriptView: View {
     }
 }
 
-private struct TranscriptPreview: View {
-    let state: TranscriptState
-    let investigation: TranscriptState?
-    var body: some View { ImageQuickLook(preview: investigation?.preview ?? state.preview) }
-}
-
 extension View {
     /// Keep both the preview and the composer's native cursor exclusions scoped
     /// to the mounted conversation (or investigation), never the split-view sidebar.
     func transcriptMediaOverlay(state: TranscriptState, investigation: TranscriptState? = nil) -> some View {
-        return background { TranscriptPreview(state: state, investigation: investigation) }
+        func preview() -> ChatMediaPreview? { investigation?.preview ?? state.preview }
+        return mediaPopup(item: preview, dismiss: { preview()?.dismiss() }) { item, size in
+            ChatMediaOverlay(preview: item, availableSize: size)
+        }
         .overlayPreferenceValue(TranscriptCursorOverlayBounds.self) { anchors in
             GeometryReader { geometry in
                 let pane = CGRect(origin: .zero, size: geometry.size)
-                let coversPane = state.investigations.isPresented
+                let coversPane = preview() != nil || state.investigations.isPresented
                 TranscriptCursorOverlay(state: state, regions: anchors.map { geometry[$0] }, modalPane: coversPane ? pane : nil)
+                if let investigation, investigation.preview != nil {
+                    TranscriptCursorOverlay(state: investigation, regions: [], modalPane: pane)
+                }
             }
             .accessibilityHidden(true)
         }
