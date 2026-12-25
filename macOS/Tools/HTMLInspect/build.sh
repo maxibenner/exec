@@ -19,6 +19,6 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 xcrun --sdk macosx swiftc -swift-version 6 -parse-as-library -O -target "$(uname -m)-apple-macosx$minimum" \
-    Tools/HTMLInspect/Inspect.swift \
+    Tools/HTMLInspect/Inspect.swift Sources/Exec/Features/Transcript/InlineSiteAccent.swift \
     -o "$app/Contents/MacOS/exec-html-inspect"
 codesign "$@" --sign "$identity" --entitlements Tools/HTMLInspect/Sandbox.entitlements "$app"

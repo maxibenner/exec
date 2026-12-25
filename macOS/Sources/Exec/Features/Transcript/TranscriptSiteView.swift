@@ -40,7 +40,7 @@ struct TranscriptSiteView: View {
         .clipShape(outline)
         .overlay(outline.strokeBorder(ToolCardAppearance.outline).allowsHitTesting(false))
         .task {
-            await browser.open {
+            await browser.open(local: site.root != nil) {
                 guard let resolve = state.siteURL else { throw ExecError("No conversation for this site.") }
                 return try await resolve(site)
             }
@@ -63,11 +63,44 @@ private struct SiteWebView: NSViewRepresentable {
         return view
     }()
 
-    func open(_ resolve: @MainActor () async throws -> URL) async {
+    @ObservationIgnored private var localURL: URL?
+    @ObservationIgnored private var accentScript: WKUserScript?
+
+    override init() {
+        super.init()
+        NotificationCenter.default.addObserver(self, selector: #selector(colorsChanged),
+            name: NSColor.systemColorsDidChangeNotification, object: nil)
+    }
+
+    @objc private func colorsChanged() {
+        guard localURL != nil else { return }
+        updateAccentScript()
+        if let accentScript {
+            webView.evaluateJavaScript(accentScript.source, in: nil, in: .defaultClient, completionHandler: nil)
+        }
+    }
+
+    private func updateAccentScript() {
+        let next = localURL.flatMap { InlineSiteAccent.script(for: $0) }
+        guard next?.source != accentScript?.source else { return }
+        let controller = webView.configuration.userContentController
+        // WebKit can only remove all scripts. Preserve the layout observer.
+        if let accentScript {
+            let others = controller.userScripts.filter { $0.source != accentScript.source }
+            controller.removeAllUserScripts()
+            for script in others { controller.addUserScript(script) }
+        }
+        if let next { controller.addUserScript(next) }
+        accentScript = next
+    }
+
+    func open(local: Bool = false, _ resolve: @MainActor () async throws -> URL) async {
         error = nil
         do {
             let url = try await resolve()
             try Task.checkCancellation()
+            localURL = local ? url : nil
+            updateAccentScript()
             webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
         } catch {
             if !Task.isCancelled { self.error = error.localizedDescription }

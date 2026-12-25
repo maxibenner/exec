@@ -120,6 +120,17 @@ import WebKit
         }
         try expect(!web.configuration.websiteDataStore.isPersistent && web.uiDelegate === browser.surface)
         try expect(browser.error == nil && web.url == url)
+        let native = NSColor.controlAccentColor.usingColorSpace(.sRGB)!
+        let components = [native.redComponent, native.greenComponent, native.blueComponent]
+            .map { String(Int(($0 * 255).rounded())) }.joined(separator: ", ")
+        let readAccent = "getComputedStyle(document.documentElement).getPropertyValue('--exec-native-accent')"
+        let initial = try await web.evaluateJavaScript(readAccent) as? String
+        try expect(initial == "rgb(\(components))")
+        // Simulate a stale accent without changing the machine's preferences.
+        _ = try await web.evaluateJavaScript("document.documentElement.style.setProperty('--exec-native-accent', 'stale')")
+        NotificationCenter.default.post(name: NSColor.systemColorsDidChangeNotification, object: nil)
+        let updated = try await web.evaluateJavaScript(readAccent) as? String
+        try expect(updated == initial && web.title == "Loaded")
         try expect(peer.requests.allSatisfy { !$0.lowercased().contains("authorization:") && !$0.lowercased().contains("x-exec-native-token:") })
         let features = try await web.evaluateJavaScript("[isSecureContext, typeof navigator.mediaDevices?.getUserMedia, typeof navigator.geolocation].join(',')") as? String
         try expect(features?.hasPrefix("true,") == true)
@@ -142,9 +153,12 @@ import WebKit
         try await waitForHeight(140)
         _ = try await web.evaluateJavaScript("document.body.style.height = '970px'")
         try await waitForHeight(970)
-        await browser.open { url.appendingPathComponent("missing") }
+        await browser.open(local: true) { url.appendingPathComponent("missing") }
         try await SessionLifecycleTests.wait("HTTP error") { browser.error?.contains("404") == true }
+        // Even a direct URL on loopback is not a local file publication.
         await browser.open { url }
         try await SessionLifecycleTests.wait("Reload") { web.title == "Loaded" && browser.error == nil && web.url == url }
+        let direct = try await web.evaluateJavaScript(readAccent) as? String
+        try expect(direct == "")
     }
 }

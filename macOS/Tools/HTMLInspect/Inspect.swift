@@ -89,12 +89,15 @@ private func webURL(_ url: URL?) -> Bool {
         return png
     }
 
-    @MainActor private static func render(width: Int, height: Int, url: URL) async throws -> Data {
+    @MainActor private static func render(width: Int, height: Int, url: URL, local: Bool) async throws -> Data {
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
         let bounds = NSRect(x: 0, y: 0, width: width, height: height)
         let window = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
+        if local, let script = InlineSiteAccent.script(for: url) {
+            configuration.userContentController.addUserScript(script)
+        }
         let world = WKContentWorld.world(name: "ExecHTMLInspection")
         configuration.userContentController.addUserScript(WKUserScript(
             source: observe, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: world
@@ -127,11 +130,12 @@ private func webURL(_ url: URL?) -> Bool {
         signal(SIGALRM, SIG_DFL)
         alarm(15) // Also clean up if the agent dies while the helper is running.
         do {
-            guard CommandLine.arguments.count == 1, let task = SecTaskCreateFromSelf(nil),
+            let flags = CommandLine.arguments.dropFirst()
+            guard flags.isEmpty || flags.elementsEqual(["--local-site"]), let task = SecTaskCreateFromSelf(nil),
                   SecTaskCopyValueForEntitlement(task, "com.apple.security.app-sandbox" as CFString, nil) as? Bool == true
             else { throw Unavailable() }
             let (width, height, url) = try input()
-            let output = try await render(width: width, height: height, url: url)
+            let output = try await render(width: width, height: height, url: url, local: !flags.isEmpty)
             try FileHandle.standardOutput.write(contentsOf: output)
         } catch { exit(1) }
     }

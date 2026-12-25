@@ -54,8 +54,8 @@ def run(data, *args):
 def packet(url, width=640, height=360):
     return struct.pack('>HH', width, height) + url.encode()
 
-def sample(path, width=640, height=360):
-    p = run(packet(base + path, width, height))
+def sample(path, width=640, height=360, local=False):
+    p = run(packet(base + path, width, height), *(["--local-site"] if local else []))
     assert p.returncode == 0, (path, p.returncode)
     facts, image = p.stdout.split(b'\0', 1)
     assert len(facts) <= 8192 and len(image) <= 16*1024*1024
@@ -64,6 +64,11 @@ def sample(path, width=640, height=360):
     assert (facts['viewportWidth'], facts['viewportHeight']) == (width, height)
     return facts, image
 
+files['/accent.html'] = ('text/html', """<!doctype html><script>
+    const accent = document.documentElement.style.getPropertyValue('--exec-native-accent');
+    document.write(accent || 'none');</script>""")
+assert sample('/accent.html')[0]['text'] == 'none'
+assert sample('/accent.html', local=True)[0]['text'].startswith('rgb(')
 f, _ = sample('/start')
 assert f['status'] == 'sampled' and f['httpStatus'] == 200 and f['text'].strip() == 'loaded:undefined', f
 assert f['scrollWidth'] >= 900 and f['scrollHeight'] >= 550, f

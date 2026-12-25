@@ -85,7 +85,8 @@ impl PreparedTool for Render {
             cancel,
         } = *self;
         check_cancel(&cancel)?;
-        let sample = |url| run(helper, url, width, height, cancel.clone());
+        let local = matches!(target, Target::Local(_));
+        let sample = |url| run(helper, url, width, height, local, cancel.clone());
         let preview = match target {
             Target::Online(url) => sample(url).await?,
             Target::Local(site) => {
@@ -117,6 +118,7 @@ async fn run(
     url: String,
     width: u16,
     height: u16,
+    local: bool,
     cancel: CancellationToken,
 ) -> Result<Preview> {
     check_cancel(&cancel)?;
@@ -140,6 +142,11 @@ async fn run(
         return Err(failure(UNAVAILABLE));
     }
     let mut command = Command::new(path);
+    // An online target can also be a loopback URL. Only our own file origin
+    // should receive the Mac's accent color.
+    if local {
+        command.arg("--local-site");
+    }
     command
         .env_clear()
         .current_dir("/")

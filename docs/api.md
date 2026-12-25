@@ -671,6 +671,11 @@ dark colors, `--exec-accent`, `--exec-label`, `--exec-secondary-label`, `--exec-
 `--exec-series-1` through `--exec-series-4`, `.exec-card` and accessible defaults for
 controls and tables. It is an ordinary editable file, not injected into every page.
 
+For local files, the macOS viewer and inspector supply `--exec-native-accent` on the
+root of the main document. The viewer updates it when the system accent changes.
+Use `var(--exec-accent)` for styling or override that variable for a custom theme.
+Direct web URLs and off-site navigations do not receive the native value.
+
 Link it from a sibling page with `<link rel="stylesheet" href="./exec.css">`. For a
 site in a subfolder, copy `exec.css` into the published folder instead of widening the
 site root. Forks preserve custom styles. Reopening does not overwrite or restore the file.
