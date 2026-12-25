@@ -24,7 +24,7 @@ require_once() {
     fi
 }
 for hook in '@Environment(\.accessibilityReduceMotion) private var reduceMotion' \
-    'accessibilityAddTraits(store.sidebarSelectionID == session.id' \
+    'accessibilityAddTraits(selected ?' \
     '.frame(height: 22, alignment: .center)' \
     '.padding(.top, 3).padding(.bottom, 5)' \
     '.foregroundStyle(titleColor, detailColor)' \
@@ -35,7 +35,7 @@ done
 # the inner fixed-size content can keep moving after the native row has snapped.
 sed \
   -e 's/@Environment(\\.accessibilityReduceMotion) private var reduceMotion/private var reduceMotion: Bool { SidebarAnimationProbe.reduceMotion }/' \
-  -e '/accessibilityAddTraits(store.sidebarSelectionID == session.id/a\
+  -e '/accessibilityAddTraits(selected ?/a\
                         .background(SidebarProbeMarker(id: session.id, role: "parent"))' \
   -e '/frame(height: 22, alignment: .center)/a\
                         .background(SidebarProbeMarker(id: child.id, role: "child"))' \
