@@ -18,7 +18,7 @@ import Observation
     }
     private(set) var pendingProviderRemoval: ProviderConnection?
     private(set) var openingSessionID: UUID?
-    private(set) var navigating = false
+    var navigating: Bool { openingTask != nil || !mutations.isEmpty }
     private enum ProviderChange { case adding, browserSignIn, removing, renaming }
     private var providerChange: ProviderChange?
     private struct ProviderAddition {
@@ -40,6 +40,7 @@ import Observation
     @ObservationIgnored private var observedCompletionIDs: [UUID: Set<UUID>] = [:]
     private var sidebarOrder: [UUID] = []
     private var pendingSidebarOrder: [UUID]?
+    private var sidebarRevision = 0
     var isReorderingSessions: Bool { pendingSidebarOrder != nil }
     private(set) var pendingNewConversation: ChatStore?
     private var catalogRequest = 0
@@ -47,8 +48,10 @@ import Observation
     private(set) var quickSessions: [ChatStore] = []
     private(set) var detachedSessionIDs: Set<UUID> = []
     private var loading: ChatStore?
-    private var navigationTask: Task<Void, Never>?
-    private var navigationRequest = 0
+    private var openingTask: Task<Void, Never>?
+    private var selectionRequest = 0
+    private var mutations: [(task: Task<Void, Never>, target: ChatStore?)] = []
+    private var deletingIDs: Set<UUID> = []
     private var accountTask: Task<Void, Never>?
     private var modelTask: Task<Void, Never>?
     private var defaultsTask: Task<Void, Never>?
@@ -268,9 +271,8 @@ import Observation
     }
     var currentSessionID: UUID? { current.currentSessionID }
     var sidebarSelectionID: UUID? { openingSessionID ?? currentSessionID }
-    var canNavigate: Bool { !removingProvider && (!navigating || openingSessionID != nil) }
-    var canModify: Bool { !navigating && !removingProvider }
-    var canReorderSessions: Bool { canModify }
+    var canNavigate: Bool { !removingProvider }
+    var canReorderSessions: Bool { canNavigate }
     var accountBusy: Bool { providerChange != nil || defaultsTask != nil }
     var canManageProviders: Bool { !navigating && !accountBusy && pendingProviderRemoval == nil }
     private var canStartConnection: Bool {
@@ -349,8 +351,9 @@ import Observation
     }
 
     func send(in destination: ChatStore? = nil) {
-        guard canModify else { return }
-        (destination ?? current).send()
+        let target = destination ?? current
+        guard canNavigate, !isDeleting(target) else { return }
+        target.send()
     }
     func stop() {
         if removingProvider || (authenticating && !current.busy) { cancelConnection() }
@@ -361,7 +364,8 @@ import Observation
         provider.requestConnectionCancellation()
     }
     func stopAll() {
-        navigationTask?.cancel()
+        cancelOpening()
+        for mutation in mutations { mutation.task.cancel() }
         cancelConnection()
         modelTask?.cancel()
         for item in conversations { item.cancelPendingCommands(); if item.busy { item.stop() } }
@@ -601,7 +605,7 @@ import Observation
     }
     /// Window ownership never creates a second runner or restores a resident provider.
     func detachSession(_ id: UUID, present: @escaping (ChatStore) -> Void) {
-        guard canModify, !detachedSessionIDs.contains(id),
+        guard canNavigate, !deletingIDs.contains(id), !detachedSessionIDs.contains(id),
               sessionList.contains(where: { $0.id == id && !$0.unreadable }) else { return }
         func finish(_ conversation: ChatStore) throws {
             // Prepare the replacement before changing ownership, so failure is atomic.
@@ -619,16 +623,20 @@ import Observation
             if conversation === current { activate(replacement) }
             present(conversation)
         }
+        if openingSessionID == id { cancelOpening() }
         if let resident = conversation(id) {
             do { try finish(resident) }
             catch { navigationError = error.localizedDescription }
         } else {
-            navigate {
-                let conversation = try self.makeConversation()
-                self.loading = conversation
-                try await conversation.loadSession(id)
+            enqueue {
+                guard !self.detachedSessionIDs.contains(id), self.sessionList.contains(where: { $0.id == id }) else { return }
+                if let resident = self.conversation(id) { return try finish(resident) }
+                let next = try self.makeConversation()
+                self.loading = next
+                try await next.loadSession(id)
                 try Task.checkCancellation()
-                try finish(conversation)
+                if self.openingSessionID == id { self.cancelOpening() }
+                try finish(self.conversation(id) ?? next)
             }
         }
     }
@@ -636,19 +644,15 @@ import Observation
     /// Closing a detached window returns it without deleting or stopping its work.
     func attachSession(_ id: UUID) {
         guard detachedSessionIDs.remove(id) != nil else { return }
-        // A close during a catalog operation still returns ownership safely; it
-        // need not change the main selection until navigation becomes available.
-        if canNavigate, let resident = conversation(id) {
-            cancelOpening()
+        if canNavigate, !deletingIDs.contains(id), let resident = conversation(id) {
+            beginSelection()
             activate(resident)
         }
     }
 
     func openSession(_ id: UUID, onOpened: @escaping @MainActor () -> Void = {}) {
-        guard canNavigate, !detachedSessionIDs.contains(id) else { return }
-        if let pendingNewConversation { cancelNewConversation(pendingNewConversation) }
-        cancelOpening()
-        navigationError = nil
+        guard canNavigate, !deletingIDs.contains(id), !detachedSessionIDs.contains(id) else { return }
+        beginSelection()
         if let existing = conversation(id) {
             existing.reconnectIfNeeded()
             activate(existing) // No snapshot I/O or provider restoration on the resident path.
@@ -656,21 +660,35 @@ import Observation
             return
         }
         openingSessionID = id
-        navigate(onSuccess: onOpened) {
-            let next = try self.makeConversation()
-            self.loading = next
-            try await next.loadSession(id)
-            try Task.checkCancellation()
-            self.activate(next)
+        openingTask = Task {
+            do {
+                try Task.checkCancellation()
+                let next = try makeConversation()
+                try await next.loadSession(id)
+                try Task.checkCancellation()
+                activate(conversation(id) ?? next)
+                openingSessionID = nil
+                openingTask = nil
+                onOpened()
+            } catch {
+                guard !Task.isCancelled else { return }
+                openingSessionID = nil
+                openingTask = nil
+                navigationError = error.localizedDescription
+            }
         }
     }
 
-    func waitForNavigation() async { await navigationTask?.value }
+    func waitForNavigation() async {
+        let pending = mutations.last?.task
+        await openingTask?.value
+        await pending?.value
+    }
     func canRequestFork(_ source: ChatStore) -> Bool {
-        canModify && source.canRequestFork && hasConversation(source) && openConversations.contains { $0 === source }
+        canNavigate && !isDeleting(source) && source.canRequestFork && hasConversation(source) && openConversations.contains { $0 === source }
     }
     func canForkConversation(_ source: ChatStore) -> Bool {
-        canModify && source.canFork && hasConversation(source) && openConversations.contains { $0 === source }
+        canNavigate && !isDeleting(source) && source.canFork && hasConversation(source) && openConversations.contains { $0 === source }
     }
 
     func forkConversation(_ source: ChatStore, investigation: InvestigationRecord? = nil,
@@ -678,22 +696,32 @@ import Observation
                           onFailure: (@MainActor (String) -> Void)? = nil) {
         guard canForkConversation(source), investigation == nil || source.investigationSessionID != nil else { return }
         let commandDraft = source.composerDraft
-        navigate(reportingTo: source, onSuccess: onOpened, onFailure: onFailure) {
+        let sourceID = source.currentSessionID
+        beginSelection()
+        let request = selectionRequest
+        enqueue(reportingTo: source, onSuccess: onOpened, onFailure: onFailure) {
+            guard source.currentSessionID == sourceID, self.openConversations.contains(where: { $0 === source }) else {
+                throw CancellationError()
+            }
             let next = try self.makeConversation()
             self.loading = next
             try await next.copyConversation(from: source, investigation: investigation)
+            try Task.checkCancellation()
+            self.remember(next)
             if investigation != nil {
                 // The fork is already durable. A catalog failure must not invite a second fork.
-                do { try await self.checkpoint(next, forkedFrom: source.currentSessionID) }
+                do { try await self.checkpoint(next, forkedFrom: sourceID) }
                 catch { next.error = error.localizedDescription }
             } else {
-                try await self.checkpoint(next, forkedFrom: source.currentSessionID)
+                try await self.checkpoint(next, forkedFrom: sourceID)
             }
             try Task.checkCancellation()
             if investigation == nil, source.composerDraft == commandDraft, let command = commandDraft.command,
                command.page == .fork || (command.page == nil && ComposerCommand.Page.fork.matches(command.query)) {
                 source.draft = ""
             }
+            guard self.selectionRequest == request, let id = next.currentSessionID,
+                  !self.detachedSessionIDs.contains(id) else { throw CancellationError() }
             self.activate(next)
         }
     }
@@ -704,11 +732,12 @@ import Observation
 
     func newConversation(_ start: SessionStart = .chooseWorkspace, onCreated: @escaping @MainActor () -> Void = {}) {
         guard canNavigate else { return }
-        if let pendingNewConversation,
-           !pendingNewConversation.needsInitialWorkspaceSelection, pendingNewConversation.error == nil { return }
-        cancelOpening()
-        navigationError = nil
-        if let pendingNewConversation { cancelNewConversation(pendingNewConversation) }
+        // A picker already presented in the main window owns its sheet. Once
+        // submitted, its save is independent of subsequent creation requests.
+        if case .chooseWorkspace = start, let pendingNewConversation,
+           !pendingNewConversation.needsInitialWorkspaceSelection, !isQueued(pendingNewConversation),
+           pendingNewConversation.error == nil { return }
+        beginSelection()
         do {
             let next = try makeConversation()
             let checkpoint = next.didCheckpoint
@@ -736,7 +765,7 @@ import Observation
         guard pendingNewConversation === conversation else { return }
         pendingNewConversation = nil
         // Never discard a request in flight or an uncertain save.
-        if !conversation.hasWorkspaceSelection,
+        if !isQueued(conversation), !conversation.hasWorkspaceSelection,
            !conversation.isSaving, !conversation.hasUnsentDraft {
             conversation.closePresentation()
             openConversations.removeAll { $0 === conversation }
@@ -748,7 +777,8 @@ import Observation
     private func trimConversations() {
         for conversation in openConversations {
             guard openConversations.count > residentLimit else { break }
-            guard conversation !== current, conversation !== pendingNewConversation,
+            guard conversation !== current, conversation !== pendingNewConversation, conversation !== loading,
+                  !isQueued(conversation), !isDeleting(conversation),
                   conversation.currentSessionID.map(detachedSessionIDs.contains) != true,
                   !conversation.busy, !conversation.isSaving,
                   !conversation.hasUnsentDraft, !conversation.hasUnsavedChanges else { continue }
@@ -761,13 +791,20 @@ import Observation
     private static let unconfiguredModelID = "exec-unconfigured/"
 
     func selectWorkspace(_ url: URL, in destination: ChatStore? = nil) {
-        configureWorkspace(url, in: destination ?? pendingNewConversation ?? current)
+        let target = destination ?? pendingNewConversation ?? current
+        if target.currentSessionID != nil {
+            guard canNavigate, !isDeleting(target), (openConversations + quickSessions).contains(where: { $0 === target }) else { return }
+            do { target.changeWorkspace(try Workspace.load(url)) }
+            catch { target.error = error.localizedDescription }
+        } else {
+            configureWorkspace(url, in: target)
+        }
     }
 
     private func configureWorkspace(_ url: URL?, in destination: ChatStore) {
-        guard canModify, destination.canSelectWorkspace,
+        guard canNavigate, destination.canSelectWorkspace, !isQueued(destination),
               openConversations.contains(where: { $0 === destination }) else { return }
-        navigate(reportingTo: destination) {
+        enqueue(reportingTo: destination) {
             var workspace: Workspace?
             if let url {
                 let loading = Task.detached(priority: .userInitiated) { try Workspace.load(url) }
@@ -842,7 +879,13 @@ import Observation
 
     private func persistSidebarOrder(_ reordered: [UUID], ids: [UUID], folders: [AgentSessionFolder]? = nil) {
         pendingSidebarOrder = reordered
-        navigate {
+        sidebarRevision += 1
+        let revision = sidebarRevision
+        enqueue(cleanup: {
+            guard revision == self.sidebarRevision else { return }
+            self.organizer.restore(self.sessions.configuration.folders, reconcileOrder: true)
+            self.pendingSidebarOrder = nil
+        }) {
             // A visible draft may not have a snapshot yet. Save it before making
             // its position durable, without interrupting any running conversation.
             for id in ids where !self.savedSummaries.contains(where: { $0.id == id }) {
@@ -854,21 +897,33 @@ import Observation
             }
             try Task.checkCancellation()
             try await self.sessions.update { config in
-                if reordered != ids { config.order = reordered }
-                if let folders { config.folders = folders }
+                // Earlier queued creations and deletions may have changed the
+                // catalog since the drop. Only reorder IDs seen by this drag.
+                let visible = Set(self.sessionList.map(\.id))
+                let original = Set(ids)
+                if reordered != ids {
+                    config.order = config.order.filter { !original.contains($0) } + reordered.filter(visible.contains)
+                }
+                if var folders {
+                    for i in folders.indices {
+                        let members = config.folders.first { $0.id == folders[i].id }?.sessions ?? []
+                        folders[i].sessions = members.filter { !original.contains($0) } + folders[i].sessions.filter(visible.contains)
+                    }
+                    config.folders = folders
+                }
             }
-            if folders != nil { self.organizer.rememberLayout() }
+            if folders != nil, revision == self.sidebarRevision { self.organizer.rememberLayout() }
             try await self.refreshCatalog()
         }
     }
 
     func canRenameSession(_ id: UUID) -> Bool {
-        canModify && sessionList.contains { $0.id == id && !$0.unreadable }
+        canNavigate && !deletingIDs.contains(id) && sessionList.contains { $0.id == id && !$0.unreadable }
     }
 
     func renameSession(_ id: UUID, title: String) {
         guard canRenameSession(id) else { return }
-        navigate {
+        enqueue {
             // Persist an unsaved idle draft/workspace session before changing its metadata.
             // Running sessions already exist in Rust; saveIfIdle leaves their runner
             // and queued configuration untouched while the title is checkpointed there.
@@ -882,8 +937,12 @@ import Observation
         }
     }
 
+    func isDeleting(_ conversation: ChatStore) -> Bool {
+        conversation.deletionPending || conversation.currentSessionID.map(deletingIDs.contains) == true
+    }
+
     func canDeleteSession(_ id: UUID) -> Bool {
-        canModify && sessionList.contains { $0.id == id }
+        canNavigate && !deletingIDs.contains(id) && sessionList.contains { $0.id == id }
     }
 
     /// Only the target's own composer text counts, never a subagent's draft.
@@ -895,10 +954,6 @@ import Observation
     func deleteSession(_ id: UUID) {
         guard canDeleteSession(id) else { return }
         let wasDetached = detachedSessionIDs.contains(id)
-        // Child deletion returns to its parent. A selected root prefers its
-        // predecessor, including the last member of a collapsed folder.
-        let parentID = sessionList.first { $0.id == id }?.parent?.sessionId
-        let nextID = parentID ?? sidebarTree.selectionAfterDeleting(id)
         // Match the backend cascade, including nonresident grandchildren, even when
         // the successful deletion is followed by a failed catalog refresh.
         let byParent = Dictionary(grouping: sessionList, by: { $0.parent?.sessionId })
@@ -907,7 +962,16 @@ import Observation
             guard family.insert(next).inserted else { continue }
             remaining.append(contentsOf: (byParent[next] ?? []).map(\.id))
         }
-        navigate(reportingTo: wasDetached ? conversation(id) : nil) {
+        guard family.isDisjoint(with: deletingIDs) else { return }
+        deletingIDs.formUnion(family)
+        if let openingSessionID, family.contains(openingSessionID) { cancelOpening() }
+        enqueue(reportingTo: wasDetached ? conversation(id) : nil, cleanup: {
+            self.deletingIDs.subtract(family)
+        }) {
+            guard let target = self.sessionList.first(where: { $0.id == id }) else { return }
+            // Resolve the neighbor after earlier deletions, not at click time.
+            let parentID = target.parent?.sessionId
+            let nextID = parentID ?? self.sidebarTree.selectionAfterDeleting(id)
             let deleting = self.openConversations.filter { $0.currentSessionID.map(family.contains) == true }
             for conversation in deleting { await conversation.waitForPendingSave() }
             try Task.checkCancellation()
@@ -936,31 +1000,31 @@ import Observation
                 // A partial cascade can remove the selected child but retain its
                 // parent. Keep that parent selected so the failure stays inspectable.
                 let destinationID = removed.contains(id) ? nextID : id
-                do {
-                    if !wasDetached || parentID != nil, let nextID = destinationID {
-                        if let resident = self.conversation(nextID) {
-                            self.activate(resident)
-                        } else {
-                            let next = try self.makeConversation()
-                            self.loading = next
-                            try await next.loadSession(nextID)
-                            try Task.checkCancellation()
-                            self.activate(next)
-                        }
-                    } else if currentRemoved {
-                        self.activate(try self.makeConversation())
-                    }
-                } catch {
-                    // Never leave a deleted conversation active if its neighbor
-                    // cannot be restored, or a cold load is cancelled.
-                    if self.currentSessionID.map(removed.contains) == true { self.activate(try self.makeConversation()) }
-                    throw error
-                }
+                try await self.replaceDeletedSelection(with: !wasDetached || parentID != nil ? destinationID : nil)
             }
             if let failure { throw failure }
             try await self.refreshCatalog()
             try await self.selectCurrent()
         }
+    }
+
+    private func replaceDeletedSelection(with id: UUID?) async throws {
+        if let id, !detachedSessionIDs.contains(id), openingSessionID == nil {
+            if let resident = conversation(id) { return activate(resident) }
+            let removed = current
+            do {
+                let next = try makeConversation()
+                loading = next
+                try await next.loadSession(id)
+                try Task.checkCancellation()
+                guard current === removed else { return }
+                if openingSessionID == nil { return activate(next) }
+            } catch {
+                if current === removed { activate(try makeConversation()) }
+                throw error
+            }
+        }
+        activate(try makeConversation())
     }
 
     // Quick sessions share providers and quit handling, but are never selectable,
@@ -977,9 +1041,7 @@ import Observation
 
     func continueQuickSession(_ session: ChatStore, onOpened: @escaping @MainActor () -> Void,
                               onFailure: @escaping @MainActor (String) -> Void) {
-        // Accept the click immediately, but never supersede another window's
-        // navigation or race a provider removal. No promotion has been sent yet.
-        if let pending = navigationTask ?? (removingProvider ? accountTask : nil) {
+        if removingProvider, let pending = accountTask {
             Task {
                 await pending.value
                 self.continueQuickSession(session, onOpened: onOpened, onFailure: onFailure)
@@ -990,12 +1052,15 @@ import Observation
             onFailure("The Quick Session is no longer available.")
             return
         }
-        navigate(reportingTo: session, onSuccess: onOpened, onFailure: onFailure) {
+        beginSelection()
+        let request = selectionRequest
+        enqueue(reportingTo: session, onSuccess: onOpened, onFailure: onFailure) {
             try await session.promoteQuickSession()
             // Transfer the existing store, including rich drafts, uploads and local attachments.
             self.quickSessions.removeAll { $0 === session }
             self.observe(session)
-            self.activate(session)
+            if self.selectionRequest == request { self.activate(session) }
+            else { self.remember(session) }
             // The promotion is already durable. A catalog failure must not undo the transfer.
             do { try await session.didCheckpoint?() }
             catch { session.error = error.localizedDescription }
@@ -1081,7 +1146,7 @@ import Observation
 
     private func activate(_ conversation: ChatStore) {
         let previous = current
-        if let pendingNewConversation { cancelNewConversation(pendingNewConversation) }
+        if pendingNewConversation === conversation { pendingNewConversation = nil }
         if previous !== conversation, previous.currentSessionID == nil, previous.hasUnsentDraft {
             previous.scheduleSave(force: true)
             Task {
@@ -1105,7 +1170,8 @@ import Observation
         openConversations.append(conversation) // Oldest visit first, most recent last.
         // An untouched blank isn't an open document.
         openConversations.removeAll { conversation in
-            conversation !== current && conversation.summary == nil && !conversation.busy && !conversation.isSaving &&
+            conversation !== current && conversation !== pendingNewConversation && !isQueued(conversation) &&
+            conversation.summary == nil && !conversation.busy && !conversation.isSaving &&
             !conversation.hasUnsentDraft && !conversation.hasUnsavedChanges && conversation.error == nil &&
             !savedSummaries.contains(where: { $0.id == conversation.currentSessionID })
         }
@@ -1113,14 +1179,18 @@ import Observation
         persistSelection()
     }
 
+    // A newer selection supersedes presentation, never a durable mutation.
+    private func beginSelection() {
+        selectionRequest += 1
+        cancelOpening()
+        if let pendingNewConversation { cancelNewConversation(pendingNewConversation) }
+        navigationError = nil
+    }
+
     private func cancelOpening() {
-        guard openingSessionID != nil else { return }
-        navigationRequest += 1
-        navigationTask?.cancel()
-        navigationTask = nil
+        openingTask?.cancel()
+        openingTask = nil
         openingSessionID = nil
-        loading = nil
-        navigating = false
     }
 
     private func persistSelection() { sessions.select(currentSessionID) }
@@ -1165,18 +1235,7 @@ import Observation
             activate(fallback)
             guard let parentID, !detachedSessionIDs.contains(parentID),
                   savedSummaries.contains(where: { $0.id == parentID && !$0.unreadable }) else { return }
-            if !navigating {
-                openSession(parentID)
-            } else if openingSessionID == nil {
-                // A rename/reorder can also reconcile cleanup. Wait for it without
-                // superseding a user's subsequent navigation or restoring a stale child.
-                Task { [weak self] in
-                    guard let self else { return }
-                    await self.waitForNavigation()
-                    guard self.current === fallback, !self.navigating else { return }
-                    self.openSession(parentID)
-                }
-            }
+            if openingSessionID == nil && pendingNewConversation == nil { openSession(parentID) }
         }
     }
 
@@ -1212,45 +1271,37 @@ import Observation
         sessions.select(selected)
     }
 
-    private func navigate(reportingTo destination: ChatStore? = nil,
-                          onSuccess: @escaping @MainActor () -> Void = {},
-                          onFailure: (@MainActor (String) -> Void)? = nil,
-                          _ operation: @escaping @MainActor () async throws -> Void) {
-        navigating = true
+    private func isQueued(_ conversation: ChatStore) -> Bool {
+        mutations.contains { $0.target === conversation }
+    }
+
+    // Serialize catalog changes, not reads or chat commands. Keep each target
+    // resident until its operation finishes, even if the user switches chats.
+    private func enqueue(reportingTo destination: ChatStore? = nil,
+                         onSuccess: @escaping @MainActor () -> Void = {},
+                         onFailure: (@MainActor (String) -> Void)? = nil,
+                         cleanup: @escaping @MainActor () -> Void = {},
+                         _ operation: @escaping @MainActor () async throws -> Void) {
         navigationError = nil
-        navigationRequest += 1
-        let request = navigationRequest
-        navigationTask = Task {
+        let previous = mutations.last?.task
+        let task = Task {
+            await previous?.value
             var succeeded = false
-            defer {
-                if request == navigationRequest {
-                    // Clear optimistic ordering even if cancelled before operation starts.
-                    // Failures expose the latest confirmed catalog without replaying writes.
-                    if pendingSidebarOrder != nil {
-                        organizer.restore(sessions.configuration.folders, reconcileOrder: true)
-                        pendingSidebarOrder = nil
-                    }
-                    navigating = false; openingSessionID = nil; loading = nil; navigationTask = nil
-                    // Observation's willSet can flush pending SwiftUI work before
-                    // the gate changes, mounting a still-disabled composer. Publish
-                    // focus/window presentation only after all cleanup so the new
-                    // view receives settled state, even after that reentrant flush.
-                    if succeeded { onSuccess() }
-                }
-            }
             do {
                 try Task.checkCancellation()
                 try await operation()
                 succeeded = true
+            } catch is CancellationError {} catch {
+                if let onFailure { onFailure(error.localizedDescription) }
+                else if let destination { destination.error = error.localizedDescription }
+                else { navigationError = error.localizedDescription }
             }
-            catch is CancellationError {}
-            catch {
-                if request == navigationRequest {
-                    if let onFailure { onFailure(error.localizedDescription) }
-                    else if let destination { destination.error = error.localizedDescription }
-                    else { navigationError = error.localizedDescription }
-                }
-            }
+            cleanup()
+            loading = nil
+            mutations.removeFirst()
+            trimConversations()
+            if succeeded && !Task.isCancelled { onSuccess() }
         }
+        mutations.append((task, destination))
     }
 }

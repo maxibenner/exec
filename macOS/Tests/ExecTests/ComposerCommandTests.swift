@@ -35,9 +35,9 @@ struct ComposerCommandTests {
         let clearPrefix = try unwrap(ComposerCommand("/cl"))
         try expect(clearPrefix.page == nil && clearPrefix.query == "cl" && ComposerCommand.Page.clear.matches(clearPrefix.query))
         try expect(!ComposerCommand.Page.clear.hasOptions)
-        try expect(!ComposerCommand.Page.allCases.flatMap(\.names).contains("workspace"))
+        try expect(ComposerCommand("/workspace")?.page == .workspace && ComposerCommand.Page.workspace.matches("work"))
         for draft in ["", "hello /model", " /model", "/Users/me/project", "/model/file", "/tmp", "/unknown", "/m prose", "/model\nhello", "/approve\roff",
-                      "/workspace", "/workspace /tmp", "/work", " /clear", "hello /clear", "/clear/file", "/clear\nhello", "/clear\rhello", "/cl prose"] {
+                      "/workspace/file", " /clear", "hello /clear", "/clear/file", "/clear\nhello", "/clear\rhello", "/cl prose"] {
             try expect(ComposerCommand(draft) == nil)
         }
     }

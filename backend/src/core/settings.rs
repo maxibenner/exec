@@ -60,7 +60,7 @@ pub fn validate_instructions(text: &str) -> Result<()> {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConversationConfiguration {
     pub settings: SessionSettings,
-    /// Legacy wire name: the workspace is bound, not the contents of AGENTS.md.
+    /// Legacy wire name: first acceptance has occurred. Selection can preload a guide.
     pub instructions_frozen: bool,
     #[serde(deserialize_with = "super::record::required_option")]
     pub workspace_instructions: Option<String>,
@@ -88,11 +88,6 @@ impl ConversationConfiguration {
         self.settings.validate()?;
         if let Some(text) = &self.workspace_instructions {
             validate_instructions(text)?;
-            if !self.instructions_frozen {
-                return Err(Error::Invalid(
-                    "Unfrozen workspace instructions are invalid.",
-                ));
-            }
         }
         Ok(())
     }

@@ -23,10 +23,9 @@ import Observation
         return library.sessionList.first { $0.id == current.currentSessionID }?.title ?? "Untitled"
     }
     var hasConversation: Bool { library.hasConversation(current) }
-    var navigating: Bool { library.navigating }
     var canNavigate: Bool {
         let sessions = current.isTemporary ? library.quickSessions : library.openConversations
-        return library.canModify && !current.deletionPending && sessions.contains { $0 === current }
+        return library.canNavigate && !library.isDeleting(current) && sessions.contains { $0 === current }
     }
     var busy: Bool { !canNavigate || current.busy }
     var isWorking: Bool { !library.removingProvider && current.isWorking }
@@ -199,8 +198,7 @@ import Observation
     func compact() { if canCompact { current.compact() } }
     func clear() { if canClear { current.clear() } }
     func stop() {
-        guard !navigating else { return }
         if library.removingProvider { library.stop() }
-        else { current.stop() }
+        else if canNavigate { current.stop() }
     }
 }

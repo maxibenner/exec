@@ -99,8 +99,9 @@ private actor CompactionQueueTransport: AgentTransport {
                 panel.draft = "Queued message"
                 try expect(panel.canSend && panel.canEditDraft)
                 panel.send(); panel.send()
+                panel.draft = "Distinct follow-up"
+                panel.send(); panel.send()
                 panel.draft = "Keep this newer draft"
-                panel.send()
                 if pending {
                     for _ in 0..<5 { await Task.yield() }
                     let beforeReceipt = await transport.requests.requests
@@ -118,10 +119,12 @@ private actor CompactionQueueTransport: AgentTransport {
                 }
                 for _ in 0..<5 { await Task.yield() }
                 let writes = await transport.requests.requests.filter { $0.method != "GET" }
-                try expect(writes.map(\.path) == [path + "/compact", path + "/steer"])
-                let body = try JSONDecoder().decode(AgentJSON.self, from: writes[1].body!)
-                try expect(body["operationID"].string == Self.operationID.uuidString.lowercased())
-                try expect(body["text"].string == "Queued message" && store.hasUnsentDraft)
+                try expect(writes.map(\.path) == [path + "/compact", path + "/steer", path + "/steer"])
+                for (request, text) in zip(writes.dropFirst(), ["Queued message", "Distinct follow-up"]) {
+                    let body = try JSONDecoder().decode(AgentJSON.self, from: request.body!)
+                    try expect(body["operationID"].string == Self.operationID.uuidString.lowercased())
+                    try expect(body["text"].string == text && store.hasUnsentDraft)
+                }
             }
         }
     }

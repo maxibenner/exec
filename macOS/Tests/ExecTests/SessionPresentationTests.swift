@@ -132,7 +132,7 @@ private actor SessionReorderTransport: AgentTransport {
             let dropped = Array(ids.reversed())
             // No yield: the native drop needs this order in the same transaction.
             try expect(library.sidebarSessions.map(\.id) == dropped)
-            try expect(library.isReorderingSessions && !library.canReorderSessions)
+            try expect(library.isReorderingSessions && library.canReorderSessions)
             for _ in 0..<200 {
                 if await transport.isWaiting { break }
                 try await Task.sleep(for: .milliseconds(5))
@@ -145,18 +145,24 @@ private actor SessionReorderTransport: AgentTransport {
             try await library.current.didCheckpoint?()
             try expect(library.sidebarSessions.map(\.id) == dropped)
             library.moveSidebarSessions(from: IndexSet(integer: 0), to: 2)
-            try expect(library.sidebarSessions.map(\.id) == dropped)
+            try expect(library.sidebarSessions.map(\.id) == ids)
             configuration.order = dropped
             try await transport.finish(succeeds ? configuration : nil)
+            if succeeds {
+                try await SessionLifecycleTests.wait("second drop") { await transport.isWaiting }
+                try expect(library.isReorderingSessions && library.sidebarSessions.map(\.id) == ids)
+                configuration.order = ids
+                try await transport.finish(configuration)
+            }
             for _ in 0..<200 {
                 if !library.navigating { break }
                 try await Task.sleep(for: .milliseconds(5))
             }
             try expect(!library.navigating && !library.isReorderingSessions)
-            try expect(library.sidebarSessions.map(\.id) == (succeeds ? dropped : ids))
+            try expect(library.sidebarSessions.map(\.id) == ids)
             try expect((library.error == nil) == succeeds)
             let writes = await transport.writes
-            try expect(writes == 1)
+            try expect(writes == (succeeds ? 2 : 1))
         }
     }
 

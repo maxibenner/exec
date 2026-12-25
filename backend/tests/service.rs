@@ -88,7 +88,7 @@ fn snapshot(frame: ServiceEvent) -> Option<ConversationSnapshot> {
     }
 }
 #[tokio::test]
-async fn workspace_updates_validate_paths_publish_snapshots_and_lock_after_acceptance() {
+async fn workspace_updates_validate_paths_and_publish_snapshots_even_with_history() {
     let f = setup(FakeProvider::new(vec![answer()]), vec![]).await;
     let target = directory();
     let c = f
@@ -135,16 +135,19 @@ async fn workspace_updates_validate_paths_publish_snapshots_and_lock_after_accep
         canonical.to_str().unwrap()
     );
     f.client.submit(&c.id, "first").await.unwrap();
-    terminal(&f.client, &c.id).await;
+    let done = terminal(&f.client, &c.id).await;
+    fs::write(target.path().join("AGENTS.md"), "reloaded guide").unwrap();
+    let updated = f.client.call("PUT", &path, Some(body)).await.unwrap();
     assert_eq!(
-        f.client.call("PUT", &path, Some(body)).await.unwrap_err(),
-        Error::Api(409)
+        updated["configuration"]["workspaceInstructions"],
+        "reloaded guide"
     );
+    assert_eq!(updated["messages"], json!(done.messages));
     f.service.close().await.unwrap();
 }
 
 #[tokio::test]
-async fn workspace_updates_reject_active_failed_and_interrupted_first_turns() {
+async fn workspace_updates_allow_active_failed_and_interrupted_turns() {
     for cancel in [false, true] {
         let entered = CancellationToken::new();
         let ready = entered.clone();
@@ -170,7 +173,8 @@ async fn workspace_updates_reject_active_failed_and_interrupted_first_turns() {
             .unwrap();
         assert!(c.can_change_workspace);
         let path = format!("/v1/conversations/{}/workspace", c.id);
-        let body = json!({"workspace":f.root.path()});
+        let target = directory();
+        let body = json!({"workspace":target.path()});
         let operation = f.client.submit(&c.id, "first").await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), entered.cancelled())
             .await
@@ -180,21 +184,17 @@ async fn workspace_updates_reject_active_failed_and_interrupted_first_turns() {
             .call("GET", &format!("/v1/conversations/{}", c.id), None)
             .await
             .unwrap();
-        assert_eq!(active["canChangeWorkspace"], false);
-        assert_eq!(
-            f.client
-                .call("PUT", &path, Some(body.clone()))
-                .await
-                .unwrap_err(),
-            Error::Api(409)
-        );
+        assert_eq!(active["canChangeWorkspace"], true);
+        let changed = f.client.call("PUT", &path, Some(body)).await.unwrap();
+        assert_eq!(changed["operation"], active["operation"]);
+        assert_ne!(changed["workspace"], active["workspace"]);
         if cancel {
             f.client.cancel(&c.id, &operation).await.unwrap();
         } else {
             release.cancel();
         }
         let finished = terminal(&f.client, &c.id).await;
-        assert!(!finished.can_change_workspace);
+        assert!(finished.can_change_workspace);
         assert_eq!(
             finished.operation.unwrap().state,
             if cancel {
@@ -203,13 +203,71 @@ async fn workspace_updates_reject_active_failed_and_interrupted_first_turns() {
                 OperationState::Failed
             }
         );
-        assert_eq!(
-            f.client.call("PUT", &path, Some(body)).await.unwrap_err(),
-            Error::Api(409)
-        );
+        f.client
+            .call("PUT", &path, Some(json!({"workspace":f.root.path()})))
+            .await
+            .unwrap();
         assert_eq!(provider.count(), 1);
         f.service.close().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn workspace_switch_expires_pending_approval_and_requires_a_fresh_decision() {
+    let provider = FakeProvider::new(vec![
+        response(vec![call("old"), ProviderEvent::Done]),
+        response(vec![call("new"), ProviderEvent::Done]),
+        answer(),
+    ]);
+    let action = tool(
+        Some("change"),
+        |context| async move { Ok(context.workspace) },
+    );
+    let f = setup(provider, vec![action]).await;
+    let target = directory();
+    let c = f
+        .client
+        .create_with_settings(
+            "fake",
+            f.root.path().to_str().unwrap(),
+            SessionSettings {
+                auto_approve: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.client.submit(&c.id, "act").await.unwrap();
+    let pending = until_api(&f.client, &c.id, |s| s.approval.is_some()).await;
+    assert!(pending.can_change_workspace);
+    let old = pending.approval.unwrap();
+    let path = format!("/v1/conversations/{}/workspace", c.id);
+    let changed = f
+        .client
+        .call("PUT", &path, Some(json!({"workspace":target.path()})))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.client
+            .approve(&c.id, &old.operation_id, &old.id, true)
+            .await
+            .unwrap_err(),
+        Error::Api(409)
+    );
+    let fresh = until_api(&f.client, &c.id, |s| s.approval.is_some())
+        .await
+        .approval
+        .unwrap();
+    assert_eq!(fresh.call.id, "new");
+    assert_eq!(fresh.workspace, changed["workspace"]);
+    f.client
+        .approve(&c.id, &fresh.operation_id, &fresh.id, true)
+        .await
+        .unwrap();
+    let done = terminal(&f.client, &c.id).await;
+    tool_result(&done, "old", ToolOutcome::NotExecuted);
+    tool_result(&done, "new", ToolOutcome::Completed);
+    f.service.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -798,17 +856,6 @@ async fn null_workspace_preserves_only_private_files_across_fork_and_restart() {
     assert_eq!(
         client
             .call(
-                "PUT",
-                &format!("{path}/workspace"),
-                Some(json!({"workspace":profile.path()}))
-            )
-            .await
-            .unwrap_err(),
-        Error::Api(409)
-    );
-    assert_eq!(
-        client
-            .call(
                 "POST",
                 &format!("{path}/markdown-image"),
                 Some(json!({"source":"plot.png"}))
@@ -817,6 +864,15 @@ async fn null_workspace_preserves_only_private_files_across_fork_and_restart() {
             .unwrap_err(),
         Error::Api(400)
     );
+    let target = directory();
+    client
+        .call(
+            "PUT",
+            &format!("{path}/workspace"),
+            Some(json!({"workspace":target.path()})),
+        )
+        .await
+        .unwrap();
     client.submit(&fork.id, "read").await.unwrap();
     let result = terminal(&client, &fork.id).await;
     assert!(
@@ -926,6 +982,19 @@ async fn session_text_edits_are_exact_and_do_not_cross_workspace_scope() {
         .unwrap();
     // The remaining edits should proceed without another prompt.
     let snapshot = terminal(&client, &c.id).await;
+    let route = format!("/v1/conversations/{}/workspace", c.id);
+    let next = directory();
+    let switched = client
+        .call("PUT", &route, Some(json!({"workspace": next.path()})))
+        .await
+        .unwrap();
+    assert!(
+        switched["metadata"]["askTools"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("edit_file"))
+    );
+    assert_eq!(switched["metadata"]["rememberedGrants"], json!([]));
     assert!(
         tool_result(&snapshot, "check", ToolOutcome::Completed)
             .0
@@ -1033,7 +1102,7 @@ async fn same_conversation_exclusion_cross_conversation_concurrency_explicit_can
     let a = f
         .client
         .create_with_settings(
-            "fake",
+            "other/fake",
             f.root.path().to_str().unwrap(),
             SessionSettings {
                 auto_approve: false,
@@ -1045,7 +1114,7 @@ async fn same_conversation_exclusion_cross_conversation_concurrency_explicit_can
     let b = f
         .client
         .create_with_settings(
-            "fake",
+            "other/fake",
             f.root.path().to_str().unwrap(),
             SessionSettings {
                 auto_approve: false,
@@ -1948,16 +2017,125 @@ async fn session_tool_selection_create_patch_metadata_and_validation() {
     );
     f.client.submit(id, "hold").await.unwrap();
     entered.cancelled().await;
+    let live = f
+        .client
+        .call(
+            "PATCH",
+            &path,
+            Some(json!({"disabledTools":[], "askTools":[]})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(live["metadata"]["disabledTools"], json!([]));
+    assert_eq!(live["metadata"]["askTools"], json!([]));
+    f.service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_ask_changes_apply_to_later_calls_without_answering_a_prompt() {
+    let entered = CancellationToken::new();
+    let release = CancellationToken::new();
+    let (ready, proceed) = (entered.clone(), release.clone());
+    let provider = FakeProvider::new(vec![
+        script(move |_| {
+            Box::pin(async_stream::try_stream! {
+                ready.cancel();
+                proceed.cancelled().await;
+                yield call("pending");
+                yield call("later");
+                yield ProviderEvent::Done;
+            })
+        }),
+        answer(),
+    ]);
+    let f = setup(
+        provider,
+        vec![tool(None, |ctx| async move { Ok(ctx.call_id) })],
+    )
+    .await;
+    let c = f
+        .client
+        .create("fake", f.root.path().to_str().unwrap())
+        .await
+        .unwrap();
+    let path = format!("/v1/conversations/{}", c.id);
+    f.client.submit(&c.id, "act").await.unwrap();
+    entered.cancelled().await;
+    f.client
+        .call("PATCH", &path, Some(json!({"askTools":["change"]})))
+        .await
+        .unwrap();
+    release.cancel();
+    let pending = until_api(&f.client, &c.id, |s| s.approval.is_some())
+        .await
+        .approval
+        .unwrap();
+    assert_eq!(pending.call.id, "pending");
+    f.client
+        .call("PATCH", &path, Some(json!({"askTools":[]})))
+        .await
+        .unwrap();
     assert_eq!(
-        f.client
-            .call(
-                "PATCH",
-                &path,
-                Some(json!({"disabledTools":[], "askTools":[]}))
-            )
-            .await
-            .unwrap_err(),
-        Error::Api(409)
+        f.client.get(&c.id).await.unwrap().approval.as_ref(),
+        Some(&pending)
+    );
+    f.client
+        .approve(&c.id, &pending.operation_id, &pending.id, false)
+        .await
+        .unwrap();
+    let done = terminal(&f.client, &c.id).await;
+    assert_eq!(done.metadata.ask_tools, Some(vec![]));
+    tool_result(&done, "pending", ToolOutcome::Denied);
+    assert_eq!(
+        tool_result(&done, "later", ToolOutcome::Completed).0,
+        "later"
     );
     f.service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_edit_approval_cannot_grant_newly_required_read_access() {
+    let profile = directory();
+    let provider = FakeProvider::new(vec![
+        response(vec![
+            edit("edit", SESSION, "note.txt", "new", "", "private"),
+            ProviderEvent::Done,
+        ]),
+        answer(),
+    ]);
+    let (service, client) = file_service(profile.path(), provider, false).await;
+    let created = client
+        .call(
+            "POST",
+            "/v1/conversations",
+            Some(json!({"model":"fake","workspace":null})),
+        )
+        .await
+        .unwrap();
+    let id = created["id"].as_str().unwrap();
+    client.submit(id, "edit").await.unwrap();
+    let pending = until_api(&client, id, |s| s.approval.is_some())
+        .await
+        .approval
+        .unwrap();
+    let path = format!("/v1/conversations/{id}");
+    client
+        .call("PATCH", &path, Some(json!({"askTools":["read_file"]})))
+        .await
+        .unwrap();
+    client
+        .approve(id, &pending.operation_id, &pending.id, true)
+        .await
+        .unwrap();
+    let done = terminal(&client, id).await;
+    tool_result(&done, "edit", ToolOutcome::NotExecuted);
+    assert!(
+        !profile
+            .path()
+            .join("sessions")
+            .join(id)
+            .join("note.txt")
+            .exists()
+    );
+    service.close().await.unwrap();
 }

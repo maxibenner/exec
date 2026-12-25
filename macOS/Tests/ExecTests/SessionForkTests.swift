@@ -244,7 +244,7 @@ private actor ForkSnapshotTransport: AgentTransport {
         let fork = library.current
         try expect(fork !== source && !fork.busy && source.isSending && library.error == nil)
         await fork.waitForPendingSave()
-        let writes = await transport.sessionWrites()
+        let writes = await transport.sessionWrites().filter { $0.method != "PATCH" }
         try expect(writes.count == 1 && writes[0].method == "POST" && writes[0].path == AgentAPI.path(sourceID, "/fork"))
         try expect(try JSONDecoder().decode(AgentJSON.self, from: writes[0].body ?? Data()) == .object(patch))
         return fork
@@ -263,7 +263,7 @@ private actor ForkSnapshotTransport: AgentTransport {
         }
     }
 
-    func activeForkCopiesQueuedPickerSettingsWithoutSavingSource() async throws {
+    func activeForkInheritsLivePermissionsAndQueuedSettings() async throws {
         let model = "openai/updated", search = "openai/queued-search"
         // The reply supplies the fork’s legacy fallback.
         let settings = AgentSettings(systemPrompt: "Queued prompt", autoApprove: true, effort: "high", searchModel: search)
@@ -277,13 +277,15 @@ private actor ForkSnapshotTransport: AgentTransport {
             panel.selectedEffort = settings.effort
             source.systemPrompt = settings.systemPrompt
             source.searchModel = search
+            await transport.save(try snapshot(id: sourceID, settings: sourceSettings, disabled: ["generate_image"], state: "awaiting_approval"), at: AgentAPI.path(sourceID))
             source.setPermission(.previews, .allow)
             source.setPermission(.images, .off)
 
             let fork = try await forkActiveSource(in: library, transport: transport, expecting: [
                 "model": .string(model), "effort": .string("high"), "systemPrompt": .string(settings.systemPrompt),
-                "searchModel": .string(search), "disabledTools": .array([.string("generate_image")]),
-                "askTools": .array([.string("edit_file"), .string("shell"), .string("take_screenshot")])])
+                "searchModel": .string(search)])
+            let writes = await transport.sessionWrites()
+            try expect(writes.map(\.method) == ["PATCH", "POST"])
             try expectSnapshot(fork, copied)
             try expect(!fork.hasUnsentDraft && fork.tools.pendingApproval == nil)
             try expect(library.openConversations.contains { $0 === source } && source.currentSessionID == sourceID)

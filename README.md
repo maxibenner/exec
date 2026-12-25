@@ -48,7 +48,8 @@ The default configuration allows reading files and browsing the web. It asks bef
 
 | Action                          | Shortcut            |
 | ------------------------------- | ------------------- |
-| Choose workspace                | ⌘T                  |
+| New session with workspace      | ⌘T                  |
+| Change current workspace        | `/workspace`        |
 | New session without workspace   | ⌘⇧T                 |
 | Create folder                   | ⌘⇧N                 |
 | Switch standalone sessions      | ⌘1 - ⌘9             |

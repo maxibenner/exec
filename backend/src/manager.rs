@@ -111,12 +111,6 @@ fn set_record_model(record: &mut ConversationRecord, model: String) {
     record.usage = None;
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CredentialEdit {
-    Adding,
-    Exclusive,
-}
-
 #[derive(Default)]
 struct Catalog {
     native: Arc<crate::native::NativeHub>,
@@ -128,16 +122,16 @@ struct Catalog {
     library_error: bool,
     // IDs that may still be on disk after restore pruning or a lost write acknowledgement.
     unconfirmed_folder_members: HashSet<String>,
-    credential_edit: Option<CredentialEdit>,
+    creating: BTreeMap<String, Arc<Conversation>>,
+    credential_edit: Option<Arc<ProviderEdit>>,
     disconnecting_sessions: HashSet<String>,
-    account_epoch: u64,
-    investigation_epoch: tokio_util::sync::CancellationToken,
+    account_reads: BTreeMap<Option<String>, std::sync::Weak<CancellationToken>>,
+    investigation_shutdown: CancellationToken,
     connection_attempt: Option<ConnectionAttempt>,
     connection_cancel: Option<tokio_util::sync::CancellationToken>,
     unreadable: HashSet<String>,
     uncertain_creations: HashSet<String>,
     deletions: BTreeMap<String, DeletionManifest>,
-    forking: usize,
     images: Option<Arc<crate::images::ImageStore>>,
     files: Option<Arc<crate::files::FileStore>>,
 }
@@ -150,18 +144,11 @@ fn named_account_id(kind: &str, expected: &str) -> Result<String> {
     let random = uuid::Uuid::new_v4().simple().to_string();
     Ok(format!("{kind}-{}", &random[..23]))
 }
-impl CredentialEdit {
-    fn for_connection(statuses: &[ProviderConnection], id: &str) -> Self {
-        // Missing status, external credentials, or a reconnect are not proof of a first add.
-        if statuses
-            .iter()
-            .any(|c| c.id == id && !c.connected && !c.blocked && c.manageable)
-        {
-            Self::Adding
-        } else {
-            Self::Exclusive
-        }
-    }
+fn first_connection(statuses: &[ProviderConnection], id: &str) -> bool {
+    // Missing status, external credentials, or a reconnect are not proof of a first add.
+    statuses
+        .iter()
+        .any(|c| c.id == id && !c.connected && !c.blocked && c.manageable)
 }
 impl Catalog {
     fn history(&self) -> impl Iterator<Item = &Arc<Conversation>> {
@@ -171,13 +158,49 @@ impl Catalog {
         self.unconfirmed_folder_members.contains(id)
             || self.library.folder_members().any(|member| member == id)
     }
-    fn blocks_sessions(&self) -> bool {
-        self.credential_edit == Some(CredentialEdit::Exclusive)
+    fn reserve_creation(&mut self, conversation: &Arc<Conversation>) -> Result<()> {
+        if let Some(edit) = &self.credential_edit
+            && conversation.reserve_provider(edit, false)?.is_some()
+        {
+            return Err(Error::Busy);
+        }
+        self.creating
+            .insert(conversation.id.clone(), conversation.clone());
+        Ok(())
     }
-    fn set_credential_edit(&mut self, edit: Option<CredentialEdit>) {
-        std::mem::take(&mut self.investigation_epoch).cancel();
-        self.credential_edit = edit;
-        self.account_epoch = self.account_epoch.wrapping_add(1);
+    fn reserve_provider(
+        &self,
+        edit: &Arc<ProviderEdit>,
+        removing: bool,
+    ) -> Result<Vec<(Arc<Conversation>, IdleReservation)>> {
+        // Include pending creates and merged fork overrides before publication.
+        for conversation in self.creating.values() {
+            if conversation.reserve_provider(edit, false)?.is_some() {
+                return Err(Error::Busy);
+            }
+        }
+        let mut reserved = Vec::new();
+        for conversation in self.conversations.values() {
+            if let Some(guard) = conversation.reserve_provider(edit, removing)? {
+                if self.mutating.contains(&conversation.id) {
+                    return Err(Error::Busy);
+                }
+                reserved.push((conversation.clone(), guard));
+            }
+        }
+        Ok(reserved)
+    }
+    fn begin_credential_edit(&mut self, edit: Arc<ProviderEdit>) {
+        for key in [None, Some(edit.id.clone())] {
+            if let Some(epoch) = self.account_reads.remove(&key).and_then(|r| r.upgrade()) {
+                epoch.cancel();
+            }
+        }
+        // Do not revoke side requests until validation and consent succeeded.
+        for conversation in self.conversations.values() {
+            conversation.cancel_affected_investigations();
+        }
+        self.credential_edit = Some(edit);
     }
 }
 #[derive(Clone)]
@@ -185,6 +208,7 @@ pub struct AgentManager {
     pub(crate) media_upload_slots: Arc<tokio::sync::Semaphore>,
     changes: Arc<ChangeHub>,
     catalog: Arc<Mutex<Catalog>>,
+    library_access: Arc<tokio::sync::Mutex<()>>,
     store: Option<Arc<dyn ConversationStore>>,
 }
 impl Default for AgentManager {
@@ -195,6 +219,7 @@ impl Default for AgentManager {
         Self {
             changes,
             catalog: Arc::new(Mutex::new(catalog)),
+            library_access: Default::default(),
             store: None,
             media_upload_slots: Arc::new(tokio::sync::Semaphore::new(2)),
         }
@@ -338,9 +363,6 @@ impl AgentManager {
         if let Some(store) = &self.store {
             options.checkpoint = Some(store.clone());
         }
-        if self.catalog.lock().unwrap().blocks_sessions() {
-            return Err(Error::Busy);
-        }
         let conversation = Conversation::new(options, None)?;
         self.insert_conversation(conversation).await
     }
@@ -353,12 +375,10 @@ impl AgentManager {
             if c.closed {
                 return Err(Error::Invalid("Agent manager is closed."));
             }
-            if c.blocks_sessions() {
-                return Err(Error::Busy);
-            }
             if c.files.is_none() {
                 c.files = Some(crate::files::FileStore::temporary()?);
             }
+            c.reserve_creation(&conversation)?;
             c.mutating.insert(conversation.id.clone());
         }
         let manager = self.clone();
@@ -391,6 +411,7 @@ impl AgentManager {
         .await
         .unwrap_or(Err(Error::Storage));
         let mut c = self.catalog.lock().unwrap();
+        c.creating.remove(&conversation.id);
         c.mutating.remove(&conversation.id);
         if saved.is_err() {
             // The write may have committed. Keep uncertain ownership visible and
@@ -416,34 +437,40 @@ impl AgentManager {
             .fetch(url, cancel)
             .await
     }
-    // Account reads can cover multiple providers. Keep their stale-result fence
-    // separate from admission of session work on an unrelated provider.
-    fn provider_epoch(&self) -> Result<u64> {
-        let catalog = self.catalog.lock().unwrap();
+    // Discovery and unknown routes span providers. Keep fences only for
+    // outstanding reads, not an unbounded history of caller-supplied IDs.
+    fn provider_epoch(&self, id: Option<String>) -> Result<Arc<CancellationToken>> {
+        let mut catalog = self.catalog.lock().unwrap();
         if catalog.closed {
             return Err(Error::Closed);
         }
-        if catalog.credential_edit.is_some() {
+        if catalog
+            .credential_edit
+            .as_ref()
+            .is_some_and(|edit| id.as_ref().is_none_or(|id| id == &edit.id))
+        {
             return Err(Error::Busy);
         }
-        Ok(catalog.account_epoch)
+        if let Some(epoch) = catalog.account_reads.get(&id).and_then(|r| r.upgrade()) {
+            return Ok(epoch);
+        }
+        catalog.account_reads.retain(|_, r| r.strong_count() > 0);
+        let epoch = Arc::new(CancellationToken::new());
+        catalog.account_reads.insert(id, Arc::downgrade(&epoch));
+        Ok(epoch)
     }
-    fn check_provider_epoch(&self, epoch: u64) -> Result<()> {
-        let catalog = self.catalog.lock().unwrap();
-        if catalog.closed {
+    fn check_provider_epoch(&self, epoch: Arc<CancellationToken>) -> Result<()> {
+        if self.catalog.lock().unwrap().closed {
             return Err(Error::Closed);
         }
-        if catalog.credential_edit.is_some() || catalog.account_epoch != epoch {
-            return Err(Error::Cancelled);
-        }
-        Ok(())
+        crate::check_cancel(&epoch)
     }
     pub async fn discover_models(
         &self,
         provider: Arc<dyn ChatProvider>,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<Vec<ChatModel>> {
-        let epoch = self.provider_epoch()?;
+        let epoch = self.provider_epoch(None)?;
         // A provider can update one cache and then suspend on another. The HTTP
         // caller may drop this future on disconnect or timeout without polling it
         // again, so invalidation must also happen when discovery is dropped.
@@ -467,7 +494,7 @@ impl AgentManager {
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<WebSearchResult> {
         search_query(&query)?;
-        let epoch = self.provider_epoch()?;
+        let epoch = self.provider_epoch(provider.provider_id(model))?;
         let result = provider.search_web(model, query, cancel).await?;
         self.check_provider_epoch(epoch)?;
         Ok(result)
@@ -478,7 +505,7 @@ impl AgentManager {
         id: &str,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<Vec<AccountBalance>> {
-        let epoch = self.provider_epoch()?;
+        let epoch = self.provider_epoch(Some(id.into()))?;
         let result = provider.account_balances(id, cancel).await?;
         self.check_provider_epoch(epoch)?;
         Ok(result)
@@ -489,7 +516,7 @@ impl AgentManager {
         id: &str,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<AccountUsage> {
-        let epoch = self.provider_epoch()?;
+        let epoch = self.provider_epoch(Some(id.into()))?;
         let result = provider.account_usage(id, cancel).await?;
         self.check_provider_epoch(epoch)?;
         Ok(result)
@@ -547,27 +574,21 @@ impl AgentManager {
             state: "running".into(),
             error: None,
         };
-        {
+        let reservations = {
             let mut c = self.catalog.lock().unwrap();
             if c.closed || c.credential_edit.is_some() {
                 return Err(Error::Busy);
             }
-            let edit = if name.is_some() {
-                CredentialEdit::Adding
-            } else {
-                CredentialEdit::for_connection(&provider.connections(), &id)
-            };
-            if edit == CredentialEdit::Exclusive
-                && (!c.mutating.is_empty()
-                    || c.forking > 0
-                    || c.conversations.values().any(|c| c.busy()))
-            {
-                return Err(Error::Busy);
-            }
-            c.set_credential_edit(Some(edit));
+            let edit = Arc::new(ProviderEdit {
+                id: id.clone(),
+                exclusive: name.is_none() && !first_connection(&provider.connections(), &id),
+            });
+            let reservations = c.reserve_provider(&edit, false)?;
+            c.begin_credential_edit(edit);
             c.connection_attempt = Some(attempt.clone());
             c.connection_cancel = Some(cancel.clone());
-        }
+            reservations
+        };
         let (challenge, receiver) = tokio::sync::oneshot::channel();
         let manager = self.clone();
         let kind = kind_or_id.to_owned();
@@ -598,7 +619,8 @@ impl AgentManager {
             .await
             .unwrap_or(Err(Error::Internal));
             let mut c = manager.catalog.lock().unwrap();
-            c.set_credential_edit(None);
+            drop(reservations);
+            c.credential_edit = None;
             c.connection_cancel = None;
             if let Some(attempt) = &mut c.connection_attempt {
                 attempt.state = if result.is_ok() {
@@ -651,7 +673,7 @@ impl AgentManager {
         let name = provider_display_name(&name)?;
         let kind = kind.to_owned();
         let adapter = provider.clone();
-        self.edit_provider_accounts(provider, true, async move {
+        self.edit_provider_accounts(provider, id.clone(), true, async move {
             adapter.add_key_account(&kind, &id, name, key).await
         })
         .await
@@ -665,7 +687,7 @@ impl AgentManager {
         let name = provider_display_name(&name)?;
         let id = id.to_owned();
         let adapter = provider.clone();
-        self.edit_provider_accounts(provider, false, async move {
+        self.edit_provider_accounts(provider, id.clone(), false, async move {
             adapter.rename_account(&id, name).await
         })
         .await
@@ -673,6 +695,7 @@ impl AgentManager {
     async fn edit_provider_accounts(
         self: &Arc<Self>,
         provider: Arc<dyn ChatProvider>,
+        id: String,
         changes_credentials: bool,
         edit: impl std::future::Future<Output = Result<()>> + Send + 'static,
     ) -> Result<Vec<ProviderConnection>> {
@@ -684,11 +707,16 @@ impl AgentManager {
             if catalog.credential_edit.is_some() {
                 return Err(Error::Busy);
             }
+            let target = Arc::new(ProviderEdit {
+                id,
+                exclusive: false,
+            });
             if changes_credentials {
-                catalog.set_credential_edit(Some(CredentialEdit::Adding));
+                catalog.reserve_provider(&target, false)?;
+                catalog.begin_credential_edit(target);
             } else {
                 // Serialize labels with account creation/removal without changing the account epoch.
-                catalog.credential_edit = Some(CredentialEdit::Adding);
+                catalog.credential_edit = Some(target);
             }
         }
         let manager = self.clone();
@@ -698,11 +726,7 @@ impl AgentManager {
                 .await
                 .unwrap_or(Err(Error::Internal));
             let mut catalog = manager.catalog.lock().unwrap();
-            if changes_credentials {
-                catalog.set_credential_edit(None);
-            } else {
-                catalog.credential_edit = None;
-            }
+            catalog.credential_edit = None;
             if result.is_ok() || changes_credentials {
                 manager.changes.provider_metadata_changed();
             }
@@ -747,18 +771,6 @@ impl AgentManager {
             }
             let connections = provider.connections();
             let removing = credential.is_none();
-            let edit = if removing {
-                CredentialEdit::Exclusive
-            } else {
-                CredentialEdit::for_connection(&connections, id)
-            };
-            if edit == CredentialEdit::Exclusive
-                && (!catalog.mutating.is_empty()
-                    || catalog.forking > 0
-                    || (!removing && catalog.conversations.values().any(|c| c.busy())))
-            {
-                return Err(Error::Busy);
-            }
             if removing && !connections.is_empty() {
                 let connection = connections
                     .iter()
@@ -770,22 +782,14 @@ impl AgentManager {
                     ));
                 }
             }
-            let (affected, reservations): (Vec<_>, Vec<_>) = if edit == CredentialEdit::Adding {
-                // No existing credential to invalidate, even if a saved session references this provider.
-                (Vec::new(), Vec::new())
-            } else {
-                // Reserve before inspecting identity/activity, excluding submissions and
-                // model changes through retained handles as well as manager entry points.
-                let reserved = catalog
-                    .conversations
-                    .values()
-                    .map(|c| Ok((c.clone(), c.reserve_delete()?)))
-                    .collect::<Result<Vec<_>>>()?;
-                reserved
-                    .into_iter()
-                    .filter(|(c, _)| c.uses_provider(id))
-                    .unzip()
-            };
+            let edit = Arc::new(ProviderEdit {
+                id: id.to_owned(),
+                exclusive: removing || !first_connection(&connections, id),
+            });
+            let (affected, reservations): (Vec<_>, Vec<_>) = catalog
+                .reserve_provider(&edit, removing)?
+                .into_iter()
+                .unzip();
             if !stop_running
                 && affected
                     .iter()
@@ -801,7 +805,7 @@ impl AgentManager {
                 .then(|| provider.reserve_disconnect(id))
                 .transpose()?;
             catalog.disconnecting_sessions = affected.iter().map(|c| c.id.clone()).collect();
-            catalog.set_credential_edit(Some(edit));
+            catalog.begin_credential_edit(edit);
             if stop_running {
                 for conversation in &affected {
                     if let Some(op) = conversation.snapshot().operation {
@@ -837,7 +841,7 @@ impl AgentManager {
                 drop(provider_reservation);
                 drop(reservations);
                 catalog.disconnecting_sessions.clear();
-                catalog.set_credential_edit(None);
+                catalog.credential_edit = None;
                 manager.changes.provider_metadata_changed();
             }
             result?;
@@ -859,6 +863,10 @@ impl AgentManager {
             return Err(Error::Busy);
         }
         Ok(c.library.clone())
+    }
+    pub async fn settled_library(&self) -> Result<LibraryConfiguration> {
+        let _access = self.library_access.lock().await;
+        self.library_configuration()
     }
     pub async fn update_library(
         &self,
@@ -906,6 +914,7 @@ impl AgentManager {
         &self,
         change: impl FnOnce(&LibraryConfiguration) -> Result<LibraryConfiguration>,
     ) -> Result<LibraryConfiguration> {
+        let access = self.library_access.clone().lock_owned().await;
         let mut library;
         {
             let mut c = self.catalog.lock().unwrap();
@@ -914,9 +923,6 @@ impl AgentManager {
             }
             if c.library_error {
                 return Err(Error::Storage);
-            }
-            if c.library_busy {
-                return Err(Error::Busy);
             }
             library = change(&c.library)?;
             library.validate()?;
@@ -941,9 +947,12 @@ impl AgentManager {
             c.library_busy = true;
         }
         let manager = self.clone();
-        tokio::spawn(async move { manager.persist_library(library).await })
-            .await
-            .map_err(|_| Error::Internal)?
+        tokio::spawn(async move {
+            let _access = access;
+            manager.persist_library(library).await
+        })
+        .await
+        .map_err(|_| Error::Internal)?
     }
 
     /// Called by an owned task with the library write reserved under the catalog lock.
@@ -975,26 +984,21 @@ impl AgentManager {
     async fn remove_folder_member(&self, id: &str) -> Result<()> {
         // A write accepted before the delete reservation may still add this root.
         // Wait for settlement, then edit the latest library, never a stale snapshot.
-        let mut changes = self.subscribe_changes();
-        let library = loop {
-            {
-                let mut c = self.catalog.lock().unwrap();
-                if !c.library_busy {
-                    if !c.may_have_folder_membership(id) {
-                        return Ok(());
-                    }
-                    if c.library_error {
-                        return Err(Error::Storage);
-                    }
-                    let mut library = c.library.clone();
-                    for folder in &mut library.folders {
-                        folder.sessions.retain(|member| member != id);
-                    }
-                    c.library_busy = true;
-                    break library;
-                }
+        let _access = self.library_access.lock().await;
+        let library = {
+            let mut c = self.catalog.lock().unwrap();
+            if !c.may_have_folder_membership(id) {
+                return Ok(());
             }
-            changes.changed().await.map_err(|_| Error::Internal)?;
+            if c.library_error {
+                return Err(Error::Storage);
+            }
+            let mut library = c.library.clone();
+            for folder in &mut library.folders {
+                folder.sessions.retain(|member| member != id);
+            }
+            c.library_busy = true;
+            library
         };
         self.persist_library(library).await?;
         Ok(())
@@ -1088,10 +1092,7 @@ impl AgentManager {
     ) -> Result<Vec<(Arc<Conversation>, Option<String>)>> {
         let parent = {
             let catalog = self.catalog.lock().unwrap();
-            if catalog.closed
-                || catalog.blocks_sessions()
-                || catalog.mutating.contains(&context.conversation_id)
-            {
+            if catalog.closed || catalog.mutating.contains(&context.conversation_id) {
                 return Err(Error::Busy);
             }
             catalog
@@ -1115,6 +1116,7 @@ impl AgentManager {
             options.metadata.temporary = parent.metadata.temporary;
             options.metadata.disabled_tools = parent.metadata.disabled_tools.clone();
             options.metadata.ask_tools = parent.metadata.ask_tools.clone();
+            options.metadata.remembered_grants = parent.metadata.remembered_grants.clone();
             options.metadata.title = Some(title.clone());
             options.metadata.parent = Some(SessionParent {
                 session_id: context.conversation_id.clone(),
@@ -1166,7 +1168,7 @@ impl AgentManager {
         ask_tools: Option<Vec<String>>,
         temporary: bool,
     ) -> Result<Arc<Conversation>> {
-        let defaults = self.library_configuration()?;
+        let defaults = self.settled_library().await?;
         let model = model.or(defaults.default_model).ok_or(Error::Invalid(
             "Select a model or configure a default model.",
         ))?;
@@ -1219,29 +1221,18 @@ impl AgentManager {
     ) -> Result<ConversationSnapshot> {
         let conversation = self.get(id)?;
         let workspace = canonical_workspace(workspace).await?;
-        conversation
-            .mutate_record(move |record| {
-                if record.workspace_locked() {
-                    return Err(Error::WorkspaceLocked);
-                }
-                record.workspace = workspace;
-                record
-                    .configuration
-                    .as_mut()
-                    .unwrap()
-                    .workspace_instructions = None;
-                record.provider_state = None;
-                record.usage = None;
-                Ok(())
-            })
-            .await
+        let instructions = crate::workspace_instructions::load(workspace.clone()).await?;
+        if conversation.workspace() != workspace {
+            self.native().expire_approval(id);
+        }
+        conversation.select_workspace(workspace, instructions).await
     }
     /// Cancel and settle the family before resetting context, preserving configuration
     /// and shared assets. Reservations also block already acquired handles.
     pub async fn clear(self: &Arc<Self>, id: &str) -> Result<ConversationSnapshot> {
         let (conversation, family, reservations) = {
             let catalog = self.catalog.lock().unwrap();
-            if catalog.closed || catalog.blocks_sessions() {
+            if catalog.closed {
                 return Err(Error::Busy);
             }
             let conversation = catalog
@@ -1314,10 +1305,11 @@ impl AgentManager {
         // Wait only for tool entry or another copy. Never hold the catalog
         // across the await; recheck source identity and reservations afterwards.
         let source = self.get(id)?;
+        let write = source.client_write.clone().lock_owned().await;
         let boundary = source.file_boundary.clone().lock_owned().await;
         let (mut record, reservation, files, live) = {
             let mut catalog = self.catalog.lock().unwrap();
-            if catalog.closed || catalog.blocks_sessions() || catalog.mutating.contains(id) {
+            if catalog.closed || catalog.mutating.contains(id) {
                 return Err(Error::Busy);
             }
             if !catalog
@@ -1330,8 +1322,7 @@ impl AgentManager {
             let live = source.busy();
             let record = source.fork_record()?;
             // An already-running tool continues, but the next tool cannot start during the copy.
-            let reservation = (source.reserve_clear()?, boundary);
-            catalog.forking += 1;
+            let reservation = source.reserve_clear()?;
             catalog.mutating.insert(record.id.clone());
             (record, reservation, catalog.files.clone(), live)
         };
@@ -1352,25 +1343,40 @@ impl AgentManager {
                 options.checkpoint = manager.store.clone().map(|s| s as Arc<dyn Checkpoint>);
                 // Construction validates the merged settings and metadata before the first save.
                 let conversation = Conversation::new(options, Some(record))?;
+                manager
+                    .catalog
+                    .lock()
+                    .unwrap()
+                    .reserve_creation(&conversation)?;
                 if let Some(files) = files {
                     files.fork(&source.id, &conversation.id, live).await?;
                 }
+                // Each fork owns a separate session tree. Only the source needs
+                // protection through the first checkpoint; tools may enter after copying.
+                drop(boundary);
+                let saved = manager.save_conversation(conversation).await;
                 drop(reservation);
-                manager.save_conversation(conversation).await
+                drop(write);
+                saved
             })
             .catch_unwind()
             .await
             .unwrap_or(Err(Error::Internal));
-            let mut catalog = manager.catalog.lock().unwrap();
-            catalog.forking -= 1;
-            catalog.mutating.remove(&fork_id);
+            // After publication another transaction may already own the ID.
+            if result.is_err() {
+                let mut catalog = manager.catalog.lock().unwrap();
+                if !catalog.conversations.contains_key(&fork_id) {
+                    catalog.creating.remove(&fork_id);
+                    catalog.mutating.remove(&fork_id);
+                }
+            }
             result
         })
         .await
         .map_err(|_| Error::Internal)?
     }
 
-    /// Load project instructions only for the first accepted turn, then freeze them.
+    /// Load project instructions before first acceptance and refresh on later turns.
     /// The runner atomically accepts input and persists the snapshot before inference.
     pub async fn submit(&self, id: &str, text: String) -> Result<Submission> {
         self.submit_images(id, text, vec![]).await
@@ -1403,9 +1409,6 @@ impl AgentManager {
         input: UserInput<String>,
         cancel: &CancellationToken,
     ) -> Result<Submission> {
-        if self.catalog.lock().unwrap().blocks_sessions() {
-            return Err(Error::Busy);
-        }
         let conversation = self.get(id)?;
         if conversation.busy() {
             return Err(Error::Busy);
@@ -1421,7 +1424,7 @@ impl AgentManager {
             crate::workspace_instructions::load(snapshot.workspace.clone()).await?
         };
         let catalog = self.catalog.lock().unwrap();
-        if catalog.closed || catalog.blocks_sessions() {
+        if catalog.closed {
             return Err(Error::Busy);
         }
         crate::check_cancel(cancel)?;
@@ -1461,25 +1464,22 @@ impl AgentManager {
         caller: tokio_util::sync::CancellationToken,
     ) -> Result<InvestigationAnswer> {
         let conversation = self.get(id)?;
-        let account = {
+        let shutdown = {
             let catalog = self.catalog.lock().unwrap();
             if catalog.closed {
                 return Err(Error::Closed);
             }
-            if catalog.credential_edit.is_some() {
-                return Err(Error::Busy);
-            }
-            catalog.investigation_epoch.clone()
+            catalog.investigation_shutdown.clone()
         };
         tokio::select! { biased;
             _ = caller.cancelled() => Err(Error::Cancelled),
-            result = conversation.investigate_with_references(quote, query, account) => result,
+            result = conversation.investigate_with_references(quote, query, shutdown) => result,
         }
     }
     pub fn compact(&self, id: &str) -> Result<Submission> {
         self.check_delegation_owner(self.get(id)?.as_ref())?;
         let catalog = self.catalog.lock().unwrap();
-        if catalog.closed || catalog.blocks_sessions() {
+        if catalog.closed {
             return Err(Error::Busy);
         }
         catalog
@@ -1597,7 +1597,7 @@ impl AgentManager {
     fn file_upload_store(&self, id: &str) -> Result<Arc<crate::files::FileStore>> {
         self.get(id)?;
         let c = self.catalog.lock().unwrap();
-        if c.closed || c.blocks_sessions() || c.mutating.contains(id) {
+        if c.closed || c.mutating.contains(id) {
             return Err(Error::Busy);
         }
         c.files
@@ -1736,7 +1736,7 @@ impl AgentManager {
         self.get(id)?;
         let images = {
             let c = self.catalog.lock().unwrap();
-            if c.closed || c.blocks_sessions() || c.mutating.contains(id) {
+            if c.closed || c.mutating.contains(id) {
                 return Err(Error::Busy);
             }
             c.images
@@ -1763,29 +1763,31 @@ impl AgentManager {
             return Err(Error::Invalid("Invalid image ID."));
         }
         let conversation = self.get(id)?;
-        {
-            let mut c = self.catalog.lock().unwrap();
-            if c.closed || c.forking > 0 || c.mutating.contains(id) || conversation.busy() {
+        let write = conversation.client_write.clone().lock_owned().await;
+        let (reservation, images) = {
+            let c = self.catalog.lock().unwrap();
+            if c.closed || c.mutating.contains(id) {
                 return Err(Error::Busy);
             }
-            c.mutating.insert(id.into());
-        }
-        let manager = self.clone();
-        let id = id.to_owned();
+            (conversation.reserve_clear()?, c.images.clone())
+        };
         let asset = asset.to_owned();
-        tokio::spawn(async move{
-            let remove=asset.clone();let result=async{conversation.mutate_record(move|record|{
-                if record.messages.iter().chain(&record.pending_input).any(|message| {
-                    message.images().iter().any(|i| i.id == remove)
-                }) {
-                    return Err(Error::Invalid("Images in conversation history cannot be removed independently. Delete the conversation instead."));
-                }
-                let before=record.resources.len();record.resources.retain(|r|!(r.id==remove&&r.kind==ResourceKind::Image&&r.call_id.is_empty()));if before==record.resources.len(){return Err(Error::Invalid("Unused uploaded image not found."));}Ok(())
-            }).await?;
-            let images=manager.catalog.lock().unwrap().images.clone();
-            if let Some(images)=images{images.for_session(&id).delete(vec![asset]).await?;}Ok(())}.await;
-            manager.catalog.lock().unwrap().mutating.remove(&id);result
-        }).await.map_err(|_|Error::Internal)?
+        tokio::spawn(async move {
+            // Keep forks, deletion and tool resource registration out until unlink settles.
+            let _write = write;
+            let _reservation = reservation;
+            let _boundary = conversation.file_boundary.lock().await;
+            conversation.release_upload(&asset).await?;
+            if let Some(images) = images {
+                images
+                    .for_session(&conversation.id)
+                    .delete(vec![asset])
+                    .await?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| Error::Internal)?
     }
     pub async fn read_image(&self, id: &str) -> Result<ImageData> {
         let images = {
@@ -1919,11 +1921,7 @@ impl AgentManager {
                 return Ok(());
             }
             let ids = Self::deletion_family(&catalog, id);
-            if catalog.closed
-                || (catalog.blocks_sessions() && returned_child.is_none())
-                || catalog.forking > 0
-                || ids.iter().any(|id| catalog.mutating.contains(id))
-            {
+            if catalog.closed || ids.iter().any(|id| catalog.mutating.contains(id)) {
                 return Err(Error::Busy);
             }
             if !catalog.conversations.contains_key(id)
@@ -2088,8 +2086,7 @@ impl AgentManager {
             if c.closed {
                 return Err(Error::Invalid("Agent manager is closed."));
             }
-            if c.forking > 0
-                || c.credential_edit.is_some()
+            if c.credential_edit.is_some()
                 || c.library_busy
                 || !c.mutating.is_empty()
                 || c.conversations.values().any(|c| c.busy())
@@ -2113,7 +2110,7 @@ impl AgentManager {
     pub async fn cancel_and_wait(&self) -> Result<()> {
         {
             let mut c = self.catalog.lock().unwrap();
-            std::mem::take(&mut c.investigation_epoch).cancel();
+            std::mem::take(&mut c.investigation_shutdown).cancel();
             if let Some(cancel) = &c.connection_cancel {
                 cancel.cancel();
             }

@@ -373,6 +373,13 @@ impl NativeHub {
         }
         Ok(())
     }
+    pub(crate) fn expire_approval(&self, conversation: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.approved.remove(conversation);
+        state
+            .windows
+            .retain(|(_, session), _| session != conversation);
+    }
     pub fn approved(&self, conversation: &str) -> bool {
         self.state.lock().unwrap().approved.contains(conversation)
     }

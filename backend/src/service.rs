@@ -338,10 +338,6 @@ impl From<Error> for ApiError {
                 Self::uncertain(503, "Service is closed.")
             }
             Error::Busy => Self::uncertain(409, "Conversation is busy."),
-            Error::WorkspaceLocked => Self::uncertain(
-                409,
-                "Workspace cannot be changed after the first accepted turn.",
-            ),
             Error::Invalid(message) => Self::uncertain(400, message),
             Error::Storage | Error::Provider(_) | Error::ProviderDetailed { .. } => {
                 Self::uncertain(500, error.to_string())
@@ -1151,7 +1147,7 @@ async fn handle(
     }
     if route == "/v1/library" {
         return match method.as_str() {
-            "GET" => Ok(json_response(200, options.manager.library_configuration()?)),
+            "GET" => Ok(json_response(200, options.manager.settled_library().await?)),
             "PATCH" => {
                 let patch: serde_json::Value = body(request, &request_cancel).await?;
                 Ok(json_response(
@@ -1187,7 +1183,7 @@ async fn handle(
                     .into_iter()
                     .map(|id| json!({"id":id,"unreadable":true,"title":"Unreadable conversation"})),
             );
-            if let Ok(library) = options.manager.library_configuration() {
+            if let Ok(library) = options.manager.settled_library().await {
                 summaries.sort_by_key(|value| {
                     library
                         .order

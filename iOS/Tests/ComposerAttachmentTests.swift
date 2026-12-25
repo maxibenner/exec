@@ -117,6 +117,30 @@ private struct AttachmentTransport: RemoteTransport {
         XCTAssertTrue(store.draftAttachments.isEmpty)
     }
 
+    func testQueuedAttachmentsKeepTheirConversationAndOrderAcrossNavigation() async throws {
+        let transport = AttachmentTransport()
+        await transport.base.setSnapshot(snapshot(state: "running"))
+        let store = try await makeStore(transport)
+        await transport.base.hold("POST", route + "/files")
+        let target = try XCTUnwrap(store.attachmentTarget)
+        store.addAttachments([file], to: target)
+        let first = try XCTUnwrap(store.beginSend())
+        try await until { await transport.base.waiting("POST", self.route + "/files") }
+        store.addAttachments([photo], to: target)
+        XCTAssertTrue(store.canSend)
+        XCTAssertNil(store.beginSend())
+        store.selected = "other"
+        store.drafts["other"] = "Unrelated"
+        await transport.base.release("POST", route + "/files")
+        await first.value
+        try await until { await transport.base.commands.count == 4 }
+        let commands = await transport.base.commands
+        XCTAssertEqual(commands.map(\.path), ["/files", "/steer", "/images", "/steer"].map { route + $0 })
+        XCTAssertEqual(commands.last?.body?["images"].array.first?.id, transport.photoID)
+        XCTAssertEqual(store.drafts["other"], "Unrelated")
+        XCTAssertTrue(store.draftAttachments.isEmpty)
+    }
+
     func testOperationFinishingDuringUploadRestoresDraftWithoutSending() async throws {
         let transport = AttachmentTransport()
         await transport.base.setSnapshot(snapshot(state: "running"))

@@ -155,17 +155,6 @@ impl ConversationRecord {
         }
     }
 
-    /// Any accepted input or operation permanently binds its workspace, including
-    /// failed/interrupted turns and legacy records with frozen instructions.
-    pub(crate) fn workspace_locked(&self) -> bool {
-        self.configuration
-            .as_ref()
-            .is_some_and(|config| config.instructions_frozen)
-            || !self.messages.is_empty()
-            || !self.pending_input.is_empty()
-            || self.operation.is_some()
-    }
-
     /// Unsubmitted uploads may be read/attached by their owner. A reservation for a
     /// tool, however, only becomes public through its completed image result. This
     /// excludes private inspections, including ones interrupted before saving a result.
@@ -485,7 +474,7 @@ impl ConversationRecord {
         if availability.next().is_some() {
             return Err(bad);
         }
-        if (self.version < 3 && !self.pending_input.is_empty()) || self.pending_input.len() > 32 {
+        if self.version < 3 && !self.pending_input.is_empty() {
             return Err(bad);
         }
         for message in &self.pending_input {

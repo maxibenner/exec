@@ -613,7 +613,7 @@ import UIKit
         }
     }
 
-    func testOfflineSendBuffersOnceAndCancelRestoresBeforeNewerDraft() throws {
+    func testOfflineSendBuffersFollowupsAndCancelRestoresBeforeNewerDraft() throws {
         let app = launch(["--offline-actions-fixture"])
         app.buttons["session-fixture-1"].tap()
         XCTAssertTrue(app.navigationBars["Session 1"].waitForExistence(timeout: 5))
@@ -651,7 +651,7 @@ import UIKit
         composer.typeText(newer)
         wait(NSPredicate(format: "value == %@", newer), on: composer)
         XCTAssertEqual(localTranscriptBubbles(app).count, 1)
-        XCTAssertFalse(app.buttons["Send"].exists, "Only one unsent message may be buffered.")
+        XCTAssertTrue(app.buttons["Send"].isEnabled)
         capture("offline-transcript-message", app: app)
         app.buttons["Cancel Unsent Message"].tap()
         wait(NSPredicate(format: "exists == false"), on: pending)
@@ -664,68 +664,57 @@ import UIKit
         _ = try stableLayout(app, matching: ["transcript-message-message-40": .cell])
         try assertBubbleFill(app, bubble: lastMessage, queued: false)
 
-        // Leaving the session also returns a NEW unsent bubble to that session's draft.
+        // The transcript bubble and its follow-up both survive navigation.
         app.buttons["Send"].tap()
         let next = localTranscriptBubbles(app).firstMatch
         XCTAssertTrue(next.waitForExistence(timeout: 5))
         XCTAssertNotEqual(next.identifier, firstID)
+        let nextID = next.identifier
+        composer.tap(); composer.typeText("Follow-up")
+        app.buttons["Send"].tap()
+        let followup = queuedBubbles(app).firstMatch
+        XCTAssertTrue(followup.waitForExistence(timeout: 3))
+        let followupID = followup.identifier
         app.navigationBars["Session 1"].buttons.firstMatch.tap()
         XCTAssertTrue(element("host-picker", in: app).waitForExistence(timeout: 5))
         XCTAssertFalse(next.exists)
         app.buttons["session-fixture-1"].tap()
         XCTAssertTrue(app.navigationBars["Session 1"].waitForExistence(timeout: 5))
-        wait(NSPredicate(format: "value == %@", restored), on: composer)
-        XCTAssertEqual(queuedBubbles(app).count, 0)
+        XCTAssertTrue(next.waitForExistence(timeout: 3))
+        XCTAssertEqual(next.identifier, nextID)
+        XCTAssertEqual(followup.identifier, followupID)
+        cancelQueuedBubble(followup, app: app)
+        wait(NSPredicate(format: "value == %@", "Follow-up"), on: composer)
+        XCTAssertTrue(next.exists)
     }
 
-    func testColdOfflineQueuedBubbleExpiresAndNewQueueCanBeCancelled() throws {
-        try checkQueuedExpiry(cold: true)
-    }
-    func testCachedOfflineTranscriptBubbleExpiresAndNewQueueCanBeCancelled() throws {
-        try checkQueuedExpiry(cold: false)
-    }
-    private func checkQueuedExpiry(cold: Bool) throws {
-        let app = launch(["--offline-actions-fixture", "--offline-expiry-fixture"] + (cold ? ["--cold-offline-fixture"] : []))
+    func testColdOfflineQueuedBubbleCanBeCancelledAndReplaced() throws {
+        let app = launch(["--offline-actions-fixture", "--cold-offline-fixture"])
         app.buttons["session-fixture-1"].tap()
         let composer = element("message-composer", in: app)
         XCTAssertTrue(composer.waitForExistence(timeout: 5))
-        if cold { XCTAssertEqual(app.tables["native-transcript"].cells.count, 0) }
-        XCTAssertFalse(element("session-notice", in: app).exists)
-        composer.tap(); composer.typeText("Expiry fixture")
-        let originalHeight = element("chat-composer-controls", in: app).frame.height
+        XCTAssertEqual(app.tables["native-transcript"].cells.count, 0)
+        composer.tap(); composer.typeText("Offline")
         app.buttons["Send"].tap()
-        let localRows = cold ? queuedBubbles(app) : localTranscriptBubbles(app)
-        let pending = localRows.firstMatch
-        XCTAssertTrue(pending.waitForExistence(timeout: 3))
-        let firstID = pending.identifier
-        let queuedLayout = try stableLayout(app, matching: [firstID: cold ? .textView : .cell, "chat-composer-controls": .any])
-        let queuedComposer = try frame("chat-composer-controls", in: queuedLayout)
-        XCTAssertEqual(queuedComposer.height, originalHeight, accuracy: 1)
-        XCTAssertLessThanOrEqual(pending.frame.maxY, queuedComposer.minY)
-        if cold { XCTAssertEqual(app.tables["native-transcript"].cells.count, 0) }
+        let row = queuedBubbles(app).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 3))
+        let firstID = row.identifier
         composer.tap(); composer.typeText("Newer")
-        wait(NSPredicate(format: "value == %@", "Expiry fixture\n\nNewer"), on: composer, timeout: 20)
-        wait(NSPredicate(format: "exists == false"), on: pending)
-        XCTAssertEqual(localRows.count, 0, "Expiry must clear the local bubble")
-        XCTAssertFalse(element("session-notice", in: app).exists, "Expiry returns text to the composer without a red notice or toast")
-        XCTAssertTrue(app.buttons["Send"].isEnabled)
-        XCTAssertTrue(connectionBanner(app).exists)
-        if cold { XCTAssertEqual(app.tables["native-transcript"].cells.count, 0, "No retained fake snapshot ghost") }
-        capture(cold ? "cold-queue-expired-no-ghost" : "cached-queue-expired", app: app)
-        app.buttons["Send"].tap()
-        let next = localRows.firstMatch
-        XCTAssertTrue(next.waitForExistence(timeout: 3))
-        XCTAssertNotEqual(next.identifier, firstID)
-        if cold { cancelQueuedBubble(next, app: app) }
-        else { app.buttons["Cancel Unsent Message"].tap() }
-        wait(NSPredicate(format: "value == %@", "Expiry fixture\n\nNewer"), on: composer)
+        cancelQueuedBubble(row, app: app)
+        wait(NSPredicate(format: "value == %@", "Offline\n\nNewer"), on: composer)
         XCTAssertEqual(queuedBubbles(app).count, 0)
+        XCTAssertTrue(connectionBanner(app).exists)
+        app.buttons["Send"].tap()
+        XCTAssertTrue(row.waitForExistence(timeout: 3))
+        XCTAssertNotEqual(row.identifier, firstID)
+        cancelQueuedBubble(row, app: app)
+        wait(NSPredicate(format: "value == %@", "Offline\n\nNewer"), on: composer)
         XCTAssertFalse(element("session-notice", in: app).exists, "Cancellation must stay silent")
-        if cold { XCTAssertEqual(app.tables["native-transcript"].cells.count, 0) }
+        XCTAssertEqual(app.tables["native-transcript"].cells.count, 0)
     }
 
-    func testExpiredQueueKeepsTheLastAssistantReplyReachableAboveAGrowingComposer() throws {
-        let app = launch(["--offline-actions-fixture", "--offline-expiry-fixture", "--expiry-scroll-fixture"])
+    func testCancelledQueueKeepsTheLastAssistantReplyReachableAboveAGrowingComposer() throws {
+        let app = launch(["--offline-actions-fixture", "--queue-scroll-fixture"])
         app.buttons["session-fixture-1"].tap()
         let transcript = app.tables["native-transcript"]
         let composer = element("message-composer", in: app)
@@ -738,11 +727,12 @@ import UIKit
         app.buttons["Send"].tap()
         XCTAssertTrue(localTranscriptBubbles(app).firstMatch.waitForExistence(timeout: 3))
         composer.tap(); composer.typeText("Newer\nNewer again")
+        app.buttons["Cancel Unsent Message"].tap()
         wait(NSPredicate(format: "value == %@", queuedText + "\n\nNewer\nNewer again"), on: composer, timeout: 20)
         XCTAssertEqual(queuedBubbles(app).count, 0)
         XCTAssertFalse(element("session-notice", in: app).exists)
         XCTAssertGreaterThan(controls.frame.height, emptyHeight + 40, "The returned draft must exercise a larger composer.")
-        let reply = transcript.cells["transcript-message-expiry-tail"].textViews.firstMatch
+        let reply = transcript.cells["transcript-message-queue-tail"].textViews.firstMatch
         XCTAssertTrue(reply.waitForExistence(timeout: 5))
         wait(NSPredicate { _, _ in reply.isHittable && reply.frame.maxY <= controls.frame.minY - 4 }, on: reply, timeout: 5)
         transcript.swipeUp()
@@ -759,7 +749,7 @@ import UIKit
         }
         wait(NSPredicate { _, _ in reply.isHittable && reply.frame.maxY <= controls.frame.minY - 4 }, on: reply, timeout: 5)
         XCTAssertEqual(reply.value as? String, "Latest assistant reply.")
-        capture("expired-queue-last-assistant-above-composer", app: app)
+        capture("cancelled-queue-last-assistant-above-composer", app: app)
     }
 
     func testRecoveringHostMovesQueuedBubbleIntoTranscriptWithSameIdentity() throws {

@@ -164,26 +164,24 @@ private actor SessionToolTransport: AgentTransport {
             defer { store.closePresentation() }
             let initial = try snapshot(disabled: ["future"], ask: ["shell", "read_file"], state: "awaiting_approval")
             try store.apply(initial.decoded(AgentSnapshot.self))
+            let live = try snapshot(disabled: ["future"], ask: ["read_file", "shell"] + ToolCapability.web.tools, state: "awaiting_approval")
+            await transport.saveNext(live)
             store.setPermission(.web, .ask)
-            if remember { store.setPermission(.terminal, approved ? .off : .allow) }
-            store.tools.resolveApproval(id: AgentIntegrationTests.approvalID, decision: decision)
-            try await SessionLifecycleTests.wait("approval acknowledged") { store.tools.pendingApproval == nil }
-            let requests = await transport.responses.requests
-            try expect(requests.count == 1 && requests[0].path.hasSuffix("/approvals"))
-            let body = try JSONDecoder().decode(AgentJSON.self, from: requests[0].body!)
-            try expect(body["approved"] == .bool(approved) && body["remember"] == .bool(remember))
-
+            await store.waitForPendingSave()
+            try expect(store.tools.pendingApproval?.id == AgentIntegrationTests.approvalID)
             let disabled = approved ? ["future"] : ["future", "shell"]
             let ask = remember ? ["read_file"] : ["read_file", "shell"]
             let saved = try snapshot(disabled: disabled, ask: ask + ToolCapability.web.tools)
             await transport.saveNext(saved)
-            try store.apply(snapshot(disabled: disabled, ask: ask).decoded(AgentSnapshot.self))
+            store.tools.resolveApproval(id: AgentIntegrationTests.approvalID, decision: decision)
+            try await SessionLifecycleTests.wait("approval acknowledged") { store.tools.pendingApproval == nil }
+            let requests = await transport.responses.requests.filter { $0.method != "GET" }
+            try expect(requests.count == 2 && requests[0].method == "PATCH" && requests[1].path.hasSuffix("/approvals"))
+            let body = try JSONDecoder().decode(AgentJSON.self, from: requests[1].body!)
+            try expect(body["approved"] == .bool(approved) && body["remember"] == .bool(remember))
+            try store.apply(saved.decoded(AgentSnapshot.self))
             try await waitForSave(store)
-            let writes = await transport.responses.requests.filter { $0.method == "PATCH" }
-            try expect(writes.count == 1 && store.error == nil)
-            let patch = try JSONDecoder().decode(AgentJSON.self, from: writes[0].body!)
-            try expect(patch["disabledTools"] == .array(disabled.sorted().map(AgentJSON.string)))
-            try expect(patch["askTools"] == .array((ask + ToolCapability.web.tools).sorted().map(AgentJSON.string)))
+            try expect(store.disabledTools == Set(disabled) && store.error == nil)
             try expect(store.permissions.isMixed(.readFiles) && store.permissions[.web] == .ask)
         }
     }
@@ -211,7 +209,7 @@ private actor SessionToolTransport: AgentTransport {
         try expect(store.askTools.isEmpty && store.permissions[.terminal] == .allow && store.error == nil)
     }
 
-    func activeSelectionsReconcileAtIdle() async throws {
+    func activeSelectionsApplyImmediately() async throws {
         for (active, terminal) in [("running", "completed"), ("awaiting_approval", "interrupted"), ("cancelling", "failed")] {
             let transport = SessionToolTransport()
             let store = ChatStore(provider: AgentAccounts(api: AgentAPI(transport: transport)))
@@ -219,6 +217,7 @@ private actor SessionToolTransport: AgentTransport {
             let initial = try snapshot(disabled: ["shell"], state: active).decoded(AgentSnapshot.self)
             try store.apply(initial)
             let approval = store.tools.pendingApproval?.id
+            await transport.saveNext(try snapshot(disabled: ["shell", "show_file"], state: active))
             try expect(store.canSelectTools)
             store.setPermission(.terminal, .ask)
             store.setPermission(.previews, .off)
@@ -226,15 +225,15 @@ private actor SessionToolTransport: AgentTransport {
             store.setPermission(.images, .off)
             store.setPermission(.images, .ask)
             try expect(store.disabledTools == ["shell", "show_file"] && store.canSelectTools)
-            try expect(!store.hasUnsavedChanges && !store.isSaving && store.error == nil)
+            try expect(!store.hasUnsavedChanges && store.isSaving && store.error == nil)
             try store.apply(initial) // Streaming/approval snapshots must not overwrite the selection.
             await store.waitForPendingSave()
-            let before = await transport.responses.requests
-            try expect(before.isEmpty && store.disabledTools == ["shell", "show_file"])
+            let before = await transport.responses.requests.filter { $0.method == "PATCH" }
+            try expect(before.count == 1 && store.disabledTools == ["shell", "show_file"])
             try expect(store.tools.pendingApproval?.id == approval)
 
             let saved = try snapshot(disabled: ["shell", "show_file"], state: terminal)
-            await transport.saveNext(saved)
+            try await transport.responses.reply(AgentAPI.path(initial.id), saved)
             var commandSawSelection = false
             store.whenIdle("after-selection") {
                 let writes = await transport.responses.requests.filter { $0.method == "PATCH" }
@@ -242,7 +241,7 @@ private actor SessionToolTransport: AgentTransport {
                     commandSawSelection = try self.disabledNames(in: writes[0]) == ["shell", "show_file"]
                 }
             }
-            try store.apply(snapshot(disabled: ["shell"], state: terminal).decoded(AgentSnapshot.self))
+            try store.apply(saved.decoded(AgentSnapshot.self))
             try await waitForSave(store)
             let writes = await transport.responses.requests.filter { $0.method != "GET" }
             try expect(writes.count == 1 && commandSawSelection)
@@ -302,8 +301,9 @@ private actor SessionToolTransport: AgentTransport {
         let store = ChatStore(provider: AgentAccounts(api: AgentAPI(transport: transport)))
         defer { store.closePresentation() }
         try store.apply(snapshot(state: "running").decoded(AgentSnapshot.self))
-        store.setPermission(.terminal, .off)
         await transport.fail(AgentAPI.path(AgentIntegrationTests.conversationID))
+        store.setPermission(.terminal, .off)
+        await store.waitForPendingSave()
         let terminal = try snapshot().decoded(AgentSnapshot.self)
         try store.apply(terminal)
         try await waitForSave(store)

@@ -307,6 +307,9 @@ private actor ClearSnapshotTransport: AgentTransport {
         store.draft = "Start a turn"
         store.send()
         try await wait { await transport.turnIsWaiting }
+        store.draft = "Not dispatched"
+        store.draftFiles = [file]
+        store.send()
         store.draft = "/clear"
         try expect(store.canClear)
         store.clear()
@@ -315,7 +318,7 @@ private actor ClearSnapshotTransport: AgentTransport {
         await transport.releaseTurn()
         await store.waitUntilIdle()
         try expectSnapshot(store, cleared)
-        try expect(store.draft.isEmpty && store.error == nil && !store.busy)
+        try expect(store.draft == "Not dispatched" && store.draftFiles == [file] && store.error == nil && !store.busy)
         let writes = await transport.requests.filter { $0.method != "GET" }
         try expect(writes.map(\.path) == [path + "/turns", path + "/clear"])
     }

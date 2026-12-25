@@ -109,16 +109,19 @@ async fn browser_sign_in_completes_while_another_provider_is_streaming() {
 
     let mut changes = manager.subscribe_changes();
     tokio::time::timeout(Duration::from_secs(5), async {
-        let challenge = manager.connect(registry.clone(), "openai").await.unwrap();
-        login.finish_login.notify_one();
-        loop {
-            let attempt = manager.connection_attempt().unwrap();
-            if attempt.state != "running" {
-                assert_eq!(attempt.id, challenge.attempt.id);
-                assert_eq!(attempt.state, "completed");
-                break;
+        // Exercise both initial sign-in and replacement during the same unrelated turn.
+        for _ in 0..2 {
+            let challenge = manager.connect(registry.clone(), "openai").await.unwrap();
+            login.finish_login.notify_one();
+            loop {
+                let attempt = manager.connection_attempt().unwrap();
+                if attempt.state != "running" {
+                    assert_eq!(attempt.id, challenge.attempt.id);
+                    assert_eq!(attempt.state, "completed");
+                    break;
+                }
+                changes.changed().await.unwrap();
             }
-            changes.changed().await.unwrap();
         }
     })
     .await

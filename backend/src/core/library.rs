@@ -25,6 +25,9 @@ pub struct SessionMetadata {
     /// None preserves legacy autoApprove; an explicit empty list asks for no tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask_tools: Option<Vec<String>>,
+    /// Allow-for-session decisions, distinct from deliberately configured Allow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remembered_grants: Option<Vec<String>>,
     pub title: Option<String>,
     pub manually_named: bool,
     pub activity_at: u64,
@@ -32,6 +35,9 @@ pub struct SessionMetadata {
 impl SessionMetadata {
     pub fn validate(&self) -> Result<()> {
         validate_tool_names(&self.disabled_tools)?;
+        if let Some(names) = &self.remembered_grants {
+            validate_tool_names(names)?;
+        }
         if let Some(names) = &self.ask_tools {
             validate_tool_names(names)?;
         }
@@ -70,6 +76,7 @@ impl SessionMetadata {
         if let Some(names) = ask_tools {
             self.ask_tools = Some(names);
         }
+        self.prune_grants();
         Ok(())
     }
     pub fn tool_enabled(&self, name: &str) -> bool {

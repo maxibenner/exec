@@ -323,14 +323,14 @@ The server bounds TCP connections to 64 and separately admits at most 64 non-GET
 | POST | `/v1/tools/availability` | `{names:[string],conversationID?:string,captureFrontendID?:string|null,model:string,searchModel?:string|null}` → object keyed by requested names, each `{available:boolean,reason?:string}` |
 | GET | `/v1/conversations` | Non-temporary summaries, omitting `messages`, `approval`, `responseGap`, and `generatingToolArguments` |
 | POST | `/v1/conversations` | `{model,workspace,settings?,disabledTools?:[string],askTools?:[string],temporary?:boolean}` → `201 ConversationSnapshot`, after durable creation |
-| PATCH | `/v1/conversations/:id` | `{disabledTools?:[string],askTools?:[string]}` → `200 ConversationSnapshot`, after durable idle-only replacement |
+| PATCH | `/v1/conversations/:id` | `{disabledTools?:[string],askTools?:[string]}` → `200 ConversationSnapshot`, after durable live replacement |
 | PUT | `/v1/conversations/:id/settings` | `{systemPrompt,autoApprove}` → `200 ConversationSnapshot`, after durable idle-only replacement |
 | PUT | `/v1/conversations/:id/auto-approve` | `{"autoApprove":boolean}` → `200 {"autoApprove":boolean}`; authenticated local only, works during a turn |
 | GET | `/v1/conversations/:id` | `ConversationSnapshot` |
 | GET | `/v1/conversations/:id/sync` | Latest ≤32 entries (8 MiB message target, at least one entry if available), older `?before=messageID`, or incremental `?after=messageID&prefix=proof` → `{snapshot,offset,total,reset,prefix}` |
 | PUT | `/v1/conversations/:id/title` | `{title}` → saved idle snapshot |
 | PUT | `/v1/conversations/:id/model` | `{model}` → saved idle snapshot |
-| PUT | `/v1/conversations/:id/workspace` | `{workspace}` → saved idle snapshot, only before the first accepted turn; otherwise 409 |
+| PUT | `/v1/conversations/:id/workspace` | `{workspace}` → saved snapshot; available during active turns |
 | POST | `/v1/conversations/:id/clear` | `{}` → `200 ConversationSnapshot`, after cancellation, settlement and durable context/transcript reset in the same session |
 | POST | `/v1/conversations/:id/fork` | `{model?,systemPrompt?,effort?,searchModel?,disabledTools?,askTools?,investigation?:{quote,query,answer}}` → `201` independent saved snapshot, including during an active turn |
 | DELETE | `/v1/conversations/:id` | No body → `200 {deleted:true}` after cancelling and settling active work, then durably deleting the session and descendants; conflicting mutations return 409 |
@@ -388,9 +388,7 @@ The returned snapshot has `messages:[]`, `pendingInput:[]`, `resources:[]`, and 
 Opaque provider continuation state and persisted tool-execution state are cleared too.
 `model`, `workspace`, the entire `configuration` (system prompt, reasoning effort, search
 model and auto approval), and metadata (title, manual naming, parent provenance and
-selection) are preserved; `metadata.activityAt` is refreshed. Clearing a used session
-does not unlock its workspace. An unused session can still change workspace, as
-reported by advisory `canChangeWorkspace`.
+selection) are preserved; `metadata.activityAt` is refreshed. The workspace remains editable after clearing.
 
 Clear immediately cancels active work in the session and its descendants, then waits for
 runners and tool cleanup to settle before saving the empty context. Descendants retain
@@ -496,33 +494,29 @@ and their children through the same deletion path. Existing pending deletions st
 require [explicit recovery](#deletion-recovery).
 
 `PUT /v1/conversations/:id/workspace` can attach or replace a folder, not clear it.
-Workspace replacement uses the same absolute, existing-directory validation and
-canonicalization as creation. It is checkpointed before publication and remains available
-after reloading an unused session. The first accepted turn locks the workspace, even if
-that turn subsequently fails or is cancelled; forks with existing history and legacy
-sessions with frozen instructions stay locked. Failed turn validation before acceptance
-does not lock it. A concurrent workspace change and send cannot mix folders with stale
-project instructions: one may return 409 before acceptance. No operation is retried.
-The endpoint is also available over the encrypted remote route; existing frontend flows
-remain compatible and need not expose it.
+On macOS, `/workspace` opens a native folder picker for the current conversation.
+The folder must be an existing absolute directory on the host. The server canonicalizes
+it and reloads the root `AGENTS.md` before publishing a durable change. The conversation,
+history, queue, and session directory stay intact. The next model request sees the new
+folder and instructions. Reselecting the same folder refreshes its instructions.
 
-Clients (including Swift) can use snapshot `canChangeWorkspace` to enable workspace
-selection. It is false if instructions are frozen, messages or pending input exist, any
-operation has been accepted (including failed/interrupted operations), or the conversation
-is currently working, updating, closed, or storage-blocked. This field is advisory, not a
-reservation: the PUT rechecks eligibility atomically and may return 409 after a concurrent
-send or update. Successful PUT returns `200 ConversationSnapshot`; invalid paths/bodies
-return 400, unknown conversations return 404, and busy or permanently locked conversations
-return 409. Existing clients can conservatively check `configuration.instructionsFrozen`,
-`messages`, `pendingInput`, `operation`, and `storageError`; collection summaries omit
-`messages`, so prefer `canChangeWorkspace` rather than inferring eligibility from a summary.
+A running action keeps its original folder. Changing folders invalidates outstanding
+approvals and skips unstarted calls from a response prepared for the previous folder.
+Remembered grants in `metadata.rememberedGrants` revert to Ask; explicit settings and
+Always deny remain. Older checkpoints that cannot distinguish remembered file access
+from an explicit Allow conservatively require new file access decisions on the first move.
+
+`canChangeWorkspace` is advisory. Active turns do not prevent a change. Concurrent
+client writes queue per session; a conflicting reset, deletion, or submission may still
+return 409. Invalid folders return 400, unknown sessions 404. Never replay a request whose
+outcome is uncertain; read the current snapshot instead.
 
 Snapshots include `configuration: {settings, instructionsFrozen, workspaceInstructions}`.
 The manager reads a regular UTF-8 `AGENTS.md` from the workspace root at turn boundaries,
 not at session creation. Missing files are optional. A guide over the inline instruction
 budget is identified by path with an omission notice instead of blocking the turn. Symlinks,
-nonregular files and invalid inline text are rejected. The workspace itself stays bound
-after the first accepted turn. The system prompt can be changed while idle.
+nonregular files and invalid inline text are rejected. `instructionsFrozen` records first
+acceptance for compatibility, not workspace eligibility. The system prompt can be changed while idle.
 
 Settings mutations publish full snapshot frames after settlement, including storage-error
 snapshots on failed acknowledgements. A disconnected caller does not abort a settings write.
@@ -634,19 +628,16 @@ Settings → Permissions sets defaults for new sessions. Session menus edit only
 `annotate_screen` requires a connected display but never a capture grant. It cannot read the screen. `delegate` and `wait` are not shown in the menu.
 
 - Library defaults use `defaultDisabledTools` and `defaultAskTools`. Creation and forks accept `disabledTools` and `askTools`. Both are arrays of tool names. Session snapshots return these under `metadata`. The legacy `inspect_file` name maps to `show_file`.
-- PATCH the session with either or both lists while idle. Each supplied list replaces its previous value, including `[]`. Disabled takes priority over Ask. A tool not listed is allowed if available. Policy does not grant OS permission, install a tool or connect a provider. Delegated children inherit permissions; forks start with a copy.
+- PATCH the session with either or both lists even during an active turn. Each supplied list replaces its previous value, including `[]`. Disabled takes priority over Ask. A tool not listed is allowed if available. Policy does not grant OS permission, install a tool or connect a provider. Delegated children inherit permissions; forks start with a copy.
 - Legacy sessions without `askTools` use `settings.autoApprove`. For old clients, explicitly supplying creation `settings` without `askTools` also selects legacy behavior. New clients sending `settings` should send `askTools` too.
 - A call can require multiple permissions. For example, using a local image as a reference requires file access as well as generation. Remote sources require web access. If any required permission is Off the action is blocked. Ask permissions are combined into one prompt. If reading would itself require approval, review occurs before preparation, so no file diff is available yet.
 - POST the exact `operationID` and `approvalID` with `approved:true,remember:false` for **Allow once**, `true,true` for **Allow for session**, or `false,true` for **Always deny**. A remembered decision changes the requested Ask permissions to Allow or Off in this session, including for later calls in the same batch. The approval ID remains single-use. Older clients may omit `remember` for legacy behavior.
 - Permissions are not a sandbox. Terminal commands run with host OS permissions. Live pages can execute scripts, read the served folder and contact external servers.
 
-The macOS selector stays editable during generation, approvals, cancellation and configuration
-saves. Pickers reflect the latest local choice immediately, with no pending badge or queue
-indicator. The existing configuration drain saves only the final desired set once the active
-operation settles, before the next command or turn. Streaming snapshots do not overwrite local
-choices; toggling back to the saved set requires no write. The current operation (including
-steered input and delegated work) keeps its original selection. Save failures remain visible
-and block further writes until reconciliation, rather than silently retrying.
+On macOS and iOS, permission edits apply to future tool decisions during an active turn.
+They do not grant an outstanding request or interrupt a tool that already started.
+The next model request sees the current selection. Save failures are reconciled by reading,
+not by replaying the write.
 
 During execution the chat indicator shows the current action. Shell activity uses the
 call’s description, or “Running shell command” when omitted. A provider response gap
@@ -813,7 +804,7 @@ Nothing resumes or retries automatically after failure or cancellation.
 
 Steering targets an exact active operation; stale, cancelling or settling operations
 return 409. Ordinary turn submission still rejects a busy conversation. Accepted steering
-input is observable in `pendingInput` (up to 32 messages), checkpointed by the runner while
+input is observable in `pendingInput`, checkpointed by the runner while
 streaming, awaiting approval or executing, and incorporated only after all finalized calls
 have outcomes. The `input` event contains `messageID`; later message events reconcile the
 same ID when incorporated. Steering does not cancel an action whose preparation has
@@ -973,7 +964,7 @@ Generate or capture managed images in the parent conversation.
 
 `metadata` contains `title` (nullable before first input), `manuallyNamed` and `activityAt`
 (Unix milliseconds). The first prompt supplies a fallback title; manual names are retained.
-Rename/model changes are idle-only and checkpointed before publication. Forks preserve
+Renames are live; model changes are checkpointed while idle. Forks preserve
 transcript IDs and frozen instructions in an independent conversation; they never resume
 work or mutate the source. Forking does not wait for an active turn: the backend snapshots
 under the conversation lock, omits streaming assistant output and queued input, and keeps
@@ -998,7 +989,7 @@ Clients retain their own selected session, drafts, windows and scroll state.
 
 Accepted library updates/patches, session creation, forks and deletions own their settlement
 and publication even if an embedded caller drops its future (or an HTTP client disconnects).
-`GET /v1/library` returns 409 while a library write is pending, never the old configuration.
+`GET /v1/library` waits behind an accepted library write instead of returning the old configuration.
 A fresh successful GET can resolve a lost client acknowledgement only after settlement; a
 GET started before the write cannot. A failed storage acknowledgement leaves reads at 500
 until profile reload, even if the file was committed. Neither pending nor failed reads clear

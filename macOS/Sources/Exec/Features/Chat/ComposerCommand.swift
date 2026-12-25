@@ -3,7 +3,7 @@ import Foundation
 /// Only a leading, single-line command is interpreted locally. Paths and prose stay drafts.
 struct ComposerCommand: Equatable {
     enum Page: String, CaseIterable {
-        case model, effort, compact, fork, clear, finder, terminal
+        case model, effort, compact, fork, clear, workspace, finder, terminal
 
         var names: [String] {
             switch self {
@@ -12,6 +12,7 @@ struct ComposerCommand: Equatable {
             case .compact: ["compact"]
             case .fork: ["fork"]
             case .clear: ["clear"]
+            case .workspace: ["workspace"]
             case .finder: ["finder"]
             case .terminal: ["terminal"]
             }

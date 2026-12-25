@@ -178,7 +178,7 @@ async fn clear_is_durable_and_fork_copies_context_settings_and_shared_assets_wit
         cleared.metadata.disabled_tools,
         source.metadata.disabled_tools
     );
-    assert!(!cleared.can_change_workspace);
+    assert!(cleared.can_change_workspace);
     let event = tokio::time::timeout(Duration::from_secs(5), events.next())
         .await
         .unwrap()
@@ -199,17 +199,6 @@ async fn clear_is_durable_and_fork_copies_context_settings_and_shared_assets_wit
     );
     client.read_image(&image.id).await.unwrap();
     assert_eq!(fake.count(), 1);
-    assert_eq!(
-        client
-            .call(
-                "PUT",
-                &format!("{path}/workspace"),
-                Some(json!({"workspace":workspace.path()}))
-            )
-            .await
-            .unwrap_err(),
-        Error::Api(409)
-    );
     service.close().await.unwrap();
 
     let store = JsonConversationStore::open(profile.path().join("conversations"))
@@ -426,7 +415,8 @@ async fn clear_reserves_idle_children_until_save_settles_even_if_caller_detaches
     });
     let child = manager.create(opts).await.unwrap();
     let child_before = child.snapshot();
-    let before = c.snapshot();
+    let mut before = c.snapshot();
+    before.can_change_workspace = false; // Reserved for the duration of the clear.
     let (m, id) = (manager.clone(), c.id.clone());
     let task = tokio::spawn(async move { m.clear(&id).await });
     tokio::time::timeout(Duration::from_secs(5), entered.cancelled())

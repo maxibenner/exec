@@ -419,8 +419,7 @@ private struct LifecycleFocusHost: View {
         windows.openSession(fixture.parentID)
         windows.openSession(fixture.childID)
         try await expectEditor(fixture.childID, text: "child composer")
-        // Reordering disables the current editor without changing the explicit
-        // focus request. It must regain native ownership once navigation settles.
+        // Reordering must not take native ownership away from the editor.
         let request = windows.composerFocusRequest
         await fixture.transport.holdRegistrationWrite()
         library.moveSession(fixture.otherID, before: fixture.parentID)
@@ -428,6 +427,7 @@ private struct LifecycleFocusHost: View {
         host.layoutSubtreeIfNeeded()
         try await Task.sleep(for: .milliseconds(30))
         try expect(library.navigating)
+        try await expectEditor(fixture.childID, text: "child composer")
         try await fixture.transport.finishRegistration()
         await library.waitForNavigation()
         try expect(windows.composerFocusRequest == request)

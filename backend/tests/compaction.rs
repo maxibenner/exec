@@ -773,3 +773,42 @@ async fn failed_compaction_keeps_the_previous_request_prefix() {
             .starts_with(&compactions[0].message_ids)
     );
 }
+
+#[tokio::test]
+async fn workspace_switch_preserves_compacted_context_and_usage() {
+    let manager = exec_agent::manager::AgentManager::default();
+    let p = Arc::new(Provider::default());
+    let c = manager
+        .create(support::options(p.clone(), vec![]))
+        .await
+        .unwrap();
+    support::complete(c.submit("first".into()).unwrap()).await;
+    support::complete(c.submit("second".into()).unwrap()).await;
+    let before = c.record();
+    assert!(
+        before
+            .provider_state
+            .as_ref()
+            .unwrap()
+            .get("compacted")
+            .is_some()
+    );
+    let target = support::directory();
+    std::fs::write(target.path().join("AGENTS.md"), "fresh rules").unwrap();
+    let changed = manager
+        .select_workspace(&c.id, target.path().to_string_lossy().into_owned())
+        .await
+        .unwrap();
+    assert_eq!(changed.messages, before.messages);
+    assert_eq!(changed.usage, before.usage);
+    assert_eq!(c.record().provider_state, before.provider_state);
+    support::complete(c.compact().unwrap()).await;
+    {
+        let compactions = p.compactions.lock().unwrap();
+        let last = compactions.last().unwrap();
+        assert_eq!(last.provider_state, before.provider_state);
+        assert!(last.instructions.contains(&changed.workspace));
+        assert!(last.instructions.contains("fresh rules"));
+    }
+    manager.close().await.unwrap();
+}

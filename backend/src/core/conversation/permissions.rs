@@ -28,6 +28,14 @@ fn label(name: &str) -> &str {
 }
 
 impl SessionMetadata {
+    pub(super) fn same_tool_selection(&self, other: &Self) -> bool {
+        self.disabled_tools == other.disabled_tools && self.ask_tools == other.ask_tools
+    }
+
+    pub(super) fn unrestricted_shell(&self) -> bool {
+        self.tool_enabled("shell") && !self.asks("shell")
+    }
+
     pub(crate) fn asks(&self, name: &str) -> bool {
         self.ask_tools
             .as_ref()
@@ -46,11 +54,36 @@ impl SessionMetadata {
             }
         }
         asks.retain(|n| !selected.iter().any(|s| s == permission_name(n)));
-        if !approved {
+        if approved {
+            let grants = self.remembered_grants.get_or_insert_default();
+            grants.extend(selected);
+            grants.sort_unstable();
+            grants.dedup();
+        } else {
             self.disabled_tools.extend(selected);
             self.disabled_tools.sort_unstable();
             self.disabled_tools.dedup();
+            self.prune_grants();
         }
+    }
+
+    pub(crate) fn prune_grants(&mut self) {
+        let Some(mut grants) = self.remembered_grants.take() else {
+            return;
+        };
+        grants.retain(|name| self.tool_enabled(name) && !self.asks(name));
+        self.remembered_grants = Some(grants);
+    }
+
+    pub(super) fn expire_workspace_approvals(&mut self) {
+        let grants = self.remembered_grants.get_or_insert_default();
+        if grants.is_empty() {
+            return;
+        }
+        let asks = self.ask_tools.get_or_insert_with(Vec::new);
+        asks.append(grants);
+        asks.sort_unstable();
+        asks.dedup();
     }
 }
 
@@ -117,6 +150,12 @@ impl Access {
         // bytes. In that case review the arguments before opening any file.
         access.before_prepare = access.requested.iter().any(|n| READ.contains(&n.as_str()));
         Some(access)
+    }
+
+    // A previous prompt cannot authorize a different, newly required capability.
+    pub fn covers(&self, metadata: &SessionMetadata, call: &ToolCall) -> bool {
+        Self::for_call(metadata, call)
+            .is_some_and(|current| current.requested.iter().all(|n| self.requested.contains(n)))
     }
 
     pub fn description(&self, call: &ToolCall, prepared: Option<&str>) -> String {

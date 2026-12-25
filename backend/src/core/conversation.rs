@@ -70,6 +70,8 @@ struct Active {
     cancel: CancellationToken,
     finishing: bool,
     compact_only: bool,
+    // Invalidates the current decision's unstarted calls, even if we switch back.
+    workspace_changed: bool,
     // Reservations survive child cleanup and compaction, but not consumed user input.
     delegated_agents: usize,
     // Keep replay protection for the entire operation, including steered turns.
@@ -94,6 +96,7 @@ fn reserve_decision(remaining: &mut Option<usize>) -> Result<bool> {
 struct Decision {
     calls: Vec<ToolCall>,
     offered: HashSet<String>,
+    policy: SessionMetadata,
     needs_continuation: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -105,10 +108,19 @@ enum Consent {
 }
 struct Pending {
     approval: Approval,
+    policy: SessionMetadata,
     requested: Vec<String>,
     decision: oneshot::Sender<Consent>,
 }
+/// Owned by the catalog for the duration of a credential transaction. Even
+/// unrelated retained handles must not switch into an exclusive edit's route.
+pub(crate) struct ProviderEdit {
+    pub id: String,
+    pub exclusive: bool,
+}
 struct State {
+    provider_edit: std::sync::Weak<ProviderEdit>,
+    pending_providers: Vec<Option<String>>,
     investigation_epoch: CancellationToken,
     record: ConversationRecord,
     active: Option<Active>,
@@ -166,6 +178,9 @@ impl Drop for StateGuard<'_> {
     }
 }
 impl State {
+    fn workspace_changed(&self) -> bool {
+        self.active.as_ref().is_some_and(|a| a.workspace_changed)
+    }
     fn storage_failed(&mut self) {
         self.storage_error = Some(Error::Storage.to_string());
         self.investigation_epoch.cancel();
@@ -197,11 +212,7 @@ impl State {
                 .expect("validated configuration"),
             model: self.record.model.clone(),
             workspace: self.record.workspace.clone(),
-            can_change_workspace: !self.record.workspace_locked()
-                && self.active.is_none()
-                && !self.updating
-                && !self.disposed
-                && self.storage_error.is_none(),
+            can_change_workspace: !self.updating && !self.disposed && self.storage_error.is_none(),
             pending_input: self.record.pending_input.clone(),
             metadata: self.record.metadata.clone(),
             usage: self.record.usage.clone(),
@@ -234,6 +245,9 @@ impl State {
     }
 }
 pub struct Conversation {
+    // Queue independent client writes before reserving state. The owned guard
+    // follows the save even if the request handler disconnects.
+    pub(crate) client_write: Arc<tokio::sync::Mutex<()>>,
     pub(crate) file_boundary: Arc<tokio::sync::Mutex<()>>,
     session: std::sync::OnceLock<std::path::PathBuf>,
     pub id: String,
@@ -292,6 +306,27 @@ impl Conversation {
         let record = if let Some(record) = initial {
             let empty_stream = Self::empty_stream(&record);
             let mut record = record.recover()?;
+            // Old checkpoints did not distinguish an explicit Allow from an
+            // accepted prompt. Re-ask for inherited file access on the first move.
+            if record.metadata.remembered_grants.is_none() {
+                let mut grants = vec![];
+                if record.metadata.ask_tools.is_some() && !record.messages.is_empty() {
+                    grants.extend(
+                        [
+                            "list_files",
+                            "read_file",
+                            "search_text",
+                            "inspect_media",
+                            "edit_file",
+                            "show_file",
+                            "shell",
+                        ]
+                        .map(str::to_owned),
+                    );
+                }
+                record.metadata.remembered_grants = Some(grants);
+                record.metadata.prune_grants();
+            }
             if empty_stream {
                 record.messages.pop();
             }
@@ -314,6 +349,7 @@ impl Conversation {
                 usage: None,
                 metadata: SessionMetadata {
                     activity_at: SessionMetadata::activity(),
+                    remembered_grants: Some(options.metadata.remembered_grants.unwrap_or_default()),
                     ..options.metadata
                 },
                 configuration: Some(ConversationConfiguration::new(options.settings)),
@@ -344,6 +380,8 @@ impl Conversation {
         let conversation = Arc::new(Self {
             id: record.id.clone(),
             state: Mutex::new(State {
+                provider_edit: Default::default(),
+                pending_providers: vec![],
                 investigation_epoch: CancellationToken::new(),
                 record,
                 active: None,
@@ -360,6 +398,7 @@ impl Conversation {
             }),
             session: Default::default(),
             file_boundary: Default::default(),
+            client_write: Default::default(),
             provider: options.provider,
             tools,
             definitions,
@@ -543,6 +582,7 @@ impl Conversation {
             return Err(Error::Tool("Sub-agents cannot delegate.".into()));
         }
         if self.id != context.conversation_id
+            || s.record.workspace != context.workspace
             || s.record.operation.as_ref().is_none_or(|op| {
                 op.id != context.operation_id || op.state != OperationState::Running
             })
@@ -681,9 +721,11 @@ impl Conversation {
         files: Arc<crate::files::FileStore>,
         prepared: crate::files::PreparedFile,
     ) -> Result<FileRef> {
+        let write = self.client_write.clone().lock_owned().await;
         let reservation = self.reserve_clear()?;
         let conversation = self.clone();
         tokio::spawn(async move {
+            let _write = write;
             let _reservation = reservation;
             let file = files.put_prepared(prepared).await?;
             conversation.state().record.uploads.push(file.clone());
@@ -712,14 +754,50 @@ impl Conversation {
     pub fn record(&self) -> ConversationRecord {
         self.state().record.clone()
     }
-    pub(crate) fn uses_provider(&self, id: &str) -> bool {
-        let state = self.state();
+    fn provider_routes(&self, record: &ConversationRecord) -> Vec<Option<String>> {
+        // A removed named account can still be present in saved model IDs.
+        let route = |model: &str| {
+            self.provider
+                .provider_id(model)
+                .or_else(|| model.split_once('/').map(|(id, _)| id.to_owned()))
+        };
+        let mut routes = vec![route(&record.model)];
+        if record.metadata.tool_enabled("web_search")
+            && self.tools.contains_key("web_search")
+            && let Some(model) = record
+                .configuration
+                .as_ref()
+                .and_then(|c| c.settings.search_model.as_deref())
+        {
+            routes.push(route(model));
+        }
+        routes
+    }
+    fn includes_provider(routes: &[Option<String>], id: &str) -> bool {
+        // Missing routing information is not proof of independence.
+        routes
+            .iter()
+            .any(|route| route.as_deref().is_none_or(|route| route == id))
+    }
+    fn editing_investigation_provider(&self, state: &State) -> bool {
+        state.provider_edit.upgrade().is_some_and(|edit| {
+            Self::includes_provider(&self.provider_routes(&state.record), &edit.id)
+        })
+    }
+    /// Check both sides of any staged model/settings change under the same lock
+    /// as submission. Only matching sessions need an idle reservation.
+    pub(crate) fn reserve_provider(
+        self: &Arc<Self>,
+        edit: &Arc<ProviderEdit>,
+        removing: bool,
+    ) -> Result<Option<IdleReservation>> {
+        let mut state = self.state();
+        // Installing the route fence alone is not a visible session change.
+        state.state.provider_edit = Arc::downgrade(edit);
+        if !edit.exclusive {
+            return Ok(None);
+        }
         let record = &state.record;
-        let owns_model = |model: &str| self.provider.provider_id(model).as_deref() == Some(id);
-        let search = record
-            .configuration
-            .as_ref()
-            .and_then(|c| c.settings.search_model.as_deref());
         let image_call = state
             .pending
             .as_ref()
@@ -730,11 +808,24 @@ impl Conversation {
                         if calls.iter().any(|call| &call.id == id && call.name == "generate_image"))
                 })
             });
-        owns_model(&record.model)
-            || (record.metadata.tool_enabled("web_search")
-                && self.tools.contains_key("web_search")
-                && search.is_some_and(owns_model))
-            || (image_call && self.provider.image_generation_provider_id().as_deref() == Some(id))
+        if !Self::includes_provider(&self.provider_routes(record), &edit.id)
+            && !Self::includes_provider(&state.pending_providers, &edit.id)
+            && !(image_call
+                && self.provider.image_generation_provider_id().as_deref() == Some(&edit.id))
+        {
+            return Ok(None);
+        }
+        if state.updating || (!removing && state.active.is_some()) {
+            return Err(Error::Busy);
+        }
+        state.updating = true;
+        Ok(Some(IdleReservation(self.clone(), true)))
+    }
+    pub(crate) fn cancel_affected_investigations(&self) {
+        let mut state = self.state.lock().unwrap();
+        if self.editing_investigation_provider(&state) {
+            std::mem::take(&mut state.investigation_epoch).cancel();
+        }
     }
     pub fn busy(&self) -> bool {
         let state = self.state();
@@ -774,12 +865,33 @@ impl Conversation {
         Ok(auto_approve)
     }
 
+    pub(crate) async fn select_workspace(
+        self: &Arc<Self>,
+        workspace: String,
+        instructions: Option<String>,
+    ) -> Result<ConversationSnapshot> {
+        self.update_live_fields(move |record| {
+            if record.workspace != workspace {
+                record.metadata.expire_workspace_approvals();
+                record.workspace.clone_from(&workspace);
+            }
+            record
+                .configuration
+                .as_mut()
+                .unwrap()
+                .workspace_instructions = instructions.clone();
+        })
+        .await?;
+        Ok(self.snapshot())
+    }
+
     /// Commit only the changed fields, never replace a transcript that can
     /// advance during the save. The edit must be deterministic and replayable.
     async fn update_live_fields(
         self: &Arc<Self>,
         edit: impl Fn(&mut ConversationRecord) + Send + Sync + 'static,
     ) -> Result<()> {
+        let write = self.client_write.clone().lock_owned().await;
         {
             let mut state = self.state();
             if state.disposed {
@@ -796,8 +908,9 @@ impl Conversation {
         }
         let conversation = self.clone();
         // Own the save even if the caller detaches. Keep the checkpoint lock through
-        // publication so subsequent runner saves (including settlement) see the new flag.
+        // publication so subsequent runner saves (including settlement) see the new fields.
         tokio::spawn(async move {
+            let _write = write;
             let _checkpoint = conversation.checkpoint_lock.lock().await;
             let saved = AssertUnwindSafe(async {
                 let (persist, mut record) = {
@@ -820,7 +933,22 @@ impl Conversation {
             let mut state = conversation.state();
             state.updating = false;
             if saved.is_ok() {
+                let previous = state.record.metadata.clone();
+                let workspace = state.record.workspace.clone();
                 edit(&mut state.record);
+                if state.record.workspace != workspace
+                    || !previous.same_tool_selection(&state.record.metadata)
+                {
+                    std::mem::take(&mut state.investigation_epoch).cancel();
+                }
+                if state.record.workspace != workspace {
+                    if let Some(active) = &mut state.active {
+                        active.workspace_changed = true;
+                    }
+                    // Drop the sender under the same lock as publication. An old
+                    // approval can neither grant permission nor leave the runner waiting.
+                    state.pending = None;
+                }
             } else {
                 state.storage_failed();
             }
@@ -855,7 +983,7 @@ impl Conversation {
         Ok(self.snapshot())
     }
 
-    /// Tool policy uses the same idle-only, durable boundary as session settings.
+    /// Change future tool decisions without interrupting an active turn or answering a prompt.
     pub async fn update_disabled_tools(
         self: &Arc<Self>,
         disabled_tools: Vec<String>,
@@ -870,19 +998,32 @@ impl Conversation {
         if disabled_tools.is_none() && ask_tools.is_none() {
             return Err(Error::Invalid("Expected a tool selection."));
         }
-        self.mutate_record(move |record| {
-            if record.metadata.parent.is_some() {
-                return Err(Error::Invalid(
-                    "Sub-agents inherit their parent's tool selection.",
-                ));
+        if self.parent().is_some() {
+            return Err(Error::Invalid(
+                "Sub-agents inherit their parent's tool selection.",
+            ));
+        }
+        // Validate once before reserving a save. Replay only the supplied lists:
+        // a concurrent approval can remember a decision on the other list.
+        let set_disabled = disabled_tools.is_some();
+        let mut selection = SessionMetadata::default();
+        selection.apply_tool_selection(disabled_tools, ask_tools, |name| {
+            self.tools.contains_key(name)
+        })?;
+        self.update_live_fields(move |record| {
+            if set_disabled {
+                record
+                    .metadata
+                    .disabled_tools
+                    .clone_from(&selection.disabled_tools);
             }
-            record
-                .metadata
-                .apply_tool_selection(disabled_tools, ask_tools, |name| {
-                    self.tools.contains_key(name)
-                })
+            if selection.ask_tools.is_some() {
+                record.metadata.ask_tools.clone_from(&selection.ask_tools);
+            }
+            record.metadata.prune_grants();
         })
-        .await
+        .await?;
+        Ok(self.snapshot())
     }
     /// Query actual executors, including child restrictions, without consulting the
     /// deny-list or changing the record. Supplied settings preview the client's choice.
@@ -911,9 +1052,8 @@ impl Conversation {
             capture_preview,
         );
         context.session_dir = self.session_dir();
-        context.shell_enabled = self.tools.contains_key("shell")
-            && record.metadata.tool_enabled("shell")
-            && !record.metadata.asks("shell");
+        context.shell_enabled =
+            self.tools.contains_key("shell") && record.metadata.unrestricted_shell();
         context
     }
     fn turn_context(&self, record: &ConversationRecord, cancel: &CancellationToken) -> ToolContext {
@@ -1036,6 +1176,7 @@ impl Conversation {
     /// Rename live metadata without replacing a concurrently changing transcript.
     /// Use the runner's checkpoint ordering and own the save if the caller detaches.
     pub(crate) async fn rename(self: &Arc<Self>, title: String) -> Result<ConversationSnapshot> {
+        let write = self.client_write.clone().lock_owned().await;
         {
             let mut state = self.state();
             if state.disposed {
@@ -1057,6 +1198,7 @@ impl Conversation {
         }
         let conversation = self.clone();
         tokio::spawn(async move {
+            let _write = write;
             let saved = AssertUnwindSafe(conversation.checkpoint(None))
                 .catch_unwind()
                 .await
@@ -1104,6 +1246,14 @@ impl Conversation {
             let mut record = s.record.clone();
             mutate(&mut record)?;
             record.validate()?;
+            let routes = self.provider_routes(&record);
+            if s.provider_edit
+                .upgrade()
+                .is_some_and(|edit| edit.exclusive && Self::includes_provider(&routes, &edit.id))
+            {
+                return Err(Error::Busy);
+            }
+            s.pending_providers = routes;
             std::mem::take(&mut s.investigation_epoch).cancel();
             if reserved {
                 // Transfer the root reservation to this mutation; release it under
@@ -1126,6 +1276,7 @@ impl Conversation {
             .unwrap_or(Err(Error::Internal));
             let snapshot = {
                 let mut state = conversation.state();
+                state.pending_providers.clear();
                 state.updating = false;
                 if saved.is_ok() {
                     state.prefixes.invalidate(0);
@@ -1385,13 +1536,13 @@ impl Conversation {
         }
         let config = s.record.configuration.as_mut().unwrap();
         // The manager loads the guide on first acceptance. Later managed turns refresh
-        // it outside the lock. The durable flag binds the workspace, not its contents.
+        // it outside the lock. Embedded submissions can reuse a preloaded guide.
         let refresh_guide = expected_workspace
             .filter(|workspace| {
                 !workspace.is_empty() && config.instructions_frozen && instructions.is_none()
             })
             .map(str::to_owned);
-        if !config.instructions_frozen || instructions.is_some() {
+        if (!config.instructions_frozen && expected_workspace.is_some()) || instructions.is_some() {
             config.workspace_instructions = instructions;
         }
         config.instructions_frozen = true;
@@ -1417,6 +1568,7 @@ impl Conversation {
             cancel: cancel.clone(),
             finishing: false,
             compact_only: false,
+            workspace_changed: false,
             delegated_agents: 0,
             delegation_calls: HashSet::new(),
         });
@@ -1476,6 +1628,7 @@ impl Conversation {
             cancel: cancel.clone(),
             finishing: false,
             compact_only: true,
+            workspace_changed: false,
             delegated_agents: 0,
             delegation_calls: HashSet::new(),
         });
@@ -1698,9 +1851,6 @@ impl Conversation {
             return Err(Error::Invalid("Image is not owned by this conversation."));
         }
         Self::validate_audio_admission(&s, &images, &files, &audio, audio_target)?;
-        if s.record.pending_input.len() >= 32 {
-            return Err(Error::Busy);
-        }
         let id = new_id();
         s.record.metadata.activity_at = SessionMetadata::activity();
         if !audio.is_empty() {
@@ -1736,6 +1886,7 @@ impl Conversation {
         operation_id: &str,
         message_id: &str,
     ) -> Result<bool> {
+        let write = self.client_write.clone().lock_owned().await;
         {
             let mut s = self.state();
             if s.disposed || s.updating {
@@ -1766,6 +1917,7 @@ impl Conversation {
         // save settles, even if the caller disconnects. Never requeue on failure.
         let conversation = self.clone();
         tokio::spawn(async move {
+            let _write = write;
             let saved = AssertUnwindSafe(conversation.checkpoint(None))
                 .catch_unwind()
                 .await
@@ -1842,7 +1994,9 @@ impl Conversation {
             return false;
         }
         if let Some(pending) = s.pending.take() {
-            if remember == Some(true) {
+            // An answer to an old prompt still decides this call, but must not
+            // change a newer selection (including newly grouped Ask entries).
+            if remember == Some(true) && pending.policy.same_tool_selection(&s.record.metadata) {
                 s.record.metadata.remember(&pending.requested, approved);
             }
             let decision = match (approved, remember) {
@@ -1854,12 +2008,48 @@ impl Conversation {
         }
         true
     }
+    /// Called by an owned task under a live mutation reservation. Revoke
+    /// ownership under the same lock as steering, before awaiting the runner's
+    /// ordered checkpoint. Never unlink the bytes on an uncertain acknowledgement.
+    pub(crate) async fn release_upload(&self, asset: &str) -> Result<()> {
+        {
+            let mut state = self.state();
+            let record = &mut state.record;
+            if record
+                .messages
+                .iter()
+                .chain(&record.pending_input)
+                .any(|message| message.images().iter().any(|image| image.id == asset))
+            {
+                return Err(Error::Invalid(
+                    "Images in conversation history cannot be removed independently. Delete the conversation instead.",
+                ));
+            }
+            let index = record
+                .resources
+                .iter()
+                .position(|resource| {
+                    resource.id == asset
+                        && resource.kind == ResourceKind::Image
+                        && resource.call_id.is_empty()
+                })
+                .ok_or(Error::Invalid("Unused uploaded image not found."))?;
+            record.resources.remove(index);
+        }
+        let saved = AssertUnwindSafe(self.checkpoint(None)).catch_unwind().await;
+        if !matches!(saved, Ok(Ok(()))) {
+            self.state().storage_failed();
+            return Err(Error::Storage);
+        }
+        Ok(())
+    }
     /// Reserve upload ownership without replacing a concurrently changing transcript.
     pub(crate) async fn store_resource<T: Send + 'static>(
         self: &Arc<Self>,
         resource: ResourceRef,
         upload: impl std::future::Future<Output = Result<T>> + Send + 'static,
     ) -> Result<T> {
+        let write = self.client_write.clone().lock_owned().await;
         {
             let mut state = self.state();
             if state.disposed || state.updating {
@@ -1873,6 +2063,7 @@ impl Conversation {
         }
         let conversation = self.clone();
         tokio::spawn(async move {
+            let _write = write;
             let saved = AssertUnwindSafe(conversation.checkpoint(None))
                 .catch_unwind()
                 .await
@@ -1926,6 +2117,9 @@ impl Conversation {
     async fn checkpoint(&self, terminal: Option<OperationState>) -> Result<()> {
         // The runner and live mutations share ordered, fresh snapshots.
         let _checkpoint = self.checkpoint_lock.lock().await;
+        self.checkpoint_locked(terminal).await
+    }
+    async fn checkpoint_locked(&self, terminal: Option<OperationState>) -> Result<()> {
         let snapshot = {
             let s = self.state();
             if s.storage_error.is_some() {
@@ -1972,13 +2166,15 @@ impl Conversation {
                 .await;
             if let Some(workspace) = refresh_guide {
                 check_cancel(&cancel)?;
-                let guide = crate::workspace_instructions::load(workspace).await?;
-                self.state()
-                    .record
-                    .configuration
-                    .as_mut()
-                    .unwrap()
-                    .workspace_instructions = guide;
+                let guide = crate::workspace_instructions::load(workspace).await;
+                let mut s = self.state();
+                if !s.workspace_changed() {
+                    s.record
+                        .configuration
+                        .as_mut()
+                        .unwrap()
+                        .workspace_instructions = guide?;
+                }
             }
             if compact_only {
                 self.compact_history(&cancel, false).await?;
@@ -2179,13 +2375,12 @@ impl Conversation {
         inspections: Inspections,
         answer_only: bool,
     ) -> Result<Decision> {
-        let (mut request, media, index, mut known) = {
+        let (media, index, mut known) = {
             let mut s = self.state();
             // Include input accepted during compaction too. This lock establishes
             // which instructions belong to the response that is about to start.
             self.inject_pending_input(&mut s);
             let end = s.record.messages.len();
-            let request = self.turn_request(&s.record, end, cancel, answer_only);
             let from = s.active.as_ref().unwrap().unrequested_from;
             let mut media = ReplayMedia::snapshot(&s.record, end, from)?;
             media.inspections = inspections;
@@ -2208,7 +2403,7 @@ impl Conversation {
                 status: MessageStatus::Streaming,
             });
             self.changed(&s, index);
-            (request, media, index, known)
+            (media, index, known)
         };
         let mut metadata = None;
         let response: Result<Decision> = async {
@@ -2216,8 +2411,24 @@ impl Conversation {
             check_cancel(cancel)?;
             self.diagnostic(DiagnosticEvent::ResponseStarted, Some(index), None)
                 .await;
-            self.resolve_media(&mut request, &media, false).await?;
-            check_cancel(cancel)?;
+            // A live edit can commit during the checkpoint or media lookup.
+            // Bind the schemas, media projection and authority to the same selection.
+            let (request, policy) = loop {
+                let (mut request, policy) = {
+                    let mut s = self.state();
+                    s.active.as_mut().unwrap().workspace_changed = false;
+                    (
+                        self.turn_request(&s.record, index, cancel, answer_only),
+                        s.record.metadata.clone(),
+                    )
+                };
+                self.resolve_media(&mut request, &media, false).await?;
+                check_cancel(cancel)?;
+                let s = self.state();
+                if !s.workspace_changed() && policy.same_tool_selection(&s.record.metadata) {
+                    break (request, policy);
+                }
+            };
             let offered: HashSet<_> = request.tools.iter().map(|d| d.name.clone()).collect();
             let mut stream = self.provider.stream(request);
             let mut calls = vec![];
@@ -2325,6 +2536,7 @@ impl Conversation {
                         return Ok(Decision {
                             calls,
                             offered,
+                            policy,
                             needs_continuation,
                         });
                     }
@@ -2370,7 +2582,8 @@ impl Conversation {
         &self,
         call: &ToolCall,
         description: String,
-        requested: Vec<String>,
+        requested: &[String],
+        policy: &SessionMetadata,
         details: Option<ToolDetails>,
         cancel: &CancellationToken,
     ) -> Result<Consent> {
@@ -2385,6 +2598,10 @@ impl Conversation {
         {
             let mut s = self.state();
             check_cancel(cancel)?;
+            if s.workspace_changed() {
+                self.set_state(&mut s, OperationState::Running);
+                return Ok(Consent::Denied);
+            }
             let approval = Approval {
                 id: new_id(),
                 operation_id: s.record.operation.as_ref().unwrap().id.clone(),
@@ -2396,7 +2613,8 @@ impl Conversation {
             let approval_id = Some(approval.id.clone());
             s.pending = Some(Pending {
                 approval,
-                requested,
+                policy: policy.clone(),
+                requested: requested.to_vec(),
                 decision: send,
             });
             self.set_state(&mut s, OperationState::AwaitingApproval);
@@ -2443,8 +2661,8 @@ impl Conversation {
             let mut outcome = ToolOutcome::NotExecuted;
             let mut details = None;
             let mut text = "Not executed: operation interrupted.".to_string();
-            // Once preparation starts, only Stop or an approval decision can interrupt
-            // this action. Close the rest of the batch in order before promoting input.
+            // Steering closes the rest of the batch before promoting input. A
+            // workspace switch also invalidates prepared but unstarted actions.
             redirected |= !self.state().record.pending_input.is_empty();
             if !cancel.is_cancelled() {
                 if redirected {
@@ -2456,23 +2674,50 @@ impl Conversation {
                     let action = AssertUnwindSafe(async {
                         // Tools resolve paths against the session and workspace. Do not
                         // rebuild a list of the entire turn's attachments for each call.
-                        let mut context = self.turn_context(&self.state().record, cancel);
-                        context.call_id.clone_from(&call.id);
+                        let stale = || {
+                            (
+                                ToolOutcome::NotExecuted,
+                                "Not executed: workspace changed.".to_owned(),
+                            )
+                        };
                         let unavailable = || {
                             (
                                 ToolOutcome::NotExecuted,
                                 "Tool is currently unavailable. Nothing was executed.".to_owned(),
                             )
                         };
-                        if !self.tool_enabled(&self.state().record, &call.name, &context) {
+                        // An offer bounds secondary permissions and path access too.
+                        // Newly enabled capabilities need a fresh model request.
+                        if Access::for_call(&decision.policy, call).is_none() {
                             return Ok(unavailable());
                         }
-                        let Some(mut access) =
-                            Access::for_call(&self.state().record.metadata, call)
-                        else {
-                            return Ok(unavailable());
+                        let (context, policy, mut access) = {
+                            let s = self.state();
+                            if s.workspace_changed() {
+                                return Ok(stale());
+                            }
+                            let mut context = self.turn_context(&s.record, cancel);
+                            context.shell_enabled &= decision.policy.unrestricted_shell();
+                            context.call_id.clone_from(&call.id);
+                            if !self.tool_enabled(&s.record, &call.name, &context) {
+                                return Ok(unavailable());
+                            }
+                            let Some(access) = Access::for_call(&s.record.metadata, call) else {
+                                return Ok(unavailable());
+                            };
+                            (context, s.record.metadata.clone(), access)
+                        };
+                        let authorized = |access: &Access| {
+                            let s = self.state();
+                            self.tool_enabled(&s.record, &call.name, &context)
+                                && (!context.shell_enabled
+                                    || s.record.metadata.unrestricted_shell())
+                                && access.covers(&s.record.metadata, call)
                         };
                         let denied = || {
+                            if self.state().workspace_changed() {
+                                return stale();
+                            }
                             (
                                 ToolOutcome::Denied,
                                 "User denied this action. Nothing was executed.".into(),
@@ -2480,11 +2725,16 @@ impl Conversation {
                         };
                         if access.before_prepare {
                             let description = access.description(call, None);
-                            let requested = std::mem::take(&mut access.requested);
-                            if self.ask(call, description, requested, None, cancel).await?
+                            if self
+                                .ask(call, description, &access.requested, &policy, None, cancel)
+                                .await?
                                 == Consent::Denied
                             {
                                 return Ok(denied());
+                            }
+                            // Preparation itself may read private data.
+                            if !authorized(&access) {
+                                return Ok(unavailable());
                             }
                         }
                         let prepared = tool
@@ -2493,6 +2743,17 @@ impl Conversation {
                         check_cancel(cancel)?;
                         let legacy = {
                             let s = self.state();
+                            if !access.before_prepare {
+                                let Some(current) = Access::for_call(&s.record.metadata, call)
+                                else {
+                                    return Ok(unavailable());
+                                };
+                                for name in current.requested {
+                                    if !access.requested.contains(&name) {
+                                        access.requested.push(name);
+                                    }
+                                }
+                            }
                             s.record.metadata.ask_tools.is_none()
                                 && !s
                                     .record
@@ -2504,10 +2765,12 @@ impl Conversation {
                         };
                         let description = if legacy {
                             prepared.approval().map(|message| {
-                                access.requested.push(call.name.clone());
+                                access
+                                    .requested
+                                    .push(permission_name(&call.name).to_owned());
                                 message.to_owned()
                             })
-                        } else if access.requested.is_empty() {
+                        } else if access.before_prepare || access.requested.is_empty() {
                             None
                         } else {
                             Some(access.description(call, prepared.approval()))
@@ -2518,7 +2781,8 @@ impl Conversation {
                                 .ask(
                                     call,
                                     description,
-                                    access.requested,
+                                    &access.requested,
+                                    &policy,
                                     prepared.details(),
                                     cancel,
                                 )
@@ -2538,11 +2802,17 @@ impl Conversation {
                             _ = cancel.cancelled() => return Err(Error::Cancelled),
                             guard = self.file_boundary.lock() => guard,
                         };
-                        // Capability can change while preparing or waiting for approval.
-                        if !self.tool_enabled(&self.state().record, &call.name, &context) {
+                        // Serialize the final permission check and durable intent with
+                        // live saves. No policy can publish in between them.
+                        let checkpoint = self.checkpoint_lock.lock().await;
+                        check_cancel(cancel)?;
+                        if !authorized(&access) {
                             return Ok(unavailable());
                         }
-                        if legacy_grant {
+                        if self.state().workspace_changed() {
+                            return Ok(stale());
+                        }
+                        if legacy_grant && self.state().record.metadata.ask_tools.is_none() {
                             prepared.approval_granted()?;
                         }
                         {
@@ -2563,13 +2833,17 @@ impl Conversation {
                             s.record.resources.extend(resources);
                             s.record.executing_tool_id = Some(call.id.clone());
                         }
-                        self.checkpoint(None).await?;
+                        self.checkpoint_locked(None).await?;
                         check_cancel(cancel)?;
                         {
                             let mut s = self.state();
+                            if s.workspace_changed() {
+                                return Ok(stale());
+                            }
                             started = true;
                             s.active_tool = Some(call.id.clone());
                         }
+                        drop(checkpoint);
                         // Poll once before announcing entry: Rust async functions are lazy.
                         let mut execution =
                             AssertUnwindSafe(prepared.execute_output()).catch_unwind();
