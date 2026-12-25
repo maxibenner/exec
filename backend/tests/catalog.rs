@@ -547,7 +547,7 @@ async fn busy_sessions_allow_rename_and_fork_but_reject_model_changes() {
 }
 
 #[tokio::test]
-async fn fork_requires_a_settled_effect_boundary_and_continues_independently() {
+async fn fork_during_execution_keeps_finished_calls_and_continues_independently() {
     let entered = CancellationToken::new();
     let blocked = entered.clone();
     let tools = vec![tool(None, move |context| {
@@ -582,17 +582,38 @@ async fn fork_requires_a_settled_effect_boundary_and_continues_independently() {
     let run = c.submit("work".into()).unwrap();
     entered.cancelled().await;
     let source = c.snapshot();
-    assert!(matches!(
-        manager.fork(&c.id, p.clone(), tools.clone()).await,
-        Err(exec_agent::Error::Busy)
-    ));
+    let fork = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        manager.fork(&c.id, p.clone(), tools.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    fork.record().validate().unwrap();
+    let snapshot = fork.snapshot();
+    assert_eq!(snapshot.messages.len(), 3);
+    assert!(
+        matches!(&snapshot.messages[1], Message::Assistant { calls, .. }
+        if calls.len() == 1 && calls[0].id == "first")
+    );
+    assert_eq!(snapshot.messages[2], source.messages[2]);
+    assert!(snapshot.active_tool_call_id.is_none());
+    assert_eq!(
+        snapshot.operation.unwrap().state,
+        OperationState::Interrupted
+    );
+    assert_eq!(
+        complete(fork.submit("Continue fork".into()).unwrap())
+            .await
+            .state,
+        OperationState::Completed
+    );
     assert_eq!(source, c.snapshot());
+    assert!(c.busy());
     c.cancel(&run.operation_id);
     complete(run).await;
-    let fork = manager.fork(&c.id, p.clone(), tools.clone()).await.unwrap();
-    fork.record().validate().unwrap();
-    assert_eq!(fork.snapshot().messages, c.snapshot().messages);
-    complete(fork.submit("Continue fork".into()).unwrap()).await;
+    let idle = manager.fork(&c.id, p, tools).await.unwrap();
+    assert_eq!(idle.snapshot().messages, c.snapshot().messages);
     manager.close().await.unwrap();
 }
 

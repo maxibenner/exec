@@ -182,3 +182,49 @@ async fn denial_creates_no_log_and_stop_keeps_diagnostics_in_the_session() {
     assert_eq!(provider.count(), 3);
     manager.delete(&c.id).await.unwrap();
 }
+
+#[tokio::test]
+async fn fork_during_shell_copies_current_files_without_waiting_or_replaying() {
+    let profile = directory();
+    let provider = FakeProvider::new(vec![shell(
+        r#"printf before > "$SESSION/result"; touch "$SESSION/ready"; sleep 30"#,
+    )]);
+    let manager = AgentManager::open(
+        exec_agent::storage::JsonConversationStore::open(profile.path())
+            .await
+            .unwrap(),
+        |_| (provider.clone(), vec![create_shell_tool()]),
+    )
+    .await
+    .unwrap();
+    let mut config = ConversationOptions::new(provider.clone(), "fake", "");
+    config.tools = vec![create_shell_tool()];
+    let parent = manager.create(config).await.unwrap();
+    let run = parent.submit("run".into()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !parent.session_dir().join("ready").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let fork = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        manager.fork(&parent.id, provider.clone(), vec![create_shell_tool()]),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(parent.busy());
+    assert!(!fork.busy());
+    assert!(outcomes(&fork).is_empty());
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    fs::write(parent.session_dir().join("result"), "after").unwrap();
+    assert_eq!(
+        fs::read(fork.session_dir().join("result")).unwrap(),
+        b"before"
+    );
+    parent.cancel(&run.operation_id);
+    complete(run).await;
+    manager.close().await.unwrap();
+}
