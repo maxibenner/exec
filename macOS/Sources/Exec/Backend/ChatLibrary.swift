@@ -791,7 +791,14 @@ import Observation
     private static let unconfiguredModelID = "exec-unconfigured/"
 
     func selectWorkspace(_ url: URL, in destination: ChatStore? = nil) {
-        configureWorkspace(url, in: destination ?? pendingNewConversation ?? current)
+        let target = destination ?? pendingNewConversation ?? current
+        if target.currentSessionID != nil {
+            guard canNavigate, !isDeleting(target), (openConversations + quickSessions).contains(where: { $0 === target }) else { return }
+            do { target.changeWorkspace(try Workspace.load(url)) }
+            catch { target.error = error.localizedDescription }
+        } else {
+            configureWorkspace(url, in: target)
+        }
     }
 
     private func configureWorkspace(_ url: URL?, in destination: ChatStore) {

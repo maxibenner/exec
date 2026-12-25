@@ -1,6 +1,6 @@
 import Foundation
 
-/// Frontend selection only. Rust canonicalizes paths and freezes root instructions.
+/// Frontend selection only. Rust canonicalizes paths and reloads root instructions.
 struct Workspace: Codable, Sendable {
     let root: URL
     static func load(_ url: URL) throws -> Workspace {

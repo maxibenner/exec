@@ -105,11 +105,12 @@ import CryptoKit
         drainCommands()
     }
     private func drainCommands() {
+        if scheduleLiveSave() { return }
         guard !commandsClosed, !providerRemovalPending, !configurationUncertain, !backendBusy, !isSaving, commandTask == nil,
               currentSessionID != nil || workspaceChosen || !pendingCommands.isEmpty,
               settingsDirty || !pendingCommands.isEmpty else { return }
         commandTask = Task {
-            defer { commandTask = nil; updateSleepActivity() }
+            defer { commandTask = nil; updateSleepActivity(); _ = scheduleLiveSave() }
             await saveTask?.value
             do {
                 while !backendBusy && !commandsClosed && !providerRemovalPending {
@@ -191,8 +192,8 @@ import CryptoKit
     }
     var canEditDraft: Bool { !isRestoringSession }
     var canSelectWorkspace: Bool {
-        canRequestCommands && !deletedRemotely && !busy && !isSaving && !hasUnsavedChanges &&
-            !workspaceChosen && currentSessionID == nil && messages.isEmpty
+        canRequestCommands && !deletedRemotely && !deletionPending && !hasUnsavedChanges &&
+            (currentSessionID != nil || (!workspaceChosen && messages.isEmpty && !busy && !isSaving))
     }
     private(set) var autoApproveTools: Bool
     private(set) var permissions: ToolPermissions
@@ -357,13 +358,13 @@ import CryptoKit
     func requestInitialWorkspaceSelection() { needsInitialWorkspaceSelection = !hasWorkspaceSelection }
     func consumeInitialWorkspaceSelection() { needsInitialWorkspaceSelection = false }
     func setInitialWorkspace(_ workspace: Workspace?) throws {
-        guard canSelectWorkspace else { throw ExecError("Choose a workspace in a new conversation.") }
+        guard canSelectWorkspace, currentSessionID == nil else { throw ExecError("This conversation already has a workspace selection.") }
         self.workspace = workspace
         workspaceChosen = true
         needsInitialWorkspaceSelection = false
     }
     func waitUntilIdle() async { _ = await compactionTask?.value; await task?.value; await clearTask?.value }
-    func waitForPendingSave() async { await saveTask?.value }
+    func waitForPendingSave() async { while let saveTask { await saveTask.value } }
 
     private var settings: AgentSettings {
         AgentSettings(systemPrompt: systemPrompt, autoApprove: autoApproveTools,
@@ -372,7 +373,8 @@ import CryptoKit
     func setPermissions(_ value: ToolPermissions) {
         guard canSelectTools, permissions != value else { return }
         permissions = value
-        scheduleSave()
+        settingsDirty = true
+        if !scheduleLiveSave() { scheduleSave() }
     }
     func setPermission(_ capability: ToolCapability, _ permission: ToolPermission) {
         var edited = permissions
@@ -382,6 +384,57 @@ import CryptoKit
     private var permissionOverrides: [String: AgentJSON] {
         guard let snapshot, snapshot.permissions != permissions, case .object(let patch) = permissions.patch else { return [:] }
         return patch
+    }
+    private var pendingWorkspace: Workspace?
+    func changeWorkspace(_ value: Workspace) {
+        guard canSelectWorkspace, currentSessionID != nil else { return }
+        pendingWorkspace = value
+        drainCommands()
+    }
+
+    // Live fields share the submission/save boundary, not the lifetime of a turn.
+    // Never flush a queued model or effort change just to change folders or tools.
+    private func scheduleLiveSave() -> Bool {
+        guard let id = currentSessionID, canRequestCommands, !deletedRemotely, !deletionPending,
+              saveTask == nil, !isSaving, !submitting, commandTask == nil, clearTask == nil, stopTask == nil,
+              pendingWorkspace != nil || (operationActive && settingsDirty && !permissionOverrides.isEmpty) else { return false }
+        isSaving = true
+        saveTask = Task {
+            defer { isSaving = false; saveTask = nil; drainCommands() }
+            guard currentSessionID == id, canRequestCommands, !deletionPending else { return }
+            pauseObservation()
+            transcriptReader = nil
+            defer { observe() }
+            do {
+                if let folder = pendingWorkspace {
+                    pendingWorkspace = nil
+                    let value = try await api.request("PUT", AgentAPI.path(id, "/workspace"),
+                                                      .object(["workspace": .string(folder.root.path)]))
+                    let saved = try value.decoded(AgentSnapshot.self)
+                    guard saved.id == id else { throw ExecError("Workspace update returned the wrong conversation.") }
+                    try apply(saved, preserveSettings: true)
+                }
+                if settingsDirty { try await persistPermissions(id) }
+            } catch {
+                // A failed request may already have committed. Recover by reading, never replay it.
+                self.error = error.localizedDescription
+                if !permissionOverrides.isEmpty {
+                    configurationUncertain = true
+                    hasUnsavedChanges = true
+                }
+                try? await resynchronize(id)
+            }
+        }
+        return true
+    }
+    private func persistPermissions(_ id: UUID) async throws {
+        let overrides = permissionOverrides
+        guard !overrides.isEmpty else { return }
+        let submitted = permissions
+        let value = try await api.request("PATCH", AgentAPI.path(id), .object(overrides))
+        let saved = try value.decoded(AgentSnapshot.self)
+        guard saved.id == id else { throw ExecError("Permission update returned the wrong conversation.") }
+        try apply(.direct(saved), preserveSettings: true, submitted: submitted)
     }
     private var canReconcileQueuedInput: Bool {
         canRequestCommands && !deletedRemotely && !deletionPending && !isStopping
@@ -455,8 +508,7 @@ import CryptoKit
         guard !deletedRemotely else { throw ExecError("This conversation was deleted.") }
         guard !configurationUncertain else { throw ExecError("The previous configuration request could not be confirmed. Reopen the conversation before making further changes.") }
         guard hasWorkspaceSelection, !selectedModel.isEmpty else { return }
-        // An inherited workspace can be saved before sending; the backend keeps it
-        // editable until the first accepted input.
+        // Do not create a durable conversation solely for an inherited workspace.
         guard currentSessionID != nil || workspaceChosen || commitInheritedWorkspace || allowInheritedWorkspace else { return }
         var desiredSettings = settings
         let desiredModel = selectedModel
@@ -475,12 +527,7 @@ import CryptoKit
                     let value = try await api.send("PUT", AgentAPI.path(id, "/settings"), body: desiredSettings)
                     try apply(value.decoded(AgentSnapshot.self), preserveSettings: true)
                 }
-                let overrides = permissionOverrides
-                if !overrides.isEmpty {
-                    let submitted = permissions
-                    let value = try await api.request("PATCH", AgentAPI.path(id), .object(overrides))
-                    try apply(.direct(value.decoded(AgentSnapshot.self)), preserveSettings: true, submitted: submitted)
-                }
+                try await persistPermissions(id)
             } else {
                 struct Create: Encodable {
                     let model: String
@@ -1133,7 +1180,7 @@ import CryptoKit
         }
     }
     var canRequestFork: Bool { canFork }
-    var canFork: Bool { canRequestCommands && !deletedRemotely && !isSaving && !hasUnsavedChanges && currentSessionID != nil }
+    var canFork: Bool { canRequestCommands && !deletedRemotely && !hasUnsavedChanges && currentSessionID != nil }
     // Omit unchanged fields so the backend inherits its latest source snapshot.
     private var pendingForkOverrides: [String: AgentJSON] {
         guard let snapshot else { return [:] }

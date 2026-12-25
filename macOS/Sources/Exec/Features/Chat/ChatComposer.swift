@@ -64,6 +64,7 @@ struct ChatComposer: View {
                      Choice(id: "compact", title: "compact", enabled: store.canCompact),
                      Choice(id: "fork", title: "fork", enabled: store.library.canRequestFork(store.current)),
                      Choice(id: "clear", title: "clear", detail: "Clear history and context", enabled: store.canClear),
+                     Choice(id: "workspace", title: "workspace", detail: "Choose workspace folder", enabled: store.canChooseWorkspace),
                      Choice(id: "finder", title: "finder", detail: "Open workspace in Finder", enabled: store.workspace != nil),
                      Choice(id: "terminal", title: "terminal", detail: "Open workspace in Terminal", enabled: store.workspace != nil)]
         case .model:
@@ -80,7 +81,7 @@ struct ChatComposer: View {
             items = efforts.map {
                 Choice(id: $0.id, title: $0.name, selected: $0.id == activeID, enabled: canSelectEffort)
             }
-        case .compact, .fork, .clear, .finder, .terminal:
+        case .compact, .fork, .clear, .workspace, .finder, .terminal:
             items = [] // Actions stay in the root command list.
         }
         return items.filter {
@@ -436,6 +437,11 @@ struct ChatComposer: View {
                 guard store.canClear else { return }
                 store.clear()
                 close()
+            case .workspace:
+                guard store.canChooseWorkspace else { return }
+                store.draft = ""
+                close()
+                store.chooseWorkspace()
             case .finder:
                 guard store.workspace != nil else { return }
                 store.draft = ""
@@ -456,7 +462,7 @@ struct ChatComposer: View {
         switch page {
         case .model: store.selectedModel = choice.id
         case .effort: store.selectedEffort = choice.id
-        case .compact, .fork, .clear, .finder, .terminal: return
+        case .compact, .fork, .clear, .workspace, .finder, .terminal: return
         }
         // A typed command is consumed; a picker opened from the footer isn't draft text.
         if footerPage == nil { store.draft = "" }

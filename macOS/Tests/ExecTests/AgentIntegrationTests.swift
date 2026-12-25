@@ -162,8 +162,38 @@ actor FakeAgentTransport: AgentTransport {
         let store = ChatStore(provider: AgentAccounts(api: AgentAPI(transport: transport)))
         defer { store.closePresentation() }
         try await store.loadSession(Self.conversationID)
-        try expect(store.hasWorkspaceSelection && store.workspace == nil && !store.canSelectWorkspace)
+        try expect(store.hasWorkspaceSelection && store.workspace == nil && store.canSelectWorkspace)
         try expect(store.tools.pendingApproval?.id == Self.approvalID && store.tools.pendingApproval?.directory == nil)
+    }
+
+    func changeWorkspaceDuringApproval() async throws {
+        let transport = FakeAgentTransport()
+        let suite = "exec-chooser-\(UUID())"
+        let prefs = UserDefaults(suiteName: suite)!
+        let library = ChatLibrary(provider: AgentAccounts(api: AgentAPI(transport: transport)), preferences: prefs)
+        defer { library.closePresentations(); prefs.removePersistentDomain(forName: suite) }
+        let source = library.current
+        try source.apply(Self.fixture().decoded(AgentSnapshot.self))
+        guard case .object(var snapshot) = try Self.fixture(state: "running", result: true) else { throw CheckFailure(description: "Missing snapshot") }
+        source.draft = "Keep draft"
+        let path = AgentAPI.path(Self.conversationID)
+        snapshot["workspace"] = .string("/tmp/next project")
+        try await transport.reply(path + "/workspace", .object(snapshot))
+        try await transport.reply(path, .object(snapshot))
+        let window = NSWindow()
+        var opened = false
+        let panel = ChatPanel(library: library, conversation: source) { owner, directory, finish in
+            opened = owner === window && directory?.path == "/tmp"
+            finish(URL(fileURLWithPath: "/tmp/next project"))
+        }
+        panel.window = window
+        panel.chooseWorkspace()
+        await source.waitForPendingSave()
+        try expect(opened && panel.canChooseWorkspace && panel.workspace?.root.path == "/tmp/next project")
+        try expect(source.tools.pendingApproval == nil && source.draft == "Keep draft" && source.busy)
+        let writes = await transport.requests.filter { $0.method != "GET" }
+        try expect(writes.count == 1 && writes[0].method == "PUT" && writes[0].path == path + "/workspace")
+        try expect(try JSONDecoder().decode(AgentJSON.self, from: writes[0].body!) == .object(["workspace": .string("/tmp/next project")]))
     }
 
     func snapshotAndApproval() async throws {

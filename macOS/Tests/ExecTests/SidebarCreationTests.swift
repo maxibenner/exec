@@ -206,7 +206,7 @@ actor SidebarCreationTransport: AgentTransport {
         try expect(library.error == nil && library.sidebarSessions.map(\.id) == [id])
         try expect(library.models.isEmpty && library.defaultModel.isEmpty)
         let savedPanel = ChatPanel(library: library, conversation: saved)
-        try expect(savedPanel.hasConversation && !savedPanel.canChooseWorkspace)
+        try expect(savedPanel.hasConversation && savedPanel.canChooseWorkspace)
         try expect(savedPanel.workspace?.root.path == workspace?.path && saved.summary?.workspace == workspace?.path)
         try expect(savedPanel.canEditDraft && savedPanel.selectedModel.isEmpty && !savedPanel.canSend)
         savedPanel.draft = "Keep this unsent draft"
