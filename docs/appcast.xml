@@ -6,6 +6,22 @@
         <description>Stable updates for Exec on macOS.</description>
         <language>en</language>
         <item>
+            <title>0.3.12</title>
+            <pubDate>Fri, 25 Dec 2026 20:00:57 +0100</pubDate>
+            <link>https://github.com/maxibenner/exec</link>
+            <sparkle:version>53</sparkle:version>
+            <sparkle:shortVersionString>0.3.12</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[## Updates
+
+- Streamlined tools
+- Removed unnecessary restrictions
+- Reverted to the previous media preview
+]]></description>
+            <enclosure url="https://github.com/maxibenner/exec/releases/download/v0.3.12/Exec-0.3.12-macOS-arm64.zip" length="34172824" type="application/octet-stream" sparkle:edSignature="pPie3kMces6/QLOhyyU19jyxgwnkbZ3RTql7RELqKEZlqy3hqndUbZMwMigdwfVp9bWnpLKbu25RfZinokzfAA=="/>
+        </item>
+        <item>
             <title>0.3.11</title>
             <pubDate>Fri, 25 Dec 2026 15:59:39 +0100</pubDate>
             <link>https://github.com/maxibenner/exec</link>
