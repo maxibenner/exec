@@ -35,26 +35,10 @@ final class MarkdownImageCell: NSTextAttachmentCell {
         let radius = ChatImageAppearance.cornerRadius
         for (reference, rect) in imageFrames(in: cellFrame, container: view.textContainer) {
             if let image = view.markdownImage(reference.source) {
-                let size = image.size
-                let destination: CGRect
-                var sourceRect = CGRect.zero
-                if case .asset = reference.source {
-                    destination = NSImage.imageRect(fitting: size, in: rect)
-                } else {
-                    // Direct previews stay full-height. If the row caps their width,
-                    // draw only the centered slice at the same proportional scale.
-                    let width = rect.height * (size.width / size.height)
-                    let visibleWidth = min(width, rect.width)
-                    destination = CGRect(x: rect.midX - visibleWidth / 2, y: rect.minY,
-                                         width: visibleWidth, height: rect.height)
-                    if visibleWidth < width {
-                        let cropWidth = size.width * (visibleWidth / width)
-                        sourceRect = CGRect(x: (size.width - cropWidth) / 2, y: 0, width: cropWidth, height: size.height)
-                    }
-                }
+                let destination = NSImage.imageRect(fitting: image.size, in: rect)
                 NSGraphicsContext.saveGraphicsState()
                 NSBezierPath(roundedRect: destination, xRadius: radius, yRadius: radius).addClip()
-                image.draw(in: destination, from: sourceRect, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+                image.draw(in: destination, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
                 NSGraphicsContext.restoreGraphicsState()
             } else {
                 view.displayMarkdownImage(reference.source, in: rect)
@@ -117,7 +101,9 @@ final class MarkdownImageCell: NSTextAttachmentCell {
         if let up = window.nextEvent(matching: .leftMouseUp, until: .distantFuture, inMode: .eventTracking, dequeue: true),
            let released = referenceOffset(at: view.convert(up.locationInWindow, from: nil), in: cellFrame,
                                           container: view.textContainer), hit == released {
-            view.activateMarkdownImage(references[hit], index: firstImageIndex + hit)
+            let frame = imageFrames(in: cellFrame, container: view.textContainer)[hit].1
+            view.activateMarkdownImage(references[hit], index: firstImageIndex + hit,
+                                       thumbnailBounds: window.convertToScreen(view.convert(frame, to: nil)))
         }
         return true
     }

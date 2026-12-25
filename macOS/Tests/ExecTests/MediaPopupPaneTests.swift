@@ -41,7 +41,9 @@ import SwiftUI
 
         let (image, png) = try Self.fixtureImage()
         let images = ["First.png", "Second.png", "Third.png"].map { ImageAttachment(name: $0, mediaType: "image/png", data: png) }
-        state.showImage(.init(attachment: images[1], image: image, label: "Middle"), origin: .attachments(images, index: 1))
+        var selected = ChatImagePreview(attachment: images[1], image: image, label: "Middle")
+        selected.thumbnailBounds = window.convertToScreen(CGRect(x: 40, y: 100, width: 80, height: 80))
+        state.showImage(selected, origin: .attachments(images, index: 1))
         try await wait("native Quick Look gallery") {
             QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared()?.isVisible == true
         }

@@ -16,6 +16,7 @@ struct ChatImagePreview {
     let data: Data
     let filename: String
     var attachmentID: UUID?
+    var thumbnailBounds: CGRect = .zero
 }
 
 typealias PreviewImage = (data: Data, filename: String, attachmentID: UUID?)
@@ -48,6 +49,7 @@ enum ChatImageOrigin {
     }
 
     let video: FileAttachment?
+    let sourceFrame: CGRect
     private let gallery: ChatImageGallery?
     fileprivate private(set) var index: Int
     private var localPreview: ChatImagePreview?
@@ -59,6 +61,8 @@ enum ChatImageOrigin {
 
     init(_ content: ChatImagePreview?, owner: TranscriptState, gallery: ChatImageGallery? = nil, video: FileAttachment? = nil) {
         self.video = video
+        // The image can be smaller than its tile. Keep its screen rect even for loader-owned previews.
+        sourceFrame = content.map { NSImage.imageRect(fitting: $0.image.size, in: $0.thumbnailBounds) } ?? .zero
         let gallery = gallery.flatMap { $0.items.count > 1 && $0.items.indices.contains($0.index) ? $0 : nil }
         let index = gallery?.index ?? 0
         self.gallery = gallery
@@ -399,9 +403,16 @@ struct ImageQuickLook: NSViewRepresentable {
             return true
         }
 
-        // A cropped thumbnail is not a reliable zoom origin. A zero rect requests Quick Look's fade.
         func previewPanel(_ panel: QLPreviewPanel!, sourceFrameOnScreenFor item: (any QLPreviewItem)!) -> NSRect {
-            .zero
+            guard item.previewItemURL == files?.selected, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return .zero }
+            return preview?.sourceFrame ?? .zero
+        }
+
+        func previewPanel(_ panel: QLPreviewPanel!, transitionImageFor item: (any QLPreviewItem)!,
+                          contentRect: UnsafeMutablePointer<NSRect>!) -> Any! {
+            guard item.previewItemURL == files?.selected, let image = preview?.content?.image else { return nil }
+            contentRect?.pointee = NSRect(origin: .zero, size: image.size)
+            return image
         }
 
         func windowWillClose(_ notification: Notification) { preview?.dismiss() }

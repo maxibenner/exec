@@ -307,7 +307,19 @@ private actor SuspendedMarkdownImageTransport: AgentTransport {
         let hit = try unwrap(cell.reference(at: CGPoint(x: onlineTile.midX, y: onlineTile.midY), in: attachmentBounds(),
                                             container: container), "Missing HTTPS popup target")
         try expect(hit.source == onlineSource && view.canActivateMarkdownImage(hit.source))
-        view.activateMarkdownImage(hit)
+        // Fit a 2:1 image into a square tile and zoom from the painted pixels, not the padding.
+        let square = CGRect(x: 240, y: 240, width: 160, height: 160)
+        let context = try unwrap(NSGraphicsContext(bitmapImageRep: bitmap), "Missing drawing context")
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        context.cgContext.clear(square)
+        MarkdownImageCell([hit]).draw(withFrame: square, in: view, characterIndex: index, layoutManager: layout)
+        NSGraphicsContext.restoreGraphicsState()
+        try expect(bitmap.colorAt(x: 320, y: 260)?.alphaComponent == 0 &&
+                   (bitmap.colorAt(x: 320, y: 320)?.alphaComponent ?? 0) > 0,
+                   "Wide images should leave padding instead of cropping the sides")
+        view.activateMarkdownImage(hit, thumbnailBounds: square)
+        try expect(state.preview?.sourceFrame == CGRect(x: 240, y: 280, width: 160, height: 80))
         let popup = try unwrap(state.imagePreview, "Activating the loaded HTTPS image should open the native popup")
         try expect(popup.label == "Online" && popup.data == original, "The popup must retain the original bytes for Download")
         try expect(popup.image.size == NSSize(width: 1024, height: 512), "Display must still use a downsampled thumbnail")
