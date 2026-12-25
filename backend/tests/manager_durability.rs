@@ -305,15 +305,16 @@ async fn pending_fork_protects_only_its_source_and_copied_uploads() {
         _ = &mut fork => panic!("fork bypassed checkpoint"),
         _ = entered(&gate) => (),
     }
-    assert_eq!(
-        manager.release_image(&source.id, &asset).await,
-        Err(Error::Busy)
-    );
+    let release_source = manager.release_image(&source.id, &asset);
+    tokio::pin!(release_source);
+    assert!(futures_util::poll!(&mut release_source).is_pending());
     assert_eq!(manager.delete(&source.id).await, Err(Error::Busy));
     manager.release_image(&other.id, &asset).await.unwrap();
     manager.delete(&other.id).await.unwrap();
     gate.release.cancel();
     let copy = fork.await.unwrap();
+    release_source.await.unwrap();
+    assert!(manager.get(&source.id).unwrap().resources().is_empty());
     manager.delete(&source.id).await.unwrap();
     assert_eq!(copy.resources()[0].id, asset);
     manager.close().await.unwrap();

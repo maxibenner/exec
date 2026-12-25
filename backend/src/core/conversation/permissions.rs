@@ -54,11 +54,36 @@ impl SessionMetadata {
             }
         }
         asks.retain(|n| !selected.iter().any(|s| s == permission_name(n)));
-        if !approved {
+        if approved {
+            let grants = self.remembered_grants.get_or_insert_default();
+            grants.extend(selected);
+            grants.sort_unstable();
+            grants.dedup();
+        } else {
             self.disabled_tools.extend(selected);
             self.disabled_tools.sort_unstable();
             self.disabled_tools.dedup();
+            self.prune_grants();
         }
+    }
+
+    pub(crate) fn prune_grants(&mut self) {
+        let Some(mut grants) = self.remembered_grants.take() else {
+            return;
+        };
+        grants.retain(|name| self.tool_enabled(name) && !self.asks(name));
+        self.remembered_grants = Some(grants);
+    }
+
+    pub(super) fn expire_workspace_approvals(&mut self) {
+        let grants = self.remembered_grants.get_or_insert_default();
+        if grants.is_empty() {
+            return;
+        }
+        let asks = self.ask_tools.get_or_insert_with(Vec::new);
+        asks.append(grants);
+        asks.sort_unstable();
+        asks.dedup();
     }
 }
 

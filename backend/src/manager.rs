@@ -1116,6 +1116,7 @@ impl AgentManager {
             options.metadata.temporary = parent.metadata.temporary;
             options.metadata.disabled_tools = parent.metadata.disabled_tools.clone();
             options.metadata.ask_tools = parent.metadata.ask_tools.clone();
+            options.metadata.remembered_grants = parent.metadata.remembered_grants.clone();
             options.metadata.title = Some(title.clone());
             options.metadata.parent = Some(SessionParent {
                 session_id: context.conversation_id.clone(),
@@ -1221,6 +1222,9 @@ impl AgentManager {
         let conversation = self.get(id)?;
         let workspace = canonical_workspace(workspace).await?;
         let instructions = crate::workspace_instructions::load(workspace.clone()).await?;
+        if conversation.workspace() != workspace {
+            self.native().expire_approval(id);
+        }
         conversation.select_workspace(workspace, instructions).await
     }
     /// Cancel and settle the family before resetting context, preserving configuration
@@ -1301,6 +1305,7 @@ impl AgentManager {
         // Wait only for tool entry or another copy. Never hold the catalog
         // across the await; recheck source identity and reservations afterwards.
         let source = self.get(id)?;
+        let write = source.client_write.clone().lock_owned().await;
         let boundary = source.file_boundary.clone().lock_owned().await;
         let (mut record, reservation, files, live) = {
             let mut catalog = self.catalog.lock().unwrap();
@@ -1351,6 +1356,7 @@ impl AgentManager {
                 drop(boundary);
                 let saved = manager.save_conversation(conversation).await;
                 drop(reservation);
+                drop(write);
                 saved
             })
             .catch_unwind()
@@ -1757,6 +1763,7 @@ impl AgentManager {
             return Err(Error::Invalid("Invalid image ID."));
         }
         let conversation = self.get(id)?;
+        let write = conversation.client_write.clone().lock_owned().await;
         let (reservation, images) = {
             let c = self.catalog.lock().unwrap();
             if c.closed || c.mutating.contains(id) {
@@ -1767,6 +1774,7 @@ impl AgentManager {
         let asset = asset.to_owned();
         tokio::spawn(async move {
             // Keep forks, deletion and tool resource registration out until unlink settles.
+            let _write = write;
             let _reservation = reservation;
             let _boundary = conversation.file_boundary.lock().await;
             conversation.release_upload(&asset).await?;

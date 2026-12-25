@@ -474,7 +474,7 @@ impl ConversationRecord {
         if availability.next().is_some() {
             return Err(bad);
         }
-        if (self.version < 3 && !self.pending_input.is_empty()) || self.pending_input.len() > 32 {
+        if self.version < 3 && !self.pending_input.is_empty() {
             return Err(bad);
         }
         for message in &self.pending_input {

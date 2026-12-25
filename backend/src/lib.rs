@@ -34,7 +34,6 @@ pub enum Error {
     ProviderInUse,
     ConversationNotFound,
     Closed,
-    WorkspaceLocked,
     Storage,
     Internal,
     Invalid(&'static str),
@@ -76,7 +75,6 @@ impl fmt::Display for Error {
             }
             Self::ConversationNotFound => "Conversation not found.",
             Self::Closed => "Agent manager is closed.",
-            Self::WorkspaceLocked => "Workspace cannot be changed after the first accepted turn.",
             Self::Storage => {
                 "Could not save conversation. Work stopped; prior actions may have had effects. Reload the last durable checkpoint before continuing."
             }

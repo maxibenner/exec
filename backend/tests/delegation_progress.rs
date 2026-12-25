@@ -419,10 +419,18 @@ async fn each_child_is_checkpointed_then_deleted_while_the_parent_tool_keeps_run
         OperationState::Interrupted
     );
     restored.close().await.unwrap();
-    assert!(matches!(
-        manager.fork(&parent.id, provider.clone(), vec![]).await,
-        Err(exec_agent::Error::Busy)
-    ));
+    let branch = manager
+        .fork(&parent.id, provider.clone(), vec![])
+        .await
+        .unwrap();
+    assert!(!branch.busy());
+    assert!(
+        !branch
+            .snapshot()
+            .messages
+            .iter()
+            .any(|message| message.id() == partial_id)
+    );
     gates[0].release.cancel();
     assert_eq!(complete(run).await.state, OperationState::Completed);
     let snapshot = parent.snapshot();

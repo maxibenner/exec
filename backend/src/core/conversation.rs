@@ -245,6 +245,9 @@ impl State {
     }
 }
 pub struct Conversation {
+    // Queue independent client writes before reserving state. The owned guard
+    // follows the save even if the request handler disconnects.
+    pub(crate) client_write: Arc<tokio::sync::Mutex<()>>,
     pub(crate) file_boundary: Arc<tokio::sync::Mutex<()>>,
     session: std::sync::OnceLock<std::path::PathBuf>,
     pub id: String,
@@ -303,6 +306,27 @@ impl Conversation {
         let record = if let Some(record) = initial {
             let empty_stream = Self::empty_stream(&record);
             let mut record = record.recover()?;
+            // Old checkpoints did not distinguish an explicit Allow from an
+            // accepted prompt. Re-ask for inherited file access on the first move.
+            if record.metadata.remembered_grants.is_none() {
+                let mut grants = vec![];
+                if record.metadata.ask_tools.is_some() && !record.messages.is_empty() {
+                    grants.extend(
+                        [
+                            "list_files",
+                            "read_file",
+                            "search_text",
+                            "inspect_media",
+                            "edit_file",
+                            "show_file",
+                            "shell",
+                        ]
+                        .map(str::to_owned),
+                    );
+                }
+                record.metadata.remembered_grants = Some(grants);
+                record.metadata.prune_grants();
+            }
             if empty_stream {
                 record.messages.pop();
             }
@@ -325,6 +349,7 @@ impl Conversation {
                 usage: None,
                 metadata: SessionMetadata {
                     activity_at: SessionMetadata::activity(),
+                    remembered_grants: Some(options.metadata.remembered_grants.unwrap_or_default()),
                     ..options.metadata
                 },
                 configuration: Some(ConversationConfiguration::new(options.settings)),
@@ -373,6 +398,7 @@ impl Conversation {
             }),
             session: Default::default(),
             file_boundary: Default::default(),
+            client_write: Default::default(),
             provider: options.provider,
             tools,
             definitions,
@@ -695,9 +721,11 @@ impl Conversation {
         files: Arc<crate::files::FileStore>,
         prepared: crate::files::PreparedFile,
     ) -> Result<FileRef> {
+        let write = self.client_write.clone().lock_owned().await;
         let reservation = self.reserve_clear()?;
         let conversation = self.clone();
         tokio::spawn(async move {
+            let _write = write;
             let _reservation = reservation;
             let file = files.put_prepared(prepared).await?;
             conversation.state().record.uploads.push(file.clone());
@@ -843,7 +871,10 @@ impl Conversation {
         instructions: Option<String>,
     ) -> Result<ConversationSnapshot> {
         self.update_live_fields(move |record| {
-            record.workspace.clone_from(&workspace);
+            if record.workspace != workspace {
+                record.metadata.expire_workspace_approvals();
+                record.workspace.clone_from(&workspace);
+            }
             record
                 .configuration
                 .as_mut()
@@ -860,6 +891,7 @@ impl Conversation {
         self: &Arc<Self>,
         edit: impl Fn(&mut ConversationRecord) + Send + Sync + 'static,
     ) -> Result<()> {
+        let write = self.client_write.clone().lock_owned().await;
         {
             let mut state = self.state();
             if state.disposed {
@@ -878,6 +910,7 @@ impl Conversation {
         // Own the save even if the caller detaches. Keep the checkpoint lock through
         // publication so subsequent runner saves (including settlement) see the new fields.
         tokio::spawn(async move {
+            let _write = write;
             let _checkpoint = conversation.checkpoint_lock.lock().await;
             let saved = AssertUnwindSafe(async {
                 let (persist, mut record) = {
@@ -987,6 +1020,7 @@ impl Conversation {
             if selection.ask_tools.is_some() {
                 record.metadata.ask_tools.clone_from(&selection.ask_tools);
             }
+            record.metadata.prune_grants();
         })
         .await?;
         Ok(self.snapshot())
@@ -1142,6 +1176,7 @@ impl Conversation {
     /// Rename live metadata without replacing a concurrently changing transcript.
     /// Use the runner's checkpoint ordering and own the save if the caller detaches.
     pub(crate) async fn rename(self: &Arc<Self>, title: String) -> Result<ConversationSnapshot> {
+        let write = self.client_write.clone().lock_owned().await;
         {
             let mut state = self.state();
             if state.disposed {
@@ -1163,6 +1198,7 @@ impl Conversation {
         }
         let conversation = self.clone();
         tokio::spawn(async move {
+            let _write = write;
             let saved = AssertUnwindSafe(conversation.checkpoint(None))
                 .catch_unwind()
                 .await
@@ -1815,9 +1851,6 @@ impl Conversation {
             return Err(Error::Invalid("Image is not owned by this conversation."));
         }
         Self::validate_audio_admission(&s, &images, &files, &audio, audio_target)?;
-        if s.record.pending_input.len() >= 32 {
-            return Err(Error::Busy);
-        }
         let id = new_id();
         s.record.metadata.activity_at = SessionMetadata::activity();
         if !audio.is_empty() {
@@ -1853,6 +1886,7 @@ impl Conversation {
         operation_id: &str,
         message_id: &str,
     ) -> Result<bool> {
+        let write = self.client_write.clone().lock_owned().await;
         {
             let mut s = self.state();
             if s.disposed || s.updating {
@@ -1883,6 +1917,7 @@ impl Conversation {
         // save settles, even if the caller disconnects. Never requeue on failure.
         let conversation = self.clone();
         tokio::spawn(async move {
+            let _write = write;
             let saved = AssertUnwindSafe(conversation.checkpoint(None))
                 .catch_unwind()
                 .await
@@ -2014,6 +2049,7 @@ impl Conversation {
         resource: ResourceRef,
         upload: impl std::future::Future<Output = Result<T>> + Send + 'static,
     ) -> Result<T> {
+        let write = self.client_write.clone().lock_owned().await;
         {
             let mut state = self.state();
             if state.disposed || state.updating {
@@ -2027,6 +2063,7 @@ impl Conversation {
         }
         let conversation = self.clone();
         tokio::spawn(async move {
+            let _write = write;
             let saved = AssertUnwindSafe(conversation.checkpoint(None))
                 .catch_unwind()
                 .await

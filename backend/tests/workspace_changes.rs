@@ -146,16 +146,16 @@ async fn workspace_write_blocks_submission_and_finishes_after_caller_detaches() 
         manager.submit(&c.id, "busy".into()).await,
         Err(Error::Busy)
     ));
-    assert_eq!(
-        manager
-            .select_workspace(&c.id, old.path().to_string_lossy().into_owned())
-            .await
-            .unwrap_err(),
-        Error::Busy
-    );
+    // A second picker choice queues behind the detached save instead of being lost.
+    let next = manager.select_workspace(&c.id, old.path().to_string_lossy().into_owned());
+    tokio::pin!(next);
+    assert!(futures_util::poll!(&mut next).is_pending());
     task.abort();
     release.cancel();
-    until(&c, |s| s.workspace == new_path).await;
+    assert_eq!(
+        next.await.unwrap().workspace,
+        old.path().canonicalize().unwrap().to_string_lossy()
+    );
     assert!(!c.snapshot().configuration.instructions_frozen);
     assert!(c.snapshot().can_change_workspace);
     // Use embedded submission so this fixture does not invoke automatic titles.

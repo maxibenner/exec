@@ -213,6 +213,14 @@ async fn cancel_pending_input_removes_only_the_target_during_a_tool_batch() {
     let before = c.steer(&op, "before".into()).unwrap();
     let removed = c.steer(&op, "discard".into()).unwrap();
     let after = c.steer(&op, "after".into()).unwrap();
+    let mut extra = vec![];
+    for i in 0..34 {
+        extra.push(c.steer(&op, format!("discard {i}")).unwrap());
+    }
+    let results =
+        futures_util::future::join_all(extra.iter().map(|id| c.cancel_pending_input(&op, id)))
+            .await;
+    assert!(results.into_iter().all(|result| result.unwrap()));
     let (_, mut events) = c.subscribe();
     assert!(c.cancel_pending_input(&op, &removed).await.unwrap());
     let event = events.try_recv().unwrap();

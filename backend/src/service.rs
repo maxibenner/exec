@@ -338,10 +338,6 @@ impl From<Error> for ApiError {
                 Self::uncertain(503, "Service is closed.")
             }
             Error::Busy => Self::uncertain(409, "Conversation is busy."),
-            Error::WorkspaceLocked => Self::uncertain(
-                409,
-                "Workspace cannot be changed after the first accepted turn.",
-            ),
             Error::Invalid(message) => Self::uncertain(400, message),
             Error::Storage | Error::Provider(_) | Error::ProviderDetailed { .. } => {
                 Self::uncertain(500, error.to_string())

@@ -549,26 +549,19 @@ async fn library_get_cannot_resolve_a_disconnected_write_until_storage_settles()
             store.load_library().await.unwrap().default_model.as_deref(),
             Some("settled")
         );
-        let (status, pending) = api_request(&service, "GET", "/v1/library", None).await;
-        assert_eq!(status, 409);
-        assert!(
-            pending.get("defaultModel").is_none(),
-            "The old configuration must not clear client write uncertainty"
-        );
-        assert!(pending.get("delivery").is_none());
-        let (status, _) = api_request(
+        let read = api_request(&service, "GET", "/v1/library", None);
+        let write = api_request(
             &service,
             "PATCH",
             "/v1/library",
             Some(json!({"automaticTitles":false})),
-        )
-        .await;
-        assert_eq!(status, 409);
-        assert_eq!(store.library_attempts.load(Ordering::SeqCst), 1);
-        gate.release.cancel();
-        gated_store::eventually(|| !matches!(manager.library_configuration(), Err(Error::Busy)))
-            .await;
-        let (status, settled) = api_request(&service, "GET", "/v1/library", None).await;
+        );
+        let ((status, settled), (updated, _), ()) = tokio::join!(read, write, async {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            assert_eq!(store.library_attempts.load(Ordering::SeqCst), 1);
+            gate.release.cancel();
+        });
+        assert_eq!(updated, if lose_storage_ack { 500 } else { 200 });
         if lose_storage_ack {
             assert_eq!(status, 500);
             assert!(settled.get("defaultModel").is_none());
@@ -577,7 +570,10 @@ async fn library_get_cannot_resolve_a_disconnected_write_until_storage_settles()
             assert_eq!(status, 200);
             assert_eq!(settled["defaultModel"], "settled");
         }
-        assert_eq!(store.library_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store.library_attempts.load(Ordering::SeqCst),
+            if lose_storage_ack { 1 } else { 2 }
+        );
         service.close().await.unwrap();
         // Only reopening the durable store can resolve a failed storage ack.
         let reopened = AgentManager::open(

@@ -61,7 +61,6 @@ pub enum DiagnosticEvent {
 pub enum DiagnosticFailure {
     Cancelled,
     Busy,
-    WorkspaceLocked,
     Storage,
     Internal,
     Invalid,
@@ -80,7 +79,6 @@ impl From<&Error> for DiagnosticFailure {
         match error {
             Error::Cancelled => Self::Cancelled,
             Error::Busy | Error::ProviderInUse => Self::Busy,
-            Error::WorkspaceLocked => Self::WorkspaceLocked,
             Error::Storage => Self::Storage,
             Error::Internal | Error::Closed => Self::Internal,
             Error::Invalid(_) | Error::ConversationNotFound => Self::Invalid,

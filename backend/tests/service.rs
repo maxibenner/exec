@@ -982,6 +982,19 @@ async fn session_text_edits_are_exact_and_do_not_cross_workspace_scope() {
         .unwrap();
     // The remaining edits should proceed without another prompt.
     let snapshot = terminal(&client, &c.id).await;
+    let route = format!("/v1/conversations/{}/workspace", c.id);
+    let next = directory();
+    let switched = client
+        .call("PUT", &route, Some(json!({"workspace": next.path()})))
+        .await
+        .unwrap();
+    assert!(
+        switched["metadata"]["askTools"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("edit_file"))
+    );
+    assert_eq!(switched["metadata"]["rememberedGrants"], json!([]));
     assert!(
         tool_result(&snapshot, "check", ToolOutcome::Completed)
             .0
@@ -1089,7 +1102,7 @@ async fn same_conversation_exclusion_cross_conversation_concurrency_explicit_can
     let a = f
         .client
         .create_with_settings(
-            "fake",
+            "other/fake",
             f.root.path().to_str().unwrap(),
             SessionSettings {
                 auto_approve: false,
@@ -1101,7 +1114,7 @@ async fn same_conversation_exclusion_cross_conversation_concurrency_explicit_can
     let b = f
         .client
         .create_with_settings(
-            "fake",
+            "other/fake",
             f.root.path().to_str().unwrap(),
             SessionSettings {
                 auto_approve: false,
