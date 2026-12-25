@@ -958,6 +958,51 @@ actor ActionBufferClock {
         }
     }
 
+    func testPermissionChangesPatchOnlyTheDisplayedIdleSessionAndReadBackMetadata() async throws {
+        let transport = ActionReadinessTransport(), store = try makeStore(transport)
+        let original = ToolPermissions(.standard)
+        var updated = original
+        updated[.web] = .ask
+        updated[.images] = .off
+        func session(_ permissions: ToolPermissions) -> RemoteJSON {
+            .object(["id": .string("session"), "messages": .array([]), "metadata": permissions.patch])
+        }
+        await ready(store, transport, snapshot: session(original))
+        XCTAssertTrue(store.canEditPermissions("session"))
+        await store.savePermissions(updated, for: "other", replacing: original) { XCTFail("Wrong session") }
+        await store.savePermissions(updated, for: "session", replacing: .init(.readOnly)) { XCTFail("Stale draft") }
+        await transport.setSnapshot(session(updated))
+        var saved = false
+        await store.savePermissions(updated, for: "session", replacing: original) { saved = true }
+        XCTAssertTrue(saved)
+        let commands = await transport.commands
+        XCTAssertEqual(commands.map(\.key), ["PATCH /v1/conversations/session"])
+        XCTAssertEqual(commands.first?.body, updated.patch)
+        XCTAssertEqual(ToolPermissions(snapshot: store.snapshot), updated)
+        await transport.setSnapshot(snapshot(operation: "op"))
+        try await store.refresh()
+        XCTAssertFalse(store.canEditPermissions("session"))
+    }
+
+    func testApprovalChoicesSendBothFlagsAndRefreshRememberedPermissions() async throws {
+        for choice in [RemoteStore.ApprovalChoice.allowForSession, .allowOnce] {
+            let transport = ActionReadinessTransport(), store = try makeStore(transport)
+            await ready(store, transport, snapshot: snapshot(operation: "op", state: "awaiting_approval", approval: true))
+            let target = try XCTUnwrap(RemoteStore.ApprovalTarget(snapshot: store.snapshot))
+            let remember = choice == .allowForSession
+            let permissions = ToolPermissions(remember ? .autonomous : .standard)
+            await transport.setSnapshot(.object(["id": .string("session"), "messages": .array([]), "metadata": permissions.patch]))
+            await store.approve(target, choice: choice)
+            let commands = await transport.commands
+            XCTAssertEqual(commands.map(\.key), ["POST /v1/conversations/session/approvals"])
+            XCTAssertEqual(commands.first?.body, .object([
+                "approvalID": .string("approval"), "operationID": .string("op"),
+                "approved": .bool(true), "remember": .bool(remember)
+            ]))
+            XCTAssertEqual(ToolPermissions(snapshot: store.snapshot), permissions)
+        }
+    }
+
     func testApprovalUsesOnlyTheDisplayedTripleAcrossReplacementAndNavigation() async throws {
         let transport = ActionReadinessTransport(), store = try makeStore(transport)
         let original = snapshot(operation: "operation", state: "awaiting_approval", approval: true)
@@ -978,12 +1023,12 @@ actor ActionBufferClock {
             store.snapshot = original
             store.selected = "session"
             // This task cannot enter until after the displayed value has changed.
-            let tap = Task { await store.approve(displayed, approved: true) }
+            let tap = Task { await store.approve(displayed, choice: .allowOnce) }
             store.snapshot = replacement
             await tap.value
         }
         store.snapshot = original
-        let navigatingTap = Task { await store.approve(displayed, approved: false) }
+        let navigatingTap = Task { await store.approve(displayed, choice: .alwaysDeny) }
         store.selected = "other"
         store.snapshot = .object(["id": .string("other"), "operation": original["operation"], "approval": original["approval"]])
         await navigatingTap.value
@@ -991,11 +1036,11 @@ actor ActionBufferClock {
         XCTAssertTrue(rejectedCommands.isEmpty, "Stale approval intent must never be rebound")
 
         store.selected = "session"; store.snapshot = original
-        await store.approve(displayed, approved: false)
+        await store.approve(displayed, choice: .alwaysDeny)
         let commands = await transport.commands
         XCTAssertEqual(commands.map(\.path), ["/v1/conversations/session/approvals"])
         XCTAssertEqual(commands.first?.body, .object([
-            "approvalID": .string("approval"), "operationID": .string("operation"), "approved": .bool(false)
+            "approvalID": .string("approval"), "operationID": .string("operation"), "approved": .bool(false), "remember": .bool(true)
         ]))
     }
 
@@ -1005,7 +1050,7 @@ actor ActionBufferClock {
         let approval = "/v1/conversations/session/approvals", cancel = "/v1/conversations/session/cancel"
         let target = try XCTUnwrap(RemoteStore.ApprovalTarget(snapshot: store.displaySnapshot))
         await transport.hold("POST", approval)
-        let approving = Task { await store.approve(target, approved: true) }; defer { approving.cancel() }
+        let approving = Task { await store.approve(target, choice: .allowOnce) }; defer { approving.cancel() }
         try await until { await transport.waiting("POST", approval) }
         XCTAssertFalse(store.thinking.visible.contains("session"))
         // No tool rows or argument payloads. The host can report actual entry
@@ -1039,7 +1084,7 @@ actor ActionBufferClock {
         let approvals = "/v1/conversations/session/approvals"
         await transport.hold("POST", approvals)
         let target = try XCTUnwrap(RemoteStore.ApprovalTarget(snapshot: store.displaySnapshot))
-        let approving = Task { await store.approve(target, approved: true) }; defer { approving.cancel() }
+        let approving = Task { await store.approve(target, choice: .allowOnce) }; defer { approving.cancel() }
         try await until { await transport.waiting("POST", approvals) }
         XCTAssertTrue(store.isUpdatingConversation("session"))
         XCTAssertFalse(store.canApprove)
@@ -1051,7 +1096,7 @@ actor ActionBufferClock {
         XCTAssertFalse(store.canSend)
         XCTAssertFalse(store.canStop)
         XCTAssertFalse(store.canApprove)
-        await store.send(); await store.stop(); await store.approve(target, approved: true)
+        await store.send(); await store.stop(); await store.approve(target, choice: .allowOnce)
         XCTAssertNil(store.pendingMessage)
         XCTAssertEqual(store.drafts["session"], "Do not steer while cancelling")
         let commands = await transport.commands

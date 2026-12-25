@@ -512,8 +512,26 @@ struct PairingUpdate {
         guard canModifyHost, let id = selected, currentOperationID != nil, sending[id] == nil else { return false }
         return !mutations.contains(.conversation(id)) && !isCancelling(id)
     }
+    func canEditPermissions(_ id: String) -> Bool {
+        canModifyHost && selected == id && snapshot.id == id && conversationConnections[id] == connectionGeneration
+            && !active && !isUpdatingConversation(id) && sending[id] == nil && pendingMessage == nil
+    }
+
+    func savePermissions(_ permissions: ToolPermissions, for id: String, replacing original: ToolPermissions,
+                         onSuccess: @escaping () -> Void) async {
+        guard canEditPermissions(id), ToolPermissions(snapshot: snapshot) == original, permissions != original else { return }
+        await mutate("PATCH", "/v1/conversations/\(id)", permissions.patch) { _ in onSuccess() }
+    }
+
+    enum ApprovalChoice {
+        case alwaysDeny, allowForSession, allowOnce
+
+        var approved: Bool { self != .alwaysDeny }
+        var remember: Bool { self != .allowOnce }
+    }
+
     /// The immutable approval the user actually saw, never a lookup at task entry.
-    struct ApprovalTarget: Equatable, Sendable {
+    struct ApprovalTarget: Hashable, Sendable {
         let conversationID: String
         let operationID: String
         let approvalID: String
@@ -2019,10 +2037,11 @@ struct PairingUpdate {
         if pendingStops[id] == operation { pendingStops.removeValue(forKey: id) }
         if let value = syncStates[id]?.snapshot { updateThinking(value) }
     }
-    func approve(_ target: ApprovalTarget, approved: Bool) async {
+    func approve(_ target: ApprovalTarget, choice: ApprovalChoice) async {
         guard canApprove(target) else { return }
         await mutate("POST", "/v1/conversations/\(target.conversationID)/approvals", .object([
-            "approvalID": .string(target.approvalID), "operationID": .string(target.operationID), "approved": .bool(approved)
+            "approvalID": .string(target.approvalID), "operationID": .string(target.operationID),
+            "approved": .bool(choice.approved), "remember": .bool(choice.remember)
         ]))
     }
 }

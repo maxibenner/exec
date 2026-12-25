@@ -76,7 +76,7 @@ The published directory is the unit of access. Scripts can read its files and se
 
 ## Settings
 
-Tap the gear on the sessions page to open Settings. **General** contains automatic session titles and auto mode. **Default Model** and **System Prompt** have their own pages. Edits to shared settings require a connection.
+Tap the gear on the sessions page to open Settings. **General** controls automatic session titles. **Default Model** and **System Prompt** have their own pages. Edits to shared settings require a connection.
 
 **Remote Hosts** lists your saved hosts. Tap **+** and choose **Pair via QR Code** for the camera or **Set Up Manually** to paste an invitation. Back out of the scanner or cancel manual entry to stay on Remote Hosts. Tap a host to switch, or use its **…** menu to rename or forget it; forgetting requires confirmation.
 
@@ -86,13 +86,15 @@ Tap the gear on the sessions page to open Settings. **General** contains automat
 
 ## Sessions and transcripts
 
-New Session starts at **Choose workspace**. Tap **Create** without choosing a folder to use private session files only. The folder browser can start in a recent workspace, but browsing alone never assigns it. Workspace and Tools open in the same navigation stack. When the draft is ready and the host is connected, tap the blue **Create** button to start the session.
+New Session starts at **Choose workspace**. Tap **Create** without choosing a folder to use private session files only. The folder browser can start in a recent workspace, but browsing alone never assigns it. Workspace and Permissions open in the same navigation stack. When the draft is ready and the host is connected, tap the blue **Create** button to start the session.
 
 Tapping the workspace or a subfolder immediately shows its name in the navigation bar and its full path in **Location**. If the starting folder is unknown, the title stays **Choose Folder** until the host identifies it. The **up one level** row returns to the enclosing page. Only the new listing fades in after the read succeeds (appearing immediately with Reduce Motion). Touch and hold **Location** to copy the full host path. After loading, **up one level** appears first among the navigation rows only when the host reports a valid parent. Back (including the edge swipe) retraces your steps without changing the draft.
 
 Only **Choose** in the top-right applies a folder. It uses the last validated path while a new folder is pending or fails to load, and is disabled until the first successful read. A failed read offers **Try Again** and displays the last valid **Location**, if any. Browsing cannot start offline; an already-open picker shows **Connect to the host first.**, retains its last valid choice, and reloads on reconnection.
 
-The Tools list follows the Mac's visible order without group headings; Wait and Delegate stay enabled and are not listed. Other tool selections start from the host defaults and apply only to the new session.
+Use **Settings → Permissions** to set host defaults for new sessions. The new-session **Permissions** editor starts from those defaults. Choose **Off**, **Ask**, or **Allow** for each capability, or choose a preset. **Restore Defaults** resets the draft to the host defaults. A mixed row keeps its individual tool settings until you change it. To edit an existing idle session, tap the sliders in its title bar, make changes, and tap **Save**. Neither editor changes other sessions or the library. Allowing Terminal without further prompts requires confirmation.
+
+When a tool asks for approval, **Allow once** applies only to the pending call. **Always deny** and **Allow for session** remember the decision for that session.
 
 Session cards show a one-line title and grey spinner at the top, then workspace left/time right in the footer. Child sessions are smaller grey buttons inside their parent card, between its title and metadata. They are independently selectable, without their own status or delete action. Parent cards retain native swipe deletion. iOS user bubbles use a consistent width and fixed iMessage blue.
 

@@ -5,13 +5,14 @@ enum SettingsHostAction { case pair(String), select(UUID), forget(UUID) }
 
 struct SharedSettingsScreen: View {
     private enum Page: String, Hashable {
-        case general = "General", hosts = "Remote Hosts", model = "Default Model", prompt = "System Prompt", about = "About"
+        case general = "General", hosts = "Remote Hosts", model = "Default Model", permissions = "Permissions", prompt = "System Prompt", about = "About"
 
         var symbol: String? {
             switch self {
             case .general: "gearshape"
             case .hosts: "globe"
             case .model: "cpu"
+            case .permissions: "slider.horizontal.3"
             case .prompt: "text.bubble"
             case .about: nil
             }
@@ -22,6 +23,7 @@ struct SharedSettingsScreen: View {
             case .general: [Color(red: 0.79, green: 0.81, blue: 0.83), Color(red: 0.49, green: 0.52, blue: 0.56)]
             case .hosts: [Color(red: 0.88, green: 0.40, blue: 1), Color(red: 0.58, green: 0.05, blue: 0.94)]
             case .model: [.cyan, .blue]
+            case .permissions: [.orange, .red]
             case .prompt: [Color(red: 0.15, green: 0.73, blue: 0.45), Color(red: 0.03, green: 0.51, blue: 0.35)]
             case .about: []
             }
@@ -57,6 +59,7 @@ struct SharedSettingsScreen: View {
                 }
                 Section {
                     row(.model, value: store.hasLoadedLibrary ? modelName : nil)
+                    row(.permissions)
                     row(.prompt, value: store.settings.hasUnsavedChanges ? "Edited" : nil)
                 }
                 Section { row(.about, value: AboutAppInfo.current.version) }
@@ -67,7 +70,17 @@ struct SharedSettingsScreen: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .topBarTrailing) { finishButton } }
             .navigationDestination(for: Page.self) { page in
-                detail(page)
+                Group {
+                    if page == .permissions {
+                        SessionPermissionsForm(permissions: Binding(get: {
+                            RemoteSessionCreation.ToolSelection(library: store.library).defaults
+                        }, set: { policy in
+                            patch(["defaultDisabledTools": .array(policy.disabled.sorted().map(RemoteJSON.string)),
+                                   "defaultAskTools": .array(policy.ask.sorted().map(RemoteJSON.string))])
+                        }), defaults: ToolPermissions(.standard), availability: nil)
+                            .disabled(!store.canEditSharedSettings)
+                    } else { detail(page) }
+                }
                     .modifier(PairingPresentation(method: $pairingMethod, canPair: !detailIsDisabled(.hosts)) {
                         hostAction(.pair($0))
                     })
@@ -159,14 +172,12 @@ struct SharedSettingsScreen: View {
                                       forget: { hostAction(.forget(host.id)) })
                     }
                 }
+            case .permissions: EmptyView()
             case .general:
                 ClientInfoSection()
                 Section(header: Text("Sessions").foregroundStyle(Color(uiColor: .label))) {
                     Toggle("Automatic session titles", isOn: Binding(get: { store.library["automaticTitles"].bool }, set: {
                         patch(["automaticTitles": .bool($0)])
-                    }))
-                    Toggle("Auto mode for new chats", isOn: Binding(get: { store.library["settings"]["autoApprove"].bool }, set: {
-                        patch(["settings": .object(["autoApprove": .bool($0)])])
                     }))
                 }
                 .disabled(!store.canEditSharedSettings)
@@ -200,7 +211,7 @@ struct SharedSettingsScreen: View {
         switch page {
         case .about, .general: false
         case .hosts: !workspace.canChangeHost
-        case .model, .prompt: !store.canEditSharedSettings
+        case .model, .permissions, .prompt: !store.canEditSharedSettings
         }
     }
 

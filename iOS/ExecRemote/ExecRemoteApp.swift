@@ -435,6 +435,7 @@ struct ConversationScreen: View {
     @Bindable var store: RemoteStore
     let conversationID: String
     @State private var showsLoadingSpinner = false
+    @State private var showsPermissions = false
     @State private var bottomOverlayHeight: CGFloat = 68
     @State private var presentation: ConversationPresentation
     private struct TranscriptIdentity: Hashable {
@@ -496,7 +497,17 @@ struct ConversationScreen: View {
         }
         .navigationTitle(current.title)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar { HostConnectionTitleSpace() }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("Permissions", systemImage: "slider.horizontal.3") { showsPermissions = true }
+                    .disabled(!store.canEditPermissions(conversationID))
+                    .accessibilityIdentifier("session-permissions")
+            }
+            HostConnectionTitleSpace()
+        }
+        .sheet(isPresented: $showsPermissions) {
+            SessionPermissionsSheet(store: store, conversationID: conversationID)
+        }
         .toolbarBackground(.automatic, for: .navigationBar)
         .toolbar(.hidden, for: .bottomBar)
         .onChange(of: conversationID, initial: true) { _, id in
@@ -535,15 +546,9 @@ struct ConversationScreen: View {
                             Label(tool.label, systemImage: tool.icon)
                         }
                         .accessibilityIdentifier("approval-tool-details")
-                        HStack {
-                            Button("Deny", role: .destructive) {
-                                if let target { Task { await store.approve(target, approved: false) } }
-                            }
-                            Spacer()
-                            Button("Approve") {
-                                if let target { Task { await store.approve(target, approved: true) } }
-                            }.buttonStyle(.borderedProminent)
-                        }
+                        ApprovalActions(store: store, target: target,
+                                        isTerminal: current.snapshot["approval"]["call"]["name"].string == "shell")
+                            .id(target)
                     }
                     .padding(12).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
                     .disabled(target.map { store.canApprove($0) } != true)
@@ -731,14 +736,7 @@ struct NewChatScreen: View {
                     }
                     .disabled(selectedModel["efforts"].array.isEmpty)
                     NavigationLink(value: SessionSetupPage.tools) {
-                        LabeledContent("Tools") {
-                            if initialized {
-                                let total = RemoteSessionCreation.tools.count
-                                let selected = total - tools.disabledTools.count
-                                Text("\(selected)/\(total) selected")
-                                    .accessibilityLabel("\(selected) of \(total) selected")
-                            }
-                        }
+                        LabeledContent("Permissions", value: tools.permissions.preset?.label ?? "Custom")
                     }
                     .accessibilityIdentifier("new-session-tools")
                 }
@@ -764,7 +762,9 @@ struct NewChatScreen: View {
             .navigationDestination(for: SessionSetupPage.self) { page in
                 switch page {
                 case .tools:
-                    toolList(availability: store.toolAvailability(for: availabilityRequest))
+                    SessionPermissionsForm(permissions: $tools.permissions, defaults: tools.defaults,
+                                           availability: store.toolAvailability(for: availabilityRequest))
+                        .accessibilityIdentifier("new-session-tools-list")
                 case .folder(let name, let initial, let enclosingPath):
                     HostFolderPicker(store: store, initialName: name, initialPath: initial, enclosingPath: enclosingPath) { selection in
                         workspace = selection
@@ -781,24 +781,6 @@ struct NewChatScreen: View {
         .onChange(of: model) { _, _ in resetEffort() }
         .task(id: availabilityRequest) { await store.refreshToolAvailability(availabilityRequest) }
         .interactiveDismissDisabled(store.isCreatingSession)
-    }
-
-    private func toolList(availability: [String: Bool]) -> some View {
-        Form {
-            ForEach(RemoteSessionCreation.tools) { tool in
-                Toggle(isOn: Binding(get: { tools.isEnabled(tool.id) }, set: { tools.setEnabled(tool.id, $0) })) {
-                    Label(tool.label, systemImage: tool.icon)
-                    if tool.id == "inspect_media" {
-                        Text("Images, audio, and video from the workspace or attachments.")
-                    }
-                }
-                .disabled(availability[tool.id] != true)
-                .accessibilityIdentifier("new-session-tool-\(tool.id)")
-            }
-        }
-        .accessibilityIdentifier("new-session-tools-list")
-        .navigationTitle("Tools")
-        .navigationBarTitleDisplayMode(.inline)
     }
 
     private func createSession() {

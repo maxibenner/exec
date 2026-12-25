@@ -157,6 +157,7 @@ import ExecRemote
         }
         return updatedLibrary ?? .object(["defaultModel": .string("fixture/reasoning"), "automaticTitles": .bool(true),
                  "defaultDisabledTools": .array(disabled.map(RemoteJSON.string)),
+                 "defaultAskTools": .array(["edit_file", "generate_image", "show_file", "take_screenshot"].map(RemoteJSON.string)),
                  "settings": .object(["systemPrompt": .string("Synthetic fixture instructions"),
                                       "autoApprove": .bool(true), "effort": .string("high")])])
     }
@@ -167,6 +168,7 @@ import ExecRemote
         "/Fixture/Workspace/Sources": ["App"], "/Fixture/Workspace/Sources/App": [],
         "/Fixture/Workspace/Tests": []
     ]
+    private var terminalGranted = false
     private var created: [RemoteJSON] = []
     private var deleted: Set<String> = []
     fileprivate func request(_ method: String, _ path: String, body: RemoteJSON?, resumedToolReply: Bool) async throws -> RemoteJSON {
@@ -196,8 +198,24 @@ import ExecRemote
         if method == "POST", path == "/v1/workspaces/browse" {
             return try await browse(body?["path"].string ?? "/Fixture")
         }
+        if method == "POST", path == "/v1/conversations/fixture-1/approvals" {
+            guard body == .object(["approvalID": .string("terminal-request"), "operationID": .string("run"),
+                                   "approved": .bool(true), "remember": .bool(true)]) else {
+                throw RemoteFailure("Expected a session grant.")
+            }
+            terminalGranted = true
+            return .null
+        }
         if method == "POST", path == "/v1/conversations" {
             return try create(body ?? .null)
+        }
+        if method == "PATCH", let index = created.firstIndex(where: { path == "/v1/conversations/\($0.id)" }),
+           case .object(var snapshot) = created[index], case .object(var metadata) = snapshot["metadata"],
+           case .object(let changes) = body, Set(changes.keys) == ["disabledTools", "askTools"] {
+            metadata.merge(changes) { _, value in value }
+            snapshot["metadata"] = .object(metadata)
+            created[index] = .object(snapshot)
+            return created[index]
         }
         if method == "GET", path == "/v1/conversations" {
             if !deleted.isEmpty, ProcessInfo.processInfo.arguments.contains("--refresh-fails") {
@@ -232,7 +250,7 @@ import ExecRemote
     }
     private func patchLibrary(_ body: RemoteJSON) async throws -> RemoteJSON {
         guard case .object(let patch) = body, case .object(var fields) = library,
-              patch.keys.allSatisfy({ ["automaticTitles", "defaultModel", "settings"].contains($0) }) else {
+              patch.keys.allSatisfy({ ["automaticTitles", "defaultModel", "settings", "defaultDisabledTools", "defaultAskTools"].contains($0) }) else {
             throw RemoteFailure("Invalid fixture settings patch.")
         }
         if body["settings"]["systemPrompt"].string != nil {
@@ -307,6 +325,7 @@ import ExecRemote
             "id": .string("fixture-new-\(index)"), "workspace": workspace, "model": body["model"],
             "configuration": .object(["model": body["model"], "settings": fields["settings"] ?? library["settings"]]),
             "metadata": .object(["title": .string("New Session \(index)"), "disabledTools": .array(disabled),
+                                  "askTools": fields["askTools"] ?? library["defaultAskTools"],
                                   "activityAt": .number(Date().timeIntervalSince1970 * 1000)]),
             "messages": .array([]), "operation": .object(["state": .string("completed")])
         ])
@@ -321,6 +340,18 @@ import ExecRemote
                          "text": .string("I’ve added a first pass in \(demo.project) for review.")])
             ])
             return .object(fields)
+        }
+        if ProcessInfo.processInfo.arguments.contains("--approval-fixture"), id == "fixture-1" {
+            return .object([
+                "id": .string(id), "model": .string("fixture/basic"), "messages": .array([]),
+                "metadata": .object(["title": .string("Terminal request"), "disabledTools": .array([]),
+                                     "askTools": .array(terminalGranted ? [] : [.string("shell")])]),
+                "operation": .object(["id": .string("run"), "state": .string(terminalGranted ? "completed" : "awaiting_approval")]),
+                "approval": terminalGranted ? .null : .object([
+                    "id": .string("terminal-request"), "operationID": .string("run"),
+                    "description": .string("Show current directory"), "call": .object(["name": .string("shell")])
+                ])
+            ])
         }
         if ProcessInfo.processInfo.arguments.contains("--bubble-fixture") {
             return .object(["id": .string(id), "metadata": .object(["title": .string("Bubble Width")]),
