@@ -133,9 +133,9 @@ private final class SidebarRowView: NSTableRowView {
     }
 
     override var interiorBackgroundStyle: NSView.BackgroundStyle {
-        // AppKit caches this style until its own selection or drop state changes.
-        // Our selection tints the hosted heading and disclosure directly.
-        isTargetForDropOperation ? .emphasized : super.interiorBackgroundStyle
+        // The highlight stays saturated even when the window resigns key.
+        if SidebarSelection.emphasized && kind == .heading && showsSelection { return .emphasized }
+        return isTargetForDropOperation ? .emphasized : super.interiorBackgroundStyle
     }
 
     override func drawBackground(in dirtyRect: NSRect) {
@@ -156,8 +156,10 @@ private final class SidebarRowView: NSTableRowView {
         // Keep the disclosure in its gutter even after moving rows.
         if kind == .heading, let button = subviews.first(where: { $0 is NSButton }) as? NSButton {
             if SidebarSelection.emphasized {
-                let tint: NSColor? = showsSelection ? .alternateSelectedControlTextColor : nil
-                if button.contentTintColor != tint { button.contentTintColor = tint }
+                // AppKit refreshes these on focus changes, but our selection is app-owned.
+                let style = interiorBackgroundStyle
+                if let cell = cell as? NSTableCellView, cell.backgroundStyle != style { cell.backgroundStyle = style }
+                if button.cell?.backgroundStyle != style { button.cell?.backgroundStyle = style }
             }
             let x = bounds.maxX - headingInset - button.frame.width
             if button.frame.minX != x { button.frame.origin.x = x }
