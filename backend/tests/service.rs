@@ -88,7 +88,7 @@ fn snapshot(frame: ServiceEvent) -> Option<ConversationSnapshot> {
     }
 }
 #[tokio::test]
-async fn workspace_updates_validate_paths_publish_snapshots_and_lock_after_acceptance() {
+async fn workspace_updates_validate_paths_and_publish_snapshots_even_with_history() {
     let f = setup(FakeProvider::new(vec![answer()]), vec![]).await;
     let target = directory();
     let c = f
@@ -135,16 +135,19 @@ async fn workspace_updates_validate_paths_publish_snapshots_and_lock_after_accep
         canonical.to_str().unwrap()
     );
     f.client.submit(&c.id, "first").await.unwrap();
-    terminal(&f.client, &c.id).await;
+    let done = terminal(&f.client, &c.id).await;
+    fs::write(target.path().join("AGENTS.md"), "reloaded guide").unwrap();
+    let updated = f.client.call("PUT", &path, Some(body)).await.unwrap();
     assert_eq!(
-        f.client.call("PUT", &path, Some(body)).await.unwrap_err(),
-        Error::Api(409)
+        updated["configuration"]["workspaceInstructions"],
+        "reloaded guide"
     );
+    assert_eq!(updated["messages"], json!(done.messages));
     f.service.close().await.unwrap();
 }
 
 #[tokio::test]
-async fn workspace_updates_reject_active_failed_and_interrupted_first_turns() {
+async fn workspace_updates_allow_active_failed_and_interrupted_turns() {
     for cancel in [false, true] {
         let entered = CancellationToken::new();
         let ready = entered.clone();
@@ -170,7 +173,8 @@ async fn workspace_updates_reject_active_failed_and_interrupted_first_turns() {
             .unwrap();
         assert!(c.can_change_workspace);
         let path = format!("/v1/conversations/{}/workspace", c.id);
-        let body = json!({"workspace":f.root.path()});
+        let target = directory();
+        let body = json!({"workspace":target.path()});
         let operation = f.client.submit(&c.id, "first").await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), entered.cancelled())
             .await
@@ -180,21 +184,17 @@ async fn workspace_updates_reject_active_failed_and_interrupted_first_turns() {
             .call("GET", &format!("/v1/conversations/{}", c.id), None)
             .await
             .unwrap();
-        assert_eq!(active["canChangeWorkspace"], false);
-        assert_eq!(
-            f.client
-                .call("PUT", &path, Some(body.clone()))
-                .await
-                .unwrap_err(),
-            Error::Api(409)
-        );
+        assert_eq!(active["canChangeWorkspace"], true);
+        let changed = f.client.call("PUT", &path, Some(body)).await.unwrap();
+        assert_eq!(changed["operation"], active["operation"]);
+        assert_ne!(changed["workspace"], active["workspace"]);
         if cancel {
             f.client.cancel(&c.id, &operation).await.unwrap();
         } else {
             release.cancel();
         }
         let finished = terminal(&f.client, &c.id).await;
-        assert!(!finished.can_change_workspace);
+        assert!(finished.can_change_workspace);
         assert_eq!(
             finished.operation.unwrap().state,
             if cancel {
@@ -203,13 +203,71 @@ async fn workspace_updates_reject_active_failed_and_interrupted_first_turns() {
                 OperationState::Failed
             }
         );
-        assert_eq!(
-            f.client.call("PUT", &path, Some(body)).await.unwrap_err(),
-            Error::Api(409)
-        );
+        f.client
+            .call("PUT", &path, Some(json!({"workspace":f.root.path()})))
+            .await
+            .unwrap();
         assert_eq!(provider.count(), 1);
         f.service.close().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn workspace_switch_expires_pending_approval_and_requires_a_fresh_decision() {
+    let provider = FakeProvider::new(vec![
+        response(vec![call("old"), ProviderEvent::Done]),
+        response(vec![call("new"), ProviderEvent::Done]),
+        answer(),
+    ]);
+    let action = tool(
+        Some("change"),
+        |context| async move { Ok(context.workspace) },
+    );
+    let f = setup(provider, vec![action]).await;
+    let target = directory();
+    let c = f
+        .client
+        .create_with_settings(
+            "fake",
+            f.root.path().to_str().unwrap(),
+            SessionSettings {
+                auto_approve: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.client.submit(&c.id, "act").await.unwrap();
+    let pending = until_api(&f.client, &c.id, |s| s.approval.is_some()).await;
+    assert!(pending.can_change_workspace);
+    let old = pending.approval.unwrap();
+    let path = format!("/v1/conversations/{}/workspace", c.id);
+    let changed = f
+        .client
+        .call("PUT", &path, Some(json!({"workspace":target.path()})))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.client
+            .approve(&c.id, &old.operation_id, &old.id, true)
+            .await
+            .unwrap_err(),
+        Error::Api(409)
+    );
+    let fresh = until_api(&f.client, &c.id, |s| s.approval.is_some())
+        .await
+        .approval
+        .unwrap();
+    assert_eq!(fresh.call.id, "new");
+    assert_eq!(fresh.workspace, changed["workspace"]);
+    f.client
+        .approve(&c.id, &fresh.operation_id, &fresh.id, true)
+        .await
+        .unwrap();
+    let done = terminal(&f.client, &c.id).await;
+    tool_result(&done, "old", ToolOutcome::NotExecuted);
+    tool_result(&done, "new", ToolOutcome::Completed);
+    f.service.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -798,17 +856,6 @@ async fn null_workspace_preserves_only_private_files_across_fork_and_restart() {
     assert_eq!(
         client
             .call(
-                "PUT",
-                &format!("{path}/workspace"),
-                Some(json!({"workspace":profile.path()}))
-            )
-            .await
-            .unwrap_err(),
-        Error::Api(409)
-    );
-    assert_eq!(
-        client
-            .call(
                 "POST",
                 &format!("{path}/markdown-image"),
                 Some(json!({"source":"plot.png"}))
@@ -817,6 +864,15 @@ async fn null_workspace_preserves_only_private_files_across_fork_and_restart() {
             .unwrap_err(),
         Error::Api(400)
     );
+    let target = directory();
+    client
+        .call(
+            "PUT",
+            &format!("{path}/workspace"),
+            Some(json!({"workspace":target.path()})),
+        )
+        .await
+        .unwrap();
     client.submit(&fork.id, "read").await.unwrap();
     let result = terminal(&client, &fork.id).await;
     assert!(

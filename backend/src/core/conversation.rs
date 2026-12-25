@@ -70,6 +70,8 @@ struct Active {
     cancel: CancellationToken,
     finishing: bool,
     compact_only: bool,
+    // Invalidates the current decision's unstarted calls, even if we switch back.
+    workspace_changed: bool,
     // Reservations survive child cleanup and compaction, but not consumed user input.
     delegated_agents: usize,
     // Keep replay protection for the entire operation, including steered turns.
@@ -166,6 +168,9 @@ impl Drop for StateGuard<'_> {
     }
 }
 impl State {
+    fn workspace_changed(&self) -> bool {
+        self.active.as_ref().is_some_and(|a| a.workspace_changed)
+    }
     fn storage_failed(&mut self) {
         self.storage_error = Some(Error::Storage.to_string());
         self.investigation_epoch.cancel();
@@ -197,11 +202,7 @@ impl State {
                 .expect("validated configuration"),
             model: self.record.model.clone(),
             workspace: self.record.workspace.clone(),
-            can_change_workspace: !self.record.workspace_locked()
-                && self.active.is_none()
-                && !self.updating
-                && !self.disposed
-                && self.storage_error.is_none(),
+            can_change_workspace: !self.updating && !self.disposed && self.storage_error.is_none(),
             pending_input: self.record.pending_input.clone(),
             metadata: self.record.metadata.clone(),
             usage: self.record.usage.clone(),
@@ -543,6 +544,7 @@ impl Conversation {
             return Err(Error::Tool("Sub-agents cannot delegate.".into()));
         }
         if self.id != context.conversation_id
+            || s.record.workspace != context.workspace
             || s.record.operation.as_ref().is_none_or(|op| {
                 op.id != context.operation_id || op.state != OperationState::Running
             })
@@ -774,6 +776,23 @@ impl Conversation {
         Ok(auto_approve)
     }
 
+    pub(crate) async fn select_workspace(
+        self: &Arc<Self>,
+        workspace: String,
+        instructions: Option<String>,
+    ) -> Result<ConversationSnapshot> {
+        self.update_live_fields(move |record| {
+            record.workspace.clone_from(&workspace);
+            record
+                .configuration
+                .as_mut()
+                .unwrap()
+                .workspace_instructions = instructions.clone();
+        })
+        .await?;
+        Ok(self.snapshot())
+    }
+
     /// Commit only the changed fields, never replace a transcript that can
     /// advance during the save. The edit must be deterministic and replayable.
     async fn update_live_fields(
@@ -796,7 +815,7 @@ impl Conversation {
         }
         let conversation = self.clone();
         // Own the save even if the caller detaches. Keep the checkpoint lock through
-        // publication so subsequent runner saves (including settlement) see the new flag.
+        // publication so subsequent runner saves (including settlement) see the new fields.
         tokio::spawn(async move {
             let _checkpoint = conversation.checkpoint_lock.lock().await;
             let saved = AssertUnwindSafe(async {
@@ -820,7 +839,17 @@ impl Conversation {
             let mut state = conversation.state();
             state.updating = false;
             if saved.is_ok() {
+                let workspace = state.record.workspace.clone();
                 edit(&mut state.record);
+                if state.record.workspace != workspace {
+                    std::mem::take(&mut state.investigation_epoch).cancel();
+                    if let Some(active) = &mut state.active {
+                        active.workspace_changed = true;
+                    }
+                    // Drop the sender under the same lock as publication. An old
+                    // approval can neither grant permission nor leave the runner waiting.
+                    state.pending = None;
+                }
             } else {
                 state.storage_failed();
             }
@@ -1385,13 +1414,13 @@ impl Conversation {
         }
         let config = s.record.configuration.as_mut().unwrap();
         // The manager loads the guide on first acceptance. Later managed turns refresh
-        // it outside the lock. The durable flag binds the workspace, not its contents.
+        // it outside the lock. Embedded submissions can reuse a preloaded guide.
         let refresh_guide = expected_workspace
             .filter(|workspace| {
                 !workspace.is_empty() && config.instructions_frozen && instructions.is_none()
             })
             .map(str::to_owned);
-        if !config.instructions_frozen || instructions.is_some() {
+        if (!config.instructions_frozen && expected_workspace.is_some()) || instructions.is_some() {
             config.workspace_instructions = instructions;
         }
         config.instructions_frozen = true;
@@ -1417,6 +1446,7 @@ impl Conversation {
             cancel: cancel.clone(),
             finishing: false,
             compact_only: false,
+            workspace_changed: false,
             delegated_agents: 0,
             delegation_calls: HashSet::new(),
         });
@@ -1476,6 +1506,7 @@ impl Conversation {
             cancel: cancel.clone(),
             finishing: false,
             compact_only: true,
+            workspace_changed: false,
             delegated_agents: 0,
             delegation_calls: HashSet::new(),
         });
@@ -1972,13 +2003,15 @@ impl Conversation {
                 .await;
             if let Some(workspace) = refresh_guide {
                 check_cancel(&cancel)?;
-                let guide = crate::workspace_instructions::load(workspace).await?;
-                self.state()
-                    .record
-                    .configuration
-                    .as_mut()
-                    .unwrap()
-                    .workspace_instructions = guide;
+                let guide = crate::workspace_instructions::load(workspace).await;
+                let mut s = self.state();
+                if !s.workspace_changed() {
+                    s.record
+                        .configuration
+                        .as_mut()
+                        .unwrap()
+                        .workspace_instructions = guide?;
+                }
             }
             if compact_only {
                 self.compact_history(&cancel, false).await?;
@@ -2185,6 +2218,7 @@ impl Conversation {
             // which instructions belong to the response that is about to start.
             self.inject_pending_input(&mut s);
             let end = s.record.messages.len();
+            s.active.as_mut().unwrap().workspace_changed = false;
             let request = self.turn_request(&s.record, end, cancel, answer_only);
             let from = s.active.as_ref().unwrap().unrequested_from;
             let mut media = ReplayMedia::snapshot(&s.record, end, from)?;
@@ -2385,6 +2419,10 @@ impl Conversation {
         {
             let mut s = self.state();
             check_cancel(cancel)?;
+            if s.workspace_changed() {
+                self.set_state(&mut s, OperationState::Running);
+                return Ok(Consent::Denied);
+            }
             let approval = Approval {
                 id: new_id(),
                 operation_id: s.record.operation.as_ref().unwrap().id.clone(),
@@ -2443,8 +2481,8 @@ impl Conversation {
             let mut outcome = ToolOutcome::NotExecuted;
             let mut details = None;
             let mut text = "Not executed: operation interrupted.".to_string();
-            // Once preparation starts, only Stop or an approval decision can interrupt
-            // this action. Close the rest of the batch in order before promoting input.
+            // Steering closes the rest of the batch before promoting input. A
+            // workspace switch also invalidates prepared but unstarted actions.
             redirected |= !self.state().record.pending_input.is_empty();
             if !cancel.is_cancelled() {
                 if redirected {
@@ -2456,7 +2494,19 @@ impl Conversation {
                     let action = AssertUnwindSafe(async {
                         // Tools resolve paths against the session and workspace. Do not
                         // rebuild a list of the entire turn's attachments for each call.
-                        let mut context = self.turn_context(&self.state().record, cancel);
+                        let stale = || {
+                            (
+                                ToolOutcome::NotExecuted,
+                                "Not executed: workspace changed.".to_owned(),
+                            )
+                        };
+                        let mut context = {
+                            let s = self.state();
+                            if s.workspace_changed() {
+                                return Ok(stale());
+                            }
+                            self.turn_context(&s.record, cancel)
+                        };
                         context.call_id.clone_from(&call.id);
                         let unavailable = || {
                             (
@@ -2473,6 +2523,9 @@ impl Conversation {
                             return Ok(unavailable());
                         };
                         let denied = || {
+                            if self.state().workspace_changed() {
+                                return stale();
+                            }
                             (
                                 ToolOutcome::Denied,
                                 "User denied this action. Nothing was executed.".into(),
@@ -2542,6 +2595,9 @@ impl Conversation {
                         if !self.tool_enabled(&self.state().record, &call.name, &context) {
                             return Ok(unavailable());
                         }
+                        if self.state().workspace_changed() {
+                            return Ok(stale());
+                        }
                         if legacy_grant {
                             prepared.approval_granted()?;
                         }
@@ -2567,6 +2623,9 @@ impl Conversation {
                         check_cancel(cancel)?;
                         {
                             let mut s = self.state();
+                            if s.workspace_changed() {
+                                return Ok(stale());
+                            }
                             started = true;
                             s.active_tool = Some(call.id.clone());
                         }

@@ -6,11 +6,19 @@ async fn run_child(
     child: &Arc<Conversation>,
     task: String,
     instructions: Option<String>,
-    cancel: &tokio_util::sync::CancellationToken,
+    context: &ToolContext,
 ) -> Result<String> {
+    let cancel = &context.cancel;
     check_cancel(cancel)?;
-    // No automatic title inference and no inherited provider context.
-    let mut submission = child.submit_with_instructions(task, instructions)?;
+    // The child is visible before submission. Never apply the parent's task
+    // and guide to a workspace selected in the meantime.
+    let mut submission = child.submit_attachments_with_naming(
+        UserInput::new(task, vec![], vec![]),
+        instructions,
+        false,
+        Some(&context.workspace),
+        None,
+    )?;
     let operation = tokio::select! { biased;
         _ = cancel.cancelled() => {
             child.cancel(&submission.operation_id);
@@ -191,7 +199,7 @@ impl Tool for Delegate {
                                 } else {
                                     format!("Task {}\n", index + 1)
                                 };
-                                let result = run_child(&child, task, instructions, &context.cancel).await;
+                                let result = run_child(&child, task, instructions, context).await;
                                 // Cancellation still checkpoints the child result before deletion.
                                 let outcome = if result.is_ok() {
                                     ToolOutcome::Completed

@@ -1219,22 +1219,8 @@ impl AgentManager {
     ) -> Result<ConversationSnapshot> {
         let conversation = self.get(id)?;
         let workspace = canonical_workspace(workspace).await?;
-        conversation
-            .mutate_record(move |record| {
-                if record.workspace_locked() {
-                    return Err(Error::WorkspaceLocked);
-                }
-                record.workspace = workspace;
-                record
-                    .configuration
-                    .as_mut()
-                    .unwrap()
-                    .workspace_instructions = None;
-                record.provider_state = None;
-                record.usage = None;
-                Ok(())
-            })
-            .await
+        let instructions = crate::workspace_instructions::load(workspace.clone()).await?;
+        conversation.select_workspace(workspace, instructions).await
     }
     /// Cancel and settle the family before resetting context, preserving configuration
     /// and shared assets. Reservations also block already acquired handles.
@@ -1370,7 +1356,7 @@ impl AgentManager {
         .map_err(|_| Error::Internal)?
     }
 
-    /// Load project instructions only for the first accepted turn, then freeze them.
+    /// Load project instructions before first acceptance and refresh on later turns.
     /// The runner atomically accepts input and persists the snapshot before inference.
     pub async fn submit(&self, id: &str, text: String) -> Result<Submission> {
         self.submit_images(id, text, vec![]).await
