@@ -1,4 +1,5 @@
 import AVKit
+import Combine
 import SwiftUI
 
 struct ChatVideoPlayback {
@@ -53,6 +54,13 @@ struct ChatVideoPlayback {
 
 struct ChatVideoViewport: NSViewRepresentable {
     let player: AVPlayer
+    let onReady: () -> Void
+
+    final class Coordinator {
+        var readiness: AnyCancellable?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> AVPlayerView {
         let view = AVPlayerView()
@@ -64,6 +72,10 @@ struct ChatVideoViewport: NSViewRepresentable {
         view.wantsLayer = true
         view.layer?.cornerRadius = ChatImageAppearance.cornerRadius
         view.layer?.masksToBounds = true
+        context.coordinator.readiness = view.publisher(for: \.isReadyForDisplay)
+            .first(where: { $0 })
+            .receive(on: DispatchQueue.main)
+            .sink { _ in onReady() }
         return view
     }
 
@@ -71,7 +83,8 @@ struct ChatVideoViewport: NSViewRepresentable {
         if view.player !== player { view.player = player }
     }
 
-    static func dismantleNSView(_ view: AVPlayerView, coordinator: ()) {
+    static func dismantleNSView(_ view: AVPlayerView, coordinator: Coordinator) {
+        coordinator.readiness = nil
         view.player?.pause()
         view.player = nil
     }

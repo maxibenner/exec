@@ -179,22 +179,31 @@ struct ChatMediaOverlay: View {
     @State private var galleryKeys = GalleryArrowKeys()
     @State private var playback: ChatVideoPlayback?
     @State private var videoFailed = false
+    @State private var videoReady = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        let visible = preview.video == nil || videoReady || videoFailed
         ZStack {
-            if let video = preview.video, playback == nil, !videoFailed {
-                // Wait for the oriented dimensions before showing the card.
-                ProgressView().controlSize(.small).task {
-                    do {
-                        let loaded = try await ChatVideoPlayback.load(video, profile: AgentService.profile)
-                        guard !Task.isCancelled, preview.isPresented else { return }
-                        playback = loaded
-                    } catch {
-                        if !Task.isCancelled { videoFailed = true }
-                    }
-                }
-            } else {
+            if !visible { ProgressView().controlSize(.small) }
+            if preview.video == nil || playback != nil || videoFailed {
+                // Mount AVKit to decode the first frame, then reveal the entire fitted card.
                 card
+                    .opacity(visible ? 1 : 0)
+                    .offset(y: visible || reduceMotion ? 0 : MediaPopupAppearance.entryOffset)
+                    .allowsHitTesting(visible)
+                    .accessibilityHidden(!visible)
+            }
+        }
+        .animation(MediaPopupAppearance.fade, value: visible)
+        .task {
+            guard let video = preview.video else { return }
+            do {
+                let loaded = try await ChatVideoPlayback.load(video, profile: AgentService.profile)
+                guard !Task.isCancelled, preview.isPresented else { return }
+                playback = loaded
+            } catch {
+                if !Task.isCancelled { videoFailed = true }
             }
         }
         .onDisappear {
@@ -224,7 +233,7 @@ struct ChatMediaOverlay: View {
             if videoFailed {
                 Text("Video unavailable").foregroundStyle(.secondary)
             } else if let playback {
-                ChatVideoViewport(player: playback.player)
+                ChatVideoViewport(player: playback.player) { videoReady = true }
                     .frame(width: size.width, height: size.height)
                     .onReceive(playback.item.publisher(for: \.status)) { status in
                         if status == .failed { videoFailed = true }
