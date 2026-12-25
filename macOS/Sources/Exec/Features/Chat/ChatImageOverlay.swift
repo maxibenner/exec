@@ -179,22 +179,31 @@ struct ChatMediaOverlay: View {
     @State private var galleryKeys = GalleryArrowKeys()
     @State private var playback: ChatVideoPlayback?
     @State private var videoFailed = false
+    @State private var videoReady = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        let visible = preview.video == nil || videoReady || videoFailed
         ZStack {
-            if let video = preview.video, playback == nil, !videoFailed {
-                // Wait for the oriented dimensions before showing the card.
-                ProgressView().controlSize(.small).task {
-                    do {
-                        let loaded = try await ChatVideoPlayback.load(video, profile: AgentService.profile)
-                        guard !Task.isCancelled, preview.isPresented else { return }
-                        playback = loaded
-                    } catch {
-                        if !Task.isCancelled { videoFailed = true }
-                    }
-                }
-            } else {
+            if !visible { ProgressView().controlSize(.small) }
+            if preview.video == nil || playback != nil || videoFailed {
+                // Mount AVKit to decode the first frame, then reveal the entire fitted card.
                 card
+                    .opacity(visible ? 1 : 0)
+                    .offset(y: visible || reduceMotion ? 0 : MediaPopupAppearance.entryOffset)
+                    .allowsHitTesting(visible)
+                    .accessibilityHidden(!visible)
+            }
+        }
+        .animation(MediaPopupAppearance.fade, value: visible)
+        .task {
+            guard let video = preview.video else { return }
+            do {
+                let loaded = try await ChatVideoPlayback.load(video, profile: AgentService.profile)
+                guard !Task.isCancelled, preview.isPresented else { return }
+                playback = loaded
+            } catch {
+                if !Task.isCancelled { videoFailed = true }
             }
         }
         .onDisappear {
@@ -224,7 +233,7 @@ struct ChatMediaOverlay: View {
             if videoFailed {
                 Text("Video unavailable").foregroundStyle(.secondary)
             } else if let playback {
-                ChatVideoViewport(player: playback.player)
+                ChatVideoViewport(player: playback.player) { videoReady = true }
                     .frame(width: size.width, height: size.height)
                     .onReceive(playback.item.publisher(for: \.status)) { status in
                         if status == .failed { videoFailed = true }
@@ -261,7 +270,7 @@ struct ChatMediaOverlay: View {
         .onChange(of: download.isPresenting) { _, isPresenting in
             if !isPresenting { cancelFocused = true }
         }
-        .alert("Couldn't Download Image", isPresented: Binding(
+        .alert(preview.video == nil ? "Couldn't Download Image" : "Couldn't Download Video", isPresented: Binding(
             get: { download.error != nil },
             set: { if !$0 { download.error = nil } }
         ), presenting: download.error) { _ in
@@ -330,14 +339,10 @@ struct ChatMediaOverlay: View {
             .buttonStyle(PreviewActionStyle(prominent: false))
             .keyboardShortcut(.cancelAction)
             .focused($cancelFocused)
-            if preview.video == nil {
-                Button("Download") {
-                    if let image = preview.content { download.begin(image) }
-                }
+            Button("Download") { download.begin(preview) }
                 .buttonStyle(PreviewActionStyle(prominent: true))
                 .keyboardShortcut(.defaultAction)
-                .disabled(download.isPresenting || preview.content == nil)
-            }
+                .disabled(download.isPresenting || (preview.video == nil && preview.content == nil))
         }
     }
 }
@@ -390,17 +395,23 @@ private struct PreviewActionStyle: ButtonStyle {
 private final class ChatMediaDownload {
     @ObservationIgnored private weak var window: NSWindow?
     private var panel: NSSavePanel?
+    private var isSaving = false
     var error: String?
-    var isPresenting: Bool { panel != nil }
+    var isPresenting: Bool { panel != nil || isSaving }
 
     func setWindow(_ window: NSWindow?) {
         if self.window !== window { cancel() }
         self.window = window
     }
 
-    func begin(_ image: ChatImagePreview) {
-        guard panel == nil else { return }
-        guard let file = ChatMediaDownloadFile(data: image.data, filename: image.filename) else {
+    func begin(_ preview: ChatMediaPreview) {
+        guard !isPresenting else { return }
+        let file: ChatMediaDownloadFile
+        if let video = preview.video {
+            file = ChatMediaDownloadFile(video: video, profile: AgentService.profile)
+        } else if let image = preview.content, let download = ChatMediaDownloadFile(data: image.data, filename: image.filename) {
+            file = download
+        } else {
             error = "The original image is not a PNG or JPEG."
             return
         }
@@ -423,10 +434,14 @@ private final class ChatMediaDownload {
                 self.error = "The save dialog did not return a destination."
                 return
             }
-            do {
-                try file.write(to: url)
-            } catch {
-                self.error = error.localizedDescription
+            self.isSaving = true
+            Task {
+                defer { self.isSaving = false }
+                do {
+                    try await Task.detached(priority: .userInitiated) { try file.write(to: url) }.value
+                } catch {
+                    self.error = error.localizedDescription
+                }
             }
         }
     }
@@ -438,10 +453,22 @@ private final class ChatMediaDownload {
     }
 }
 
-struct ChatMediaDownloadFile {
-    private let data: Data
+struct ChatMediaDownloadFile: Sendable {
+    private enum Source: Sendable {
+        case image(Data)
+        case video(FileAttachment, profile: URL?)
+    }
+
+    private let source: Source
     let type: UTType
     let filename: String
+
+    init(video: FileAttachment, profile: URL?) {
+        // Retain the staged file until the save finishes, even if the preview closes.
+        source = .video(video, profile: profile)
+        filename = video.name.replacingOccurrences(of: ":", with: "_")
+        type = UTType(filenameExtension: (filename as NSString).pathExtension.lowercased()) ?? .movie
+    }
 
     init?(data: Data, filename: String) {
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
@@ -458,12 +485,29 @@ struct ChatMediaDownloadFile {
         let stem = name.deletingPathExtension.trimmingCharacters(in: trim)
         // Bound the suggestion in bytes, leaving room for the real extension.
         let boundedStem = String(decoding: stem.utf8.prefix(240), as: UTF8.self)
-        self.data = data
+        self.source = .image(data)
         self.type = type
         self.filename = "\(boundedStem.isEmpty ? "Image" : boundedStem).\(suffix)"
     }
 
     func write(to url: URL) throws {
-        try data.write(to: url, options: .atomic)
+        switch source {
+        case let .image(data):
+            try data.write(to: url, options: .atomic)
+        case let .video(video, profile):
+            let original = try ChatVideoPlayback.sourceURL(for: video, profile: profile)
+            // Copy on disk, then publish the complete file without truncating an existing download.
+            let manager = FileManager.default
+            let folder = try manager.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                         appropriateFor: url, create: true)
+            defer { try? manager.removeItem(at: folder) }
+            let copy = folder.appendingPathComponent("video")
+            try manager.copyItem(at: original, to: copy)
+            if manager.fileExists(atPath: url.path) {
+                _ = try manager.replaceItemAt(url, withItemAt: copy)
+            } else {
+                try manager.moveItem(at: copy, to: url)
+            }
+        }
     }
 }

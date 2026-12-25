@@ -3,11 +3,12 @@ import SwiftUI
 /// Shared card treatment for the pairing QR code and enlarged image previews.
 enum MediaPopupAppearance {
     static let actionGap: CGFloat = 12
+    static let entryOffset: CGFloat = -8
     static let fade = Animation.easeInOut(duration: 0.18)
 
     static func cardTransition(reduceMotion: Bool) -> AnyTransition {
         // Enter from just above the resting position; reverse the trip on dismissal.
-        reduceMotion ? .opacity : .opacity.combined(with: .offset(y: -8))
+        reduceMotion ? .opacity : .opacity.combined(with: .offset(y: entryOffset))
     }
 
     static var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 20) }
