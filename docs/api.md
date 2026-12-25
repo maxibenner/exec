@@ -727,6 +727,8 @@ without following symlinks, with MIME types, GET, HEAD and byte ranges. It has n
 credentials, admin routes or native command bridge. The browser requests dependencies
 as needed. CSS, fonts, modules, workers, `fetch` and media use WebKit rules.
 For an HTTP(S) URL omit `root`; WebKit navigates directly, including normal redirects.
+Ordinary links navigate inline. User-initiated HTTP(S) links that request a new
+window (including `target="_blank"` and click-triggered `window.open`) open externally.
 Eligible pages, including loopback sites, can request microphone, camera and location
 access. WebKit and the OS handle consent. Publishing a page never grants access.
 

@@ -6,9 +6,19 @@ import WebKit
 @MainActor @Observable public final class InlineSiteSurface: NSObject, WKScriptMessageHandler, WKUIDelegate {
     public private(set) var height: CGFloat?
 
+    @ObservationIgnored var openExternal: (URL) -> Void = { url in
+        #if os(macOS)
+        NSWorkspace.shared.open(url)
+        #else
+        UIApplication.shared.open(url)
+        #endif
+    }
+
     public func makeWebView() -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
+        // Require a user gesture for popups on both platforms (macOS defaults to allowing them).
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
         config.preferences.inactiveSchedulingPolicy = .none
         let world = WKContentWorld.world(name: "ExecInlineLayout")
         config.userContentController.add(self, contentWorld: world, name: "pageSize")
@@ -30,6 +40,19 @@ import WebKit
         web.uiDelegate = self
         web.allowsBackForwardNavigationGestures = true
         return web
+    }
+
+    // WebKit handles same-frame navigation. Hand off only new-window web links,
+    // including window.open from a click, never forms, downloads or app schemes.
+    public func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                        for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        guard action.targetFrame == nil, !action.shouldPerformDownload,
+              action.navigationType == .linkActivated || action.navigationType == .other,
+              action.request.httpMethod == "GET", let url = action.request.url,
+              let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              url.host?.isEmpty == false, url.user == nil, url.password == nil else { return nil }
+        openExternal(url)
+        return nil
     }
 
     // Keep site consent separate from the OS permission for the app. Older
