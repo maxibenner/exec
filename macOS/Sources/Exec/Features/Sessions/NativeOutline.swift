@@ -473,6 +473,23 @@ struct NativeOutline: NSViewRepresentable {
             !dragging
         }
 
+        func outlineViewItemWillCollapse(_ notification: Notification) {
+            // At the bottom, scroll anchoring can cancel the last child's slide.
+            // Fade only that outgoing row, leaving AppKit in charge of the collapse.
+            guard !owner.reduceMotion, let outline = notification.object as? NSOutlineView,
+                  let folder = notification.userInfo?["NSObject"] as? UUID,
+                  let children = owner.tree.children[folder], children.count == 1,
+                  owner.tree.roots.last == folder else { return }
+            let index = outline.row(forItem: object(children[0]))
+            guard index >= 0, let row = outline.rowView(atRow: index, makeIfNecessary: false) else { return }
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 1
+            fade.toValue = 0
+            fade.duration = 0.25
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            row.layer?.add(fade, forKey: "lastChildCollapse")
+        }
+
         func outlineViewItemDidExpand(_ notification: Notification) { expanded(true, notification) }
         func outlineViewItemDidCollapse(_ notification: Notification) { expanded(false, notification) }
         private func expanded(_ expanded: Bool, _ notification: Notification) {

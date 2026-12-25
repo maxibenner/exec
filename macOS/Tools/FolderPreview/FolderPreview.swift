@@ -42,8 +42,11 @@ struct FolderPreview: App {
                 do {
                     try await demo.load()
                     #if BLUE_SELECTION_PREVIEW
-                    // Expand the highlighted folder to reveal the selected session.
-                    demo.organizer.setExpanded(false, for: demo.organizer.folders[0].id)
+                    // Leave one session in the last folder for checking collapse motion.
+                    let folders = demo.organizer.folders
+                    demo.organizer.setExpanded(false, for: folders[0].id)
+                    demo.organizer.move(folders[2].sessions[1], to: folders[0].id)
+                    demo.organizer.setExpanded(true, for: folders[2].id)
                     #endif
                 } catch { demo.problem = error.localizedDescription }
             }
