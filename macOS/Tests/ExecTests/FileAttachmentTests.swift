@@ -101,6 +101,17 @@ private actor FileQueueTransport: AgentTransport {
         let preview = try ChatVideoPlayback.sourceURL(for: sent, profile: profile)
         try expect(preview == stored)
 
+        let destination = root.appendingPathComponent("saved.mov")
+        let download = ChatMediaDownloadFile(video: file, profile: nil)
+        try expect(download.filename == file.name && download.type == .quickTimeMovie)
+        try download.write(to: destination)
+        try expect(try Data(contentsOf: destination) == bytes)
+        try ChatMediaDownloadFile(video: sent, profile: profile).write(to: destination)
+        try expect(try Data(contentsOf: destination) == Data([1, 2, 3]))
+        sent.previewSessionID = nil
+        try expectFailure { try ChatMediaDownloadFile(video: sent, profile: profile).write(to: destination) }
+        try expect(try Data(contentsOf: destination) == Data([1, 2, 3]))
+
         let audio = FileAttachment(name: "full.wav", data: Data(repeating: 0, count: limit))
         let image = ImageAttachment(name: "one.png", mediaType: "image/png", data: Data([1]))
         try FileAttachment.validate([file, audio])
