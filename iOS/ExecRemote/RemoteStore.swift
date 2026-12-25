@@ -85,7 +85,7 @@ struct PairingUpdate {
     var visibleError: String? { connectionError ? nil : error }
     private enum MutationScope: Hashable {
         case library, creation, conversation(String), request(String)
-        case inputCancellation(conversation: String, request: UUID)
+        case inputCancellation(conversation: String, message: UUID)
     }
     private var mutations: Set<MutationScope> = []
     private enum SendFlight {
@@ -167,7 +167,7 @@ struct PairingUpdate {
         return attachmentSends[id] != nil
     }
     var canAttach: Bool {
-        selected != nil && host != nil && !isSendingAttachments && pendingMessage?.conversationID != selected
+        selected != nil && host != nil
     }
     func addAttachments(_ items: [DraftAttachment], to target: AttachmentTarget, error importError: String? = nil) {
         guard target == attachmentTarget, canAttach else { return }
@@ -203,13 +203,10 @@ struct PairingUpdate {
 
     struct PendingMessage: Identifiable {
         let id = UUID()
-        let expiresAt: ContinuousClock.Instant
         let conversationID: String
         let text: String
         let placement: RemoteOptimisticMessages.Placement
         let attachments: [DraftAttachment]
-        fileprivate let attachmentSelection: UUID
-        fileprivate var target: MessageTarget
         var rowID: String { "local-\(id.uuidString)" }
         // Transient transcript input only; never an authoritative snapshot.
         var transcriptMessage: RemoteJSON {
@@ -218,16 +215,19 @@ struct PairingUpdate {
                      "images": .array(attachments.compactMap(\.provisionalImage)), "provisionalImages": .bool(true)])
         }
     }
-    fileprivate enum MessageTarget: Equatable {
-        case unresolved, newTurn, operation(String), afterSend(UUID)
+    private enum MessageTarget: Equatable {
+        case unresolved, newTurn, operation(String)
     }
-    private(set) var pendingMessage: PendingMessage?
-    private var bufferTask: Task<Void, Never>?
-    private var bufferTaskID: UUID?
+    // Only the head can dispatch. Its receipt binds the rest to that operation;
+    // a failed or uncertain send returns the whole remaining FIFO to the draft.
+    private struct SendBuffer {
+        var target: MessageTarget
+        var messages: [PendingMessage] = []
+        var validation: Task<Void, Never>?
+    }
+    private var buffers: [String: SendBuffer] = [:]
+    var pendingMessage: PendingMessage? { selected.flatMap { buffers[$0]?.messages.first } }
     private var connectionNeedsReset = false
-    private var bufferDeadline: Task<Void, Never>?
-    private let bufferNow: () -> ContinuousClock.Instant
-    private let bufferSleep: @Sendable () async throws -> Void
     var conversations: [RemoteJSON] = []
     private(set) var hasLoadedConversations = false
     var isLoadingConversations: Bool { !hasLoadedConversations && (busy || error == nil) }
@@ -241,9 +241,8 @@ struct PairingUpdate {
             attachmentSelection = UUID()
             siteGeneration = UUID()
             immediateSend = nil
-            if pendingMessage?.conversationID != selected { cancelPendingMessage() }
-            snapshot = selected.flatMap { recentConversations.visit($0) } ?? .null
-            syncStates = syncStates.filter { recentConversations.contains($0.key) }
+            snapshot = selected.flatMap { recentConversations.visit($0) ?? syncStates[$0]?.snapshot } ?? .null
+            syncStates = syncStates.filter { needsTranscript($0.key) }
             transcriptViewStates = transcriptViewStates.filter { recentConversations.contains($0.key) }
             thinking.retain { recentConversations.contains($0) }
         }
@@ -327,6 +326,10 @@ struct PairingUpdate {
     private var recentConversations = RecentConversationCache()
     @ObservationIgnored private var transcriptViewStates: [String: TranscriptViewState] = [:]
     private var syncStates: [String: RemoteTranscriptSync] = [:]
+    // A validation read may finish after the three-entry UI cache evicts its session.
+    private func needsTranscript(_ id: String) -> Bool {
+        recentConversations.contains(id) || buffers[id] != nil || sending[id] != nil
+    }
     private var readTickets: [String: Int] = [:]
     private struct ConversationReadContext: Equatable {
         let host: Int
@@ -466,8 +469,6 @@ struct PairingUpdate {
          forgetHost: @escaping () throws -> Void = {},
          sleep: @escaping @Sendable (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
          thinkingSleep: @escaping @Sendable (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
-         bufferNow: @escaping () -> ContinuousClock.Instant = { .now },
-         bufferSleep: @escaping @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(30)) },
          hostIsActive: Bool = true) {
         // Synthetic stores never inspect or prune the app's persistent files.
         self.imageCache = imageCache ?? (client is RelayClient ? .standard :
@@ -477,7 +478,7 @@ struct PairingUpdate {
         self.clientLabel = clientLabel
         self.saveHost = saveHost; self.forgetHost = forgetHost
         self.hostIsActive = hostIsActive
-        self.sleep = sleep; self.bufferNow = bufferNow; self.bufferSleep = bufferSleep
+        self.sleep = sleep
         do {
             host = try loadHost()
             // A newly saved invitation may point at the same host as a previous
@@ -503,8 +504,7 @@ struct PairingUpdate {
         return cancellingOperations[id] != nil || value["operation"]["state"].string == "cancelling"
     }
     var canSend: Bool {
-        guard hostIsActive, host != nil, let id = selected, pendingMessage == nil,
-              !isSendingAttachments,
+        guard hostIsActive, host != nil, let id = selected,
               !draftAttachments.isEmpty || !(drafts[id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         return !isUpdatingConversation(id) && !isCancelling(id) && !uncertainSends.contains(id)
     }
@@ -514,7 +514,7 @@ struct PairingUpdate {
     }
     func canEditPermissions(_ id: String) -> Bool {
         canModifyHost && selected == id && snapshot.id == id && conversationConnections[id] == connectionGeneration
-            && !active && !isUpdatingConversation(id) && sending[id] == nil && pendingMessage == nil
+            && !isUpdatingConversation(id) && sending[id] == nil
     }
 
     func savePermissions(_ permissions: ToolPermissions, for id: String, replacing original: ToolPermissions,
@@ -876,7 +876,7 @@ struct PairingUpdate {
             self.host = host
             connected = true
             if sceneIsBackground {
-                scheduleBufferedMessage()
+                scheduleBuffers()
                 return // Handoff needs only a fresh target read, not models/catalog.
             }
             if connectionError { error = nil }
@@ -887,15 +887,19 @@ struct PairingUpdate {
             // will catch up changed revisions; legacy peers fall back to polling.
             if !needsHostCatchUp { try await refresh() }
             guard generation == connectionGeneration, !Task.isCancelled else { return }
-            scheduleBufferedMessage()
+            scheduleBuffers()
             if resetBackoff { reconnectDelay = 1.5 }
         } catch {
             guard generation == connectionGeneration, !Task.isCancelled, !(error is CancellationError) else { return }
             let transportConnected = await client.isConnected
             guard generation == connectionGeneration, !Task.isCancelled else { return }
             connected = transportConnected
-            if connected { self.error = error.localizedDescription }
-            else { showConnectionError(error) }
+            if connected {
+                self.error = error.localizedDescription
+                // A failed catalog read must not strand input on a healthy socket.
+                // Each queue still requires its own successful conversation read.
+                scheduleBuffers()
+            } else { showConnectionError(error) }
             reconnectDelay = min(reconnectDelay * 2, 30)
         }
     }
@@ -938,7 +942,7 @@ struct PairingUpdate {
         let observation = observationTask, scene = sceneObserver
         let setup = backgroundSetup, teardown = sceneDisconnect, connection = connectionWork
         observation?.cancel(); scene?.cancel(); setup?.cancel(); connection?.cancel()
-        cancelPendingMessage() // Restore not-yet-sent text to this host's draft.
+        restoreAllBuffers() // Restore not-yet-sent text to this host's draft.
         if let lastChangeNotification { cachedHostNotice = lastChangeNotification }
         await disconnectConnection()
         await observation?.value
@@ -992,14 +996,13 @@ struct PairingUpdate {
             await teardown?.value
             await predecessor?.value
             guard !Task.isCancelled, generation == sceneGeneration, sceneIsBackground,
-                  backgroundEnd != nil, let pending = pendingMessage else { return }
-            guard bufferNow() < pending.expiresAt else { cancelPendingMessage(); return }
+                  backgroundEnd != nil, !buffers.isEmpty else { return }
             // At most one connection attempt for already-admitted input. No backoff
             // loop or polling survives in the background.
             if !connected { await connect() }
             guard !Task.isCancelled, generation == sceneGeneration, sceneIsBackground else { return }
-            if connected { scheduleBufferedMessage() }
-            else { cancelPendingMessage() }
+            if connected { scheduleBuffers() }
+            else { restoreAllBuffers() }
         }
     }
 
@@ -1036,7 +1039,7 @@ struct PairingUpdate {
     }
     private func stopSendWork() {
         backgroundSetup?.cancel()
-        cancelPendingMessage()
+        restoreAllBuffers()
         for task in sendTasks.values { task.cancel() }
     }
     private func disconnectIfBackgroundIdle() {
@@ -1051,7 +1054,7 @@ struct PairingUpdate {
     }
 
     func suspend() async {
-        cancelPendingMessage()
+        restoreAllBuffers()
         observationGeneration += 1
         // Retain the teardown chain so a concurrent foreground owner awaits it.
         observationTask?.cancel()
@@ -1151,7 +1154,7 @@ struct PairingUpdate {
     }
     private func clearConversationState() {
         cancelConversationReads()
-        cancelPendingMessage()
+        restoreAllBuffers()
         hasConnectionFailure = false
         hostGeneration += 1
         toolAvailabilityContext = nil
@@ -1162,7 +1165,7 @@ struct PairingUpdate {
         settings = RemoteSettingsDraft()
         recentConversations = RecentConversationCache()
         syncStates = [:]; readTickets = [:]; loadingEarlier = [:]; loadingConversations = []
-        pendingStops = [:]
+        pendingStops = [:]; cancelledAwaitingRead = [:]
         conversationConnections = [:]; acceptedOperations = [:]; cancellingOperations = [:]; uncertainSends = []
         models = []; library = .null; hasLoadedLibrary = false
         optimisticMessages = [:]
@@ -1229,9 +1232,10 @@ struct PairingUpdate {
                 imageCache.retain(retained, on: .init(host))
             }
         }
+        for id in buffers.keys where !ids.contains(id) { restoreBuffer(for: id) }
         recentConversations.retain(ids)
         deferredHistoryRefreshes = deferredHistoryRefreshes.filter { recentConversations.contains($0) }
-        syncStates = syncStates.filter { recentConversations.contains($0.key) }
+        syncStates = syncStates.filter { needsTranscript($0.key) }
         transcriptViewStates = transcriptViewStates.filter { recentConversations.contains($0.key) }
         thinking.retain { recentConversations.contains($0) }
         optimisticMessages = optimisticMessages.filter { ids.contains($0.key) }
@@ -1284,11 +1288,12 @@ struct PairingUpdate {
         }
         guard generation == hostGeneration, connection == connectionGeneration, !Task.isCancelled,
               readGeneration == snapshotGeneration, ticket == readTickets[id] else { return false }
-        guard recentConversations.contains(id) else { return true }
+        guard needsTranscript(id) else { return true }
         let state = try syncStates[id].map { try $0.refreshed(value) } ?? RemoteTranscriptSync.initial(value)
         syncStates[id] = state
         conversationConnections[id] = connection
         uncertainSends.remove(id)
+        cancelledAwaitingRead.removeValue(forKey: id)
         deferredHistoryRefreshes.remove(id)
         acceptedOperations.removeValue(forKey: id)
         if sending[id] == nil {
@@ -1442,7 +1447,7 @@ struct PairingUpdate {
         guard needsHostCatchUp else { return }
         needsHostCatchUp = false
         cachedHostNotice = nil
-        scheduleBufferedMessage()
+        scheduleBuffers()
     }
     private func consume(_ notice: RemoteChangeNotification, generation: Int) async throws {
         guard !notice.epoch.isEmpty, !notice.catalog.isEmpty,
@@ -1582,13 +1587,13 @@ struct PairingUpdate {
             mutations.remove(scope)
             guard generation == hostGeneration else { return }
             onSuccess?(value)
-            scheduleBufferedMessage()
+            scheduleBuffers()
         } catch {
             mutations.remove(scope)
             guard generation == hostGeneration else { return }
             self.error = error.localizedDescription
             await recordDisconnectedFailure(error, connection: connection)
-            scheduleBufferedMessage()
+            scheduleBuffers()
             return
         }
         do { try await refresh() }
@@ -1596,6 +1601,7 @@ struct PairingUpdate {
     }
     func deleteConversation(_ id: String) async {
         guard let conversation = conversations.first(where: { $0.id == id }), canDeleteConversation(conversation) else { return }
+        restoreBuffer(for: id)
         mutations.insert(.conversation(id)); error = nil
         let generation = hostGeneration, connection = connectionGeneration
         snapshotGeneration += 1
@@ -1626,6 +1632,7 @@ struct PairingUpdate {
             acceptedOperations.removeValue(forKey: id)
             cancellingOperations.removeValue(forKey: id)
             uncertainSends.remove(id)
+            cancelledAwaitingRead.removeValue(forKey: id)
             drafts.removeValue(forKey: id)
             attachmentDrafts.removeValue(forKey: id)
         } catch {
@@ -1644,7 +1651,7 @@ struct PairingUpdate {
         catch { if generation == hostGeneration { await reportReadFailure(error, connection: connection) } }
     }
     private func messageTarget(_ id: String) -> MessageTarget {
-        if let flight = sending[id] { return .afterSend(flight.id) }
+        if sending[id] != nil { return .unresolved } // Wait for the receipt.
         if let operation = acceptedOperations[id] { return .operation(operation) }
         let value = syncStates[id]?.snapshot ?? conversations.first(where: { $0.id == id }) ?? .null
         guard value["id"].string == id else { return .unresolved }
@@ -1661,46 +1668,41 @@ struct PairingUpdate {
         let target = messageTarget(id)
         // A catalog entry can guide validation, but is not a resident transcript.
         // Capture appearance once; later validation must not recolor or reroute input.
-        let placement: RemoteOptimisticMessages.Placement = target == .newTurn && snapshot.id == id
+        let placement: RemoteOptimisticMessages.Placement = buffers[id] == nil && target == .newTurn && snapshot.id == id
             && !RemoteMessageSubmission.isActive(snapshot) ? .transcript : .queue
-        let message = PendingMessage(expiresAt: bufferNow().advanced(by: .seconds(30)),
-                                     conversationID: id, text: text, placement: placement, attachments: attachments,
-                                     attachmentSelection: attachmentSelection, target: target)
+        let message = PendingMessage(conversationID: id, text: text, placement: placement, attachments: attachments)
         beginSendIntent(message.id)
         drafts[id] = ""
         attachmentDrafts.removeValue(forKey: id)
-        if canModifyHost, conversationConnections[id] == connectionGeneration, sending[id] == nil, target != .unresolved {
-            // Reserve the slot synchronously so a second button action depends on it.
-            sending[id] = .reserved(message)
+        if canModifyHost, conversationConnections[id] == connectionGeneration, syncStates[id] != nil, buffers[id] == nil,
+           sending[id] == nil, target != .unresolved {
             if target == .newTurn, let baseline = syncStates[id] {
                 immediateSend = ImmediateSend(conversationID: id, rowID: message.rowID, text: text, baseline: baseline)
             }
-            let task = Task {
-                await performSend(message, target: target)
-            }
-            sendTasks[message.id] = task
-            return task
+            return reserveSend(message, target: target)
         }
-        pendingMessage = message
-        bufferDeadline = Task { [weak self, bufferSleep] in
-            do { try await bufferSleep() } catch { return }
-            guard let self, pendingMessage?.id == message.id else { return }
-            cancelPendingMessage()
-        }
-        scheduleBufferedMessage()
+        buffers[id, default: SendBuffer(target: target)].messages.append(message)
+        scheduleBuffer(for: id)
         return nil
+    }
+    private func reserveSend(_ message: PendingMessage, target: MessageTarget) -> Task<Void, Never> {
+        // Reserve synchronously so another tap cannot overtake this one.
+        sending[message.conversationID] = .reserved(message)
+        let task = Task { await performSend(message, target: target) }
+        sendTasks[message.id] = task
+        return task
     }
     func send() async { await beginSend()?.value }
     private func performSend(_ message: PendingMessage, target: MessageTarget) async {
         let id = message.conversationID, text = message.text, intent = message.id
-        let selection = message.attachmentSelection, generation = hostGeneration, connection = connectionGeneration
+        let generation = hostGeneration, connection = connectionGeneration
         var attachments = message.attachments
         defer {
             if attachmentSends[id] == intent { attachmentSends.removeValue(forKey: id) }
             finishSendIntent(intent)
         }
         func canDispatch() -> Bool {
-            !Task.isCancelled && connected && sending[id]?.id == intent
+            !Task.isCancelled && hostIsActive && connected && sending[id]?.id == intent
                 && (!sceneIsBackground || backgroundEnd != nil) && !isUpdatingConversation(id) && !isCancelling(id)
                 && generation == hostGeneration && connection == connectionGeneration
         }
@@ -1708,10 +1710,10 @@ struct PairingUpdate {
             guard generation == hostGeneration else { return }
             if immediateSend?.rowID == message.rowID { immediateSend = nil }
             if sending[id]?.id == intent { sending.removeValue(forKey: id) }
-            if pendingMessage?.target == .afterSend(intent) { cancelPendingMessage() }
+            restoreBuffer(for: id)
             restoreDraft(text, attachments: attachments, for: id)
         }
-        guard canDispatch(), bufferNow() < message.expiresAt else { restoreUnsent(); return }
+        guard canDispatch() else { restoreUnsent(); return }
         let path: String
         var body: [String: RemoteJSON] = ["text": .string(text)]
         switch target {
@@ -1725,7 +1727,7 @@ struct PairingUpdate {
             var images: [RemoteJSON] = [], files: [RemoteJSON] = []
             do {
                 for index in attachments.indices {
-                    guard canDispatch(), selected == id, attachmentSelection == selection else { restoreUnsent(); return }
+                    guard canDispatch() else { restoreUnsent(); return }
                     let item = attachments[index], photo = item.kind == .photo
                     let reference: RemoteJSON
                     if let uploaded = item.uploaded { reference = uploaded }
@@ -1743,10 +1745,10 @@ struct PairingUpdate {
                     }
                     if photo { images.append(reference) } else { files.append(.string(reference.id)) }
                 }
-                guard canDispatch(), selected == id, attachmentSelection == selection else { restoreUnsent(); return }
+                guard canDispatch() else { restoreUnsent(); return }
                 // Uploading can outlast an operation. Never convert a steer into a new turn.
                 let refreshed = try await refreshConversation(id, newerThan: readTickets[id, default: 0])
-                guard canDispatch(), selected == id, attachmentSelection == selection else { restoreUnsent(); return }
+                guard canDispatch() else { restoreUnsent(); return }
                 guard refreshed, messageTargetAfterUpload(id) == target else {
                     throw RemoteFailure("The conversation changed while preparing attachments.", kind: .notDispatched)
                 }
@@ -1763,10 +1765,9 @@ struct PairingUpdate {
         // A change notice can expose the canonical row before the send ACK.
         // Publish the scoped bytes first, without waiting on disk in the send path.
         seedUploadedPhotos(attachments, in: id)
-        let flight = intent
-        sending[id] = .dispatched(flight); error = nil; snapshotGeneration += 1
+        sending[id] = .dispatched(intent); error = nil; snapshotGeneration += 1
         let localID = optimisticMessages[id, default: RemoteOptimisticMessages()].begin(
-            text: text, snapshot: syncStates[id]?.snapshot ?? snapshot, placement: message.placement, id: message.rowID,
+            text: text, snapshot: syncStates[id]?.snapshot ?? .null, placement: message.placement, id: message.rowID,
             attachmentLabels: attachments.filter { $0.kind == .file }.map(\.name), images: body["images"]?.array ?? [])
         do {
             let response = try await client.request("POST", path, body: .object(body))
@@ -1776,15 +1777,18 @@ struct PairingUpdate {
                 send.phase = .accepted(response)
                 immediateSend = read.flatMap { matchedImmediateSend(send, receipt: response, in: $0) } ?? send
             }
-            if let operation = response["operationID"].string {
+            if let operation = response["operationID"].string, !operation.isEmpty,
+               target == .newTurn || target == .operation(operation) {
                 if needsSnapshot { acceptedOperations[id] = operation }
                 else { acceptedOperations.removeValue(forKey: id) }
-                if pendingMessage?.target == .afterSend(flight) { pendingMessage?.target = .operation(operation) }
-            } else if pendingMessage?.target == .afterSend(flight) { cancelPendingMessage() }
+                buffers[id]?.target = .operation(operation)
+            } else {
+                restoreBuffer(for: id)
+            }
             sending.removeValue(forKey: id)
             if attachmentSends[id] == intent { attachmentSends.removeValue(forKey: id) }
             snapshotGeneration += 1
-            scheduleBufferedMessage()
+            scheduleBuffer(for: id)
             finishSendIntent(intent) // ACK, not history download, ends the assertion.
         } catch {
             guard generation == hostGeneration else { return }
@@ -1792,9 +1796,9 @@ struct PairingUpdate {
             sending.removeValue(forKey: id)
             snapshotGeneration += 1
             optimisticMessages[id]?.remove(localID)
-            // The dependent input is definitely unsent. Restore both drafts in
+            // The dependent input is definitely unsent. Restore drafts in
             // order, but never replay the command that crossed dispatch.
-            if pendingMessage?.conversationID == id { cancelPendingMessage() }
+            restoreBuffer(for: id)
             // An uncertain command may already have consumed the uploaded resources.
             let kind = (error as? RemoteFailure)?.kind ?? .uncertain
             if kind == .uncertain {
@@ -1839,12 +1843,12 @@ struct PairingUpdate {
         }
         if !attachments.isEmpty { attachmentDrafts[id] = attachments + (attachmentDrafts[id] ?? []) }
     }
-    // Include the synchronous button action / task handoff as well as a
-    // buffered follow-up. Neither is part of the reconciliation baseline.
+    // Include the synchronous button action / task handoff as well as all
+    // buffered follow-ups. Neither is part of the reconciliation baseline.
     private func predispatchMessages(for id: String) -> [PendingMessage] {
         var messages: [PendingMessage] = []
         if case .reserved(let message) = sending[id] { messages.append(message) }
-        if let pendingMessage, pendingMessage.conversationID == id { messages.append(pendingMessage) }
+        if let buffer = buffers[id] { messages += buffer.messages }
         return messages
     }
 
@@ -1859,35 +1863,40 @@ struct PairingUpdate {
     }
 
     private var queuedInputUnsupportedConnection: Int?
+    // Other rows remain actionable while a cancellation awaits readback.
+    private var cancelledAwaitingRead: [String: Set<UUID>] = [:]
 
-    private func queuedInputTarget(rowID: String, conversationID id: String) -> (operationID: String, messageID: String)? {
+    private func queuedInputTarget(rowID: String, conversationID id: String) -> (operationID: String, messageID: String, scope: MutationScope)? {
         guard selected == id, snapshot.id == id, host != nil, canModifyHost, !sceneIsBackground,
               conversationConnections[id] == connectionGeneration,
               queuedInputUnsupportedConnection != connectionGeneration,
-              !isUpdatingConversation(id), !isCancelling(id), sending[id] == nil,
-              acceptedOperations[id] == nil, !deferredHistoryRefreshes.contains(id),
+              !mutations.contains(.conversation(id)), !isCancelling(id), sending[id] == nil,
+              acceptedOperations[id] == nil, !uncertainSends.contains(id),
               snapshot["storageError"] == .null,
               let operationID = snapshot["operation"]["id"].string, UUID(uuidString: operationID) != nil,
               let messageID = (optimisticMessages[id] ?? RemoteOptimisticMessages())
                 .pendingMessageID(for: rowID, in: snapshot),
-              UUID(uuidString: messageID) != nil else { return nil }
-        return (operationID, messageID)
+              let message = UUID(uuidString: messageID),
+              cancelledAwaitingRead[id]?.contains(message) != true else { return nil }
+        let scope = MutationScope.inputCancellation(conversation: id, message: message)
+        guard !mutations.contains(scope) else { return nil }
+        return (operationID, messageID, scope)
     }
 
     func canCancelQueuedMessage(rowID: String, conversationID: String) -> Bool {
         guard selected == conversationID else { return false }
-        if pendingMessage?.conversationID == conversationID, pendingMessage?.rowID == rowID { return true }
+        if buffers[conversationID]?.messages.contains(where: { $0.rowID == rowID }) == true { return true }
         return queuedInputTarget(rowID: rowID, conversationID: conversationID) != nil
     }
 
     func cancelQueuedMessage(rowID: String, conversationID: String) async {
         guard !Task.isCancelled, selected == conversationID else { return }
-        if pendingMessage?.conversationID == conversationID, pendingMessage?.rowID == rowID {
+        if buffers[conversationID]?.messages.contains(where: { $0.rowID == rowID }) == true {
             cancelPendingMessage(rowID: rowID)
             return
         }
         guard let target = queuedInputTarget(rowID: rowID, conversationID: conversationID) else { return }
-        let scope = MutationScope.inputCancellation(conversation: conversationID, request: UUID())
+        let scope = target.scope
         let generation = hostGeneration, connection = connectionGeneration
         mutations.insert(scope)
         var failure: (any Error)?
@@ -1904,7 +1913,10 @@ struct PairingUpdate {
         mutations.remove(scope)
         guard generation == hostGeneration, connection == connectionGeneration else { return }
         // Neither a reply nor a failure edits the queue locally. Discard reads
-        // spanning the command, and require a fresh read before another cancel.
+        // spanning this command; require a fresh read before targeting it again.
+        if case .inputCancellation(_, let message) = scope {
+            cancelledAwaitingRead[conversationID, default: []].insert(message)
+        }
         snapshotGeneration += 1
         deferredHistoryRefreshes.insert(conversationID)
         if let failure {
@@ -1920,7 +1932,7 @@ struct PairingUpdate {
                     : failure.localizedDescription
             }
         }
-        scheduleBufferedMessage()
+        scheduleBuffer(for: conversationID)
         // A canceled waiter may have detached from a dispatched POST. Recovery
         // still reads on the same peer, and never replays the command.
         await Task {
@@ -1934,50 +1946,59 @@ struct PairingUpdate {
 
     // Menus can outlive their row or its acceptance. Never cancel a replacement.
     func cancelPendingMessage(rowID: String) {
-        guard pendingMessage?.rowID == rowID else { return }
-        cancelPendingMessage()
-    }
-    func cancelPendingMessage() {
-        guard let message = pendingMessage else { return }
-        pendingMessage = nil
-        bufferDeadline?.cancel(); bufferDeadline = nil
-        bufferTask?.cancel(); bufferTask = nil; bufferTaskID = nil
-        restoreDraft(message.text, attachments: message.attachments, for: message.conversationID)
+        guard let id = selected,
+              let index = buffers[id]?.messages.firstIndex(where: { $0.rowID == rowID }),
+              let message = buffers[id]?.messages.remove(at: index) else { return }
+        if index == 0 {
+            buffers[id]?.validation?.cancel()
+            buffers[id]?.validation = nil
+            if buffers[id]?.messages.isEmpty == true { buffers.removeValue(forKey: id) }
+            scheduleBuffer(for: id)
+        }
+        restoreDraft(message.text, attachments: message.attachments, for: id)
         finishSendIntent(message.id)
     }
-    private func scheduleBufferedMessage() {
-        guard let message = pendingMessage, connected, bufferTask == nil,
-              !sceneIsBackground || backgroundEnd != nil,
-              canModifyHost || sceneIsBackground,
-              sending[message.conversationID] == nil, !isUpdatingConversation(message.conversationID) else { return }
-        guard bufferNow() < message.expiresAt else { cancelPendingMessage(); return }
-        if case .afterSend = message.target { return }
-        let token = UUID(), generation = hostGeneration, connection = connectionGeneration
-        bufferTaskID = token
-        bufferTask = Task {
+    private func restoreBuffer(for id: String) {
+        guard let buffer = buffers.removeValue(forKey: id) else { return }
+        buffer.validation?.cancel()
+        for message in buffer.messages.reversed() {
+            restoreDraft(message.text, attachments: message.attachments, for: id)
+            finishSendIntent(message.id)
+        }
+    }
+    private func restoreAllBuffers() {
+        for id in buffers.keys { restoreBuffer(for: id) }
+    }
+    private func scheduleBuffers() {
+        for id in buffers.keys { scheduleBuffer(for: id) }
+    }
+    private func scheduleBuffer(for id: String) {
+        guard hostIsActive, connected, sceneIsBackground ? backgroundEnd != nil : canModifyHost,
+              sending[id] == nil, !isUpdatingConversation(id),
+              buffers[id]?.validation == nil, let head = buffers[id]?.messages.first else { return }
+        let generation = hostGeneration, connection = connectionGeneration
+        buffers[id]?.validation = Task {
             defer {
-                if bufferTaskID == token {
-                    bufferTask = nil; bufferTaskID = nil
+                if buffers[id]?.messages.first?.id == head.id {
+                    buffers[id]?.validation = nil
                     // A replacement connection may finish while the old read drains.
-                    if connection != connectionGeneration { scheduleBufferedMessage() }
+                    if connection != connectionGeneration { scheduleBuffer(for: id) }
                 }
             }
             do {
-                // Revalidate unsent intent, never retry a dispatched command.
-                while pendingMessage?.id == message.id, connected, !Task.isCancelled {
-                    guard try await refreshConversation(message.conversationID) else {
-                        if sceneIsBackground { cancelPendingMessage(); return }
+                // Revalidate the original conversation, independent of navigation.
+                while connected, connection == connectionGeneration, !Task.isCancelled {
+                    guard try await refreshConversation(id) else {
+                        guard !Task.isCancelled, connection == connectionGeneration else { return }
+                        if sceneIsBackground { restoreBuffer(for: id); return }
                         await Task.yield(); continue
                     }
-                    guard generation == hostGeneration, !Task.isCancelled,
-                          let pending = pendingMessage, pending.id == message.id,
-                          selected == pending.conversationID,
-                          let value = syncStates[pending.conversationID]?.snapshot else { return }
-                    // A conversation mutation may have started while this read was
-                    // pending. Leave the unsent intent for its completion to schedule.
-                    guard !isUpdatingConversation(pending.conversationID) else { return }
-                    guard bufferNow() < pending.expiresAt else { cancelPendingMessage(); return }
-                    var target = pending.target
+                    guard generation == hostGeneration, connection == connectionGeneration, connected,
+                          !Task.isCancelled, buffers[id]?.messages.first?.id == head.id,
+                          var target = buffers[id]?.target, !isUpdatingConversation(id) else { return }
+                    guard let value = syncStates[id]?.snapshot, value.id == id else {
+                        restoreBuffer(for: id); return
+                    }
                     if target == .unresolved, !RemoteMessageSubmission.isActive(value) { target = .newTurn }
                     let valid: Bool
                     switch target {
@@ -1985,35 +2006,28 @@ struct PairingUpdate {
                     case .operation(let operation):
                         valid = value["operation"]["id"].string == operation
                             && ["running", "awaiting_approval"].contains(value["operation"]["state"].string ?? "")
-                    default: valid = false
+                    case .unresolved: valid = false
                     }
-                    guard valid, !isCancelling(pending.conversationID) else {
-                        cancelPendingMessage()
-                        error = "The conversation changed. The queued message was returned to your draft."
+                    guard valid, !isCancelling(id) else {
+                        restoreBuffer(for: id)
+                        error = "The conversation changed. Unsent messages were returned to your draft."
                         return
                     }
-                    // Commit one attempt, never a replay. Expiration can still
-                    // stop its task before transport dispatch.
-                    pendingMessage = nil
-                    bufferDeadline?.cancel(); bufferDeadline = nil
-                    bufferTask = nil; bufferTaskID = nil
-                    sending[pending.conversationID] = .reserved(pending)
-                    let task = Task {
-                        await performSend(pending, target: target)
-                    }
-                    sendTasks[pending.id] = task
-                    await task.value
+                    // Remove before handing off: a dispatched command is never replayed.
+                    buffers[id]?.messages.removeFirst()
+                    buffers[id]?.validation = nil
+                    if buffers[id]?.messages.isEmpty == true { buffers.removeValue(forKey: id) }
+                    _ = reserveSend(head, target: target)
                     return
                 }
             } catch {
-                guard generation == hostGeneration, !Task.isCancelled, !(error is CancellationError),
-                      pendingMessage?.id == message.id else { return }
+                guard generation == hostGeneration, !Task.isCancelled else { return }
                 await recordDisconnectedFailure(error, connection: connection)
-                guard generation == hostGeneration, connection == connectionGeneration, !Task.isCancelled,
-                      pendingMessage?.id == message.id else { return }
+                guard connection == connectionGeneration, !Task.isCancelled,
+                      buffers[id]?.messages.first?.id == head.id else { return }
                 if connected || sceneIsBackground {
-                    cancelPendingMessage()
-                    self.error = "Could not verify the conversation. The queued message was returned to your draft."
+                    restoreBuffer(for: id)
+                    self.error = "Could not verify the conversation. Unsent messages were returned to your draft."
                 }
             }
         }
@@ -2028,7 +2042,7 @@ struct PairingUpdate {
     }
     func stop() async {
         guard canStop, let id = selected, let operation = currentOperationID else { return }
-        if pendingMessage?.conversationID == id { cancelPendingMessage() }
+        restoreBuffer(for: id)
         pendingStops[id] = operation
         thinking.remove(id)
         await mutate("POST", "/v1/conversations/\(id)/cancel", .object(["operationID": .string(operation)])) { _ in

@@ -603,29 +603,35 @@ private struct RemoteChatComposer: View {
             .strokeBorder(focused ? AppColors.blue : .clear, lineWidth: 1)
             .allowsHitTesting(false)
     }
-    private var action: some View {
-        // A buffered transcript bubble has no queue-row cancel button. The
-        // otherwise disabled send slot cancels only this still-unsent intent.
+    @ViewBuilder private var action: some View {
+        // A cached idle send lives in the transcript, not the queue. Keep its
+        // cancel action available alongside Send when a new draft is ready.
         let unsent = store.pendingMessage.flatMap { $0.placement == .transcript ? $0.rowID : nil }
-        return Button {
-            if let unsent { store.cancelPendingMessage(rowID: unsent) }
-            else if stopping { Task { await store.stop() } }
-            else { store.beginSend() }
-        } label: {
-            Group {
-                if unsent != nil || stopping {
-                    Image(systemName: unsent != nil ? "xmark" : "stop.fill")
-                        .font(.body.weight(.semibold))
-                } else {
-                    SendArrowGlyph()
-                }
+        if let unsent {
+            Button { store.cancelPendingMessage(rowID: unsent) } label: {
+                Image(systemName: "xmark").font(.body.weight(.semibold))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Capsule())
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .contentShape(Capsule())
+            .accessibilityLabel("Cancel Unsent Message")
+            .buttonBorderShape(.capsule)
         }
-        .accessibilityLabel(unsent != nil ? "Cancel Unsent Message" : stopping ? "Stop" : (store.active ? "Queue Message" : "Send"))
-        .buttonBorderShape(.capsule)
-        .disabled(unsent == nil && !(stopping ? store.canStop : (store.canSend && !importingAttachments)))
+        if unsent == nil || store.canSend || stopping {
+            Button {
+                if stopping { Task { await store.stop() } }
+                else { store.beginSend() }
+            } label: {
+                Group {
+                    if stopping { Image(systemName: "stop.fill").font(.body.weight(.semibold)) }
+                    else { SendArrowGlyph() }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Capsule())
+            }
+            .accessibilityLabel(stopping ? "Stop" : (store.active ? "Queue Message" : "Send"))
+            .buttonBorderShape(.capsule)
+            .disabled(!(stopping ? store.canStop : (store.canSend && !importingAttachments)))
+        }
     }
     private var addAttachments: some View { ComposerAttachments(store: store, dismissKeyboard: { focused = false }, working: $importingAttachments) }
 

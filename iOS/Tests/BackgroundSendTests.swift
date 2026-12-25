@@ -3,6 +3,29 @@ import CryptoKit
 import ExecRemote
 @testable import ExecRemoteStore
 
+private actor ObservationClock {
+    private var waiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+    func sleep() async throws {
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (waiter: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled { waiter.resume(throwing: CancellationError()) }
+                else { waiters[id] = waiter }
+            }
+        } onCancel: {
+            Task { await self.cancel(id) }
+        }
+    }
+    func advance() {
+        let pending = Array(waiters.values)
+        waiters.removeAll()
+        for waiter in pending { waiter.resume() }
+    }
+    private func cancel(_ id: UUID) {
+        waiters.removeValue(forKey: id)?.resume(throwing: CancellationError())
+    }
+}
+
 @MainActor private final class FakeBackgroundTime: SendBackgroundTime {
     var grants = true
     var expirations: [@MainActor @Sendable () -> Void] = []
@@ -21,9 +44,7 @@ import ExecRemote
     private let steer = "/v1/conversations/session/steer"
 
     private func makeStore(_ transport: any RemoteTransport, _ time: FakeBackgroundTime,
-                           saveHost: @escaping (PairingUpdate) throws -> Void = { _ in },
-                           deadline: ActionBufferClock = ActionBufferClock(),
-                           now: @escaping () -> ContinuousClock.Instant = { .now }) throws -> RemoteStore {
+                           saveHost: @escaping (PairingUpdate) throws -> Void = { _ in }) throws -> RemoteStore {
         let key = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation.base64EncodedString()
         let invitation = try JSONDecoder().decode(PairingInvitation.self, from: JSONEncoder().encode(RemoteJSON.object([
             "version": .number(1), "relay": .string("wss://example.invalid"),
@@ -32,11 +53,10 @@ import ExecRemote
         ])))
         let host = PairedHost(invitation: invitation, deviceName: "Background fixture")
         // No wall-clock polling in these tests. Only explicit clock releases run it.
-        let observationClock = ActionBufferClock()
+        let observationClock = ObservationClock()
         let store = RemoteStore(client: transport, backgroundTime: time, loadHost: { host },
                                 saveHost: saveHost, forgetHost: {},
-                                sleep: { _ in try await observationClock.sleep() },
-                                bufferNow: now, bufferSleep: { try await deadline.sleep() })
+                                sleep: { _ in try await observationClock.sleep() })
         addTeardownBlock {
             await MainActor.run { store.sceneChanged(.background); time.expirations.forEach { $0() } }
             if let fake = transport as? ActionReadinessTransport { await fake.releaseAll() }
@@ -46,7 +66,6 @@ import ExecRemote
             }
             await store.suspend()
             await observationClock.advance()
-            await deadline.advance()
         }
         return store
     }
@@ -197,28 +216,6 @@ import ExecRemote
         XCTAssertEqual(saved.map(\.reportedType), [.server])
     }
 
-    func testElapsedDeadlinePreventsLateTaskEntryOrQueuedDispatchEvenBeforeTimerRuns() async throws {
-        for queued in [false, true] {
-            let transport = ActionReadinessTransport(), time = FakeBackgroundTime()
-            var now = ContinuousClock.now
-            let store = try makeStore(transport, time, now: { now })
-            if queued {
-                store.selected = "session"; store.drafts["session"] = "Last message"
-            } else { await ready(store) }
-            let send = store.beginSend()
-            // Model a suspended process returning before its timer task is serviced.
-            now = now.advanced(by: .seconds(3600))
-            store.sceneChanged(.background)
-            await send?.value
-            try await until { time.ended == [0] }
-            XCTAssertEqual(store.drafts["session"], "Last message")
-            let commands = await transport.commands
-            let connections = await transport.connectionAttempts
-            XCTAssertTrue(commands.isEmpty)
-            XCTAssertEqual(connections, queued ? 0 : 1)
-        }
-    }
-
     func testNoGrantCancelsOfflineQueueWithoutConnecting() async throws {
         let transport = ActionReadinessTransport(), time = FakeBackgroundTime()
         time.grants = false
@@ -258,8 +255,8 @@ import ExecRemote
     }
 
     func testNewBackgroundHandoffWaitsForOldDisconnectToFinish() async throws {
-        let transport = ActionReadinessTransport(), time = FakeBackgroundTime(), deadline = ActionBufferClock()
-        let store = try makeStore(transport, time, deadline: deadline)
+        let transport = ActionReadinessTransport(), time = FakeBackgroundTime()
+        let store = try makeStore(transport, time)
         await ready(store)
         await transport.hold("DISCONNECT", "")
         store.sceneChanged(.background)
@@ -267,7 +264,7 @@ import ExecRemote
         store.sceneChanged(.active)
         store.beginSend() // Captured while the old disconnect still owns the transport.
         store.sceneChanged(.background)
-        try await until { await deadline.waiting }
+        XCTAssertNotNil(store.pendingMessage)
         let attemptsBeforeRelease = await transport.connectionAttempts
         XCTAssertEqual(attemptsBeforeRelease, 1)
         await transport.hold("POST", turns)
@@ -298,29 +295,26 @@ import ExecRemote
         XCTAssertEqual(store.drafts["session"], "Queued offline")
     }
 
-    func testQueuedReadExpirationAndDeadlineStopPredispatchWork() async throws {
-        for useDeadline in [false, true] {
-            let transport = ActionReadinessTransport(), time = FakeBackgroundTime(), deadline = ActionBufferClock()
-            let store = try makeStore(transport, time, deadline: deadline)
-            await store.connect()
-            store.selected = "session"; store.drafts["session"] = "Queued"
-            await transport.hold("GET", sync)
-            store.beginSend()
-            try await until { await transport.waiting("GET", self.sync) }
-            store.drafts["session"] = "Newer"
-            store.sceneChanged(.background)
-            if useDeadline {
-                try await until { await deadline.waiting }
-                await deadline.advance()
-            } else { time.expire() }
-            try await until { await transport.disconnections == 1 }
-            await transport.release("GET", sync)
-            XCTAssertNil(store.pendingMessage)
-            XCTAssertEqual(store.drafts["session"], "Queued\n\nNewer")
-            XCTAssertEqual(time.ended, [0])
-            let commands = await transport.commands
-            XCTAssertTrue(commands.isEmpty)
-        }
+    func testOSExpirationDuringValidationRestoresAllUnsentMessages() async throws {
+        let transport = ActionReadinessTransport(), time = FakeBackgroundTime()
+        let store = try makeStore(transport, time)
+        await store.connect()
+        store.selected = "session"; store.drafts["session"] = "Queued"
+        await transport.hold("GET", sync)
+        store.beginSend()
+        try await until { await transport.waiting("GET", self.sync) }
+        store.drafts["session"] = "Second"
+        store.beginSend()
+        store.drafts["session"] = "Newer"
+        store.sceneChanged(.background)
+        time.expire()
+        try await until { await transport.disconnections == 1 }
+        await transport.release("GET", sync)
+        XCTAssertNil(store.pendingMessage)
+        XCTAssertEqual(store.drafts["session"], "Queued\n\nSecond\n\nNewer")
+        XCTAssertEqual(time.ended, [0])
+        let commands = await transport.commands
+        XCTAssertTrue(commands.isEmpty)
     }
 
     func testDependentSteeringSharesGrantAndValidatesOriginalOperation() async throws {

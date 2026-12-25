@@ -119,38 +119,12 @@ actor ActionReadinessTransport: RemoteTransport {
     }
 }
 
-/// The buffer deadline is independent of the store's observation/backoff sleep.
-actor ActionBufferClock {
-    private var waiters: [UUID: CheckedContinuation<Void, Error>] = [:]
-    var waiting: Bool { !waiters.isEmpty }
-    func sleep() async throws {
-        let id = UUID()
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (waiter: CheckedContinuation<Void, Error>) in
-                if Task.isCancelled { waiter.resume(throwing: CancellationError()) }
-                else { waiters[id] = waiter }
-            }
-        } onCancel: {
-            Task { await self.cancel(id) }
-        }
-    }
-    func advance() {
-        let pending = Array(waiters.values)
-        waiters.removeAll()
-        for waiter in pending { waiter.resume() }
-    }
-    private func cancel(_ id: UUID) {
-        waiters.removeValue(forKey: id)?.resume(throwing: CancellationError())
-    }
-}
-
 @MainActor final class ActionReadinessTests: XCTestCase {
     private let sync = "/v1/conversations/session/sync"
     private let turns = "/v1/conversations/session/turns"
     private let steer = "/v1/conversations/session/steer"
 
-    private func makeStore(_ transport: ActionReadinessTransport,
-                           clock: ActionBufferClock = ActionBufferClock()) throws -> RemoteStore {
+    private func makeStore(_ transport: ActionReadinessTransport) throws -> RemoteStore {
         let key = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation.base64EncodedString()
         let invitation = try JSONDecoder().decode(PairingInvitation.self, from: JSONEncoder().encode(RemoteJSON.object([
             "version": .number(1), "relay": .string("wss://example.invalid"),
@@ -160,11 +134,9 @@ actor ActionBufferClock {
         let host = PairedHost(invitation: invitation, deviceName: "Action readiness fixture")
         addTeardownBlock {
             await transport.releaseAll()
-            await clock.advance()
             await transport.disconnect()
         }
-        return RemoteStore(client: transport, loadHost: { host }, saveHost: { _ in }, forgetHost: {},
-                           bufferSleep: { try await clock.sleep() })
+        return RemoteStore(client: transport, loadHost: { host }, saveHost: { _ in }, forgetHost: {})
     }
     private func message(_ id: String, role: String = "user", text: String = "Same text") -> RemoteJSON {
         .object(["id": .string(id), "role": .string(role), "text": .string(text)])
@@ -516,7 +488,7 @@ actor ActionBufferClock {
         XCTAssertEqual(commands.map(\.path), [turns])
     }
 
-    func testColdOfflineBufferHasOneSlotAndExplicitCancelRestoresBeforeNewerDraft() async throws {
+    func testOfflineQueueCancelsOnlyTheChosenRowAndRestoresBeforeNewerDraft() async throws {
         let transport = ActionReadinessTransport(), store = try makeStore(transport)
         await transport.setFailConnections(true)
         await store.poll()
@@ -526,7 +498,7 @@ actor ActionBufferClock {
         store.drafts["session"] = " \n "
         XCTAssertFalse(store.canSend)
         store.drafts["session"] = "Buffered"
-        XCTAssertTrue(store.canSend, "A paired cold session can accept one local message while offline")
+        XCTAssertTrue(store.canSend, "A paired cold session can accept local messages while offline")
         await store.send()
         let pending = try XCTUnwrap(store.pendingMessage)
         let _: UUID = pending.id
@@ -534,73 +506,73 @@ actor ActionBufferClock {
         XCTAssertEqual(pending.text, "Buffered")
         XCTAssertEqual(store.drafts["session"], "")
         XCTAssertFalse(store.hasPendingCommands, "The buffer has never been dispatched")
+        for text in ["Second", "Third"] {
+            store.drafts["session"] = text
+            XCTAssertTrue(store.canSend)
+            await store.send()
+        }
+        XCTAssertFalse(store.canSend, "An empty double tap cannot submit the same intent twice")
+        let rows = store.queuedMessages(for: "session")
+        XCTAssertEqual(rows.map { $0["text"].string }, ["Buffered", "Second", "Third"])
         store.drafts["session"] = "Newer"
-        XCTAssertFalse(store.canSend)
-        await store.send()
+        let middle = try XCTUnwrap(rows.dropFirst().first)
+        await store.cancelQueuedMessage(rowID: middle.id, conversationID: "session")
+        await store.cancelQueuedMessage(rowID: middle.id, conversationID: "session")
+        XCTAssertEqual(store.queuedMessages(for: "session").map { $0["text"].string }, ["Buffered", "Third"])
         XCTAssertEqual(store.pendingMessage?.id, pending.id)
-        XCTAssertEqual(store.drafts["session"], "Newer")
-        store.cancelPendingMessage()
-        XCTAssertNil(store.pendingMessage)
-        XCTAssertEqual(store.drafts["session"], "Buffered\n\nNewer")
+        XCTAssertEqual(store.drafts["session"], "Second\n\nNewer")
         XCTAssertTrue(store.canSend)
         let commands = await transport.commands
         XCTAssertTrue(commands.isEmpty)
     }
 
-    func testBufferedBubbleUsesCachedPlacementUntilCancelOrExpiry() async throws {
+    func testBufferedBubbleUsesCachedPlacementUntilCancel() async throws {
         for cached in [false, true] {
-            for expires in [false, true] {
-                let transport = ActionReadinessTransport(), clock = ActionBufferClock()
-                let store = try makeStore(transport, clock: clock)
-                if cached {
-                    await ready(store, transport)
-                    await transport.disconnect()
-                } else { store.selected = "session" }
-                store.connected = false
-                var presentation = ConversationPresentation(conversationID: "session", catalog: store.conversations,
-                                                            snapshot: store.displaySnapshot)
-                let baseline = presentation.snapshot
-                store.drafts["session"] = "**Literal queued text**"
-                await store.send()
-                let queued = try XCTUnwrap(store.pendingMessage)
-                presentation.update(store.displaySnapshot)
-                let transcript = RemoteTranscriptRow.project(presentation.snapshot)
-                XCTAssertEqual(transcript.map(\.id), cached ? [queued.rowID] : [])
-                let bubbles = store.queuedMessages(for: "session")
-                XCTAssertEqual(bubbles.map(\.id), cached ? [] : [queued.rowID])
-                let bubble = try XCTUnwrap(transcript.first?.message ?? bubbles.first)
-                XCTAssertTrue(queued.rowID.hasPrefix("local-"))
-                XCTAssertEqual(bubble["role"].string, "user")
-                XCTAssertEqual(bubble["text"].string, queued.text)
-                if !cached { XCTAssertEqual(presentation.snapshot, .null) }
-                XCTAssertEqual(store.snapshot, baseline)
-                XCTAssertFalse(store.active)
-                XCTAssertFalse(store.canStop)
-                XCTAssertFalse(store.awaitingSendSnapshot)
-                XCTAssertFalse(RemoteMessageSubmission.showsStop(snapshot: store.displaySnapshot, draft: ""))
-                store.drafts["session"] = "Newer"
-                if expires {
-                    try await until { await clock.waiting }
-                    await clock.advance()
-                    try await until { store.pendingMessage == nil }
-                } else { store.cancelPendingMessage(rowID: queued.rowID) }
-                presentation.update(store.displaySnapshot)
-                XCTAssertEqual(presentation.snapshot, baseline)
-                XCTAssertTrue(store.queuedMessages(for: "session").isEmpty, "No cold or cached ghost bubble")
-                XCTAssertEqual(store.drafts["session"], queued.text + "\n\nNewer")
-                XCTAssertNil(store.error, "Cancel and expiry restore input without a new error")
-                XCTAssertNil(store.visibleError, "Returning queued input must not display a draft notice")
-                store.selected = nil; store.selected = "session"
-                XCTAssertEqual(store.snapshot, baseline, "The recent cache must never contain the queue")
-                await store.send()
-                let replacement = try XCTUnwrap(store.pendingMessage)
-                XCTAssertNotEqual(replacement.rowID, queued.rowID)
-                store.cancelPendingMessage(rowID: queued.rowID)
-                XCTAssertEqual(store.pendingMessage?.id, replacement.id, "A stale menu cannot cancel a newer queue")
-                store.cancelPendingMessage(rowID: replacement.rowID)
-                let commands = await transport.commands
-                XCTAssertTrue(commands.isEmpty)
-            }
+            let transport = ActionReadinessTransport(), store = try makeStore(transport)
+            if cached {
+                await ready(store, transport)
+                await transport.disconnect()
+            } else { store.selected = "session" }
+            store.connected = false
+            var presentation = ConversationPresentation(conversationID: "session", catalog: store.conversations,
+                                                        snapshot: store.displaySnapshot)
+            let baseline = presentation.snapshot
+            store.drafts["session"] = "**Literal queued text**"
+            await store.send()
+            let queued = try XCTUnwrap(store.pendingMessage)
+            presentation.update(store.displaySnapshot)
+            let transcript = RemoteTranscriptRow.project(presentation.snapshot)
+            XCTAssertEqual(transcript.map(\.id), cached ? [queued.rowID] : [])
+            let bubbles = store.queuedMessages(for: "session")
+            XCTAssertEqual(bubbles.map(\.id), cached ? [] : [queued.rowID])
+            let bubble = try XCTUnwrap(transcript.first?.message ?? bubbles.first)
+            XCTAssertTrue(queued.rowID.hasPrefix("local-"))
+            XCTAssertEqual(bubble["role"].string, "user")
+            XCTAssertEqual(bubble["text"].string, queued.text)
+            if !cached { XCTAssertEqual(presentation.snapshot, .null) }
+            XCTAssertEqual(store.snapshot, baseline)
+            XCTAssertFalse(store.active)
+            XCTAssertFalse(store.canStop)
+            XCTAssertFalse(store.awaitingSendSnapshot)
+            XCTAssertFalse(RemoteMessageSubmission.showsStop(snapshot: store.displaySnapshot, draft: ""))
+            store.drafts["session"] = "Newer"
+            store.cancelPendingMessage(rowID: queued.rowID)
+            presentation.update(store.displaySnapshot)
+            XCTAssertEqual(presentation.snapshot, baseline)
+            XCTAssertTrue(store.queuedMessages(for: "session").isEmpty, "No cold or cached ghost bubble")
+            XCTAssertEqual(store.drafts["session"], queued.text + "\n\nNewer")
+            XCTAssertNil(store.error, "Cancellation restores input without a new error")
+            XCTAssertNil(store.visibleError, "Returning queued input must not display a draft notice")
+            store.selected = nil; store.selected = "session"
+            XCTAssertEqual(store.snapshot, baseline, "The recent cache must never contain the queue")
+            await store.send()
+            let replacement = try XCTUnwrap(store.pendingMessage)
+            XCTAssertNotEqual(replacement.rowID, queued.rowID)
+            store.cancelPendingMessage(rowID: queued.rowID)
+            XCTAssertEqual(store.pendingMessage?.id, replacement.id, "A stale menu cannot cancel a newer queue")
+            store.cancelPendingMessage(rowID: replacement.rowID)
+            let commands = await transport.commands
+            XCTAssertTrue(commands.isEmpty)
         }
     }
 
@@ -694,28 +666,28 @@ actor ActionBufferClock {
         XCTAssertTrue(commands.isEmpty)
     }
 
-    func testNavigationAndSuspensionCancelBufferWithoutRetargeting() async throws {
-        for destination in ["other", "all", "suspend"] {
+    func testHostDeactivationAndSuspensionRestoreEachConversationsUnsentFIFO() async throws {
+        for switchingHost in [true, false] {
             let transport = ActionReadinessTransport(), store = try makeStore(transport)
-            await transport.setFailConnections(true)
-            store.selected = "session"
-            store.drafts["session"] = "Original session input"
-            store.drafts["other"] = "Other session draft"
-            await store.send()
-            XCTAssertNotNil(store.pendingMessage)
-            store.drafts["session"] = "Newer"
-            switch destination {
-            case "other": store.selected = "other"
-            case "all": store.selected = nil
-            default: await store.suspend()
+            for id in ["session", "other"] {
+                store.selected = id
+                for text in ["First", "Second"] {
+                    store.drafts[id] = "\(id) \(text)"
+                    store.beginSend()
+                }
+                store.drafts[id] = "Newer"
             }
-            XCTAssertNil(store.pendingMessage, destination)
-            XCTAssertEqual(store.drafts["session"], "Original session input\n\nNewer", destination)
-            XCTAssertEqual(store.drafts["other"], "Other session draft", destination)
-            await transport.setFailConnections(false)
-            await store.poll()
+            store.selected = nil
+            if switchingHost { await store.deactivateHost(); store.activateHost() }
+            else { await store.suspend() }
+            await store.connect()
+            for id in ["session", "other"] {
+                store.selected = id
+                XCTAssertNil(store.pendingMessage)
+                XCTAssertEqual(store.drafts[id], "\(id) First\n\n\(id) Second\n\nNewer")
+            }
             let commands = await transport.commands
-            XCTAssertTrue(commands.isEmpty, "Recovery must not send the cancelled buffer to \(destination)")
+            XCTAssertTrue(commands.isEmpty)
         }
     }
 
@@ -797,11 +769,17 @@ actor ActionBufferClock {
         let first = Task { await store.send() }; defer { first.cancel() }
         try await until { await transport.waiting("POST", self.turns) }
         store.drafts["session"] = "Second"
-        XCTAssertTrue(store.canSend, "An in-flight send can have one dependent buffered message")
+        XCTAssertTrue(store.canSend, "An in-flight send can have dependent messages")
         await store.send()
         XCTAssertEqual(store.pendingMessage?.text, "Second")
+        store.drafts["session"] = "Third"
+        XCTAssertTrue(store.canSend)
+        await store.send()
         store.drafts["session"] = "Newest"
-        XCTAssertFalse(store.canSend)
+        store.selected = nil
+        for id in ["third", "fourth", "other"] { store.selected = id } // Evict the original UI snapshot.
+        XCTAssertNil(store.pendingMessage)
+        XCTAssertTrue(store.queuedMessages(for: "other").isEmpty)
         await transport.setSnapshot(snapshot(operation: "sent-operation"))
         await transport.hold("GET", sync)
         await transport.release("POST", turns)
@@ -812,13 +790,15 @@ actor ActionBufferClock {
         await transport.release("GET", sync)
         await first.value
         try await until {
-            let dispatched = await transport.commands.contains { $0.path == self.steer }
-            return dispatched && store.pendingMessage == nil && !store.hasPendingCommands
+            let count = await transport.commands.count
+            return count == 3 && !store.hasPendingCommands
         }
         let commands = await transport.commands
-        XCTAssertEqual(commands.map(\.path), [turns, steer])
-        XCTAssertEqual(commands.last?.body?["operationID"].string, "sent-operation")
-        XCTAssertEqual(commands.last?.body?["text"].string, "Second")
+        XCTAssertEqual(commands.map(\.path), [turns, steer, steer])
+        XCTAssertEqual(commands.dropFirst().map { $0.body?["operationID"].string }, ["sent-operation", "sent-operation"])
+        XCTAssertEqual(commands.map { $0.body?["text"].string }, ["First", "Second", "Third"])
+        XCTAssertEqual(store.selected, "other")
+        store.selected = "session"
         XCTAssertEqual(store.drafts["session"], "Newest")
         XCTAssertNil(store.pendingMessage)
     }
@@ -901,13 +881,15 @@ actor ActionBufferClock {
         store.drafts["session"] = "Second"
         await store.send()
         XCTAssertEqual(store.pendingMessage?.text, "Second")
+        store.drafts["session"] = "Third"
+        await store.send()
         store.drafts["session"] = "Newest"
         await transport.release("POST", turns)
         await first.value
         await store.poll(reconnect: false)
         XCTAssertFalse(store.connected)
         XCTAssertNil(store.pendingMessage)
-        XCTAssertEqual(store.drafts["session"], "First\n\nSecond\n\nNewest")
+        XCTAssertEqual(store.drafts["session"], "First\n\nSecond\n\nThird\n\nNewest")
         XCTAssertFalse(store.canSend, "An uncertain request stays blocked until an authoritative read")
         XCTAssertNotNil(store.visibleError, "A failed action remains distinct from a connection-only failure")
         let deliveryWarning = store.visibleError
@@ -923,42 +905,56 @@ actor ActionBufferClock {
         await reconnecting.value
         await store.poll()
         XCTAssertTrue(store.canSend)
-        XCTAssertEqual(store.drafts["session"], "First\n\nSecond\n\nNewest")
+        XCTAssertEqual(store.drafts["session"], "First\n\nSecond\n\nThird\n\nNewest")
         let commands = await transport.commands
         XCTAssertEqual(commands.map(\.path), [turns])
         XCTAssertEqual(commands.first?.body?["text"].string, "First")
     }
 
-    func testExpiryRestoresBeforeNewerDraftWithoutDispatchOrChangingErrors() async throws {
-        let cases: [(error: String?, connectionFailure: Bool)] = [
-            (nil, false), ("An unrelated action failed.", false), (nil, true)
-        ]
-        for value in cases {
-            let transport = ActionReadinessTransport(), clock = ActionBufferClock()
-            let store = try makeStore(transport, clock: clock)
-            await transport.setFailConnections(true)
-            if value.connectionFailure { await store.poll() }
-            else { store.error = value.error }
-            let previousError = store.error, previousVisibleError = store.visibleError
-            store.selected = "session"
-            store.drafts["session"] = "Expired input"
-            await store.send()
-            XCTAssertNotNil(store.pendingMessage)
-            try await until { await clock.waiting }
-            store.drafts["session"] = "Newer"
-            await clock.advance()
-            try await until { store.pendingMessage == nil }
-            XCTAssertEqual(store.drafts["session"], "Expired input\n\nNewer")
-            XCTAssertEqual(store.error, previousError, "Expiry must not replace or clear an unrelated error")
-            XCTAssertEqual(store.visibleError, previousVisibleError, "Expiry must not create a notice or expose a connection-only error")
-            await transport.setFailConnections(false)
-            await store.poll()
-            let commands = await transport.commands
-            XCTAssertTrue(commands.isEmpty, "Expired input must not autoplay on the next connection")
+    func testCancellingHeadDuringValidationKeepsOtherRowsAndTheirOriginalTarget() async throws {
+        let transport = ActionReadinessTransport(), store = try makeStore(transport)
+        await ready(store, transport, snapshot: snapshot(operation: "original"))
+        await store.suspend()
+        for text in ["Cancel", "Keep", "Last"] {
+            store.drafts["session"] = text
+            store.beginSend()
         }
+        let head = try XCTUnwrap(store.pendingMessage)
+        store.selected = "other"
+        await transport.hold("GET", sync)
+        await store.connect()
+        try await until { await transport.waiting("GET", self.sync) }
+        store.selected = "session"
+        store.cancelPendingMessage(rowID: head.rowID)
+        store.selected = "other"
+        await transport.release("GET", sync)
+        try await until { await transport.commands.count == 2 }
+        let commands = await transport.commands
+        XCTAssertEqual(commands.map(\.path), [steer, steer])
+        XCTAssertEqual(commands.map { $0.body?["text"].string }, ["Keep", "Last"])
+        XCTAssertEqual(commands.map { $0.body?["operationID"].string }, ["original", "original"])
+        XCTAssertEqual(store.drafts["session"], "Cancel")
     }
 
-    func testPermissionChangesPatchOnlyTheDisplayedIdleSessionAndReadBackMetadata() async throws {
+    func testOfflineQueueValidatesHeadAndNeverSteersAReplacementOperation() async throws {
+        let transport = ActionReadinessTransport(), store = try makeStore(transport)
+        store.selected = "session"
+        for text in ["Turn", "Follow-up", "Another"] {
+            store.drafts["session"] = text
+            store.beginSend()
+        }
+        await transport.hold("POST", turns)
+        await store.connect()
+        try await until { await transport.waiting("POST", self.turns) }
+        await transport.setSnapshot(snapshot(operation: "replacement"))
+        await transport.release("POST", turns)
+        try await until { !store.hasPendingCommands && store.pendingMessage == nil }
+        XCTAssertEqual(store.drafts["session"], "Follow-up\n\nAnother")
+        let commands = await transport.commands
+        XCTAssertEqual(commands.map(\.path), [turns])
+    }
+
+    func testPermissionChangesPatchOnlyTheDisplayedSessionAndReadBackMetadata() async throws {
         let transport = ActionReadinessTransport(), store = try makeStore(transport)
         let original = ToolPermissions(disabled: ["shell"], ask: ["edit_file", "generate_image"], autoApprove: true)
         var updated = original
@@ -981,7 +977,13 @@ actor ActionBufferClock {
         XCTAssertEqual(ToolPermissions(snapshot: store.snapshot), updated)
         await transport.setSnapshot(snapshot(operation: "op"))
         try await store.refresh()
-        XCTAssertFalse(store.canEditPermissions("session"))
+        XCTAssertTrue(store.canEditPermissions("session"))
+        let liveOriginal = ToolPermissions(snapshot: store.snapshot)
+        await store.savePermissions(updated, for: "session", replacing: liveOriginal) { saved = true }
+        let liveCommands = await transport.commands
+        XCTAssertEqual(liveCommands.map(\.key), Array(repeating: "PATCH /v1/conversations/session", count: 2))
+        XCTAssertEqual(liveCommands.last?.body, updated.patch)
+        XCTAssertTrue(store.canStop)
     }
 
     func testApprovalChoicesSendBothFlagsAndRefreshRememberedPermissions() async throws {
