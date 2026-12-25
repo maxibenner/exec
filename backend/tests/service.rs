@@ -1948,16 +1948,125 @@ async fn session_tool_selection_create_patch_metadata_and_validation() {
     );
     f.client.submit(id, "hold").await.unwrap();
     entered.cancelled().await;
+    let live = f
+        .client
+        .call(
+            "PATCH",
+            &path,
+            Some(json!({"disabledTools":[], "askTools":[]})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(live["metadata"]["disabledTools"], json!([]));
+    assert_eq!(live["metadata"]["askTools"], json!([]));
+    f.service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_ask_changes_apply_to_later_calls_without_answering_a_prompt() {
+    let entered = CancellationToken::new();
+    let release = CancellationToken::new();
+    let (ready, proceed) = (entered.clone(), release.clone());
+    let provider = FakeProvider::new(vec![
+        script(move |_| {
+            Box::pin(async_stream::try_stream! {
+                ready.cancel();
+                proceed.cancelled().await;
+                yield call("pending");
+                yield call("later");
+                yield ProviderEvent::Done;
+            })
+        }),
+        answer(),
+    ]);
+    let f = setup(
+        provider,
+        vec![tool(None, |ctx| async move { Ok(ctx.call_id) })],
+    )
+    .await;
+    let c = f
+        .client
+        .create("fake", f.root.path().to_str().unwrap())
+        .await
+        .unwrap();
+    let path = format!("/v1/conversations/{}", c.id);
+    f.client.submit(&c.id, "act").await.unwrap();
+    entered.cancelled().await;
+    f.client
+        .call("PATCH", &path, Some(json!({"askTools":["change"]})))
+        .await
+        .unwrap();
+    release.cancel();
+    let pending = until_api(&f.client, &c.id, |s| s.approval.is_some())
+        .await
+        .approval
+        .unwrap();
+    assert_eq!(pending.call.id, "pending");
+    f.client
+        .call("PATCH", &path, Some(json!({"askTools":[]})))
+        .await
+        .unwrap();
     assert_eq!(
-        f.client
-            .call(
-                "PATCH",
-                &path,
-                Some(json!({"disabledTools":[], "askTools":[]}))
-            )
-            .await
-            .unwrap_err(),
-        Error::Api(409)
+        f.client.get(&c.id).await.unwrap().approval.as_ref(),
+        Some(&pending)
+    );
+    f.client
+        .approve(&c.id, &pending.operation_id, &pending.id, false)
+        .await
+        .unwrap();
+    let done = terminal(&f.client, &c.id).await;
+    assert_eq!(done.metadata.ask_tools, Some(vec![]));
+    tool_result(&done, "pending", ToolOutcome::Denied);
+    assert_eq!(
+        tool_result(&done, "later", ToolOutcome::Completed).0,
+        "later"
     );
     f.service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_edit_approval_cannot_grant_newly_required_read_access() {
+    let profile = directory();
+    let provider = FakeProvider::new(vec![
+        response(vec![
+            edit("edit", SESSION, "note.txt", "new", "", "private"),
+            ProviderEvent::Done,
+        ]),
+        answer(),
+    ]);
+    let (service, client) = file_service(profile.path(), provider, false).await;
+    let created = client
+        .call(
+            "POST",
+            "/v1/conversations",
+            Some(json!({"model":"fake","workspace":null})),
+        )
+        .await
+        .unwrap();
+    let id = created["id"].as_str().unwrap();
+    client.submit(id, "edit").await.unwrap();
+    let pending = until_api(&client, id, |s| s.approval.is_some())
+        .await
+        .approval
+        .unwrap();
+    let path = format!("/v1/conversations/{id}");
+    client
+        .call("PATCH", &path, Some(json!({"askTools":["read_file"]})))
+        .await
+        .unwrap();
+    client
+        .approve(id, &pending.operation_id, &pending.id, true)
+        .await
+        .unwrap();
+    let done = terminal(&client, id).await;
+    tool_result(&done, "edit", ToolOutcome::NotExecuted);
+    assert!(
+        !profile
+            .path()
+            .join("sessions")
+            .join(id)
+            .join("note.txt")
+            .exists()
+    );
+    service.close().await.unwrap();
 }

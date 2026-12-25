@@ -94,6 +94,7 @@ fn reserve_decision(remaining: &mut Option<usize>) -> Result<bool> {
 struct Decision {
     calls: Vec<ToolCall>,
     offered: HashSet<String>,
+    policy: SessionMetadata,
     needs_continuation: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -105,6 +106,7 @@ enum Consent {
 }
 struct Pending {
     approval: Approval,
+    policy: SessionMetadata,
     requested: Vec<String>,
     decision: oneshot::Sender<Consent>,
 }
@@ -820,7 +822,11 @@ impl Conversation {
             let mut state = conversation.state();
             state.updating = false;
             if saved.is_ok() {
+                let previous = state.record.metadata.clone();
                 edit(&mut state.record);
+                if !previous.same_tool_selection(&state.record.metadata) {
+                    std::mem::take(&mut state.investigation_epoch).cancel();
+                }
             } else {
                 state.storage_failed();
             }
@@ -855,7 +861,7 @@ impl Conversation {
         Ok(self.snapshot())
     }
 
-    /// Tool policy uses the same idle-only, durable boundary as session settings.
+    /// Change future tool decisions without interrupting an active turn or answering a prompt.
     pub async fn update_disabled_tools(
         self: &Arc<Self>,
         disabled_tools: Vec<String>,
@@ -870,19 +876,31 @@ impl Conversation {
         if disabled_tools.is_none() && ask_tools.is_none() {
             return Err(Error::Invalid("Expected a tool selection."));
         }
-        self.mutate_record(move |record| {
-            if record.metadata.parent.is_some() {
-                return Err(Error::Invalid(
-                    "Sub-agents inherit their parent's tool selection.",
-                ));
+        if self.parent().is_some() {
+            return Err(Error::Invalid(
+                "Sub-agents inherit their parent's tool selection.",
+            ));
+        }
+        // Validate once before reserving a save. Replay only the supplied lists:
+        // a concurrent approval can remember a decision on the other list.
+        let set_disabled = disabled_tools.is_some();
+        let mut selection = SessionMetadata::default();
+        selection.apply_tool_selection(disabled_tools, ask_tools, |name| {
+            self.tools.contains_key(name)
+        })?;
+        self.update_live_fields(move |record| {
+            if set_disabled {
+                record
+                    .metadata
+                    .disabled_tools
+                    .clone_from(&selection.disabled_tools);
             }
-            record
-                .metadata
-                .apply_tool_selection(disabled_tools, ask_tools, |name| {
-                    self.tools.contains_key(name)
-                })
+            if selection.ask_tools.is_some() {
+                record.metadata.ask_tools.clone_from(&selection.ask_tools);
+            }
         })
-        .await
+        .await?;
+        Ok(self.snapshot())
     }
     /// Query actual executors, including child restrictions, without consulting the
     /// deny-list or changing the record. Supplied settings preview the client's choice.
@@ -911,9 +929,8 @@ impl Conversation {
             capture_preview,
         );
         context.session_dir = self.session_dir();
-        context.shell_enabled = self.tools.contains_key("shell")
-            && record.metadata.tool_enabled("shell")
-            && !record.metadata.asks("shell");
+        context.shell_enabled =
+            self.tools.contains_key("shell") && record.metadata.unrestricted_shell();
         context
     }
     fn turn_context(&self, record: &ConversationRecord, cancel: &CancellationToken) -> ToolContext {
@@ -1842,7 +1859,9 @@ impl Conversation {
             return false;
         }
         if let Some(pending) = s.pending.take() {
-            if remember == Some(true) {
+            // An answer to an old prompt still decides this call, but must not
+            // change a newer selection (including newly grouped Ask entries).
+            if remember == Some(true) && pending.policy.same_tool_selection(&s.record.metadata) {
                 s.record.metadata.remember(&pending.requested, approved);
             }
             let decision = match (approved, remember) {
@@ -1926,6 +1945,9 @@ impl Conversation {
     async fn checkpoint(&self, terminal: Option<OperationState>) -> Result<()> {
         // The runner and live mutations share ordered, fresh snapshots.
         let _checkpoint = self.checkpoint_lock.lock().await;
+        self.checkpoint_locked(terminal).await
+    }
+    async fn checkpoint_locked(&self, terminal: Option<OperationState>) -> Result<()> {
         let snapshot = {
             let s = self.state();
             if s.storage_error.is_some() {
@@ -2179,13 +2201,12 @@ impl Conversation {
         inspections: Inspections,
         answer_only: bool,
     ) -> Result<Decision> {
-        let (mut request, media, index, mut known) = {
+        let (media, index, mut known) = {
             let mut s = self.state();
             // Include input accepted during compaction too. This lock establishes
             // which instructions belong to the response that is about to start.
             self.inject_pending_input(&mut s);
             let end = s.record.messages.len();
-            let request = self.turn_request(&s.record, end, cancel, answer_only);
             let from = s.active.as_ref().unwrap().unrequested_from;
             let mut media = ReplayMedia::snapshot(&s.record, end, from)?;
             media.inspections = inspections;
@@ -2208,7 +2229,7 @@ impl Conversation {
                 status: MessageStatus::Streaming,
             });
             self.changed(&s, index);
-            (request, media, index, known)
+            (media, index, known)
         };
         let mut metadata = None;
         let response: Result<Decision> = async {
@@ -2216,8 +2237,22 @@ impl Conversation {
             check_cancel(cancel)?;
             self.diagnostic(DiagnosticEvent::ResponseStarted, Some(index), None)
                 .await;
-            self.resolve_media(&mut request, &media, false).await?;
-            check_cancel(cancel)?;
+            // A live edit can commit during the checkpoint or media lookup.
+            // Bind the schemas, media projection and authority to the same selection.
+            let (request, policy) = loop {
+                let (mut request, policy) = {
+                    let s = self.state();
+                    (
+                        self.turn_request(&s.record, index, cancel, answer_only),
+                        s.record.metadata.clone(),
+                    )
+                };
+                self.resolve_media(&mut request, &media, false).await?;
+                check_cancel(cancel)?;
+                if policy.same_tool_selection(&self.state().record.metadata) {
+                    break (request, policy);
+                }
+            };
             let offered: HashSet<_> = request.tools.iter().map(|d| d.name.clone()).collect();
             let mut stream = self.provider.stream(request);
             let mut calls = vec![];
@@ -2325,6 +2360,7 @@ impl Conversation {
                         return Ok(Decision {
                             calls,
                             offered,
+                            policy,
                             needs_continuation,
                         });
                     }
@@ -2370,7 +2406,8 @@ impl Conversation {
         &self,
         call: &ToolCall,
         description: String,
-        requested: Vec<String>,
+        requested: &[String],
+        policy: &SessionMetadata,
         details: Option<ToolDetails>,
         cancel: &CancellationToken,
     ) -> Result<Consent> {
@@ -2396,7 +2433,8 @@ impl Conversation {
             let approval_id = Some(approval.id.clone());
             s.pending = Some(Pending {
                 approval,
-                requested,
+                policy: policy.clone(),
+                requested: requested.to_vec(),
                 decision: send,
             });
             self.set_state(&mut s, OperationState::AwaitingApproval);
@@ -2443,8 +2481,8 @@ impl Conversation {
             let mut outcome = ToolOutcome::NotExecuted;
             let mut details = None;
             let mut text = "Not executed: operation interrupted.".to_string();
-            // Once preparation starts, only Stop or an approval decision can interrupt
-            // this action. Close the rest of the batch in order before promoting input.
+            // Steering does not interrupt preparation. Close the rest of the
+            // batch in order before promoting input.
             redirected |= !self.state().record.pending_input.is_empty();
             if !cancel.is_cancelled() {
                 if redirected {
@@ -2454,23 +2492,36 @@ impl Conversation {
                 } else if let Some(tool) = self.tools.get(&call.name) {
                     let mut started = false;
                     let action = AssertUnwindSafe(async {
-                        // Tools resolve paths against the session and workspace. Do not
-                        // rebuild a list of the entire turn's attachments for each call.
-                        let mut context = self.turn_context(&self.state().record, cancel);
-                        context.call_id.clone_from(&call.id);
                         let unavailable = || {
                             (
                                 ToolOutcome::NotExecuted,
                                 "Tool is currently unavailable. Nothing was executed.".to_owned(),
                             )
                         };
-                        if !self.tool_enabled(&self.state().record, &call.name, &context) {
+                        // An offer bounds secondary permissions and path access too.
+                        // Newly enabled capabilities need a fresh model request.
+                        if Access::for_call(&decision.policy, call).is_none() {
                             return Ok(unavailable());
                         }
-                        let Some(mut access) =
-                            Access::for_call(&self.state().record.metadata, call)
-                        else {
-                            return Ok(unavailable());
+                        let (context, policy, mut access) = {
+                            let s = self.state();
+                            let mut context = self.turn_context(&s.record, cancel);
+                            context.shell_enabled &= decision.policy.unrestricted_shell();
+                            context.call_id.clone_from(&call.id);
+                            if !self.tool_enabled(&s.record, &call.name, &context) {
+                                return Ok(unavailable());
+                            }
+                            let Some(access) = Access::for_call(&s.record.metadata, call) else {
+                                return Ok(unavailable());
+                            };
+                            (context, s.record.metadata.clone(), access)
+                        };
+                        let authorized = |access: &Access| {
+                            let s = self.state();
+                            self.tool_enabled(&s.record, &call.name, &context)
+                                && (!context.shell_enabled
+                                    || s.record.metadata.unrestricted_shell())
+                                && access.covers(&s.record.metadata, call)
                         };
                         let denied = || {
                             (
@@ -2480,11 +2531,16 @@ impl Conversation {
                         };
                         if access.before_prepare {
                             let description = access.description(call, None);
-                            let requested = std::mem::take(&mut access.requested);
-                            if self.ask(call, description, requested, None, cancel).await?
+                            if self
+                                .ask(call, description, &access.requested, &policy, None, cancel)
+                                .await?
                                 == Consent::Denied
                             {
                                 return Ok(denied());
+                            }
+                            // Preparation itself may read private data.
+                            if !authorized(&access) {
+                                return Ok(unavailable());
                             }
                         }
                         let prepared = tool
@@ -2493,6 +2549,17 @@ impl Conversation {
                         check_cancel(cancel)?;
                         let legacy = {
                             let s = self.state();
+                            if !access.before_prepare {
+                                let Some(current) = Access::for_call(&s.record.metadata, call)
+                                else {
+                                    return Ok(unavailable());
+                                };
+                                for name in current.requested {
+                                    if !access.requested.contains(&name) {
+                                        access.requested.push(name);
+                                    }
+                                }
+                            }
                             s.record.metadata.ask_tools.is_none()
                                 && !s
                                     .record
@@ -2504,10 +2571,12 @@ impl Conversation {
                         };
                         let description = if legacy {
                             prepared.approval().map(|message| {
-                                access.requested.push(call.name.clone());
+                                access
+                                    .requested
+                                    .push(permission_name(&call.name).to_owned());
                                 message.to_owned()
                             })
-                        } else if access.requested.is_empty() {
+                        } else if access.before_prepare || access.requested.is_empty() {
                             None
                         } else {
                             Some(access.description(call, prepared.approval()))
@@ -2518,7 +2587,8 @@ impl Conversation {
                                 .ask(
                                     call,
                                     description,
-                                    access.requested,
+                                    &access.requested,
+                                    &policy,
                                     prepared.details(),
                                     cancel,
                                 )
@@ -2538,11 +2608,14 @@ impl Conversation {
                             _ = cancel.cancelled() => return Err(Error::Cancelled),
                             guard = self.file_boundary.lock() => guard,
                         };
-                        // Capability can change while preparing or waiting for approval.
-                        if !self.tool_enabled(&self.state().record, &call.name, &context) {
+                        // Serialize the final permission check and durable intent with
+                        // live saves. No policy can publish in between them.
+                        let checkpoint = self.checkpoint_lock.lock().await;
+                        check_cancel(cancel)?;
+                        if !authorized(&access) {
                             return Ok(unavailable());
                         }
-                        if legacy_grant {
+                        if legacy_grant && self.state().record.metadata.ask_tools.is_none() {
                             prepared.approval_granted()?;
                         }
                         {
@@ -2563,13 +2636,14 @@ impl Conversation {
                             s.record.resources.extend(resources);
                             s.record.executing_tool_id = Some(call.id.clone());
                         }
-                        self.checkpoint(None).await?;
+                        self.checkpoint_locked(None).await?;
                         check_cancel(cancel)?;
                         {
                             let mut s = self.state();
                             started = true;
                             s.active_tool = Some(call.id.clone());
                         }
+                        drop(checkpoint);
                         // Poll once before announcing entry: Rust async functions are lazy.
                         let mut execution =
                             AssertUnwindSafe(prepared.execute_output()).catch_unwind();

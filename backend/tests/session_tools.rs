@@ -294,41 +294,88 @@ async fn failed_response_checkpoint_prevents_inference_without_retry() {
 }
 
 #[tokio::test]
-async fn selection_is_immutable_during_inference_and_pending_approval() {
+async fn live_selection_bounds_inflight_calls_and_refreshes_the_next_offer() {
     let entered = CancellationToken::new();
-    let c = conversation(
-        FakeProvider::new(vec![waiting(entered.clone())]),
-        vec![Probe::new()],
+    let release = CancellationToken::new();
+    let (ready, proceed) = (entered.clone(), release.clone());
+    let provider = FakeProvider::new(vec![
+        script(move |_| {
+            Box::pin(async_stream::try_stream! {
+                ready.cancel();
+                proceed.cancelled().await;
+                yield call("revoked");
+                yield named_call("read_file", "not-offered");
+                yield named_call("edit_file", "read-not-offered");
+                yield ProviderEvent::Done;
+            })
+        }),
+        response(vec![named_call("edit_file", "fresh"), ProviderEvent::Done]),
+        answer(),
+    ]);
+    let change = Probe::new();
+    let read = Probe::named("read_file");
+    let edit = Probe::named("edit_file");
+    let mut opts = options(
+        provider.clone(),
+        vec![change.clone(), read.clone(), edit.clone()],
     );
-    let run = c.submit("hold".into()).unwrap();
-    entered.cancelled().await;
-    assert_eq!(
-        c.update_disabled_tools(vec!["change".into()])
-            .await
-            .unwrap_err(),
-        Error::Busy
-    );
-    assert!(c.snapshot().metadata.disabled_tools.is_empty());
-    c.cancel(&run.operation_id);
-    complete(run).await;
-
-    let c = conversation(
-        FakeProvider::new(vec![
-            response(vec![call("approval"), ProviderEvent::Done]),
-            answer(),
-        ]),
-        vec![Probe::new()],
-    );
+    opts.metadata.disabled_tools = vec!["read_file".into()];
+    opts.metadata.ask_tools = Some(vec![]);
+    let c = Conversation::new(opts, None).unwrap();
     let run = c.submit("act".into()).unwrap();
-    approval(&c).await;
+    entered.cancelled().await;
+    c.update_disabled_tools(vec!["change".into()])
+        .await
+        .unwrap();
+    release.cancel();
+    assert_eq!(complete(run).await.state, OperationState::Completed);
     assert_eq!(
-        c.update_disabled_tools(vec!["change".into()])
-            .await
-            .unwrap_err(),
-        Error::Busy
+        outcomes(&c),
+        [
+            ToolOutcome::NotExecuted,
+            ToolOutcome::NotExecuted,
+            ToolOutcome::NotExecuted,
+            ToolOutcome::Completed
+        ]
     );
-    c.cancel(&run.operation_id);
-    complete(run).await;
+    assert_eq!(change.preparations.load(Ordering::SeqCst), 0);
+    assert_eq!(read.preparations.load(Ordering::SeqCst), 0);
+    assert_eq!(edit.preparations.load(Ordering::SeqCst), 1);
+    let requests = provider.requests.lock().unwrap();
+    assert!(requests[0].tools.contains(&change.definition()));
+    assert!(!requests[0].tools.contains(&read.definition()));
+    assert!(!requests[1].tools.contains(&change.definition()));
+    assert!(requests[1].tools.contains(&read.definition()));
+}
+
+#[tokio::test]
+async fn disabling_secondary_access_while_prompting_blocks_preparation_or_execution() {
+    for ask in ["read_file", "edit_file"] {
+        let edit = Probe::named("edit_file");
+        let provider = FakeProvider::new(vec![
+            response(vec![named_call("edit_file", "edit"), ProviderEvent::Done]),
+            answer(),
+        ]);
+        let mut opts = options(provider, vec![edit.clone(), Probe::named("read_file")]);
+        opts.metadata.ask_tools = Some(vec![ask.into()]);
+        let c = Conversation::new(opts, None).unwrap();
+        let run = c.submit("act".into()).unwrap();
+        let pending = approval(&c).await;
+        let updated = c
+            .update_disabled_tools(vec!["read_file".into()])
+            .await
+            .unwrap();
+        assert_eq!(updated.approval.as_ref(), Some(&pending));
+        assert!(c.resolve_approval_with_scope(&run.operation_id, &pending.id, true, true));
+        assert_eq!(complete(run).await.state, OperationState::Completed);
+        assert_eq!(outcomes(&c), [ToolOutcome::NotExecuted]);
+        assert_eq!(
+            edit.preparations.load(Ordering::SeqCst),
+            usize::from(ask == "edit_file")
+        );
+        assert_eq!(edit.saved.load(Ordering::SeqCst), 0);
+        assert_eq!(c.snapshot().metadata, updated.metadata);
+    }
 }
 
 #[tokio::test]

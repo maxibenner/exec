@@ -28,6 +28,14 @@ fn label(name: &str) -> &str {
 }
 
 impl SessionMetadata {
+    pub(super) fn same_tool_selection(&self, other: &Self) -> bool {
+        self.disabled_tools == other.disabled_tools && self.ask_tools == other.ask_tools
+    }
+
+    pub(super) fn unrestricted_shell(&self) -> bool {
+        self.tool_enabled("shell") && !self.asks("shell")
+    }
+
     pub(crate) fn asks(&self, name: &str) -> bool {
         self.ask_tools
             .as_ref()
@@ -117,6 +125,12 @@ impl Access {
         // bytes. In that case review the arguments before opening any file.
         access.before_prepare = access.requested.iter().any(|n| READ.contains(&n.as_str()));
         Some(access)
+    }
+
+    // A previous prompt cannot authorize a different, newly required capability.
+    pub fn covers(&self, metadata: &SessionMetadata, call: &ToolCall) -> bool {
+        Self::for_call(metadata, call)
+            .is_some_and(|current| current.requested.iter().all(|n| self.requested.contains(n)))
     }
 
     pub fn description(&self, call: &ToolCall, prepared: Option<&str>) -> String {
