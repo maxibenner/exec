@@ -130,7 +130,7 @@ impl FileStore {
             Err(_) => Err(Error::Storage),
         }
     }
-    pub(crate) async fn fork(&self, from: &str, to: &str) -> Result<()> {
+    pub(crate) async fn fork(&self, from: &str, to: &str, live: bool) -> Result<()> {
         let src = self.session(from)?;
         if !valid_id(to) {
             return Err(Error::Storage);
@@ -138,7 +138,7 @@ impl FileStore {
         let dest = self.root.join(to);
         tokio::task::spawn_blocking(move || {
             fs::DirBuilder::new().mode(0o700).create(&dest)?;
-            if let Err(e) = copy_tree(&src, &dest) {
+            if let Err(e) = copy_tree(&src, &dest, live) {
                 let _ = fs::remove_dir_all(&dest);
                 return Err(Error::Tool(format!("Copy session {}: {e}", src.display())));
             }
@@ -224,7 +224,7 @@ impl FileStore {
 
 /// Session files are never hard-linked across a fork. `fs::copy` uses the
 /// platform copy primitive (including macOS clonefile when available).
-fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+fn copy_tree(from: &Path, to: &Path, live: bool) -> io::Result<()> {
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let src = entry.path();
@@ -232,8 +232,25 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
         let kind = entry.file_type()?;
         if kind.is_dir() {
             fs::DirBuilder::new().mode(0o700).create(&dest)?;
-            copy_tree(&src, &dest)?;
+            copy_tree(&src, &dest, live)?;
             fs::set_permissions(dest, entry.metadata()?.permissions())?;
+        } else if kind.is_file() && live {
+            // Do not chase an actively growing log or block on a replaced FIFO.
+            let input = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(src)?;
+            let metadata = input.metadata()?;
+            if !metadata.is_file() {
+                return Err(io::Error::other("Session file changed during fork"));
+            }
+            let mut output = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(dest)?;
+            io::copy(&mut input.take(metadata.len()), &mut output)?;
+            output.set_permissions(metadata.permissions())?;
         } else if kind.is_file() {
             fs::copy(src, dest)?;
         } else if kind.is_symlink() {

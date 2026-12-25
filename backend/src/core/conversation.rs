@@ -2467,23 +2467,40 @@ impl Conversation {
                         if !self.tool_enabled(&self.state().record, &call.name, &context) {
                             return Ok(unavailable());
                         }
-                        let Some(mut access) = Access::for_call(&self.state().record.metadata, call) else {
+                        let Some(mut access) =
+                            Access::for_call(&self.state().record.metadata, call)
+                        else {
                             return Ok(unavailable());
                         };
-                        let denied = || (ToolOutcome::Denied, "User denied this action. Nothing was executed.".into());
+                        let denied = || {
+                            (
+                                ToolOutcome::Denied,
+                                "User denied this action. Nothing was executed.".into(),
+                            )
+                        };
                         if access.before_prepare {
                             let description = access.description(call, None);
                             let requested = std::mem::take(&mut access.requested);
-                            if self.ask(call, description, requested, None, cancel).await? == Consent::Denied {
+                            if self.ask(call, description, requested, None, cancel).await?
+                                == Consent::Denied
+                            {
                                 return Ok(denied());
                             }
                         }
-                        let prepared = tool.prepare(call.arguments.clone(), context.clone()).await?;
+                        let prepared = tool
+                            .prepare(call.arguments.clone(), context.clone())
+                            .await?;
                         check_cancel(cancel)?;
                         let legacy = {
                             let s = self.state();
                             s.record.metadata.ask_tools.is_none()
-                                && !s.record.configuration.as_ref().unwrap().settings.auto_approve
+                                && !s
+                                    .record
+                                    .configuration
+                                    .as_ref()
+                                    .unwrap()
+                                    .settings
+                                    .auto_approve
                         };
                         let description = if legacy {
                             prepared.approval().map(|message| {
@@ -2497,14 +2514,30 @@ impl Conversation {
                         };
                         let mut legacy_grant = false;
                         if let Some(description) = description {
-                            match self.ask(call, description, access.requested, prepared.details(), cancel).await? {
+                            match self
+                                .ask(
+                                    call,
+                                    description,
+                                    access.requested,
+                                    prepared.details(),
+                                    cancel,
+                                )
+                                .await?
+                            {
                                 Consent::Denied => return Ok(denied()),
                                 Consent::LegacyGrant => legacy_grant = true,
                                 Consent::Approved => {}
                             }
                         }
                         check_cancel(cancel)?;
-                        let _boundary=tokio::select!{biased; _=cancel.cancelled()=>return Err(Error::Cancelled), guard=self.file_boundary.lock()=>guard};
+                        // Serialize entry with a fork's file copy, not the lifetime of a
+                        // command, a wait or a delegated task. Unfinished calls are pruned
+                        // by fork_record until their final result has been recorded.
+                        let boundary = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err(Error::Cancelled),
+                            guard = self.file_boundary.lock() => guard,
+                        };
                         // Capability can change while preparing or waiting for approval.
                         if !self.tool_enabled(&self.state().record, &call.name, &context) {
                             return Ok(unavailable());
@@ -2541,6 +2574,7 @@ impl Conversation {
                         let mut execution =
                             AssertUnwindSafe(prepared.execute_output()).catch_unwind();
                         let first = futures_util::poll!(&mut execution);
+                        drop(boundary);
                         {
                             let s = self.state();
                             self.emit(
@@ -2579,7 +2613,10 @@ impl Conversation {
                         let result = result.unwrap_or(Err(Error::Internal))?;
                         if matches!(call.name.as_str(), INSPECT_MEDIA | "inspect_file")
                             || (call.name == "show_file"
-                                && call.arguments.get("mode").is_some_and(|mode| mode == "inspect"))
+                                && call
+                                    .arguments
+                                    .get("mode")
+                                    .is_some_and(|mode| mode == "inspect"))
                         {
                             media = result.media;
                         }

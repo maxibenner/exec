@@ -419,8 +419,10 @@ Fork copies the session directory, including non-transcript files and subdirecto
 into a new independent directory. The working project remains shared, not copied. The
 fork has its own ID, title and lifetime. It inherits settings, tool selection and settled
 history. An active fork omits unfinished work, pending input and opaque continuation
-state. It does not start inference or replay a command. A conflicting tool execution or
-upload can return 409 rather than race the copy. A copy failure is not a successful fork.
+state. It does not start inference or replay a command. A running tool stays with the source;
+the next tool waits until the copy completes. Session files are copied as they exist
+during the fork, so an active command's log may be partial. Conflicting uploads or
+settings changes can still return 409. A copy failure is not a successful fork.
 
 With `{}`, a fork inherits the source's current settings, not the library defaults.
 To apply pending edits on the first save of the fork, supply only the changed fields:

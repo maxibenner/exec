@@ -1311,27 +1311,29 @@ impl AgentManager {
         tools: Vec<Arc<dyn Tool>>,
         overrides: Option<ForkOverrides>,
     ) -> Result<Arc<Conversation>> {
-        let (mut record, source, reservation, files) = {
+        // Wait only for tool entry or another copy. Never hold the catalog
+        // across the await; recheck source identity and reservations afterwards.
+        let source = self.get(id)?;
+        let boundary = source.file_boundary.clone().lock_owned().await;
+        let (mut record, reservation, files, live) = {
             let mut catalog = self.catalog.lock().unwrap();
             if catalog.closed || catalog.blocks_sessions() || catalog.mutating.contains(id) {
                 return Err(Error::Busy);
             }
-            let source = catalog
+            if !catalog
                 .conversations
                 .get(id)
-                .ok_or(Error::ConversationNotFound)?
-                .clone();
-            let boundary = source
-                .file_boundary
-                .clone()
-                .try_lock_owned()
-                .map_err(|_| Error::Busy)?;
+                .is_some_and(|c| Arc::ptr_eq(c, &source))
+            {
+                return Err(Error::ConversationNotFound);
+            }
+            let live = source.busy();
             let record = source.fork_record()?;
-            // Inference can continue, but the next effect cannot cross this copy.
+            // An already-running tool continues, but the next tool cannot start during the copy.
             let reservation = (source.reserve_clear()?, boundary);
             catalog.forking += 1;
             catalog.mutating.insert(record.id.clone());
-            (record, source, reservation, catalog.files.clone())
+            (record, reservation, catalog.files.clone(), live)
         };
         let manager = self.clone();
         tokio::spawn(async move {
@@ -1351,7 +1353,7 @@ impl AgentManager {
                 // Construction validates the merged settings and metadata before the first save.
                 let conversation = Conversation::new(options, Some(record))?;
                 if let Some(files) = files {
-                    files.fork(&source.id, &conversation.id).await?;
+                    files.fork(&source.id, &conversation.id, live).await?;
                 }
                 drop(reservation);
                 manager.save_conversation(conversation).await
