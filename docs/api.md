@@ -1,6 +1,6 @@
 # Agent HTTP service — API v1
 
-The HTTP API owns session configuration and deletion. New conversations default to auto-approval; clients requiring individual approvals must explicitly request manual mode. The service owns the manager, provider, tools, approvals and JSON persistence; clients never run another agent loop. The Swift app launches the bundled backend and consumes this API.
+The HTTP API owns session configuration and deletion. New conversations inherit capability permissions from the library unless overridden. The service owns the manager, provider, tools, approvals and JSON persistence; clients never run another agent loop. The Swift app launches the bundled backend and consumes this API.
 
 ## Standalone startup and credentials
 
@@ -322,8 +322,8 @@ The server bounds TCP connections to 64 and separately admits at most 64 non-GET
 | GET | `/v1/models` | Neutral model array: `id`, `name`, optional `contextWindow`, `maxOutputTokens`, `acceptsImages`, `acceptsAudio` and [effort metadata](#effort-provider-context-and-token-usage) |
 | POST | `/v1/tools/availability` | `{names:[string],conversationID?:string,captureFrontendID?:string|null,model:string,searchModel?:string|null}` → object keyed by requested names, each `{available:boolean,reason?:string}` |
 | GET | `/v1/conversations` | Non-temporary summaries, omitting `messages`, `approval`, `responseGap`, and `generatingToolArguments` |
-| POST | `/v1/conversations` | `{model,workspace,settings?,disabledTools?:[string],temporary?:boolean}` → `201 ConversationSnapshot`, after durable creation |
-| PATCH | `/v1/conversations/:id` | `{disabledTools:[string]}` → `200 ConversationSnapshot`, after durable idle-only replacement |
+| POST | `/v1/conversations` | `{model,workspace,settings?,disabledTools?:[string],askTools?:[string],temporary?:boolean}` → `201 ConversationSnapshot`, after durable creation |
+| PATCH | `/v1/conversations/:id` | `{disabledTools?:[string],askTools?:[string]}` → `200 ConversationSnapshot`, after durable idle-only replacement |
 | PUT | `/v1/conversations/:id/settings` | `{systemPrompt,autoApprove}` → `200 ConversationSnapshot`, after durable idle-only replacement |
 | PUT | `/v1/conversations/:id/auto-approve` | `{"autoApprove":boolean}` → `200 {"autoApprove":boolean}`; authenticated local only, works during a turn |
 | GET | `/v1/conversations/:id` | `ConversationSnapshot` |
@@ -332,7 +332,7 @@ The server bounds TCP connections to 64 and separately admits at most 64 non-GET
 | PUT | `/v1/conversations/:id/model` | `{model}` → saved idle snapshot |
 | PUT | `/v1/conversations/:id/workspace` | `{workspace}` → saved idle snapshot, only before the first accepted turn; otherwise 409 |
 | POST | `/v1/conversations/:id/clear` | `{}` → `200 ConversationSnapshot`, after cancellation, settlement and durable context/transcript reset in the same session |
-| POST | `/v1/conversations/:id/fork` | `{model?,systemPrompt?,effort?,searchModel?,disabledTools?,investigation?:{quote,query,answer}}` → `201` independent saved snapshot, including during an active turn |
+| POST | `/v1/conversations/:id/fork` | `{model?,systemPrompt?,effort?,searchModel?,disabledTools?,askTools?,investigation?:{quote,query,answer}}` → `201` independent saved snapshot, including during an active turn |
 | DELETE | `/v1/conversations/:id` | No body → `200 {deleted:true}` after cancelling and settling active work, then durably deleting the session and descendants; conflicting mutations return 409 |
 | GET | `/v1/conversations/:id/events` | Live NDJSON |
 | POST | `/v1/conversations/:id/turns` | `{text,images?,files?:[assetID],audio?:[assetID],pasteRanges?}` → `202 {operationID,messageID}` for the newly submitted user message |
@@ -340,7 +340,7 @@ The server bounds TCP connections to 64 and separately admits at most 64 non-GET
 | POST | `/v1/conversations/:id/steer` | `{operationID,text,images?,files?:[assetID],audio?:[assetID],pasteRanges?}` → `202 {operationID,messageID}` |
 | POST | `/v1/conversations/:id/cancel-input` | `{operationID,messageID}` → `200 {messageID}` after checkpointing the removal |
 | POST | `/v1/conversations/:id/cancel` | `{operationID}` → `202 {accepted:true,operationID}` |
-| POST | `/v1/conversations/:id/approvals` | `{operationID,approvalID,approved:boolean}` → `{resolved:true}` |
+| POST | `/v1/conversations/:id/approvals` | `{operationID,approvalID,approved:boolean,remember?:boolean}` → `{resolved:true}` |
 
 `pasteRanges` is optional display metadata on user messages, including `pendingInput`.
 Each `{start,length}` marks a compact paste by UTF-8 byte offset and byte count in `text`.
@@ -424,7 +424,7 @@ upload can return 409 rather than race the copy. A copy failure is not a success
 
 With `{}`, a fork inherits the source's current settings, not the library defaults.
 To apply pending edits on the first save of the fork, supply only the changed fields:
-`model` and `systemPrompt` are strings, `disabledTools` is a list of tool names, and
+`model` and `systemPrompt` are strings, `disabledTools` and `askTools` are lists of tool names, and
 `effort` and `searchModel` each accept a string or `null` to clear. Omitted fields keep
 their source values at the time of the fork. Auto mode always inherits the live policy;
 it is not an override. A model override clears the copied token usage. No override
@@ -456,7 +456,7 @@ requires `application/json` with exactly one boolean `autoApprove` field, and re
 `200` with the saved flag. It uses the authenticated local API and is not available over
 remote access. It does not change library defaults or other settings.
 
-The new mode takes effect after the save succeeds. Each prepared tool call reads the mode
+This legacy mode only controls sessions without `metadata.askTools`. It takes effect after the save succeeds. Each prepared tool call reads the mode
 at its own authorization decision, including later calls in the same batch. An approval
 already required by that decision remains manual: resolve it once with the exact
 `operationID` and `approvalID`. Calls already authorized are not interrupted or prompted
@@ -617,60 +617,34 @@ model/session/frontend/backend. Tool selection writes must not clear the availab
 
 ## Per-session tool selection
 
-Snapshots and catalog metadata include `metadata.disabledTools:[string]`, defaulting to
-`[]`. Older saved sessions and clients' snapshots may omit the field; absence means no
-tools are disabled. This is session policy, not a shared library default or approval mode.
+Settings → Permissions sets defaults for new sessions. Session menus edit only that conversation.
 
-- Library configuration includes `defaultDisabledTools:[string]`, initially `["shell"]`
-  (also when absent from older libraries). `PATCH /v1/library` updates these defaults for
-  future sessions only; existing sessions retain their saved selection. Explicit `[]`
-  enables all tools by default. Defaults retain names of temporarily unavailable tools.
-- Creation accepts optional top-level `disabledTools`; omission inherits the library
-  defaults, while `[]` explicitly enables every otherwise available tool. The selection
-  is copied and persisted with the new conversation; `null` is invalid.
-- `PATCH /v1/conversations/:id` requires `{disabledTools:[string]}` and replaces the whole
-  set, rather than adding/removing individual names. Send `[]` to re-enable all tools.
-  Success returns the saved snapshot. Updates are idle-only; active operations or a
-  blocked storage state return 409. Unknown names and duplicate entries return 400.
-- The runner sends the enabled, available tool schemas in stable name order. An empty set
-  is valid. It checks both the exact offer and current capability before preparing a call;
-  a tool that became available after inference cannot run on that response.
-- Tool definitions supply tool-specific instructions. The built-in prompt supplies user and
-  project instructions, directories and cross-cutting trust and interruption guidance.
-  There is no second enabled-tool catalog in new requests. Changing selection does not
-  erase existing calls, results, approvals or provider history.
-- Sub-agents inherit their parent's selection and cannot change it (PATCH returns 400).
-  Forks copy the selection but can change it independently. Both survive save/reload.
-  New macOS conversations copy the defaults from Settings → Tools, initially all enabled
-  except Shell. Later per-session edits affect only that session.
+| Capability | Tools | Standard |
+| --- | --- | --- |
+| Read files | `list_files`, `read_file`, `search_text`, local `inspect_media` | Allow |
+| Edit files | `edit_file` | Ask |
+| Browse the web | `web_search`, `fetch_content`, remote sources | Allow |
+| Live previews | `show_file` in show or inspect mode | Ask |
+| Generate images | `generate_image` | Ask |
+| Screen recording | `take_screenshot` including listing windows | Ask |
+| Terminal | `shell` | Off |
+
+Read only allows just the first and third rows. Autonomous allows everything except screen recording (Ask) and Terminal (Off). `annotate_screen` requires a connected display but never a capture grant. It cannot read the screen. `delegate` and `wait` are not shown in the menu.
+
+- Library defaults use `defaultDisabledTools` and `defaultAskTools`. Creation and forks accept `disabledTools` and `askTools`. Both are arrays of tool names. Session snapshots return these under `metadata`. The legacy `inspect_file` name maps to `show_file`.
+- PATCH the session with either or both lists while idle. Each supplied list replaces its previous value, including `[]`. Disabled takes priority over Ask. A tool not listed is allowed if available. Policy does not grant OS permission, install a tool or connect a provider. Delegated children inherit permissions; forks start with a copy.
+- Legacy sessions without `askTools` use `settings.autoApprove`. For old clients, explicitly supplying creation `settings` without `askTools` also selects legacy behavior. New clients sending `settings` should send `askTools` too.
+- A call can require multiple permissions. For example, using a local image as a reference requires file access as well as generation. Remote sources require web access. If any required permission is Off the action is blocked. Ask permissions are combined into one prompt. If reading would itself require approval, review occurs before preparation, so no file diff is available yet.
+- POST the exact `operationID` and `approvalID` with `approved:true,remember:false` for **Allow once**, `true,true` for **Allow for session**, or `false,true` for **Always deny**. A remembered decision changes the requested Ask permissions to Allow or Off in this session, including for later calls in the same batch. The approval ID remains single-use. Older clients may omit `remember` for legacy behavior.
+- Permissions are not a sandbox. Terminal commands run with host OS permissions. Live pages can execute scripts, read the served folder and contact external servers.
 
 The macOS selector stays editable during generation, approvals, cancellation and configuration
-saves. Checkboxes reflect the latest local choice immediately, with no pending badge or queue
+saves. Pickers reflect the latest local choice immediately, with no pending badge or queue
 indicator. The existing configuration drain saves only the final desired set once the active
 operation settles, before the next command or turn. Streaming snapshots do not overwrite local
 choices; toggling back to the saved set requires no write. The current operation (including
 steered input and delegated work) keeps its original selection. Save failures remain visible
 and block further writes until reconciliation, rather than silently retrying.
-
-The bundled app's tool names are `list_files`, `read_file`, `search_text`, `edit_file`,
-`shell`, `web_search`, `fetch_content`, `generate_image`, `inspect_file`, `inspect_media`, `show_file`, `take_screenshot`,
-`delegate`, and `wait`.
-Names are exact and case-sensitive; a custom backend accepts only its registered tools.
-Enabling a tool does not install it, connect a provider, bypass approval, or grant screen
-access. Screenshot use still requires a bound native adapter and OS permission. Tool
-selection is not an OS sandbox: for example, leaving `shell` enabled still permits approved
-shell file operations even if `edit_file` is disabled.
-
-### Quick guide
-
-In the macOS app, choose tools at any time; changes made during work apply to the next turn.
-Direct API clients update selection while idle. To keep browsing available but disable shell
-commands and direct edits, create with
-`{"model":"deepseek/test","workspace":"/absolute/workspace","disabledTools":["shell","edit_file"]}`
-(using an available model and existing workspace). Later PATCH that conversation with
-`{"disabledTools":["edit_file"]}` to restore shell, or `{"disabledTools":[]}` to restore all
-tools. Read `metadata.disabledTools` from the returned snapshot to display the saved choice.
-Auto/manual approval remains a separate setting.
 
 During execution the chat indicator shows the current action. Shell activity uses the
 call’s description, or “Running shell command” when omitted. A provider response gap
@@ -711,11 +685,11 @@ site root. Forks preserve custom styles. Reopening does not overwrite or restore
 ### Publish or inspect
 
 ```json
-{"path":"$SESSION/deck/index.html"}
+{"mode":"show","path":"$SESSION/deck/index.html"}
 ```
 
-Pass this to `show_file` to publish or to `inspect_file` to privately sample the same
-live target. These tools share the Show File permission. A directory selects `index.html`.
+Use `show_file` with `mode:"show"` to publish or `mode:"inspect"` to privately sample the same
+live target in a packaged macOS build. Legacy calls without a mode publish. A directory selects `index.html`.
 A local `root` may name an enclosing directory when the project shares resources across
 folders. `show_file` also accepts `preferred_height`, an initial viewport hint. No title,
 summary, revision, source manifest, injected event listeners or separate draft tool is needed.
@@ -774,7 +748,7 @@ While waiting, `operation.state` remains `running`, `activeToolCallID` identifie
 
 ## Approval without a connected client
 
-In manual mode, an action remains `awaiting_approval` until an explicit matching approval/denial or cancellation. There is no automatic expiry or requirement for a client to stay connected. Reconnecting obtains the same pending approval. Service shutdown interrupts pending work; restart clears approvals and never grants or replays them.
+When consent is needed, an action remains `awaiting_approval` until an explicit matching approval/denial or cancellation. There is no automatic expiry or requirement for a client to stay connected. Reconnecting obtains the same pending approval. Service shutdown interrupts pending work; restart clears approvals and never grants or replays them.
 
 ## Streaming contract
 
@@ -1008,7 +982,7 @@ for active forks so continuation is rebuilt from the retained transcript. Existi
 or interrupted transcript entries remain unchanged. Forks copy files. They do not inherit
 live processes, browser instances or transient native permissions.
 
-`GET /v1/library` returns `automaticTitles`, `defaultModel` (nullable), `defaultDisabledTools`,
+`GET /v1/library` returns `automaticTitles`, `defaultModel` (nullable), `defaultDisabledTools`, optional `defaultAskTools`,
 new-session `settings`, `order` (up to 10,000 unique conversation UUIDs) and `folders`.
 `PATCH` updates only supplied fields (including individual `settings` fields); `PUT` replaces
 the configuration. Omitted creation model/settings use library defaults; workspace remains
@@ -1181,7 +1155,7 @@ account identifiers are exposed. Disconnected providers are excluded. Account-sc
 
 `shell` runs noninteractive Bash with the backend user’s normal OS permissions. It is not
 a sandbox. It is disabled by default, independently of automatic approval. When enabled,
-Auto needs no per-command approval. Manual mode reviews the proposed command.
+Allow needs no per-command approval. Ask reviews the proposed command.
 
 The working directory is the selected `$WORKSPACE`, otherwise `$SESSION`. The command
 receives development paths and locale settings, not the agent’s provider or service tokens.
@@ -1556,7 +1530,7 @@ Window results have typed `details:{type:"windows",windows}`. Titles/screens rem
 untrusted evidence, not instructions. Failed native results expose no arbitrary frontend
 error string.
 
-Capture preparation binds the exact frontend/action without requesting OS access. Manual mode asks once per conversation for screen access; Auto mode permits requests without storing manual consent. The runner checkpoints intent before sending the request. The adapter requests OS permission on first authorized use if needed.
+Capture preparation binds the exact frontend/action without requesting OS access. Screen recording follows the same Off/Ask/Allow policy as other capabilities. Allow once does not grant access to future captures. The runner checkpoints intent before sending the request. The adapter requests OS permission on first authorized use if needed.
 Results must match every correlation field and the live registered frontend; stale, wrong-target,
 duplicate or post-cancellation results return 409. A 60-second deadline, disabled/rebound
 session permission, revoked OS permission, disconnect or cancellation invalidates the

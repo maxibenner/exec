@@ -38,6 +38,12 @@ The optional [relay](relay/README.md) and [minimal iOS client](iOS/README.md) le
 
 Exec uses a headless rust backend that [can be run in a docker container](backend/README.md). Once running, you can connect to it e.g. through the iOS client.
 
+## Permissions
+
+Use the sliders in chat to set **Off**, **Ask**, or **Allow** for each capability. Settings → Permissions changes the defaults for new sessions. With **Ask**, choose **Allow once**, **Allow for session**, or **Always deny**. The last two change only the current session.
+
+The Standard preset allows reading files and browsing the web. It asks before edits, live previews, image generation, and screen recording. Terminal starts off in every preset. Screen annotations never grant access to screen contents. See [permission details](docs/api.md#per-session-tool-selection).
+
 ## Keyboard controls
 
 | Action                          | Shortcut            |
@@ -53,7 +59,7 @@ Exec uses a headless rust backend that [can be run in a docker container](backen
 | Next sent message               | ⌘↓                  |
 | Interrupt turn                  | Esc              |
 
-Slash commands: `/model`, `/reasoning`, `/auto-approve`, `/compact`, `/fork`, `/clear`, `/finder`, `/terminal`.
+Slash commands: `/model`, `/reasoning`, `/compact`, `/fork`, `/clear`, `/finder`, `/terminal`.
 
 ## Development
 
