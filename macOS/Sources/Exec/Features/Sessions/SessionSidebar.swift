@@ -380,6 +380,7 @@ private struct ParentSessionContextMenu: View {
 }
 
 struct SessionRow: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.sessionReflow) private var reflow
     let session: SessionSummary
     let store: ChatLibrary
@@ -399,7 +400,9 @@ struct SessionRow: View {
             SessionStatusIndicator(symbol: "stopwatch").foregroundStyle(.green)
                 .accessibilityLabel("Waiting")
         } else if store.isSessionResponding(session.id) {
-            SessionStatusIndicator().accessibilityLabel("Running")
+            SessionStatusIndicator()
+                .environment(\.colorScheme, store.sidebarSelectionID == session.id ? .dark : colorScheme)
+                .accessibilityLabel("Running")
         } else if !session.unreadable && store.showsUnreadCompletion(session.id) {
             UnreadCompletionIndicator()
         }
