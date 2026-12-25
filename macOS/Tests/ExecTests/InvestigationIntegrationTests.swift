@@ -1,5 +1,4 @@
 import AppKit
-import Quartz
 import SwiftUI
 
 @MainActor struct InvestigationIntegrationTests {
@@ -51,15 +50,12 @@ import SwiftUI
         }
         let (image, png) = try MediaPopupPaneTests.fixtureImage()
         nested.showImage(ChatImagePreview(image: image, label: "Fixture", data: png, filename: "fixture.png"))
-        try await SessionLifecycleTests.wait("nested answer opens its image in Quick Look") {
-            guard QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared() else { return false }
-            return panel.isVisible && panel.currentPreviewItem?.previewItemURL?.lastPathComponent == "fixture.png"
+        func hasImage(in view: NSView) -> Bool {
+            view is ChatImageViewport.ImageView || view.subviews.contains(where: hasImage)
         }
-        guard let panel = QLPreviewPanel.shared() else { throw CheckFailure(description: "Missing Quick Look panel") }
-        panel.close()
-        try await SessionLifecycleTests.wait("Closing Quick Look preserves the investigation") {
-            !panel.isVisible && nested.preview == nil
-        }
+        try await SessionLifecycleTests.wait("nested answer opens its image in the same window") { hasImage(in: host) }
+        pressEscape()
+        try await SessionLifecycleTests.wait("Escape closes only the image") { nested.preview == nil && !hasImage(in: host) }
         try expect(controller.presentation?.id == id && answer(in: host) === nested)
 
         // Switch with an in-flight question. A departing card must neither resume

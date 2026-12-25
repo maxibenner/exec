@@ -1,7 +1,7 @@
 import AppKit
+import AVFoundation
 import ExecTranscript
 import ImageIO
-import Quartz
 import Observation
 import SwiftUI
 import UniformTypeIdentifiers
@@ -15,11 +15,7 @@ struct ChatImagePreview {
     let label: String
     let data: Data
     let filename: String
-    var attachmentID: UUID?
-    var thumbnailBounds: CGRect = .zero
 }
-
-typealias PreviewImage = (data: Data, filename: String, attachmentID: UUID?)
 
 extension ChatImagePreview {
     init(direct image: NSImage, label: String, data: Data) {
@@ -49,7 +45,6 @@ enum ChatImageOrigin {
     }
 
     let video: FileAttachment?
-    let sourceFrame: CGRect
     private let gallery: ChatImageGallery?
     fileprivate private(set) var index: Int
     private var localPreview: ChatImagePreview?
@@ -61,8 +56,6 @@ enum ChatImageOrigin {
 
     init(_ content: ChatImagePreview?, owner: TranscriptState, gallery: ChatImageGallery? = nil, video: FileAttachment? = nil) {
         self.video = video
-        // The image can be smaller than its tile. Keep its screen rect even for loader-owned previews.
-        sourceFrame = content.map { NSImage.imageRect(fitting: $0.image.size, in: $0.thumbnailBounds) } ?? .zero
         let gallery = gallery.flatMap { $0.items.count > 1 && $0.items.indices.contains($0.index) ? $0 : nil }
         let index = gallery?.index ?? 0
         self.gallery = gallery
@@ -99,21 +92,12 @@ enum ChatImageOrigin {
         return .unavailable
     }
 
-    // Never initiate network or workspace reads to populate Quick Look.
-    func availableImages() -> [Int: PreviewImage] {
-        var images: [Int: PreviewImage] = [:]
-        if let gallery {
-            for (i, item) in gallery.items.enumerated() {
-                switch item {
-                case let .attachment(attachment, _, _):
-                    images[i] = (attachment.data, attachment.name, attachment.id)
-                case let .direct(source, _, loader, _, _):
-                    if case let .loaded(_, data) = loader.state(for: source) { images[i] = (data, "Image", nil) }
-                }
-            }
+    fileprivate var placeholderSize: CGSize {
+        let ratio: CGFloat? = switch gallery?.items[index] {
+        case let .attachment(_, _, ratio), let .direct(_, _, _, _, ratio): ratio
+        case nil: nil
         }
-        if let content { images[index] = (content.data, content.filename, content.attachmentID) }
-        return images
+        return CGSize(width: ratio ?? MarkdownImageLayout.fallbackAspectRatio, height: 1)
     }
 
     var hasNavigation: Bool { gallery != nil }
@@ -180,6 +164,280 @@ extension EnvironmentValues {
     }
 }
 
+struct ChatMediaOverlay: View {
+    private static let galleryFooterHeight: CGFloat = 36
+    private static let unavailableSymbol: String = {
+        let symbol = "photo.badge.exclamationmark"
+        return NSImage(systemSymbolName: symbol, accessibilityDescription: nil) == nil ? "photo" : symbol
+    }()
+
+    let preview: ChatMediaPreview
+    /// Full presenter viewport. The outer margin is a fit constraint, not part of the card.
+    let availableSize: CGSize
+    @FocusState private var cancelFocused: Bool
+    @State private var download = ChatMediaDownload()
+    @State private var galleryKeys = GalleryArrowKeys()
+    @State private var playback: ChatVideoPlayback?
+    @State private var videoFailed = false
+
+    var body: some View {
+        ZStack {
+            if let video = preview.video, playback == nil, !videoFailed {
+                // Wait for the oriented dimensions before showing the card.
+                ProgressView().controlSize(.small).task {
+                    do {
+                        let loaded = try await ChatVideoPlayback.load(video, profile: AgentService.profile)
+                        guard !Task.isCancelled, preview.isPresented else { return }
+                        playback = loaded
+                    } catch {
+                        if !Task.isCancelled { videoFailed = true }
+                    }
+                }
+            } else {
+                card
+            }
+        }
+        .onDisappear {
+            playback?.player.pause()
+            galleryKeys.stop()
+            download.cancel()
+            preview.owner?.previewDidDisappear(preview)
+        }
+    }
+
+    private var card: some View {
+        let inset: CGFloat = 16
+        let margin: CGFloat = 24
+        let spacing = MediaPopupAppearance.actionGap
+        let footerHeight = preview.hasNavigation ? Self.galleryFooterHeight : PreviewActionStyle.height
+        let area = CGRect(x: 0, y: 0, width: max(0, availableSize.width - 2 * (margin + inset)),
+                          height: max(0, availableSize.height - 2 * (margin + inset) - spacing - footerHeight))
+        let state = preview.imageState
+        let mediaSize: CGSize = if case let .ready(image) = state {
+            image.image.size
+        } else {
+            playback?.size ?? preview.placeholderSize
+        }
+        let size = NSImage.imageRect(fitting: mediaSize, in: area).size
+
+        return VStack(spacing: spacing) {
+            if videoFailed {
+                Text("Video unavailable").foregroundStyle(.secondary)
+            } else if let playback {
+                ChatVideoViewport(player: playback.player)
+                    .frame(width: size.width, height: size.height)
+                    .onReceive(playback.item.publisher(for: \.status)) { status in
+                        if status == .failed { videoFailed = true }
+                    }
+            } else {
+                imageBody(state, size: size)
+            }
+            if preview.hasNavigation {
+                galleryActions
+                    .frame(minWidth: size.width)
+                    .frame(height: footerHeight)
+            } else {
+                actions.fixedSize()
+                    .frame(minWidth: size.width, alignment: .trailing)
+            }
+        }
+        .fixedSize() // The card fits the image or its wider controls.
+        .padding(inset)
+        .background { MediaPopupAppearance.background }
+        .contentShape(MediaPopupAppearance.shape)
+        // If the card is in a sheet, attach Download to that sheet, not its occupied parent.
+        .background(WindowReference { [preview, download] window in
+            download.setWindow(window)
+            if preview.hasNavigation {
+                galleryKeys.attach(to: window) { [weak preview, weak download] offset in
+                    guard let preview, preview.isPresented, let download,
+                          !download.isPresenting, download.error == nil else { return false }
+                    preview.move(offset)
+                    return true
+                }
+            }
+        })
+        .onAppear { cancelFocused = true }
+        .onChange(of: download.isPresenting) { _, isPresenting in
+            if !isPresenting { cancelFocused = true }
+        }
+        .alert("Couldn't Download Image", isPresented: Binding(
+            get: { download.error != nil },
+            set: { if !$0 { download.error = nil } }
+        ), presenting: download.error) { _ in
+            Button("OK", role: .cancel) { cancelFocused = true }
+        } message: { error in
+            Text(verbatim: error)
+        }
+    }
+
+    @ViewBuilder private func imageBody(_ state: ChatMediaPreview.ImageState, size: CGSize) -> some View {
+        switch state {
+        case let .ready(image):
+            ChatImageViewport(preview: image, index: preview.index)
+                .frame(width: size.width, height: size.height)
+        case .loading, .unavailable:
+            RoundedRectangle(cornerRadius: ChatImageAppearance.cornerRadius)
+                .fill(Color(nsColor: .quaternarySystemFill))
+                .frame(width: size.width, height: size.height)
+                .overlay {
+                    if case .unavailable = state {
+                        let iconSize = min(24, min(size.width, size.height) / 2)
+                        Image(systemName: Self.unavailableSymbol).resizable().scaledToFit()
+                            .frame(width: iconSize, height: iconSize)
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("Image Unavailable")
+                    }
+                }
+        }
+    }
+
+    private var galleryActions: some View {
+        HStack(spacing: 8) {
+            navigationButton("Previous Image", symbol: "chevron.backward", offset: -1)
+                .disabled(!preview.canGoPrevious)
+            navigationButton("Next Image", symbol: "chevron.forward", offset: 1)
+                .disabled(!preview.canGoNext)
+            Spacer(minLength: MediaPopupAppearance.actionGap)
+            actions.fixedSize()
+        }
+    }
+
+    private func navigationButton(_ title: LocalizedStringKey, symbol: String, offset: Int) -> some View {
+        let button = Button { preview.move(offset) } label: {
+            Label(title, systemImage: symbol)
+                .labelStyle(.iconOnly)
+                .frame(width: 20, height: 20)
+        }
+        return Group {
+            if #available(macOS 26.0, *) {
+                button.buttonStyle(.glass)
+            } else {
+                button.buttonStyle(.bordered)
+            }
+        }
+        .buttonBorderShape(.circle)
+        .controlSize(.regular)
+        .help(title)
+    }
+
+    private var actions: some View {
+        HStack(spacing: 8) {
+            Button(preview.video == nil ? "Cancel" : "Close", role: .cancel) {
+                // Finish releasing the button before starting the whole-card transition.
+                DispatchQueue.main.async { preview.dismiss() }
+            }
+            .buttonStyle(PreviewActionStyle(prominent: false))
+            .keyboardShortcut(.cancelAction)
+            .focused($cancelFocused)
+            if preview.video == nil {
+                Button("Download") {
+                    if let image = preview.content { download.begin(image) }
+                }
+                .buttonStyle(PreviewActionStyle(prominent: true))
+                .keyboardShortcut(.defaultAction)
+                .disabled(download.isPresenting || preview.content == nil)
+            }
+        }
+    }
+}
+
+/// A preview can be open without a focused SwiftUI button (for example with
+/// keyboard navigation off). Handle arrows in its key window, not in other panes.
+@MainActor private final class GalleryArrowKeys {
+    private var monitor: Any?
+
+    func attach(to window: NSWindow?, move: @escaping (Int) -> Bool) {
+        stop()
+        guard let window else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak window] event in
+            guard let window, window.isKeyWindow, event.window === window, window.attachedSheet == nil,
+                  event.modifierFlags.intersection([.command, .option, .shift, .control]).isEmpty,
+                  let character = event.charactersIgnoringModifiers?.utf16.first else { return event }
+            let offset: Int
+            switch Int(character) {
+            case NSLeftArrowFunctionKey: offset = -1
+            case NSRightArrowFunctionKey: offset = 1
+            default: return event
+            }
+            return move(offset) ? nil : event
+        }
+    }
+
+    func stop() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+    }
+}
+
+private struct PreviewActionStyle: ButtonStyle {
+    static let height: CGFloat = 26
+    let prominent: Bool
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: NSFont.systemFontSize))
+            .foregroundStyle(prominent ? .white : .primary)
+            .padding(.horizontal, 12)
+            .frame(height: Self.height)
+            .background(prominent ? AppColors.systemAccent : Color.primary.opacity(0.08), in: .rect(cornerRadius: 6))
+            .opacity(!isEnabled ? 0.45 : (configuration.isPressed ? 0.75 : 1))
+    }
+}
+
+@MainActor @Observable
+private final class ChatMediaDownload {
+    @ObservationIgnored private weak var window: NSWindow?
+    private var panel: NSSavePanel?
+    var error: String?
+    var isPresenting: Bool { panel != nil }
+
+    func setWindow(_ window: NSWindow?) {
+        if self.window !== window { cancel() }
+        self.window = window
+    }
+
+    func begin(_ image: ChatImagePreview) {
+        guard panel == nil else { return }
+        guard let file = ChatMediaDownloadFile(data: image.data, filename: image.filename) else {
+            error = "The original image is not a PNG or JPEG."
+            return
+        }
+        guard let window, window.attachedSheet == nil else {
+            error = "The save dialog couldn't open in this window."
+            return
+        }
+
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [file.type]
+        panel.allowsOtherFileTypes = false
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = file.filename
+        self.panel = panel
+        panel.beginSheetModal(for: window) { [weak self, weak panel] response in
+            guard let self, let panel, self.panel === panel else { return }
+            self.panel = nil
+            guard response == .OK else { return }
+            guard let url = panel.url else {
+                self.error = "The save dialog did not return a destination."
+                return
+            }
+            do {
+                try file.write(to: url)
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    func cancel() {
+        guard let panel else { return }
+        self.panel = nil // Ignore the completion from a disappearing preview.
+        panel.cancel(nil)
+    }
+}
+
 struct ChatMediaDownloadFile {
     private let data: Data
     let type: UTType
@@ -205,237 +463,7 @@ struct ChatMediaDownloadFile {
         self.filename = "\(boundedStem.isEmpty ? "Image" : boundedStem).\(suffix)"
     }
 
-    // A draft can also have a UUID. Only hand Quick Look the managed file if it
-    // contains exactly the pixels' source bytes already approved for this preview.
-    func managedURL(id: UUID, session: URL) -> URL? {
-        let ext = type == .png ? "png" : "jpg"
-        let url = session.appendingPathComponent("images", isDirectory: true)
-            .appendingPathComponent("\(id.uuidString.lowercased()).\(ext)", isDirectory: false)
-        guard url.resolvingSymlinksInPath().path == url.path,
-              let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-              info.isRegularFile == true, info.fileSize == data.count,
-              let stored = try? Data(contentsOf: url, options: .mappedIfSafe), stored == data else { return nil }
-        return url
-    }
-
     func write(to url: URL) throws {
         try data.write(to: url, options: .atomic)
-    }
-}
-
-// Only in-memory previews need temporary files. Managed images and videos are borrowed.
-final class PreviewFiles: Sendable {
-    private let directory: URL?
-    private let session: URL?
-    let indices: [Int]
-    let selected: URL
-    private let images: [Int: PreviewImage]
-
-    init(video: FileAttachment, profile: URL?) throws {
-        try FileAttachment.validate([video])
-        guard FileAttachment.isVideo(video.name) else { throw CocoaError(.fileReadUnsupportedScheme) }
-        let source: URL
-        if let staged = video.staged {
-            source = staged.url
-        } else {
-            guard let profile, let session = video.previewSessionID else { throw ExecError("Video attachment unavailable.") }
-            let prefix = "$SESSION/inputs/"
-            guard let path = video.path, path.hasPrefix(prefix) else { throw CocoaError(.fileReadNoPermission) }
-            let name = String(path.dropFirst(prefix.count))
-            guard !name.isEmpty, !name.contains("/"), name != "..", name != "." else { throw CocoaError(.fileReadNoPermission) }
-            source = profile.appendingPathComponent("sessions").appendingPathComponent(session.uuidString.lowercased())
-                .appendingPathComponent("inputs").appendingPathComponent(name)
-            guard source.resolvingSymlinksInPath().path == source.path else {
-                throw CocoaError(.fileReadNoPermission)
-            }
-        }
-        let attributes = try source.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-        guard attributes.isRegularFile == true, attributes.isSymbolicLink != true else {
-            throw CocoaError(.fileReadNoPermission)
-        }
-        directory = nil
-        self.session = nil
-        selected = source
-        indices = [0]
-        images = [:]
-    }
-
-    init(images: [Int: PreviewImage], selection: Int, session: URL?) throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        do {
-            self.images = images
-            self.session = session
-            indices = images.keys.sorted()
-            directory = root
-            selected = try Self.resolve(images[selection], at: selection, session: session, in: root)
-        } catch {
-            try? FileManager.default.removeItem(at: root)
-            throw error
-        }
-    }
-
-    func prepare(_ position: Int) throws -> URL {
-        guard let directory else { return selected }
-        let index = indices[position]
-        return try Self.resolve(images[index], at: index, session: session, in: directory)
-    }
-
-    private static func resolve(_ image: PreviewImage?, at index: Int, session: URL?, in directory: URL) throws -> URL {
-        try Task.checkCancellation()
-        guard let image, let file = ChatMediaDownloadFile(data: image.data, filename: image.filename) else {
-            throw CocoaError(.fileReadCorruptFile)
-        }
-        if let id = image.attachmentID, let session, let url = file.managedURL(id: id, session: session) {
-            return url
-        }
-        let folder = directory.appendingPathComponent(String(index), isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let url = folder.appendingPathComponent(file.filename)
-        try file.write(to: url)
-        return url
-    }
-
-    deinit { if let directory { try? FileManager.default.removeItem(at: directory) } }
-}
-
-struct ImageQuickLook: NSViewRepresentable {
-    let preview: ChatMediaPreview?
-
-    func makeNSView(context: Context) -> Presenter { Presenter() }
-    func updateNSView(_ view: Presenter, context: Context) { view.show(preview) }
-    static func dismantleNSView(_ view: Presenter, coordinator: ()) { view.show(nil) }
-
-    // A nil URL is Quick Look's loading state. Prepare only items the panel requests.
-    final class GalleryItem: NSObject, QLPreviewItem {
-        var previewItemURL: URL?
-        var preparation: Task<Void, Never>?
-        deinit { preparation?.cancel() }
-    }
-
-    final class Presenter: NSView, @preconcurrency QLPreviewPanelDataSource, @preconcurrency QLPreviewPanelDelegate {
-        private var preview: ChatMediaPreview?
-        private var items: [Int: GalleryItem] = [:]
-        private var files: PreviewFiles?
-        private var preparation: Task<Void, Never>?
-        private weak var panel: QLPreviewPanel?
-        override var acceptsFirstResponder: Bool { preview != nil }
-
-        func show(_ item: ChatMediaPreview?) {
-            guard preview !== item else { return }
-            preparation?.cancel()
-            let previous = preview
-            preview = nil
-            panel?.orderOut(nil)
-            items.removeAll()
-            files = nil
-            if let previous { previous.owner?.previewDidDisappear(previous) }
-            guard let item else { return }
-            preview = item
-            let images = item.availableImages(), index = item.index, video = item.video
-            let profile = AgentService.profile
-            let session = item.owner?.sessionDirectory
-            preparation = Task { [weak self] in
-                do {
-                    let task = Task.detached(priority: .userInitiated) {
-                        if let video { return try PreviewFiles(video: video, profile: profile) }
-                        return try PreviewFiles(images: images, selection: index, session: session)
-                    }
-                    let result = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
-                    guard let self, !Task.isCancelled, item.isPresented else { return }
-                    files = result
-                    guard window?.makeFirstResponder(self) == true, let panel = QLPreviewPanel.shared() else {
-                        item.dismiss()
-                        return
-                    }
-                    panel.updateController()
-                    // Don't reuse the previous item's shape while Quick Look loads the new file.
-                    if !panel.isVisible, !panel.styleMask.contains(.fullScreen), let screen = window?.screen,
-                       let size = item.content?.image.size, size.width > 0, size.height > 0 {
-                        let area = screen.visibleFrame
-                        let scale = min(1, area.width * 0.9 / size.width, area.height * 0.85 / size.height)
-                        let content = NSRect(x: 0, y: 0, width: size.width * scale, height: size.height * scale)
-                        var frame = panel.frameRect(forContentRect: content)
-                        frame.origin = NSPoint(x: area.midX - frame.width / 2, y: area.midY - frame.height / 2)
-                        panel.setFrame(frame.integral, display: false, animate: false)
-                    }
-                    panel.makeKeyAndOrderFront(nil)
-                } catch {
-                    guard !Task.isCancelled else { return }
-                    item.dismiss()
-                    NSApp.presentError(error)
-                }
-            }
-        }
-
-        override nonisolated func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
-            MainActor.assumeIsolated { files != nil }
-        }
-        override nonisolated func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
-            MainActor.assumeIsolated {
-                guard let files else { return }
-                self.panel = panel
-                panel.dataSource = self
-                panel.delegate = self
-                panel.currentPreviewItemIndex = files.indices.firstIndex(of: preview?.index ?? 0) ?? 0
-            }
-        }
-        override nonisolated func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
-            MainActor.assumeIsolated {
-                panel.delegate = nil
-                panel.dataSource = nil
-                self.panel = nil
-                preview?.dismiss()
-            }
-        }
-        // Quick Look forwards navigation keys it doesn't handle to the owning app.
-        func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
-            guard event.type == .keyDown, let files, files.indices.count > 1,
-                  event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
-                  files.indices.indices.contains(panel.currentPreviewItemIndex) else { return false }
-            let step: Int
-            switch event.keyCode {
-            case 123, 126: step = -1
-            case 124, 125: step = 1
-            default: return false
-            }
-            let next = panel.currentPreviewItemIndex + step
-            if files.indices.indices.contains(next) { panel.currentPreviewItemIndex = next }
-            return true
-        }
-
-        func previewPanel(_ panel: QLPreviewPanel!, sourceFrameOnScreenFor item: (any QLPreviewItem)!) -> NSRect {
-            guard item.previewItemURL == files?.selected, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return .zero }
-            return preview?.sourceFrame ?? .zero
-        }
-
-        func previewPanel(_ panel: QLPreviewPanel!, transitionImageFor item: (any QLPreviewItem)!,
-                          contentRect: UnsafeMutablePointer<NSRect>!) -> Any! {
-            guard item.previewItemURL == files?.selected, let image = preview?.content?.image else { return nil }
-            contentRect?.pointee = NSRect(origin: .zero, size: image.size)
-            return image
-        }
-
-        func windowWillClose(_ notification: Notification) { preview?.dismiss() }
-        func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int { files?.indices.count ?? 0 }
-        func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> (any QLPreviewItem)! {
-            guard let files, files.indices.indices.contains(index) else { return nil }
-            if files.indices[index] == preview?.index { return files.selected as NSURL }
-            if let item = items[index] { return item }
-            let item = GalleryItem()
-            items[index] = item
-            item.preparation = Task { [weak self, weak item, weak panel] in
-                let task = Task.detached(priority: .userInitiated) { try files.prepare(index) }
-                do {
-                    let url = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
-                    guard let item, let panel, self?.files === files else { return }
-                    item.previewItemURL = url
-                    if panel.currentPreviewItemIndex == index { panel.refreshCurrentPreviewItem() }
-                } catch {
-                    guard !Task.isCancelled, self?.files === files, panel?.currentPreviewItemIndex == index else { return }
-                    NSApp.presentError(error)
-                }
-            }
-            return item
-        }
     }
 }

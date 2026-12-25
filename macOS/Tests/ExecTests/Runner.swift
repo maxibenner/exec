@@ -21,7 +21,8 @@ import Foundation
         }
         Task { @MainActor in
             let allChecks: [(String, @MainActor () async throws -> Void)] = [
-                ("Quick Look opens the selected image and restores focus", { try await MediaPopupPaneTests().quickLookGallery() }),
+                ("Image gallery arrow keys stay inside the popup and Escape restores focus", { try await MediaPopupPaneTests().galleryAcceptsArrowKeysAndRestoresFocus() }),
+                ("Media preview stops below the header and leaves the sidebar interactive", { try await MediaPopupPaneTests().previewStaysInDetail() }),
                 ("Investigation card follows the mounted conversation on switch", { try await InvestigationIntegrationTests().cardFollowsMountedConversation() }),
                 ("Investigation selection menu and native text interaction", { try await LinkedTextInvestigationTests().selectionMenuAndNativeInteraction() }),
                 ("Site browser loads modules and reports navigation errors", { try await SiteTests().browserLoadsSite() }),
@@ -362,7 +363,8 @@ import Foundation
             ("Markdown selection across blocks and streaming updates", { try MarkdownSelectionTests().selectsAndCopiesAcrossBlocksWithoutLosingFormatting() }),
             ("Markdown blocks and streaming code", { try MarkdownTests().preservesBlocksAndStreamingCode() }),
             ("Markdown link and image safety", { try MarkdownTests().stripsActiveContentAndUnsafeLinks() }),
-            ("Quick Look reuses verified PNG and JPEG assets", { try MarkdownImageTests().quickLookReusesManagedImages() }),
+            ("Image preview anchors pinch zoom and bounds two-finger panning", { try ChatImageViewportTests().anchoredZoomAndBoundedPan() }),
+            ("Image preview clips the zoomed crop and resets on selection", { try ChatImageViewportTests().clippedRenderingAndSelectionReset() }),
             ("Image gallery stays in its source and keeps transcript order", { try MarkdownImageTests().galleryStaysInItsSourceAndUsesTranscriptOrder() }),
             ("Image gallery loads only the selected direct image", { try await MarkdownImageTests().galleryOnlyLoadsTheDirectImageItSelects() }),
             ("Markdown online images show the native spinner only for slow loads", { try await MarkdownImageTests().onlinePlaceholdersShowNativeSpinnerOnlyForSlowLoads() }),

@@ -87,8 +87,8 @@ private actor FileQueueTransport: AgentTransport {
         try expect(video.sha256 == SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined())
         let restored = try JSONDecoder().decode(FileAttachment.self, from: JSONEncoder().encode(file))
         try expect(restored.staged == nil && restored.path == nil && restored.data.isEmpty)
-        let draft = try PreviewFiles(video: file, profile: nil)
-        try expect(draft.selected.pathExtension == "MoV" && draft.selected == video.url)
+        let draft = try ChatVideoPlayback.sourceURL(for: file, profile: nil)
+        try expect(draft.pathExtension == "MoV" && draft == video.url)
         let profile = root.resolvingSymlinksInPath()
         let session = UUID()
         let folder = profile.appendingPathComponent("sessions/\(session.uuidString.lowercased())/inputs")
@@ -96,10 +96,10 @@ private actor FileQueueTransport: AgentTransport {
         let stored = folder.appendingPathComponent(file.name)
         try Data([1, 2, 3]).write(to: stored)
         var sent = FileAttachment(id: file.id, name: file.name, path: "$SESSION/inputs/" + file.name)
-        try expectFailure { _ = try PreviewFiles(video: sent, profile: profile) }
+        try expectFailure { _ = try ChatVideoPlayback.sourceURL(for: sent, profile: profile) }
         sent.previewSessionID = session
-        let preview = try PreviewFiles(video: sent, profile: profile)
-        try expect(preview.selected == stored)
+        let preview = try ChatVideoPlayback.sourceURL(for: sent, profile: profile)
+        try expect(preview == stored)
 
         let audio = FileAttachment(name: "full.wav", data: Data(repeating: 0, count: limit))
         let image = ImageAttachment(name: "one.png", mediaType: "image/png", data: Data([1]))

@@ -101,9 +101,7 @@ final class MarkdownImageCell: NSTextAttachmentCell {
         if let up = window.nextEvent(matching: .leftMouseUp, until: .distantFuture, inMode: .eventTracking, dequeue: true),
            let released = referenceOffset(at: view.convert(up.locationInWindow, from: nil), in: cellFrame,
                                           container: view.textContainer), hit == released {
-            let frame = imageFrames(in: cellFrame, container: view.textContainer)[hit].1
-            view.activateMarkdownImage(references[hit], index: firstImageIndex + hit,
-                                       thumbnailBounds: window.convertToScreen(view.convert(frame, to: nil)))
+            view.activateMarkdownImage(references[hit], index: firstImageIndex + hit)
         }
         return true
     }
