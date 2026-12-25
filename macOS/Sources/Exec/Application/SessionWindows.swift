@@ -36,8 +36,8 @@ import Observation
         let controller = QuickSessionController(windows: self, session: session,
                                                 presentation: presentation(for: session), screen: screen)
         let id = session.id
-        controller.didContinue = { [weak self] previousIDs in
-            guard let self else { return }
+        controller.didContinue = { [weak self, weak session] previousIDs in
+            guard let self, self.library.current === session else { return }
             self.revealSidebarAfterCreation(previousIDs: previousIDs)
             self.composerFocusRequest += 1
             self.showMainWindow()
