@@ -3,8 +3,7 @@ import SwiftUI
 // Align the folder icon and disclosure with the session title and date.
 private let headingInset = 3 * SidebarLayoutMetrics.edgeInset
 
-// AppKit can build the drag from a cell's text and image outlets. Our SwiftUI
-// content occupies a single component, separate from the row's selection.
+// AppKit builds the drag from a single component for the hosted SwiftUI content.
 private final class SidebarCell: NSTableCellView {
     let host: NSHostingView<AnyView>
 
@@ -33,13 +32,23 @@ private final class SidebarCell: NSTableCellView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override var draggingImageComponents: [NSDraggingImageComponent] {
-        guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return [] }
-        host.cacheDisplay(in: host.bounds, to: bitmap)
-        let image = NSImage(size: host.bounds.size)
+        // The highlight and disclosure belong to the row, not the hosted label.
+        let source: NSView
+        let rect: NSRect
+        if SidebarSelection.emphasized, let row = superview as? SidebarRowView, row.showsSelection {
+            source = row
+            rect = row.sessionRect
+        } else {
+            source = host
+            rect = host.bounds
+        }
+        guard let bitmap = source.bitmapImageRepForCachingDisplay(in: rect) else { return [] }
+        source.cacheDisplay(in: rect, to: bitmap)
+        let image = NSImage(size: rect.size)
         image.addRepresentation(bitmap)
         let component = NSDraggingImageComponent(key: .label)
         component.contents = image
-        component.frame = host.frame
+        component.frame = convert(rect, from: source)
         return [component]
     }
 }
@@ -98,7 +107,7 @@ private final class SidebarRowView: NSTableRowView {
         }
     }
 
-    private var sessionRect: NSRect {
+    var sessionRect: NSRect {
         // The native row bounds may already describe the destination during a
         // move. Draw the highlight and lay out the host from the same sample.
         var area = bounds
@@ -107,7 +116,11 @@ private final class SidebarRowView: NSTableRowView {
     }
 
     var showsSelection = false {
-        didSet { if showsSelection != oldValue { needsDisplay = true } }
+        didSet {
+            guard showsSelection != oldValue else { return }
+            needsDisplay = true
+            if SidebarSelection.emphasized && kind == .heading { needsLayout = true }
+        }
     }
 
     // Only the content indents; every highlight shares the toolbar gutter.
@@ -116,13 +129,14 @@ private final class SidebarRowView: NSTableRowView {
     }
 
     override var interiorBackgroundStyle: NSView.BackgroundStyle {
-        isTargetForDropOperation ? .emphasized : super.interiorBackgroundStyle
+        if isTargetForDropOperation || (SidebarSelection.emphasized && showsSelection) { return .emphasized }
+        return super.interiorBackgroundStyle
     }
 
     override func drawBackground(in dirtyRect: NSRect) {
         super.drawBackground(in: dirtyRect)
         guard showsSelection else { return }
-        NSColor.labelColor.withAlphaComponent(0.08).setFill()
+        SidebarSelection.outlineFill.setFill()
         highlight.fill()
     }
 
@@ -135,7 +149,11 @@ private final class SidebarRowView: NSTableRowView {
         super.layout()
         guard let cell = view(atColumn: 0) as? NSView else { return }
         // Keep the disclosure in its gutter even after moving rows.
-        if kind == .heading, let button = subviews.first(where: { $0 is NSButton }) {
+        if kind == .heading, let button = subviews.first(where: { $0 is NSButton }) as? NSButton {
+            if SidebarSelection.emphasized {
+                let tint: NSColor? = showsSelection ? .alternateSelectedControlTextColor : nil
+                if button.contentTintColor != tint { button.contentTintColor = tint }
+            }
             let x = bounds.maxX - headingInset - button.frame.width
             if button.frame.minX != x { button.frame.origin.x = x }
         }
@@ -281,7 +299,7 @@ struct NativeOutline: NSViewRepresentable {
                         rowView.setKind(kind, animated: animate)
                         rowView.showsSelection = next.showsSelection(for: id)
                     }
-                    cell.host.rootView = AnyView(next.content(id).environment(\.sessionReflow, self.reflows[id]))
+                    cell.host.rootView = self.hostedContent(for: id)
                 }
             }
             if !changedHeights.isEmpty { outline.noteHeightOfRows(withIndexesChanged: changedHeights) }
@@ -414,7 +432,16 @@ struct NativeOutline: NSViewRepresentable {
 
         func outlineView(_ view: NSOutlineView, viewFor column: NSTableColumn?, item: Any) -> NSView? {
             guard let id = item as? UUID else { return nil }
-            return SidebarCell(content: AnyView(owner.content(id).environment(\.sessionReflow, reflows[id])))
+            return SidebarCell(content: hostedContent(for: id))
+        }
+
+        private func hostedContent(for id: UUID) -> AnyView {
+            let view = owner.content(id).environment(\.sessionReflow, reflows[id])
+            // A collapsed heading can represent selection without AppKit selecting its cell.
+            if SidebarSelection.emphasized, owner.tree.folders[id] != nil, owner.showsSelection(for: id) {
+                return AnyView(view.environment(\.backgroundProminence, .increased))
+            }
+            return AnyView(view)
         }
 
         func outlineView(_ view: NSOutlineView, selectionIndexesForProposedSelection proposedSelectionIndexes: IndexSet) -> IndexSet { [] }

@@ -17,6 +17,19 @@ struct SidebarSessionGroup: Identifiable {
     }
 }
 
+// Keep the preview's selected colors consistent across List and NSOutlineView.
+enum SidebarSelection {
+    #if BLUE_SELECTION_PREVIEW
+    static let emphasized = true
+    static let outlineFill = NSColor.selectedContentBackgroundColor
+    static let fill = Color(nsColor: outlineFill)
+    #else
+    static let emphasized = false
+    static let outlineFill = NSColor.labelColor.withAlphaComponent(0.08)
+    static let fill = Color.primary.opacity(0.08)
+    #endif
+}
+
 struct SessionSidebar: View {
     @Environment(\.self) private var environment
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -58,6 +71,15 @@ struct SessionSidebar: View {
                 List {
                     ForEach(sessions) { group in
                         sessionRow(group, shortcutIDs: shortcutIDs)
+                            #if BLUE_SELECTION_PREVIEW
+                            // List snapshots the content, not listRowBackground, for a native move.
+                            .background {
+                                if store.sidebarSelectionID == group.id {
+                                    selectionShape.fill(SidebarSelection.fill)
+                                        .padding(.horizontal, -SidebarLayoutMetrics.edgeInset)
+                                }
+                            }
+                            #endif
                             .padding(.vertical, SidebarLayoutMetrics.rowGap / 2)
                     }
                     .onMove { offsets, destination in
@@ -90,16 +112,19 @@ struct SessionSidebar: View {
     private func sessionRow(_ group: SidebarSessionGroup, shortcutIDs: [UUID]) -> some View {
         // The native drag image is drawn offscreen. Resolve both label styles in
         // the sidebar's appearance before AppKit snapshots the row.
-        let titleColor = Color(Color.primary.resolve(in: environment))
-        let detailColor = Color(Color.secondary.resolve(in: environment))
         let session = group.session
+        let selected = store.sidebarSelectionID == session.id
+        let emphasized = SidebarSelection.emphasized && selected
+        let label = Color(nsColor: .alternateSelectedControlTextColor)
+        let titleColor = Color((emphasized ? label : .primary).resolve(in: environment))
+        let detailColor = Color((emphasized ? label.opacity(0.85) : .secondary).resolve(in: environment))
         return VStack(alignment: .leading, spacing: 0) {
             SessionRow(session: session, store: store,
                        rename: { beginRenaming(session) }, delete: { delete(session) })
                 .modifier(pressFeedback(session.id))
                 .onTapGesture { activate(session.id) }
                 .accessibilityAction { activate(session.id) }
-                .accessibilityAddTraits(store.sidebarSelectionID == session.id ? [.isSelected] : [])
+                .accessibilityAddTraits(selected ? [.isSelected] : [])
                 .fixedSize(horizontal: false, vertical: true)
                 .modifier(SidebarAnimatedHeight(animation: reduceMotion ? nil : .easeInOut(duration: 0.17)))
                 .modifier(SidebarTitleClip())
@@ -107,7 +132,10 @@ struct SessionSidebar: View {
             // without a second height animation on the enclosing row.
             VStack(alignment: .leading, spacing: 0) {
                 SidebarChildRows(children: group.children, animation: rowAnimation) { child in
+                    let childSelected = store.sidebarSelectionID == child.id
+                    let highlightChild = SidebarSelection.emphasized && childSelected
                     SessionChildRowContent(child: child, store: store)
+                        .foregroundStyle(highlightChild ? label : titleColor, highlightChild ? label : detailColor)
                         // Include the native row gutters in the background, then
                         // cancel that padding so the connector/text do not move.
                         .padding(.horizontal, 16)
@@ -115,7 +143,7 @@ struct SessionSidebar: View {
                         .modifier(pressFeedback(child.id))
                         .background {
                             selectionShape
-                                .fill(store.sidebarSelectionID == child.id ? Color.primary.opacity(0.08) : Color.clear)
+                                .fill(childSelected ? SidebarSelection.fill : Color.clear)
                         }
                         .padding(.horizontal, -16)
                         .onTapGesture { activate(child.id) }
@@ -123,7 +151,7 @@ struct SessionSidebar: View {
                         .accessibilityAction(named: "Delete Sub-agent") {
                             if store.canDeleteSession(child.id) { delete(child) }
                         }
-                        .accessibilityAddTraits(store.sidebarSelectionID == child.id ? [.isSelected] : [])
+                        .accessibilityAddTraits(childSelected ? [.isSelected] : [])
                         .overlay {
                             SessionContextMenu(items: [
                                 .action("Delete Sub-agent", enabled: store.canDeleteSession(child.id)) { delete(child) }
@@ -149,13 +177,14 @@ struct SessionSidebar: View {
         .fixedSize(horizontal: false, vertical: true)
         // Inset the rows, not the scroll view, so its edge effect spans the sidebar.
         .padding(.horizontal, SidebarLayoutMetrics.edgeInset)
+        #if !BLUE_SELECTION_PREVIEW
         .listRowBackground(
             selectionShape
-                .fill(store.sidebarSelectionID == session.id
-                      ? Color.primary.opacity(0.08) : Color.clear)
+                .fill(selected ? SidebarSelection.fill : Color.clear)
                 .padding(.horizontal, SidebarLayoutMetrics.edgeInset)
                 .padding(.vertical, SidebarLayoutMetrics.rowGap / 2)
         )
+        #endif
         .moveDisabled(!store.canReorderSessions)
     }
 }

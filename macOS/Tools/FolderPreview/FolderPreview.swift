@@ -28,9 +28,10 @@ import SwiftUI
 
 struct FolderPreview: App {
     @State private var demo = PreviewDemo()
+    private let title = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "Folder Preview"
 
     var body: some Scene {
-        Window("Folder Preview", id: "chat") {
+        Window(title, id: "chat") {
             Group {
                 if demo.ready { PreviewWindow(demo: demo) }
                 else if let problem = demo.problem { Text(problem).textSelection(.enabled) }
@@ -38,8 +39,13 @@ struct FolderPreview: App {
             }
             .task {
                 guard !demo.ready else { return }
-                do { try await demo.load() }
-                catch { demo.problem = error.localizedDescription }
+                do {
+                    try await demo.load()
+                    #if BLUE_SELECTION_PREVIEW
+                    // Expand the highlighted folder to reveal the selected session.
+                    demo.organizer.setExpanded(false, for: demo.organizer.folders[0].id)
+                    #endif
+                } catch { demo.problem = error.localizedDescription }
             }
         }
         .defaultSize(width: 980, height: 700)
