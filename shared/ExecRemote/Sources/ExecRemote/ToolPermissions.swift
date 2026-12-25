@@ -52,18 +52,6 @@ public enum ToolPermission: String, CaseIterable, Sendable {
     }
 }
 
-public enum PermissionPreset: String, CaseIterable, Sendable {
-    case readOnly, standard, autonomous
-
-    public var label: String {
-        switch self {
-        case .readOnly: "Read only"
-        case .standard: "Standard"
-        case .autonomous: "Autonomous"
-        }
-    }
-}
-
 public struct ToolPermissions: Equatable, Sendable {
     public private(set) var disabled: Set<String>
     public private(set) var ask: Set<String>
@@ -77,20 +65,6 @@ public struct ToolPermissions: Equatable, Sendable {
     private static func normalized(_ names: Set<String>) -> Set<String> {
         Set(RemoteSessionCreation.normalizedDisabledTools(Array(names)))
             .subtracting(RemoteSessionCreation.alwaysEnabledTools)
-    }
-
-    public init(_ preset: PermissionPreset) {
-        disabled = ["shell"]
-        ask = []
-        switch preset {
-        case .readOnly: disabled.formUnion(["edit_file", "show_file", "generate_image", "take_screenshot"])
-        case .standard: ask = ["edit_file", "show_file", "generate_image", "take_screenshot"]
-        case .autonomous: ask = ["take_screenshot"]
-        }
-    }
-
-    public var preset: PermissionPreset? {
-        PermissionPreset.allCases.first { self == ToolPermissions($0) }
     }
 
     /// Grouped tools can have different permissions in existing sessions.
@@ -143,11 +117,6 @@ extension ToolPermissions {
 }
 
 extension ToolPermissions {
-    /// Replace only visible capabilities. A newer client may own other permissions.
-    public func restoring(_ defaults: ToolPermissions) -> Self {
-        replacing(ToolCapability.allCases.flatMap(\.tools), with: defaults)
-    }
-
     public func replacing(_ names: [String], with other: Self) -> Self {
         Self(disabled: disabled.subtracting(names).union(other.disabled.intersection(names)),
              ask: ask.subtracting(names).union(other.ask.intersection(names)), autoApprove: false)

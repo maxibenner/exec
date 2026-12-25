@@ -77,7 +77,7 @@ struct SharedSettingsScreen: View {
                         }, set: { policy in
                             patch(["defaultDisabledTools": .array(policy.disabled.sorted().map(RemoteJSON.string)),
                                    "defaultAskTools": .array(policy.ask.sorted().map(RemoteJSON.string))])
-                        }), defaults: ToolPermissions(.standard), availability: nil)
+                        }), availability: nil)
                             .disabled(!store.canEditSharedSettings)
                     } else { detail(page) }
                 }

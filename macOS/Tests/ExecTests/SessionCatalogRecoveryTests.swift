@@ -240,7 +240,9 @@ actor CatalogRecoveryTransport: AgentTransport {
         try expect(library.defaultModel == "explicit-correction" && !library.automaticTitles)
         try expect(library.connectionError == nil)
         // Busy is not an authoritative read and cannot unblock even a new explicit save.
-        library.setDefaultPermissions(ToolPermissions(.readOnly))
+        var changed = library.defaultPermissions
+        changed[.editFiles] = .off
+        library.setDefaultPermissions(changed)
         try await SessionLifecycleTests.wait("blocked library edit after Busy") { !library.hasRunningOperations }
         let blocked = await transport.patches
         try expect(blocked.count == 1)

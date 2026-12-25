@@ -9,10 +9,5 @@ struct SessionToolCatalogTests {
         permissions[.terminal] = .ask
         try expect(permissions.disabled == ["read_file", "future"])
         try expect(permissions.ask == ["show_file", "fetch_content", "other", "shell"])
-        for preset in PermissionPreset.allCases {
-            let restored = permissions.restoring(ToolPermissions(preset))
-            try expect(restored.disabled == ToolPermissions(preset).disabled.union(["future"]))
-            try expect(restored.ask == ToolPermissions(preset).ask.union(["other"]))
-        }
     }
 }

@@ -92,7 +92,7 @@ Tapping the workspace or a subfolder immediately shows its name in the navigatio
 
 Only **Choose** in the top-right applies a folder. It uses the last validated path while a new folder is pending or fails to load, and is disabled until the first successful read. A failed read offers **Try Again** and displays the last valid **Location**, if any. Browsing cannot start offline; an already-open picker shows **Connect to the host first.**, retains its last valid choice, and reloads on reconnection.
 
-Use **Settings → Permissions** to set host defaults for new sessions. The new-session **Permissions** editor starts from those defaults. Choose **Off**, **Ask**, or **Allow** for each capability, or choose a preset. **Restore Defaults** resets the draft to the host defaults. A mixed row keeps its individual tool settings until you change it. To edit an existing idle session, tap the sliders in its title bar, make changes, and tap **Save**. Neither editor changes other sessions or the library. Allowing Terminal without further prompts requires confirmation.
+Use **Settings → Permissions** to set host defaults for new sessions. The new-session **Permissions** editor starts from those defaults. Choose **Off**, **Ask**, or **Allow** from each capability’s menu. A mixed row keeps its individual tool settings until you change it. To edit an existing idle session, tap the sliders in its title bar, make changes, and tap **Save**. Neither editor changes other sessions or the library. Allowing Terminal without further prompts requires confirmation.
 
 When a tool asks for approval, **Allow once** applies only to the pending call. **Always deny** and **Allow for session** remember the decision for that session.
 

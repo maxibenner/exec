@@ -965,7 +965,7 @@ import UIKit
         let workspace = app.buttons["new-session-workspace"]
         XCTAssertTrue(workspace.label.contains("Choose workspace"))
         XCTAssertTrue(app.buttons["new-session-tools"].isHittable)
-        XCTAssertFalse(app.segmentedControls["permission-terminal"].exists)
+        XCTAssertFalse(app.buttons["permission-terminal"].exists)
         XCTAssertTrue(app.buttons["Create"].isEnabled)
         capture("Exec-New-Session", app: app)
         workspace.tap()
@@ -1088,29 +1088,24 @@ import UIKit
         XCTAssertTrue(workspace.label.contains("/Fixture/Workspace/Tests"))
     }
 
-    func testPermissionRowsRestoreDefaultsAndConfirmTerminal() throws {
+    func testPermissionMenusConfirmTerminal() {
         let app = launch()
         app.buttons["New Session"].tap()
-        let form = openTools(app)
-        var identifiers: [String] = []
-        for _ in 0..<4 {
-            for row in descendants(try form.snapshot()) where row.elementType == .segmentedControl {
-                if !identifiers.contains(row.identifier) { identifiers.append(row.identifier) }
-            }
-            if app.buttons["Restore Defaults"].isHittable { break }
-            form.swipeUp()
+        openTools(app)
+        for row in ["readFiles", "editFiles", "web", "previews", "images", "screen", "terminal"] {
+            XCTAssertTrue(app.buttons["permission-\(row)"].exists)
         }
-        XCTAssertEqual(identifiers, ["readFiles", "editFiles", "web", "previews", "images", "screen", "terminal"].map { "permission-\($0)" })
-        let terminal = app.segmentedControls["permission-terminal"]
-        XCTAssertTrue(terminal.buttons["Off"].isSelected)
-        terminal.buttons["Allow"].tap()
+        let terminal = app.buttons["permission-terminal"]
+        wait(NSPredicate(format: "enabled == true"), on: terminal)
+        XCTAssertEqual(terminal.value as? String, "Off")
+        terminal.tap()
+        app.buttons["Allow"].tap()
         app.alerts.buttons["Cancel"].tap()
-        XCTAssertTrue(terminal.buttons["Off"].isSelected)
-        terminal.buttons["Allow"].tap()
+        XCTAssertEqual(terminal.value as? String, "Off")
+        terminal.tap()
+        app.buttons["Allow"].tap()
         app.alerts.buttons["Allow Terminal"].tap()
-        XCTAssertTrue(terminal.buttons["Allow"].isSelected)
-        app.buttons["Restore Defaults"].tap()
-        XCTAssertTrue(terminal.buttons["Off"].isSelected)
+        XCTAssertEqual(terminal.value as? String, "Allow")
     }
 
     func testTerminalSessionGrantRequiresConfirmationAndReadsBackMetadata() {
@@ -1128,28 +1123,30 @@ import UIKit
         wait(NSPredicate(format: "exists == false"), on: grant)
         app.buttons["session-permissions"].tap()
         app.collectionViews.firstMatch.swipeUp()
-        XCTAssertTrue(app.segmentedControls["permission-terminal"].buttons["Allow"].isSelected)
+        XCTAssertEqual(app.buttons["permission-terminal"].value as? String, "Allow")
     }
 
     func testSessionPermissionDraftSurvivesCreationAndPatch() {
         let app = launch()
         app.buttons["New Session"].tap()
         openTools(app)
-        let web = app.segmentedControls["permission-web"]
+        let web = app.buttons["permission-web"]
         wait(NSPredicate(format: "enabled == true"), on: web)
-        web.buttons["Ask"].tap()
+        web.tap()
+        app.buttons["Ask"].tap()
         leaveTools(app)
         app.buttons["Create"].tap()
         let edit = app.buttons["session-permissions"]
         wait(NSPredicate(format: "exists == true AND enabled == true"), on: edit)
         edit.tap()
         wait(NSPredicate(format: "enabled == true"), on: web)
-        XCTAssertTrue(web.buttons["Ask"].isSelected)
-        web.buttons["Off"].tap()
+        XCTAssertEqual(web.value as? String, "Ask")
+        web.tap()
+        app.buttons["Off"].tap()
         app.buttons["Save"].tap()
         XCTAssertTrue(edit.waitForExistence(timeout: 5))
         edit.tap()
-        XCTAssertTrue(web.buttons["Off"].isSelected)
+        XCTAssertEqual(web.value as? String, "Off")
     }
 
     func testNewSessionCreationForcesOrchestrationActiveWithUntouchedHostDefaults() {
@@ -1167,14 +1164,15 @@ import UIKit
         let app = launch(["--tool-availability-fixture"])
         app.buttons["New Session"].tap()
         let form = openTools(app)
-        let editable = app.segmentedControls["permission-editFiles"]
+        let editable = app.buttons["permission-editFiles"]
         wait(NSPredicate(format: "enabled == true"), on: editable)
-        editable.buttons["Off"].tap()
+        editable.tap()
+        app.buttons["Off"].tap()
         scrollToBottom(form)
         for (row, value) in [("screen", "Ask"), ("terminal", "Off"), ("images", "Ask")] {
-            let control = app.segmentedControls["permission-\(row)"]
+            let control = app.buttons["permission-\(row)"]
             XCTAssertFalse(control.isEnabled)
-            XCTAssertTrue(control.buttons[value].isSelected)
+            XCTAssertEqual(control.value as? String, value)
         }
         XCTAssertFalse(app.staticTexts["Fixture availability reason must not be displayed."].exists)
         leaveTools(app)
@@ -1182,18 +1180,18 @@ import UIKit
         app.buttons["Fixture Basic"].tap()
         openTools(app)
         wait(NSPredicate(format: "enabled == true"), on: editable)
-        XCTAssertTrue(editable.buttons["Off"].isSelected)
+        XCTAssertEqual(editable.value as? String, "Off")
     }
 
     func testNewSessionLoadingToolsAreNoninteractiveWithoutChangingPermissions() {
         let app = launch(["--slow-tool-availability"])
         app.buttons["New Session"].tap()
         scrollToBottom(openTools(app))
-        let shell = app.segmentedControls["permission-terminal"]
+        let shell = app.buttons["permission-terminal"]
         XCTAssertFalse(shell.isEnabled)
-        XCTAssertTrue(shell.buttons["Off"].isSelected)
+        XCTAssertEqual(shell.value as? String, "Off")
         wait(NSPredicate(format: "enabled == true"), on: shell, timeout: 20)
-        XCTAssertTrue(shell.buttons["Off"].isSelected)
+        XCTAssertEqual(shell.value as? String, "Off")
     }
 
     func testNewSessionToolsStaySelectedWhenChoosingDuringFolderRead() {
@@ -1201,13 +1199,14 @@ import UIKit
         app.buttons["New Session"].tap()
         XCTAssertTrue(app.navigationBars["New Session"].waitForExistence(timeout: 5))
         let form = openTools(app)
-        let shell = app.segmentedControls["permission-terminal"]
+        let shell = app.buttons["permission-terminal"]
         scrollToBottom(form)
         XCTAssertTrue(shell.waitForExistence(timeout: 5))
         wait(NSPredicate(format: "enabled == true"), on: shell)
-        XCTAssertTrue(shell.buttons["Off"].isSelected)
-        shell.buttons["Ask"].tap()
-        XCTAssertTrue(shell.buttons["Ask"].isSelected)
+        XCTAssertEqual(shell.value as? String, "Off")
+        shell.tap()
+        app.buttons["Ask"].tap()
+        XCTAssertEqual(shell.value as? String, "Ask")
         leaveTools(app)
         app.buttons["new-session-workspace"].tap()
         let sources = app.buttons["host-folder-/Fixture/Workspace/Sources"]
@@ -1222,7 +1221,7 @@ import UIKit
         XCTAssertTrue(app.buttons["new-session-workspace"].label.contains("/Fixture/Workspace"))
         scrollToBottom(openTools(app))
         XCTAssertTrue(shell.waitForExistence(timeout: 5))
-        XCTAssertTrue(shell.buttons["Ask"].isSelected, "Returning from the picker must not reset the draft.")
+        XCTAssertEqual(shell.value as? String, "Ask", "Returning from the picker must not reset the draft.")
         leaveTools(app)
         XCTAssertTrue(app.buttons["Create"].isEnabled)
         app.buttons["Create"].tap()

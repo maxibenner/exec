@@ -83,7 +83,7 @@ struct ConversationView: View {
         .toolbar {
             if panel.hasConversation && !panel.current.isSubagent && !panel.current.isTemporary {
                 ToolbarItem(placement: .primaryAction) {
-                    SessionToolMenu(conversation: panel.current, library: panel.library)
+                    SessionToolMenu(conversation: panel.current)
                         .disabled(!panel.canNavigate)
                 }
             }

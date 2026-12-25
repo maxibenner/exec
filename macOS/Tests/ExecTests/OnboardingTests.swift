@@ -108,11 +108,17 @@ import SwiftUI
         try await provider.refreshConnections()
         try await Task.sleep(for: .milliseconds(100))
         var config = AgentLibraryConfiguration()
-        let preset = ToolPermissions(.readOnly)
-        config.defaultDisabledTools = preset.disabled.sorted()
-        config.defaultAskTools = preset.ask.sorted()
+        var permissions = store.defaultPermissions
+        permissions[.editFiles] = .off
+        config.defaultDisabledTools = permissions.disabled.sorted()
+        config.defaultAskTools = permissions.ask.sorted()
         try await transport.reply("/v1/library", try JSONDecoder().decode(AgentJSON.self, from: JSONEncoder().encode(config)))
-        for id in ["welcome-next", "preset-readOnly", "welcome-previous", "welcome-next", "welcome-next", "welcome-next"] {
+        try await click()
+        for capability in ToolCapability.allCases {
+            try expect(frame("permission-\(capability.rawValue)", in: host) != nil)
+        }
+        store.setDefaultPermissions(permissions)
+        for id in ["welcome-previous", "welcome-next", "welcome-next", "welcome-next"] {
             try await click(id)
             try expect(startup.showsWelcome && !chatVisible && !store.isOnboarded)
         }
@@ -123,6 +129,6 @@ import SwiftUI
         let reopened = ChatLibrary(provider: provider, preferences: prefs)
         defer { reopened.closePresentations() }
         try expect(store.isOnboarded && reopened.isOnboarded)
-        try expect(store.defaultPermissions == preset && store.current.permissions == preset)
+        try expect(store.defaultPermissions == permissions && store.current.permissions == permissions)
     }
 }

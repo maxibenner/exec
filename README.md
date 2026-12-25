@@ -42,7 +42,7 @@ Exec uses a headless rust backend that [can be run in a docker container](backen
 
 Use the sliders in chat to set **Off**, **Ask**, or **Allow** for each capability. Settings → Permissions changes the defaults for new sessions. With **Ask**, choose **Allow once**, **Allow for session**, or **Always deny**. The last two change only the current session.
 
-The Standard preset allows reading files and browsing the web. It asks before edits, live previews, image generation, and screen recording. Terminal starts off in every preset. Screen annotations never grant access to screen contents. See [permission details](docs/api.md#per-session-tool-selection).
+The default configuration allows reading files and browsing the web. It asks before edits, live previews, image generation, and screen recording. Terminal starts off. Screen annotations never grant access to screen contents. See [permission details](docs/api.md#per-session-tool-selection).
 
 ## Keyboard controls
 

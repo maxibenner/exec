@@ -2,25 +2,16 @@ import XCTest
 import ExecRemote
 
 final class ToolPermissionsTests: XCTestCase {
-    func testPresetsAndRowEdits() {
-        let rows: [(PermissionPreset, [ToolPermission])] = [
-            (.readOnly, [.allow, .off, .allow, .off, .off, .off, .off]),
-            (.standard, [.allow, .ask, .allow, .ask, .ask, .ask, .off]),
-            (.autonomous, [.allow, .allow, .allow, .allow, .allow, .ask, .off])
-        ]
-        for (preset, expected) in rows {
-            var permissions = ToolPermissions(preset)
-            XCTAssertEqual(ToolCapability.allCases.map { permissions[$0] }, expected)
-            XCTAssertEqual(permissions.preset, preset)
-            permissions[.terminal] = .ask
-            XCTAssertNil(permissions.preset)
-            XCTAssertTrue(permissions.ask.contains("shell"))
-            XCTAssertFalse(permissions.disabled.contains("shell"))
-            permissions[.terminal] = .allow
-            XCTAssertFalse(permissions.ask.contains("shell"))
-            permissions[.terminal] = .off
-            XCTAssertEqual(permissions.preset, preset)
-        }
+    func testChangingOnePermissionPreservesOtherRows() {
+        let original = ToolPermissions(disabled: ["shell"], ask: ["edit_file"], autoApprove: false)
+        var permissions = original
+        permissions[.terminal] = .ask
+        XCTAssertEqual(permissions.ask, ["shell", "edit_file"])
+        XCTAssertTrue(permissions.disabled.isEmpty)
+        permissions[.terminal] = .allow
+        XCTAssertEqual(permissions.ask, ["edit_file"])
+        permissions[.terminal] = .off
+        XCTAssertEqual(permissions, original)
     }
 
     func testLegacySnapshotVersusExplicitEmptyAsk() {
@@ -41,7 +32,6 @@ final class ToolPermissionsTests: XCTestCase {
                                           ask: ["inspect_media", "search_text", "web_search", "wait"], autoApprove: true)
         XCTAssertTrue(permissions.isMixed(.readFiles))
         XCTAssertTrue(permissions.isMixed(.web))
-        XCTAssertNil(permissions.preset)
         permissions[.images] = .ask
         XCTAssertEqual(permissions.patch, .object([
             "disabledTools": .array([.string("future_tool"), .string("search_text")]),

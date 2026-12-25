@@ -619,7 +619,7 @@ model/session/frontend/backend. Tool selection writes must not clear the availab
 
 Settings → Permissions sets defaults for new sessions. Session menus edit only that conversation.
 
-| Capability | Tools | Standard |
+| Capability | Tools | Default |
 | --- | --- | --- |
 | Read files | `list_files`, `read_file`, `search_text`, local `inspect_media` | Allow |
 | Edit files | `edit_file` | Ask |
@@ -629,7 +629,7 @@ Settings → Permissions sets defaults for new sessions. Session menus edit only
 | Screen recording | `take_screenshot` including listing windows | Ask |
 | Terminal | `shell` | Off |
 
-Read only allows just the first and third rows. Autonomous allows everything except screen recording (Ask) and Terminal (Off). `annotate_screen` requires a connected display but never a capture grant. It cannot read the screen. `delegate` and `wait` are not shown in the menu.
+`annotate_screen` requires a connected display but never a capture grant. It cannot read the screen. `delegate` and `wait` are not shown in the menu.
 
 - Library defaults use `defaultDisabledTools` and `defaultAskTools`. Creation and forks accept `disabledTools` and `askTools`. Both are arrays of tool names. Session snapshots return these under `metadata`. The legacy `inspect_file` name maps to `show_file`.
 - PATCH the session with either or both lists while idle. Each supplied list replaces its previous value, including `[]`. Disabled takes priority over Ask. A tool not listed is allowed if available. Policy does not grant OS permission, install a tool or connect a provider. Delegated children inherit permissions; forks start with a copy.

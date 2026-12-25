@@ -736,7 +736,7 @@ struct NewChatScreen: View {
                     }
                     .disabled(selectedModel["efforts"].array.isEmpty)
                     NavigationLink(value: SessionSetupPage.tools) {
-                        LabeledContent("Permissions", value: tools.permissions.preset?.label ?? "Custom")
+                        Text("Permissions")
                     }
                     .accessibilityIdentifier("new-session-tools")
                 }
@@ -762,7 +762,7 @@ struct NewChatScreen: View {
             .navigationDestination(for: SessionSetupPage.self) { page in
                 switch page {
                 case .tools:
-                    SessionPermissionsForm(permissions: $tools.permissions, defaults: tools.defaults,
+                    SessionPermissionsForm(permissions: $tools.permissions,
                                            availability: store.toolAvailability(for: availabilityRequest))
                         .accessibilityIdentifier("new-session-tools-list")
                 case .folder(let name, let initial, let enclosingPath):

@@ -960,7 +960,7 @@ actor ActionBufferClock {
 
     func testPermissionChangesPatchOnlyTheDisplayedIdleSessionAndReadBackMetadata() async throws {
         let transport = ActionReadinessTransport(), store = try makeStore(transport)
-        let original = ToolPermissions(.standard)
+        let original = ToolPermissions(disabled: ["shell"], ask: ["edit_file", "generate_image"], autoApprove: true)
         var updated = original
         updated[.web] = .ask
         updated[.images] = .off
@@ -970,7 +970,7 @@ actor ActionBufferClock {
         await ready(store, transport, snapshot: session(original))
         XCTAssertTrue(store.canEditPermissions("session"))
         await store.savePermissions(updated, for: "other", replacing: original) { XCTFail("Wrong session") }
-        await store.savePermissions(updated, for: "session", replacing: .init(.readOnly)) { XCTFail("Stale draft") }
+        await store.savePermissions(updated, for: "session", replacing: updated) { XCTFail("Stale draft") }
         await transport.setSnapshot(session(updated))
         var saved = false
         await store.savePermissions(updated, for: "session", replacing: original) { saved = true }
@@ -990,7 +990,7 @@ actor ActionBufferClock {
             await ready(store, transport, snapshot: snapshot(operation: "op", state: "awaiting_approval", approval: true))
             let target = try XCTUnwrap(RemoteStore.ApprovalTarget(snapshot: store.snapshot))
             let remember = choice == .allowForSession
-            let permissions = ToolPermissions(remember ? .autonomous : .standard)
+            let permissions = ToolPermissions(disabled: ["shell"], ask: remember ? [] : ["edit_file"], autoApprove: true)
             await transport.setSnapshot(.object(["id": .string("session"), "messages": .array([]), "metadata": permissions.patch]))
             await store.approve(target, choice: choice)
             let commands = await transport.commands
