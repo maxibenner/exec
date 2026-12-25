@@ -77,21 +77,17 @@ struct SidebarNewSessionButton: View {
                 let selected = selection == choice
                 let selectedForeground = Color(nsColor: .selectedMenuItemTextColor)
                 Button { choose(choice) } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: choice.icon)
-                            .foregroundStyle(selected ? selectedForeground : .secondary)
-                            .frame(width: 16)
-                            .accessibilityHidden(true)
-                        Text(choice.rawValue)
-                            .foregroundStyle(selected ? selectedForeground : .primary.opacity(0.75))
-                            .lineLimit(1)
-                    }
-                    .font(.body)
-                    .padding(.horizontal, 10)
-                    .frame(width: 170, height: 32, alignment: .leading)
-                    .background(selected ? Color(nsColor: .selectedContentBackgroundColor) : .clear,
-                                in: .rect(cornerRadius: 12))
-                    .contentShape(Rectangle())
+                    Label(choice.rawValue, systemImage: choice.icon)
+                        .labelStyle(.titleAndIcon)
+                        .foregroundStyle(selected ? selectedForeground : .primary,
+                                         selected ? selectedForeground : .secondary)
+                        .lineLimit(1)
+                        .font(.body)
+                        .padding(.horizontal, 10)
+                        .frame(width: 170, height: 32, alignment: .leading)
+                        .background(selected ? Color(nsColor: .selectedContentBackgroundColor) : .clear,
+                                    in: .rect(cornerRadius: 12))
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityFocused($focusedChoice, equals: choice)
