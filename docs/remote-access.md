@@ -58,7 +58,7 @@ Active and queued requests on the same lost connection can therefore have differ
 
 ## Synchronization and load
 
-The Mac keeps its existing per-conversation NDJSON subscriptions and refreshes the shared catalog/defaults every two seconds. The iOS client polls the catalog, defaults and selected snapshot every 1.5 seconds while foregrounded. Both fetch authoritative state after reconnection. `PATCH /v1/library` validates only explicitly supplied fields and merges against the latest configuration under the manager's catalog lock; conflicting busy writes are rejected, not retried. `PUT` remains supported for existing trusted clients.
+The Mac keeps its existing per-conversation NDJSON subscriptions and refreshes the shared catalog/defaults every two seconds. The iOS client polls the catalog, defaults and selected snapshot every 1.5 seconds while foregrounded. Both fetch authoritative state after reconnection. `PATCH /v1/library` validates only explicitly supplied fields and merges against the latest configuration under the manager's catalog lock; library writes and reads queue behind earlier writes without replaying uncertain requests. `PUT` remains supported for existing trusted clients.
 
 Polling is deliberately the first-version approach, not a second state replication/event log. Long transcripts cost more bandwidth while observed; incremental remote event subscriptions/conditional reads can be added later. With no phone connected there are **no API updates over the relay**, only keepalives. Backgrounding iOS stops its polling/socket. No durable queue, offline commands, inference retries, or resend-on-reconnect exists.
 
