@@ -22,8 +22,8 @@ struct MobileSite: View {
                 }
             }
             .frame(maxWidth: .infinity).frame(height: browser.surface.height ?? CGFloat(min(600, max(160, site.preferredHeight ?? 320))))
-            .clipped()
         }
+        .clipShape(RoundedRectangle(cornerRadius: ToolCardAppearance.cornerRadius))
     }
 }
 
