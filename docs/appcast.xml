@@ -6,6 +6,25 @@
         <description>Stable updates for Exec on macOS.</description>
         <language>en</language>
         <item>
+            <title>0.3.14</title>
+            <pubDate>Sat, 26 Dec 2026 11:55:40 +0100</pubDate>
+            <link>https://github.com/maxibenner/exec</link>
+            <sparkle:version>55</sparkle:version>
+            <sparkle:shortVersionString>0.3.14</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[## Features
+
+- Added subagent file sharing
+
+## Updates
+
+- Enabled downloads from inline HTML
+- Improved system prompts and tool descriptions
+]]></description>
+            <enclosure url="https://github.com/maxibenner/exec/releases/download/v0.3.14/Exec-0.3.14-macOS-arm64.zip" length="34248174" type="application/octet-stream" sparkle:edSignature="8qIVH3WKR4yKUmoingUeXQbZtjQBE/CW1AMTfWffBz6RGdSX19X7Mp+bRECQt6vQaQBaVDOH/24/tSSMfAvOCw=="/>
+        </item>
+        <item>
             <title>0.3.13</title>
             <pubDate>Sat, 26 Dec 2026 00:44:51 +0100</pubDate>
             <link>https://github.com/maxibenner/exec</link>
