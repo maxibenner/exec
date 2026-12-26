@@ -293,7 +293,7 @@ fn body(request: &ProviderRequest, state: &Context) -> Result<Value> {
         strict_schema(&mut schema);
         tools.push(json!({"type":"function","name":tool.name,"description":tool.description,"parameters":schema,"strict":true}));
     }
-    let mut body = json!({"model":request.model,"input":input(request,state)?,"instructions":format!("You are a helpful assistant.{}",if request.instructions.is_empty(){String::new()}else{format!("\n\n{}",request.instructions)}),"tools":tools,"store":false,"stream":true,"include":["reasoning.encrypted_content"],"parallel_tool_calls":false,"prompt_cache_key":request.message_ids.first().cloned().unwrap_or_else(new_id)});
+    let mut body = json!({"model":request.model,"input":input(request,state)?,"instructions":request.instructions,"tools":tools,"store":false,"stream":true,"include":["reasoning.encrypted_content"],"parallel_tool_calls":false,"prompt_cache_key":request.message_ids.first().cloned().unwrap_or_else(new_id)});
     if let Some(effort) = &request.effort {
         body["reasoning"] = json!({"effort":effort});
     }
@@ -1280,6 +1280,31 @@ mod tests {
             assert_eq!(decoder.decode(&added).unwrap(), None);
             let done = json!({"type":"response.output_item.done","output_index":index,"item":item});
             assert_eq!(decoder.decode(&done).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn response_request_preserves_instructions_verbatim() {
+        let mut request = ProviderRequest {
+            messages: vec![ContextMessage::User {
+                text: "hello".into(),
+            }],
+            message_ids: vec![new_id()],
+            incomplete_message_ids: Default::default(),
+            images: Default::default(),
+            audio: Default::default(),
+            audio_admissions: Default::default(),
+            model: "fake".into(),
+            instructions: String::new(),
+            effort: None,
+            provider_state: None,
+            tools: vec![],
+            cancel: CancellationToken::new(),
+        };
+        for instructions in ["", "Custom instructions.\n\nProject instructions."] {
+            request.instructions = instructions.into();
+            let payload = body(&request, &Context::default()).unwrap();
+            assert_eq!(payload.get("instructions"), Some(&json!(instructions)));
         }
     }
 
