@@ -730,7 +730,7 @@ async fn delegation_copies_selected_files_both_ways_before_child_cleanup() {
     };
     tool.arguments.insert(
         "attachments".into(),
-        serde_json::json!(["$SESSION/inputs/photo.png"]),
+        serde_json::json!(["$SESSION/inputs/photo.png", "$SESSION/large.bin"]),
     );
     let entered = CancellationToken::new();
     let release = CancellationToken::new();
@@ -752,6 +752,11 @@ async fn delegation_copies_selected_files_both_ways_before_child_cleanup() {
     ]);
     let manager = Arc::new(AgentManager::default());
     let parent = root(&manager, provider.clone(), vec![], workspace.path()).await;
+    let size = 32 * 1024 * 1024 + 1;
+    std::fs::File::create(parent.session_dir().join("large.bin"))
+        .unwrap()
+        .set_len(size)
+        .unwrap();
     let input = parent.session_dir().join("inputs/photo.png");
     manager
         .upload_file(&parent.id, "photo.png".into(), vec![0, 255])
@@ -771,11 +776,18 @@ async fn delegation_copies_selected_files_both_ways_before_child_cleanup() {
     );
     std::fs::write(dir.join("inputs/photo.png"), "edited").unwrap();
     std::fs::create_dir(dir.join("outbox")).unwrap();
+    std::fs::rename(dir.join("inputs/large.bin"), dir.join("outbox/large.bin")).unwrap();
     std::fs::write(dir.join("outbox/photo.png"), [255, 0]).unwrap();
     std::fs::write(dir.join("scratch"), "not returned").unwrap();
     release.cancel();
     assert_eq!(finish(submission).await.state, OperationState::Completed);
     assert!(manager.get(&child.id).is_err());
+    assert_eq!(
+        std::fs::metadata(parent.session_dir().join("inputs/large.bin"))
+            .unwrap()
+            .len(),
+        size
+    );
     assert_eq!(std::fs::read(input).unwrap(), [0, 255]);
     assert_eq!(
         std::fs::read(parent.session_dir().join("inputs/photo (2).png")).unwrap(),

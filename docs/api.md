@@ -844,7 +844,7 @@ task order; ordinary tool calls remain sequential. This reuses the existing agen
   To return files, the child writes them directly into its own `$SESSION/outbox/`.
   On success the parent gets copies in `$SESSION/inputs/` before child cleanup. The
   result lists their actual paths, including any suffixes added to avoid overwriting files.
-  Each direction allows up to four regular files totalling 32 MiB per child. Symlinks
+  Each direction allows up to four regular files per child, with no transfer size cap. Symlinks
   and directory transfers are rejected. Images travel as files, not automatic model inputs.
 - The child uses ordinary tools and the inherited approval policy. Approvals remain on
   the child's session and are resolved through its existing approval endpoint. The parent

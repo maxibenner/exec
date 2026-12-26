@@ -1,8 +1,6 @@
 use super::*;
-use std::{
-    io::Read,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
+use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 pub(super) fn parse(args: &Arguments) -> Result<Vec<String>> {
@@ -34,33 +32,42 @@ pub(super) async fn send(
     paths: Vec<String>,
     cancel: &CancellationToken,
 ) -> Result<Vec<FileRef>> {
-    let mut remaining = MAX_FILE_BYTES;
     let mut files = Vec::new();
     for path in paths {
         check_cancel(cancel)?;
         let source = root.join(&path);
         let name = path.rsplit('/').next().unwrap().to_owned();
-        let bytes = blocking(move || read(&source, remaining)).await?;
-        remaining -= bytes.len();
-        check_cancel(cancel)?;
-        files.push(manager.upload_file(destination, name, bytes).await?);
+        let chunks = stream(source, cancel);
+        files.push(manager.upload_stream(destination, name, chunks).await?);
     }
     Ok(files)
 }
 
-fn read(path: &Path, remaining: usize) -> Result<Vec<u8>> {
-    let (file, size) = crate::files::open_regular(path)
-        .map_err(|e| failure(format!("Open attachment {}: {e}", path.display())))?;
-    if size > remaining as u64 {
-        return Err(failure("Delegation attachments exceed 32 MiB."));
+fn stream(
+    path: PathBuf,
+    cancel: &CancellationToken,
+) -> impl futures_util::Stream<Item = Result<bytes::Bytes>> {
+    async_stream::try_stream! {
+        let (file, size) = blocking(move || crate::files::open_regular(&path)
+            .map_err(|e| failure(format!("Open attachment {}: {e}", path.display())))).await?;
+        let file = tokio::fs::File::from_std(file);
+        let before = file.metadata().await?;
+        // Stop at the initial length even if another process keeps appending.
+        let mut reader = file.take(size);
+        let mut buffer = vec![0; 128 * 1024];
+        while reader.limit() > 0 {
+            check_cancel(cancel)?;
+            let count = reader.read(&mut buffer).await?;
+            if count == 0 {
+                Err(failure("Attachment changed during copy."))?;
+            }
+            yield bytes::Bytes::copy_from_slice(&buffer[..count]);
+        }
+        check_cancel(cancel)?;
+        if before.len() != size || !crate::storage::unchanged(&before, &reader.get_ref().metadata().await?) {
+            Err(failure("Attachment changed during copy."))?;
+        }
     }
-    let before = file.metadata()?;
-    let mut bytes = Vec::with_capacity(size as usize);
-    (&file).take(size).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != size || !crate::storage::unchanged(&before, &file.metadata()?) {
-        return Err(failure("Attachment changed during copy."));
-    }
-    Ok(bytes)
 }
 
 pub(super) async fn collect(
@@ -103,8 +110,9 @@ pub(super) async fn collect(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn copies_reject_escapes_links_and_over_budget_files() {
+    #[tokio::test]
+    async fn copies_reject_escapes_links_and_cancellation() {
+        use futures_util::TryStreamExt;
         for path in [
             "$SESSION/../secret",
             "$SESSION//etc/hosts",
@@ -118,8 +126,19 @@ mod tests {
         let dir = temp.path().canonicalize().unwrap();
         fs::write(dir.join("file"), "abc").unwrap();
         std::os::unix::fs::symlink(&dir, dir.join("link")).unwrap();
-        assert!(read(&dir.join("link/file"), 3).is_err());
-        assert!(read(&dir.join("file"), 2).is_err());
-        assert_eq!(read(&dir.join("file"), 3).unwrap(), b"abc");
+        let cancel = CancellationToken::new();
+        assert!(
+            stream(dir.join("link/file"), &cancel)
+                .try_collect::<Vec<_>>()
+                .await
+                .is_err()
+        );
+        cancel.cancel();
+        assert!(matches!(
+            stream(dir.join("file"), &cancel)
+                .try_collect::<Vec<_>>()
+                .await,
+            Err(Error::Cancelled)
+        ));
     }
 }

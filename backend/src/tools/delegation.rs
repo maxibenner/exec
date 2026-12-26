@@ -128,7 +128,7 @@ pub(crate) fn create_delegate_tool(
 #[async_trait]
 impl Tool for Delegate {
     fn definition(&self) -> ToolDefinition {
-        let attachments = serde_json::json!({"type":"array","maxItems":MAX_MESSAGE_FILES,"items":{"type":"string"},"description":"Optional parent $SESSION/ file paths copied to this child only (32 MiB total)."});
+        let attachments = serde_json::json!({"type":"array","maxItems":MAX_MESSAGE_FILES,"items":{"type":"string"},"description":"Optional parent $SESSION/ file paths copied to this child only."});
         let parameters = schema(
             serde_json::json!({
             "task": {"type": "string"},
@@ -148,7 +148,7 @@ impl Tool for Delegate {
         );
         ToolDefinition {
             name: "delegate".into(),
-            description: "Delegate one task with a title, or independent {task, title} pairs in tasks (up to eight children per turn). Children share the workspace, model, instructions and approval policy, not the transcript or session directory. Supply necessary context and avoid conflicting edits. Children cannot delegate, generate images or capture screenshots. Returns ordered excerpts, full result paths and copies of files placed directly in each successful child’s $SESSION/outbox/ (up to four files, 32 MiB per child). Child sessions are deleted after saving. Cancellation stops children and waits for cleanup. A failed child does not cancel siblings. Do not retry failed or interrupted delegation without a new user request.".into(),
+            description: "Delegate one task with a title, or independent {task, title} pairs in tasks (up to eight children per turn). Children share the workspace, model, instructions and approval policy, not the transcript or session directory. Supply necessary context and avoid conflicting edits. Children cannot delegate, generate images or capture screenshots. Returns ordered excerpts, full result paths and copies of files placed directly in each successful child’s $SESSION/outbox/ (up to four files per child). Child sessions are deleted after saving. Cancellation stops children and waits for cleanup. A failed child does not cancel siblings. Do not retry failed or interrupted delegation without a new user request.".into(),
             parameters,
         }
     }

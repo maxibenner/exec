@@ -137,7 +137,7 @@ impl ConversationRecord {
         let (messages, message_ids) = self.provider_context(end);
         let mut instructions = config.instructions(&self.workspace, session);
         if self.metadata.parent.is_some() {
-            instructions.push_str("\n\nTo return attachments to the parent, place up to four regular files (32 MiB total) directly in $SESSION/outbox/ before your final reply. Only those files are copied on success; your session is then deleted.");
+            instructions.push_str("\n\nTo return attachments to the parent, place up to four regular files directly in $SESSION/outbox/ before your final reply. Only those files are copied on success; your session is then deleted.");
         }
         ProviderRequest {
             messages,
