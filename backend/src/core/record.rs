@@ -407,7 +407,7 @@ impl ConversationRecord {
                         if let Some(ToolDetails::Delegation { total, results }) = details {
                             let mut children = HashSet::new();
                             if self.version < 10
-                                || !(1..=8).contains(total)
+                                || !(1..=MAX_DELEGATED_AGENTS_PER_TURN).contains(total)
                                 || results.is_empty()
                                 || results.len() > *total
                                 || message.text().len() > MAX_DELEGATION_OUTPUT_BYTES

@@ -135,7 +135,7 @@ impl Tool for Delegate {
             "title": title_schema(),
             "attachments": attachments,
             "tasks": {
-                "type": "array", "minItems": 1, "maxItems": 8,
+                "type": "array", "minItems": 1, "maxItems": MAX_DELEGATED_AGENTS_PER_TURN,
                 "items": {
                     "type": "object",
                     "properties": {"task": {"type": "string"}, "title": title_schema(), "attachments": attachments},
@@ -148,7 +148,7 @@ impl Tool for Delegate {
         );
         ToolDefinition {
             name: "delegate".into(),
-            description: "Delegate one task with a title, or independent {task, title} pairs in tasks (up to eight children per turn). Children share the workspace, model, instructions and approval policy, not the transcript or session directory. Supply necessary context and avoid conflicting edits. Children cannot delegate, generate images or capture screenshots. Returns ordered excerpts, full result paths and copies of files placed directly in each successful child’s $SESSION/outbox/ (up to four files per child). Child sessions are deleted after saving. Cancellation stops children and waits for cleanup. A failed child does not cancel siblings. Do not retry failed or interrupted delegation without a new user request.".into(),
+            description: "Delegate one task with a title, or independent {task, title} pairs in tasks (up to sixteen children per turn). Children share the workspace, not the transcript or session directory. Supply necessary context and avoid conflicting edits. Children cannot delegate, or capture screenshots. Returns excerpts and files in task order and paths to the full results in the parent session. Child sessions are deleted after saving. Cancellation stops children and waits for cleanup. A failed child does not cancel siblings.".into(),
             parameters,
         }
     }
@@ -166,8 +166,8 @@ impl Tool for Delegate {
                 let values = value
                     .as_array()
                     .ok_or_else(|| failure("tasks must be an array."))?;
-                if values.is_empty() || values.len() > 8 {
-                    return Err(failure("Delegation requires one to eight tasks."));
+                if values.is_empty() || values.len() > MAX_DELEGATED_AGENTS_PER_TURN {
+                    return Err(failure("Delegation requires one to sixteen tasks."));
                 }
                 values
                     .iter()

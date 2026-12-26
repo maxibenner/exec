@@ -808,7 +808,7 @@ async fn cancelled_children_remain_inspectable_when_checkpoint_or_deletion_fails
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repeated_full_batches_publish_in_completion_order_and_return_bounded_original_order() {
     const TURNS: usize = 12;
-    const CHILDREN: usize = 8;
+    const CHILDREN: usize = 16;
     let workspace = directory();
     let store = Arc::new(GatedStore::default());
     let mut scripts = vec![];

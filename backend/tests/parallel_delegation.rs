@@ -172,7 +172,7 @@ async fn invalid_delegations_never_create_children() {
         serde_json::json!({"tasks": []}),
         serde_json::json!({"tasks": ["legacy task"]}),
         serde_json::json!({"tasks": [42]}),
-        serde_json::json!({"tasks": vec![serde_json::json!({"task":"work", "title":"Review"}); 9]}),
+        serde_json::json!({"tasks": vec![serde_json::json!({"task":"work", "title":"Review"}); 17]}),
         serde_json::json!({"tasks": [{"task":"work"}]}),
         serde_json::json!({"tasks": [{"title":"Review"}]}),
         serde_json::json!({"tasks": [{"task":"work", "title":"Review", "extra":true}]}),
@@ -412,11 +412,11 @@ async fn steering_after_six_children_starts_a_new_budget_without_replacing_the_o
         scripts.push(delegation_response("next-six", 6, compact));
         scripts.extend((0..6).map(|_| answer()));
         // Child deletion and automatic compaction must not refund this turn's six.
-        scripts.push(delegation_response("over-budget", 3, false));
-        // Rejection must not consume the two remaining reservations either.
-        scripts.push(delegation_response("remaining-two", 2, compact));
-        scripts.extend((0..2).map(|_| answer()));
-        scripts.push(delegation_response("ninth", 1, false));
+        scripts.push(delegation_response("over-budget", 11, false));
+        // Rejection must not consume the ten remaining reservations either.
+        scripts.push(delegation_response("remaining-ten", 10, compact));
+        scripts.extend((0..10).map(|_| answer()));
+        scripts.push(delegation_response("seventeenth", 1, false));
         scripts.push(answer());
         let inner = FakeProvider::new(scripts);
         let provider = Arc::new(CompactingProvider {
@@ -436,7 +436,7 @@ async fn steering_after_six_children_starts_a_new_budget_without_replacing_the_o
         let input_id = manager
             .steer(&parent.id, &operation_id, "Next six".into())
             .unwrap();
-        // Coalesced inputs get one budget, not eight reservations per queued message.
+        // Coalesced inputs get one budget, not sixteen reservations per queued message.
         manager
             .steer(
                 &parent.id,
@@ -476,14 +476,14 @@ async fn steering_after_six_children_starts_a_new_budget_without_replacing_the_o
                 ToolOutcome::Failed,
             ]
         );
-        for id in ["over-budget", "ninth"] {
+        for id in ["over-budget", "seventeenth"] {
             assert!(snapshot.messages.iter().any(|m| matches!(m,
                 Message::Tool { call_id, text, .. }
-                if call_id == id && text.contains("eight sub-agents per turn")
+                if call_id == id && text.contains("sixteen sub-agents per turn")
             )));
         }
         assert_eq!(manager.list().unwrap().len(), 1);
-        assert_eq!(inner.count(), 21);
+        assert_eq!(inner.count(), 29);
         assert_eq!(
             provider.compactions.load(Ordering::SeqCst),
             if compact { 4 } else { 0 }

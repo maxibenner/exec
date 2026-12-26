@@ -850,10 +850,10 @@ task order; ordinary tool calls remain sequential. This reuses the existing agen
   the child's session and are resolved through its existing approval endpoint. The parent
   waits without requiring a frontend to remain attached. Child sessions do not expose
   `delegate`. Each child has its own session directory and cancellation state.
-- Each task is nonempty and at most 16 KiB; batches contain one to eight task objects.
+- Each task is nonempty and at most 16 KiB; batches contain one to sixteen task objects.
   Every task requires a nonempty, single-line `title` of at most 60 characters, with no
   control characters. All tasks and titles are validated before any children are created.
-  The entire batch reserves against an eight-child **parent user-turn** limit before any
+  The entire batch reserves against a sixteen-child **parent user-turn** limit before any
   child starts. Cleanup and compaction do not refund reservations. Queued steering input
   resets this budget only when consumed at the safe boundary after previous executors
   settle, even though the operation ID stays unchanged. Coalesced inputs share one budget;

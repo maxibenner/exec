@@ -610,7 +610,7 @@ async fn failed_or_cancelled_children_return_failed_tool_results_and_are_removed
 #[tokio::test]
 async fn delegation_limits_spawning_and_children_cannot_recursively_delegate() {
     let workspace = directory();
-    let mut calls: Vec<_> = (0..9)
+    let mut calls: Vec<_> = (0..17)
         .map(|i| delegate(&format!("d-{i}"), "Work"))
         .collect();
     calls.push(ProviderEvent::Done);
@@ -622,7 +622,7 @@ async fn delegation_limits_spawning_and_children_cannot_recursively_delegate() {
         ]),
         answer(),
     ];
-    scripts.extend((0..7).map(|_| answer()));
+    scripts.extend((0..15).map(|_| answer()));
     scripts.push(answer());
     let provider = FakeProvider::new(scripts);
     let manager = Arc::new(AgentManager::default());
@@ -635,8 +635,8 @@ async fn delegation_limits_spawning_and_children_cannot_recursively_delegate() {
             |m| matches!(m, ContextMessage::Tool { text, .. } if text.contains("not offered"))
         )
     );
-    assert!(parent.snapshot().messages.iter().any(|m| matches!(m, Message::Tool { call_id, text, outcome: ToolOutcome::Failed, .. } if call_id == "d-8" && text.contains("eight sub-agents"))));
-    assert_eq!(provider.count(), 11);
+    assert!(parent.snapshot().messages.iter().any(|m| matches!(m, Message::Tool { call_id, text, outcome: ToolOutcome::Failed, .. } if call_id == "d-16" && text.contains("sixteen sub-agents"))));
+    assert_eq!(provider.count(), 19);
 }
 
 #[tokio::test]

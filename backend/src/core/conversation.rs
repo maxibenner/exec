@@ -572,9 +572,9 @@ impl Conversation {
         count: usize,
     ) -> Result<ConversationSnapshot> {
         check_cancel(&context.cancel)?;
-        if count == 0 || count > 8 {
+        if count == 0 || count > MAX_DELEGATED_AGENTS_PER_TURN {
             return Err(Error::Tool(
-                "Delegation requires one to eight tasks.".into(),
+                "Delegation requires one to sixteen tasks.".into(),
             ));
         }
         let mut s = self.state();
@@ -601,9 +601,9 @@ impl Conversation {
                 "This delegation already ran; it was not restarted.".into(),
             ));
         }
-        if active.delegated_agents + count > 8 {
+        if active.delegated_agents + count > MAX_DELEGATED_AGENTS_PER_TURN {
             return Err(Error::Tool(
-                "The limit of eight sub-agents per turn was reached.".into(),
+                "The limit of sixteen sub-agents per turn was reached.".into(),
             ));
         }
         active.delegation_calls.insert(context.call_id.clone());

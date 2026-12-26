@@ -740,6 +740,7 @@ pub(crate) fn runtime_tool_availability(
         .collect()
 }
 
+pub(crate) const MAX_DELEGATED_AGENTS_PER_TURN: usize = 16;
 pub const MAX_DELEGATION_OUTPUT_BYTES: usize = 32 * 1024;
 // Leave space for a terminal interruption/failure notice without discarding results.
 pub(crate) const DELEGATION_RESULT_BYTES: usize = MAX_DELEGATION_OUTPUT_BYTES - 256;
