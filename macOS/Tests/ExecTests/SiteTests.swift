@@ -120,6 +120,23 @@ import WebKit
         }
         try expect(!web.configuration.websiteDataStore.isPersistent && web.uiDelegate === browser.surface)
         try expect(browser.error == nil && web.url == url)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        browser.chooseDestination = { _, name in directory.appendingPathComponent(name) }
+        for (name, source, expected) in [("data.json", "'./data.json'", #"{"title":"Loaded"}"#),
+                                         ("export.json", "URL.createObjectURL(new Blob(['exported']))", "exported")] {
+            let file = directory.appendingPathComponent(name)
+            if name == "export.json" { try Data("previous".utf8).write(to: file) }
+            _ = try await web.evaluateJavaScript("""
+                (() => { const a = document.createElement('a'); a.href = \(source);
+                    a.download = '\(name)'; document.body.append(a); a.click(); a.remove(); })()
+                """)
+            try await SessionLifecycleTests.wait("Download \(name)") {
+                (try? String(contentsOf: file, encoding: .utf8)) == expected
+            }
+            try expect(browser.error == nil && web.url == url && web.title == "Loaded")
+        }
         let native = NSColor.controlAccentColor.usingColorSpace(.sRGB)!
         let components = [native.redComponent, native.greenComponent, native.blueComponent]
             .map { String(Int(($0 * 255).rounded())) }.joined(separator: ", ")

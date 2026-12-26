@@ -63,6 +63,13 @@ private struct SiteWebView: NSViewRepresentable {
         return view
     }()
 
+    @ObservationIgnored var chooseDestination: @MainActor (NSWindow, String) async -> URL? = { window, filename in
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = filename
+        panel.isExtensionHidden = false
+        return await panel.beginSheetModal(for: window) == .OK ? panel.url : nil
+    }
+    @ObservationIgnored private var downloads: [WKDownload: SiteDownload] = [:]
     @ObservationIgnored private var localURL: URL?
     @ObservationIgnored private var accentScript: WKUserScript?
 
@@ -121,11 +128,21 @@ private struct SiteWebView: NSViewRepresentable {
         error = nil
     }
 
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+        action.shouldPerformDownload ? .download : .allow
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse) async -> WKNavigationResponsePolicy {
         if response.isForMainFrame, let http = response.response as? HTTPURLResponse, http.statusCode >= 400 {
             error = "HTTP \(http.statusCode) · \(http.url?.absoluteString ?? "")"
+            return .allow
         }
-        // Keep the server's own error page visible, too.
+        if response.isForMainFrame {
+            let disposition = (response.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition")
+            if !response.canShowMIMEType || disposition?.split(separator: ";").first?.trimmingCharacters(in: .whitespaces).lowercased() == "attachment" {
+                return .download
+            }
+        }
         return .allow
     }
 
@@ -146,5 +163,69 @@ private struct SiteWebView: NSViewRepresentable {
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         error = "The web content process terminated."
+    }
+}
+
+// WebKit requires a nonexistent destination. Stage beside the chosen volume so
+// a failed or cancelled transfer never destroys the user's previous file.
+private final class SiteDownload {
+    let destination: URL
+    let directory: URL
+    let replace: Bool
+    var file: URL { directory.appendingPathComponent("download") }
+
+    init(destination: URL) throws {
+        self.destination = destination
+        replace = FileManager.default.fileExists(atPath: destination.path)
+        directory = try FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                                appropriateFor: destination, create: true)
+    }
+
+    deinit { try? FileManager.default.removeItem(at: directory) }
+
+    func finish() throws {
+        if replace {
+            _ = try FileManager.default.replaceItemAt(destination, withItemAt: file)
+        } else {
+            try FileManager.default.moveItem(at: file, to: destination)
+        }
+    }
+}
+
+extension SiteBrowser: WKDownloadDelegate {
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
+                  suggestedFilename: String) async -> URL? {
+        guard let window = webView.window, window.attachedSheet == nil else {
+            error = "The save dialog couldn't open in this window."
+            return nil
+        }
+        let name = (suggestedFilename as NSString).lastPathComponent
+        guard let url = await chooseDestination(window, name) else { return nil }
+        do {
+            let transfer = try SiteDownload(destination: url)
+            downloads[download] = transfer
+            return transfer.file
+        } catch {
+            showFailure(error)
+            return nil
+        }
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        do { try downloads.removeValue(forKey: download)?.finish() }
+        catch { showFailure(error) }
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        downloads.removeValue(forKey: download)
+        showFailure(error)
     }
 }
