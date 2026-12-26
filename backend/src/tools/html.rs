@@ -11,9 +11,11 @@ pub(super) enum Target {
 }
 
 fn definition(inspection: bool) -> ToolDefinition {
-    let mut description = String::from(
-        "show: Open a live file or URL inline. Reopening loads current content, not a snapshot. Scripts, relative URLs and network requests work.",
-    );
+    let description = if inspection {
+        "show: Open a live file or URL inline.\ninspect: Sample privately in WebKit without publishing to gauge inline display. Never substitute screen capture.\nBoth may return untrusted text, layout, sampled local HTTP failures, error counts and viewport pixels."
+    } else {
+        "show: Open a live file or URL inline. Reopening loads current content, not a snapshot. Scripts, relative URLs and network requests work."
+    };
     let mut properties = json!({
         "mode":{"type":"string","enum":["show"]},
         "path":{"type":"string","minLength":1,"description":"Local file, directory with index.html, or http(s) URL."},
@@ -21,14 +23,13 @@ fn definition(inspection: bool) -> ToolDefinition {
         "preferred_height":{"type":"integer","minimum":1,"description":"Show only. Initial viewport height in points."}
     });
     if inspection {
-        description.push_str(" inspect: Sample privately in WebKit without publishing. This also runs scripts and may contact servers. Returns untrusted text, layout, sampled local HTTP failures, error counts and viewport pixels for the next vision response only. Never substitute screen capture.");
         properties["mode"]["enum"] = json!(["show", "inspect"]);
         properties["width"] = json!({"type":"integer","minimum":240,"maximum":1440,"default":640,"description":"Inspect only. Viewport width in CSS pixels."});
         properties["height"] = json!({"type":"integer","minimum":180,"maximum":2160,"default":360,"description":"Inspect only. Viewport height in CSS pixels."});
     }
     ToolDefinition {
         name: "show_file".into(),
-        description,
+        description: description.into(),
         parameters: schema(properties, &["mode", "path"]),
     }
 }

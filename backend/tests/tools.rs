@@ -658,7 +658,7 @@ async fn macos_scope_reaches_the_model_before_any_shell_call() {
         .find(|tool| tool.name == "shell")
         .unwrap()
         .description;
-    for expected in ["normal OS permissions", "not sandboxed by Exec", "$TMPDIR"] {
+    for expected in ["normal OS permissions", "$WORKSPACE", "$SESSION", "$TMPDIR"] {
         assert!(description.contains(expected), "missing {expected}");
     }
 }

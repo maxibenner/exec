@@ -25,7 +25,7 @@ impl Tool for Screenshot {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "take_screenshot".into(),
-            description: "List windows or save a screenshot to the session from the authorized frontend, not necessarily the backend host. Use list_windows to find a window ID. OS permission may also be required. Do not retry failed, denied or interrupted captures without a new user request.".into(),
+            description: "List windows or save a screenshot to the session from the authorized frontend. Use list_windows to find a window ID. OS permission may also be required.".into(),
             parameters: schema(serde_json::json!({
                 "target": {"type":"string","enum":["desktop","list_windows","window"]},
                 "window_id": {"type":"integer","minimum":0,"description":"Use 0 except for window capture."}

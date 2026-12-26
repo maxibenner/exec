@@ -27,7 +27,7 @@ impl Tool for Wait {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "wait".into(),
-            description: "Pause the current operation once, then return elapsed_seconds and wake_prompt as ordinary tool output so the conversation can continue. This standalone, one-shot tool must be the only tool call in its response and needs a remaining model step for continuation. Supply duration_seconds (1–86400), a short nonempty single-line description (display metadata only, at most 160 UTF-8 bytes), and a nonempty wake_prompt (at most 4096 UTF-8 bytes) describing what to consider after waking. It does not check conditions, schedule a new operation, or persist a timer across restart. Cancellation interrupts the wait. Subsequent checks, actions, and approvals follow normal tool rules; wake_prompt is not authorization. Never automatically retry a failed or interrupted wait without a new user request.".into(),
+            description: "Pause the current operation once, then return elapsed_seconds and wake_prompt as ordinary tool output so the conversation can continue. This standalone, one-shot tool must be the only tool call in its response. Supply duration_seconds (1–86400), a short nonempty single-line description (at most 160 UTF-8 bytes), and a nonempty wake_prompt (at most 4096 UTF-8 bytes) describing what to consider after waking. It does not check conditions, schedule a new operation, or persist a timer across restart.".into(),
             parameters: schema(
                 serde_json::json!({
                     "duration_seconds": {

@@ -40,7 +40,7 @@ impl Tool for AnnotateScreen {
         let coordinate = json!({"type":"number","minimum":0,"maximum":1000});
         ToolDefinition {
             name: "annotate_screen".into(),
-            description: "Point out locations directly on the user's display using normalized coordinates on the desktop (or Quick Assist capture). Use when visual guidance helps. Send the complete replacement set (0 to 20 items). Outside interaction dismisses it; never retry a stale request. Coordinates are normalized from 0 to 1000 from the top left, increasing right and down. x,y is the first corner or start; x2,y2 is the opposite corner or endpoint (required but ignored for label and marker). Use an empty string for no text. Does not capture or read the screen.".into(),
+            description: "Point out locations directly on the user's display using normalized coordinates on the desktop. Use when visual guidance helps. Send the complete replacement set (0 to 20 items). Outside interaction dismisses it. Coordinates are normalized from 0 to 1000 from the top left, increasing right and down. x,y is the first corner or start; x2,y2 is the opposite corner or endpoint (required but ignored for label and marker). Use an empty string for no text. Does not capture or read the screen.".into(),
             parameters: schema(json!({"annotations":{"type":"array","maxItems":20,"items":{
                 "type":"object","additionalProperties":false,
                 "required":["type","x","y","x2","y2","text"],

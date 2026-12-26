@@ -83,7 +83,7 @@ impl Tool for FileTool {
             ),
             Kind::Edit => (
                 "edit_file",
-                "Create a file (including parents), replace a unique old_text, or splice at zero-based offset (delete_bytes defaults to 0). Supply either new_text or source_path for streamed file contents. Manual mode reviews the diff.",
+                "Create a file (including parents), replace a unique old_text, or splice at zero-based offset (delete_bytes defaults to 0). Supply either new_text or source_path for streamed file contents.",
                 json!({"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"},"source_path":{"type":"string"},"offset":{"type":"integer","minimum":0},"delete_bytes":{"type":"integer","minimum":0}}),
                 vec!["path"],
             ),

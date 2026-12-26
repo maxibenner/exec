@@ -42,7 +42,7 @@ impl Tool for GenerateImage {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "generate_image".into(),
-            description: "Generate or edit one image on request. Sends the prompt and optional reference images to the image provider and uses its quota. Saves a new session file and displays it automatically.".into(),
+            description: "Generate or edit one image on request. Sends the prompt and optional reference images to the image provider. Saves a new session file and displays it automatically.".into(),
             parameters: schema(
                 serde_json::json!({
                     "prompt": {"type": "string"},

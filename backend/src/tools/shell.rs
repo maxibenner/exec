@@ -34,7 +34,7 @@ impl Tool for ShellTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "shell".into(),
-            description: "Run Bash with normal OS permissions, not sandboxed by Exec. Starts in $WORKSPACE if selected, otherwise $SESSION. Uses the user's $HOME and $TMPDIR. Returns an excerpt and the full log path. Runs until completion, Stop or an explicit timeout. Background jobs (command &) can continue until session deletion or backend shutdown.".into(),
+            description: "Run Bash with normal OS permissions. Starts in $WORKSPACE if selected, otherwise $SESSION. Uses the user's $HOME and $TMPDIR. Returns an excerpt and the full log path. Runs until completion, Stop or an explicit timeout. Background jobs (command &) can continue until session deletion or backend shutdown.".into(),
             parameters: schema(json!({
                 "command": {"type":"string","minLength":1},
                 "description": {"type":"string","description":"Optional short action title for display only."},
