@@ -720,3 +720,72 @@ async fn parent_and_child_can_both_continue_beyond_128_decisions() {
     assert_eq!(provider.count(), 259);
     assert_eq!(outcomes(&parent), vec![ToolOutcome::Completed; 129]);
 }
+
+#[tokio::test]
+async fn delegation_copies_selected_files_both_ways_before_child_cleanup() {
+    let workspace = directory();
+    let mut call = delegate("delegate-files", "Edit this file");
+    let ProviderEvent::ToolCall(ref mut tool) = call else {
+        unreachable!()
+    };
+    tool.arguments.insert(
+        "attachments".into(),
+        serde_json::json!(["$SESSION/inputs/photo.png"]),
+    );
+    let entered = CancellationToken::new();
+    let release = CancellationToken::new();
+    let provider = FakeProvider::new(vec![
+        response(vec![call, ProviderEvent::Done]),
+        script({
+            let entered = entered.clone();
+            let release = release.clone();
+            move |_| {
+                Box::pin(async_stream::try_stream! {
+                    entered.cancel();
+                    release.cancelled().await;
+                    yield ProviderEvent::Text("Done".into());
+                    yield ProviderEvent::Done;
+                })
+            }
+        }),
+        answer(),
+    ]);
+    let manager = Arc::new(AgentManager::default());
+    let parent = root(&manager, provider.clone(), vec![], workspace.path()).await;
+    let input = parent.session_dir().join("inputs/photo.png");
+    manager
+        .upload_file(&parent.id, "photo.png".into(), vec![0, 255])
+        .await
+        .unwrap();
+    std::fs::write(parent.session_dir().join("private"), "not sent").unwrap();
+    let submission = manager.submit(&parent.id, "Delegate".into()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered.cancelled())
+        .await
+        .unwrap();
+    let child = child(&manager).await;
+    let dir = child.session_dir();
+    assert!(!dir.join("private").exists());
+    assert_eq!(
+        std::fs::read(dir.join("inputs/photo.png")).unwrap(),
+        [0, 255]
+    );
+    std::fs::write(dir.join("inputs/photo.png"), "edited").unwrap();
+    std::fs::create_dir(dir.join("outbox")).unwrap();
+    std::fs::write(dir.join("outbox/photo.png"), [255, 0]).unwrap();
+    std::fs::write(dir.join("scratch"), "not returned").unwrap();
+    release.cancel();
+    assert_eq!(finish(submission).await.state, OperationState::Completed);
+    assert!(manager.get(&child.id).is_err());
+    assert_eq!(std::fs::read(input).unwrap(), [0, 255]);
+    assert_eq!(
+        std::fs::read(parent.session_dir().join("inputs/photo (2).png")).unwrap(),
+        [255, 0]
+    );
+    assert!(!parent.session_dir().join("inputs/scratch").exists());
+    let requests = provider.requests.lock().unwrap();
+    assert!(requests[1].instructions.contains("$SESSION/outbox/"));
+    assert!(
+        matches!(&requests[1].messages[0], ContextMessage::User{text} if text.contains("$SESSION/inputs/photo.png"))
+    );
+    assert!(requests[2].messages.iter().any(|m| matches!(m,ContextMessage::Tool{text,..} if text.contains("$SESSION/inputs/photo (2).png"))));
+}

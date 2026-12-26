@@ -836,9 +836,16 @@ task order; ordinary tool calls remain sequential. This reuses the existing agen
   session and the exact delegation call. Top-level sessions omit `parent`; clients must
   tolerate its absence. The explicit `title` supplies the child's initial title; `task` supplies its first user message.
 - Children inherit the parent's model, workspace, settings and frozen workspace
-  instructions. They do **not** copy its transcript, opaque provider state, attachments,
+  instructions. They do **not** inherit its transcript, opaque provider state, attachments,
   or transient native screen-access grants. Put necessary context in `task` (nonempty,
   at most 16 KiB). Workspace files are shared, not sandboxed or worktree-isolated.
+- A single task or each entry in `tasks` may include `"attachments":["$SESSION/inputs/photo.png"]`.
+  Only those files are copied into that child's `inputs/` and attached to its first message.
+  To return files, the child writes them directly into its own `$SESSION/outbox/`.
+  On success the parent gets copies in `$SESSION/inputs/` before child cleanup. The
+  result lists their actual paths, including any suffixes added to avoid overwriting files.
+  Each direction allows up to four regular files totalling 32 MiB per child. Symlinks
+  and directory transfers are rejected. Images travel as files, not automatic model inputs.
 - The child uses ordinary tools and the inherited approval policy. Approvals remain on
   the child's session and are resolved through its existing approval endpoint. The parent
   waits without requiring a frontend to remain attached. Child sessions do not expose

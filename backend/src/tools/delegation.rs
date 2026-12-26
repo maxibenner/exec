@@ -1,19 +1,30 @@
+mod attachments;
 use super::*;
 use crate::{check_cancel, manager::AgentManager};
 use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, sync::Weak};
 
 async fn run_child(
     child: &Arc<Conversation>,
-    task: String,
+    task: Task,
+    manager: &Arc<AgentManager>,
     instructions: Option<String>,
     context: &ToolContext,
 ) -> Result<String> {
     let cancel = &context.cancel;
     check_cancel(cancel)?;
+    let files = attachments::send(
+        manager,
+        &child.id,
+        &context.session_dir,
+        task.attachments,
+        cancel,
+    )
+    .await?;
+    check_cancel(cancel)?;
     // The child is visible before submission. Never apply the parent's task
     // and guide to a workspace selected in the meantime.
     let mut submission = child.submit_attachments_with_naming(
-        UserInput::new(task, vec![], vec![]),
+        UserInput::new(task.text, vec![], files),
         instructions,
         false,
         Some(&context.workspace),
@@ -117,15 +128,17 @@ pub(crate) fn create_delegate_tool(
 #[async_trait]
 impl Tool for Delegate {
     fn definition(&self) -> ToolDefinition {
+        let attachments = serde_json::json!({"type":"array","maxItems":MAX_MESSAGE_FILES,"items":{"type":"string"},"description":"Optional parent $SESSION/ file paths copied to this child only (32 MiB total)."});
         let parameters = schema(
             serde_json::json!({
             "task": {"type": "string"},
             "title": title_schema(),
+            "attachments": attachments,
             "tasks": {
                 "type": "array", "minItems": 1, "maxItems": 8,
                 "items": {
                     "type": "object",
-                    "properties": {"task": {"type": "string"}, "title": title_schema()},
+                    "properties": {"task": {"type": "string"}, "title": title_schema(), "attachments": attachments},
                     "required": ["task", "title"],
                     "additionalProperties": false
                 }
@@ -135,7 +148,7 @@ impl Tool for Delegate {
         );
         ToolDefinition {
             name: "delegate".into(),
-            description: "Delegate one task with a title, or independent {task, title} pairs in tasks (up to eight children per turn). Children share the workspace, model, instructions and approval policy, not the transcript or session directory. Supply necessary context and avoid conflicting edits. Children cannot delegate, generate images or capture screenshots. Returns excerpts in task order and paths to the full results in the parent session. Child sessions are deleted after saving. Cancellation stops children and waits for cleanup. A failed child does not cancel siblings. Do not retry failed or interrupted delegation without a new user request.".into(),
+            description: "Delegate one task with a title, or independent {task, title} pairs in tasks (up to eight children per turn). Children share the workspace, model, instructions and approval policy, not the transcript or session directory. Supply necessary context and avoid conflicting edits. Children cannot delegate, generate images or capture screenshots. Returns ordered excerpts, full result paths and copies of files placed directly in each successful child’s $SESSION/outbox/ (up to four files, 32 MiB per child). Child sessions are deleted after saving. Cancellation stops children and waits for cleanup. A failed child does not cancel siblings. Do not retry failed or interrupted delegation without a new user request.".into(),
             parameters,
         }
     }
@@ -144,10 +157,12 @@ impl Tool for Delegate {
         args: Arguments,
         context: ToolContext,
     ) -> Result<Box<dyn PreparedTool>> {
-        fields(&args, &["task", "title", "tasks"])?;
+        fields(&args, &["task", "title", "tasks", "attachments"])?;
         let tasks = match (args.get("task"), args.get("tasks")) {
             (Some(_), None) => vec![parse_task(&args)?],
-            (None, Some(value)) if !args.contains_key("title") => {
+            (None, Some(value))
+                if !args.contains_key("title") && !args.contains_key("attachments") =>
+            {
                 let values = value
                     .as_array()
                     .ok_or_else(|| failure("tasks must be an array."))?;
@@ -160,7 +175,7 @@ impl Tool for Delegate {
                         let task = value.as_object().ok_or_else(|| {
                             failure("Each task must be an object with task and title.")
                         })?;
-                        fields(task, &["task", "title"])?;
+                        fields(task, &["task", "title", "attachments"])?;
                         parse_task(task)
                     })
                     .collect::<Result<Vec<_>>>()?
@@ -194,12 +209,20 @@ impl Tool for Delegate {
                             let parent = &parent;
                             let context = &context;
                             async move {
-                                let heading = if total == 1 {
+                                let mut heading = if total == 1 {
                                     String::new()
                                 } else {
                                     format!("Task {}\n", index + 1)
                                 };
-                                let result = run_child(&child, task, instructions, context).await;
+                                let result = run_child(&child, task, manager, instructions, context).await;
+                                if result.is_ok() {
+                                    // Like a failed text checkpoint, a failed export must retain the child.
+                                    let files = attachments::collect(manager, &parent.id, child.session_dir()).await?;
+                                    if !files.is_empty() {
+                                        let paths: Vec<_> = files.iter().map(|f| &f.path).collect();
+                                        heading.push_str(&format!("Attachments: {}\n", serde_json::json!(paths)));
+                                    }
+                                }
                                 // Cancellation still checkpoints the child result before deletion.
                                 let outcome = if result.is_ok() {
                                     ToolOutcome::Completed
@@ -268,7 +291,12 @@ fn title_schema() -> serde_json::Value {
     })
 }
 
-fn parse_task(args: &Arguments) -> Result<(String, String)> {
+struct Task {
+    text: String,
+    attachments: Vec<String>,
+}
+
+fn parse_task(args: &Arguments) -> Result<(Task, String)> {
     let task = string(args, "task", 16 * 1024)?;
     if task.trim().is_empty() {
         return Err(failure("Each task must be nonempty."));
@@ -287,7 +315,14 @@ fn parse_task(args: &Arguments) -> Result<(String, String)> {
             "Each title must be nonempty, single-line, contain no control characters, and be at most 60 characters.",
         ));
     }
-    Ok((task, title.to_owned()))
+    let attachments = attachments::parse(args)?;
+    Ok((
+        Task {
+            text: task,
+            attachments,
+        },
+        title.to_owned(),
+    ))
 }
 
 #[cfg(test)]
@@ -299,7 +334,7 @@ mod tests {
         for title in ["X".to_owned(), "é".repeat(60)] {
             let args = serde_json::json!({"task": "A longer task, not the title", "title": title});
             let (task, saved_title) = parse_task(args.as_object().unwrap()).unwrap();
-            assert_eq!(task, "A longer task, not the title");
+            assert_eq!(task.text, "A longer task, not the title");
             assert_eq!(saved_title, title);
         }
     }

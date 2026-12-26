@@ -1,14 +1,10 @@
 //! One filesystem boundary for WebKit, inspection, and the paired byte transport.
 use axum::http::StatusCode;
 use std::{
-    ffi::CString,
     fmt::Write,
     fs::File,
     io,
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::ffi::OsStrExt,
-    },
+    os::unix::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
 };
 
@@ -61,7 +57,7 @@ impl LocalSite {
             None => self.entry.clone(),
             Some(path) => decode(path)?,
         };
-        let (file, size) = open_regular(&self.root.join(&relative))?;
+        let (file, size) = crate::files::open_regular(&self.root.join(&relative))?;
         Ok(Asset {
             file,
             size,
@@ -86,40 +82,6 @@ fn invalid_path() -> io::Error {
         io::ErrorKind::InvalidInput,
         "Expected a file inside the site root.",
     )
-}
-
-// A checked/canonicalized pathname can be swapped before open. Start at / on
-// every read, including the root's ancestors, and never follow a link at any hop.
-fn open_regular(path: &Path) -> io::Result<(File, u64)> {
-    let mut file = File::open("/")?;
-    let mut parts = path.components();
-    if parts.next() != Some(Component::RootDir) {
-        return Err(invalid_path());
-    }
-    let mut parts = parts.peekable();
-    while let Some(part) = parts.next() {
-        let Component::Normal(name) = part else {
-            return Err(invalid_path());
-        };
-        let name = CString::new(name.as_bytes()).map_err(|_| invalid_path())?;
-        let mut flags =
-            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY;
-        if parts.peek().is_some() {
-            flags |= libc::O_DIRECTORY;
-        }
-        // SAFETY: both the live directory descriptor and the C string outlive openat.
-        let fd = unsafe { libc::openat(file.as_raw_fd(), name.as_ptr(), flags) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: openat returned a new owned descriptor.
-        file = unsafe { File::from_raw_fd(fd) };
-    }
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(invalid_path());
-    }
-    Ok((file, metadata.len()))
 }
 
 fn encode(relative: &Path) -> String {

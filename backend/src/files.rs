@@ -37,6 +37,55 @@ pub(crate) async fn seed_stylesheet(session: &Path) -> Result<()> {
     css.sync_all().await.map_err(save)
 }
 
+// A checked/canonicalized pathname can be swapped before open. Start at / on
+// every read, including the root's ancestors, and never follow a link at any hop.
+pub(crate) fn open_regular(path: &Path) -> io::Result<(fs::File, u64)> {
+    use std::{
+        ffi::CString,
+        fs::File,
+        os::{
+            fd::{AsRawFd, FromRawFd},
+            unix::ffi::OsStrExt,
+        },
+        path::Component,
+    };
+    let invalid_path = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected a regular file without symlinks.",
+        )
+    };
+    let mut file = File::open("/")?;
+    let mut parts = path.components();
+    if parts.next() != Some(Component::RootDir) {
+        return Err(invalid_path());
+    }
+    let mut parts = parts.peekable();
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            return Err(invalid_path());
+        };
+        let name = CString::new(name.as_bytes()).map_err(|_| invalid_path())?;
+        let mut flags =
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY;
+        if parts.peek().is_some() {
+            flags |= libc::O_DIRECTORY;
+        }
+        // SAFETY: both the live directory descriptor and the C string outlive openat.
+        let fd = unsafe { libc::openat(file.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openat returned a new owned descriptor.
+        file = unsafe { File::from_raw_fd(fd) };
+    }
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(invalid_path());
+    }
+    Ok((file, metadata.len()))
+}
+
 pub struct FileStore {
     temporary: bool,
     identity: fs::Metadata,

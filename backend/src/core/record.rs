@@ -135,6 +135,10 @@ impl ConversationRecord {
             .as_ref()
             .expect("validated configuration");
         let (messages, message_ids) = self.provider_context(end);
+        let mut instructions = config.instructions(&self.workspace, session);
+        if self.metadata.parent.is_some() {
+            instructions.push_str("\n\nTo return attachments to the parent, place up to four regular files (32 MiB total) directly in $SESSION/outbox/ before your final reply. Only those files are copied on success; your session is then deleted.");
+        }
         ProviderRequest {
             messages,
             message_ids,
@@ -148,7 +152,7 @@ impl ConversationRecord {
             audio_admissions: Default::default(),
             provider_state: self.provider_state.clone(),
             model: self.model.clone(),
-            instructions: config.instructions(&self.workspace, session),
+            instructions,
             effort: config.settings.effort.clone(),
             tools,
             cancel: cancel.clone(),
