@@ -598,7 +598,7 @@ private struct RemoteChatComposer: View {
     private var editor: some View {
         VStack(alignment: .leading, spacing: 0) {
             if !store.draftAttachments.isEmpty {
-                // Align chips with the text while keeping the scroll viewport inside the rounded corners.
+                // Align attachment tiles with the text while keeping the scroll viewport inside the rounded corners.
                 ComposerAttachmentStrip(store: store)
                     .contentMargins(.horizontal, 12, for: .scrollContent)
                     .padding(.horizontal, 6)

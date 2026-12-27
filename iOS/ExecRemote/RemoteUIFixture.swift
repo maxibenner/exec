@@ -112,9 +112,12 @@ import UIKit
         }
         if arguments.contains("--open-composer-fixture") {
             store.selected = "fixture-1"
-            if arguments.contains("--composer-photo-fixture"), let target = store.attachmentTarget {
+            if arguments.contains("--composer-attachments-fixture"), let target = store.attachmentTarget {
                 let photo = Self.composerPhoto()
-                store.addAttachments([.init(kind: .photo, name: "Alpine.jpg", data: photo, preview: photo)], to: target)
+                store.addAttachments([
+                    .init(kind: .photo, name: "Alpine.jpg", data: photo, preview: photo),
+                    .init(kind: .file, name: "Guide.txt", data: Data("Synthetic trail notes".utf8))
+                ], to: target)
             }
         }
         return store
@@ -371,7 +374,7 @@ import UIKit
             ])
             return .object(fields)
         }
-        if id == "fixture-1", ProcessInfo.processInfo.arguments.contains("--composer-photo-fixture") {
+        if id == "fixture-1", ProcessInfo.processInfo.arguments.contains("--composer-attachments-fixture") {
             return .object([
                 "id": .string(id), "metadata": .object(["title": .string("Trail Guide")]),
                 "operation": .object(["state": .string("completed")]),

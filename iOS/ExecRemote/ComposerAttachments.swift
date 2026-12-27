@@ -121,30 +121,77 @@ struct ComposerAttachmentStrip: View {
 
     var body: some View {
         ScrollView(.horizontal) {
-            HStack(spacing: 8) {
+            HStack(alignment: .top, spacing: 10) {
                 ForEach(store.draftAttachments) { item in
-                    HStack(spacing: 7) {
-                        if let preview = item.preview, let image = UIImage(data: preview) {
-                            Image(uiImage: image).resizable().scaledToFill()
-                                .frame(width: 28, height: 28).clipShape(RoundedRectangle(cornerRadius: 5))
-                                .accessibilityHidden(true)
-                        } else {
-                            Image(systemName: item.kind == .photo ? "photo" : "doc").accessibilityHidden(true)
-                        }
-                        Text(item.name).lineLimit(1).frame(maxWidth: 150)
-                        Button { store.removeAttachment(item.id) } label: {
-                            ComposerRemoveLabel()
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Remove \(item.name)")
-                    }
-                    .font(.subheadline)
-                    .padding(.leading, 12)
-                    .background(.regularMaterial, in: Capsule())
+                    ComposerAttachmentTile(item: item) { store.removeAttachment(item.id) }
                 }
             }
+            .padding(2)
         }
         .scrollIndicators(.hidden)
+    }
+}
+
+private struct ComposerAttachmentTile: View {
+    let item: RemoteStore.DraftAttachment
+    let remove: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Group {
+            if item.kind == .photo {
+                thumbnail
+            } else {
+                fileTile
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            Button(action: remove) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 13, height: 13)
+                    .background(removeFill, in: Circle())
+                    .padding(6)
+                    .frame(width: ComposerRemoveLabel.hitSize, height: ComposerRemoveLabel.hitSize, alignment: .topTrailing)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Remove \(item.name)")
+        }
+    }
+
+    private var removeFill: Color {
+        colorScheme == .dark && item.kind == .file ? .white.opacity(0.20) : .black.opacity(0.42)
+    }
+
+    private var thumbnail: some View {
+        let preview = item.preview.flatMap { UIImage(data: $0) }
+        let height: CGFloat = 80
+        let width = preview.map { min(240, max(ComposerRemoveLabel.hitSize, height * $0.size.width / $0.size.height)) } ?? 100
+        return Group {
+            if let preview { Image(uiImage: preview).resizable().scaledToFit() }
+            else { Image(systemName: "photo").foregroundStyle(.secondary) }
+        }
+        .frame(width: width, height: height)
+        .background(Color.primary.opacity(0.06))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .accessibilityLabel("Attached image: \(item.name)")
+    }
+
+    private var fileTile: some View {
+        let type = UTType(filenameExtension: (item.name as NSString).pathExtension)
+        return HStack(spacing: 8) {
+            Image(systemName: type?.conforms(to: .movie) == true ? "film" : "doc")
+                .font(.title2).foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            Text(item.name).font(.callout).lineLimit(2).frame(maxWidth: 160, alignment: .leading)
+                .accessibilityLabel("Attached file: \(item.name)")
+        }
+        .padding(.trailing, 12)
+        .padding(10)
+        .frame(minHeight: 60)
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
     }
 }
 

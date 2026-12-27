@@ -713,16 +713,18 @@ import UIKit
         XCTAssertEqual(app.tables["native-transcript"].cells.count, 0)
     }
 
-    func testComposerPhotoAttachmentWithNativeKeyboard() throws {
+    func testComposerAttachmentsWithNativeKeyboard() throws {
         let app = XCUIApplication()
-        app.launchArguments = ["--ui-fixture", "--open-composer-fixture", "--composer-photo-fixture"]
+        app.launchArguments = ["--ui-fixture", "--open-composer-fixture", "--composer-attachments-fixture"]
         app.launch()
 
         let editor = element("message-composer", in: app)
         let remove = app.buttons["Remove Alpine.jpg"]
+        let removeFile = app.buttons["Remove Guide.txt"]
         let keyboard = app.keyboards.firstMatch
         XCTAssertTrue(app.navigationBars["Trail Guide"].waitForExistence(timeout: 10))
         XCTAssertTrue(remove.waitForExistence(timeout: 5))
+        XCTAssertTrue(removeFile.waitForExistence(timeout: 5))
         XCTAssertTrue(editor.waitForExistence(timeout: 5))
         editor.tap()
         XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
@@ -735,8 +737,9 @@ import UIKit
         let withPhoto = try stableLayout(app, matching: targets)
         XCTAssertTrue(keyboard.exists)
         XCTAssertTrue(remove.isHittable)
+        XCTAssertTrue(removeFile.isHittable)
         let screenshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        screenshot.name = "composer-photo-native-keyboard"
+        screenshot.name = "composer-attachments-native-keyboard"
         screenshot.lifetime = .keepAlways
         self.add(screenshot)
 
@@ -746,6 +749,8 @@ import UIKit
         XCTAssertLessThan(remove.frame.maxX, try frame(send, in: withPhoto).minX)
         XCTAssertLessThanOrEqual(editorFrame.maxY, keyboard.frame.minY)
 
+        removeFile.tap()
+        wait(NSPredicate(format: "exists == false"), on: removeFile)
         remove.tap()
         wait(NSPredicate(format: "exists == false"), on: remove)
         XCTAssertTrue(keyboard.exists, "Removing an attachment must not dismiss the keyboard.")
