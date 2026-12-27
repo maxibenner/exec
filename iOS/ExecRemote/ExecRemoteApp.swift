@@ -535,7 +535,7 @@ struct ConversationScreen: View {
                                 Text(String(decoding: (try? JSONEncoder().encode(current.snapshot["approval"]["call"])) ?? Data(), as: UTF8.self))
                                     .font(.caption.monospaced()).textSelection(.enabled).frame(maxHeight: 140)
                             } label: {
-                                let tool = ToolDisplayMetadata(name: current.snapshot["approval"]["call"]["name"].string ?? "Tool")
+                                let tool = ToolDisplayMetadata(name: current.snapshot["approval"]["call"].displayToolName)
                                 Label(tool.label, systemImage: tool.icon)
                             }
                             .accessibilityIdentifier("approval-tool-details")

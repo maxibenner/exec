@@ -3,6 +3,12 @@ import Foundation
 import ExecTranscript
 #endif
 
+extension RemoteJSON {
+    public var displayToolName: String {
+        ToolDisplayMetadata.displayName(for: self["name"].string ?? "Tool", mode: self["arguments"]["mode"].string)
+    }
+}
+
 /// Display projection only. Never filter the stored/synchronized wire history.
 public struct RemoteTranscriptRow: Equatable, Sendable {
     public let id: String
@@ -75,7 +81,8 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
         // The executing call can be outside the loaded page.
         return ToolActivity.label(name: call?["name"].string ?? snapshot["activeToolName"].string ?? "",
                                   description: call?["arguments"]["description"].string,
-                                  target: call?["arguments"]["target"].string)
+                                  target: call?["arguments"]["target"].string,
+                                  mode: call?["arguments"]["mode"].string ?? snapshot["activeToolMode"].string)
     }
 
     public static func project(_ snapshot: RemoteJSON, expanded: Set<String> = [], preservingRunIDs: Set<String> = []) -> [Self] {
@@ -138,8 +145,7 @@ public struct RemoteTranscriptRow: Equatable, Sendable {
                 default: continue // Mutable delegation progress isn't a finalized result.
                 }
                 guard let call = calls.removeValue(forKey: callID) else { continue }
-                let name = call["name"].string ?? "Tool"
-                if name == "show_file", call["arguments"]["mode"].string == "inspect" { continue }
+                let name = call.displayToolName
                 if name == "compact", callID.hasPrefix("compaction:") { continue }
                 switch ToolDisplayMetadata(name: name).transcriptStyle(target: call["arguments"]["target"].string,
                                                                         resultType: message["details"]["type"].string) {

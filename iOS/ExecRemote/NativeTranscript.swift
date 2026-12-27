@@ -578,7 +578,7 @@ private struct MobileToolCard: View {
             editPath: details["type"].string == "edit" ? details["path"].string : nil,
             searchQuery: details["type"].string == "search" ? details["result"]["query"].string : nil,
             pageText: details["type"].string == "page" ? details["content"]["text"].string : nil)
-        return ToolPresentation(name: call["name"].string ?? "Tool", arguments: arguments, result: display)
+        return ToolPresentation(name: call.displayToolName, arguments: arguments, result: display)
     }
 
     var body: some View {

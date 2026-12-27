@@ -7,6 +7,8 @@ final class ToolDisplayMetadataTests: XCTestCase {
         XCTAssertEqual(ToolActivity.label(name: "shell", description: nil), "Running shell command")
         XCTAssertEqual(ToolActivity.label(name: "shell", description: "  Check\n\tstatus  "), "Check status")
         XCTAssertEqual(ToolActivity.label(name: "generate_image", description: nil), "Generating image")
+        XCTAssertEqual(ToolActivity.label(name: "show_file", description: nil, mode: "inspect"), "Inspecting file")
+        XCTAssertEqual(ToolActivity.label(name: "show_file", description: nil), "Showing file")
     }
 
     func testToolsKeepSelectorLabelsAndConciseTranscriptTitles() {

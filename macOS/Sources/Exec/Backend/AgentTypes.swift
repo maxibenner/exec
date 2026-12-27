@@ -172,7 +172,7 @@ struct AgentCall: Decodable, Sendable, Equatable {
     func presentation() throws -> ToolCall {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let displayName = name == "show_file" && arguments["mode"].string == "inspect" ? "inspect_file" : name
+        let displayName = ToolDisplayMetadata.displayName(for: name, mode: arguments["mode"].string)
         return ToolCall(id: id, name: displayName, arguments: String(decoding: try encoder.encode(arguments), as: UTF8.self))
     }
 }
@@ -328,6 +328,7 @@ struct AgentSnapshot: Decodable, Sendable, Equatable {
     let approval: AgentApproval?
     let activeToolCallID: String?
     let activeToolName: String?
+    let activeToolMode: String?
     let responseGap: Bool?
     let generatingToolArguments: Bool?
     let storageError: String?
@@ -374,10 +375,10 @@ extension AgentSnapshot {
         for message in messages.reversed() where message.role == "assistant" {
             if let call = message.calls?.first(where: { $0.matchesID(id) }) {
                 return ToolActivity.label(name: call.name, description: call.arguments["description"].string,
-                                          target: call.arguments["target"].string)
+                                          target: call.arguments["target"].string, mode: call.arguments["mode"].string)
             }
         }
-        return ToolActivity.label(name: activeToolName ?? "", description: nil)
+        return ToolActivity.label(name: activeToolName ?? "", description: nil, mode: activeToolMode)
     }
 
     func queuedMessages(images: [UUID: ImageAttachment]) -> [Message] {

@@ -19,6 +19,11 @@ public struct ToolDisplayMetadata: Equatable, Identifiable, Sendable {
         }
     }
 
+    /// Private inspection shares the show_file permission, but never publishes a preview.
+    public static func displayName(for name: String, mode: String?) -> String {
+        name == "show_file" && mode == "inspect" ? "inspect_file" : name
+    }
+
     /// Unknown tools keep their exact wire name visible without inventing a label.
     public init(name: String) {
         self = Self.all.first { $0.name == name }

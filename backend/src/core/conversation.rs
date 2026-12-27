@@ -202,6 +202,15 @@ impl State {
         )
     }
     fn summary(&self, provider: &dyn ChatProvider) -> ConversationSummary {
+        let active_call = self.active_tool.as_ref().and_then(|id| {
+            self.record.messages.iter().rev().find_map(|message| {
+                if let Message::Assistant { calls, .. } = message {
+                    calls.iter().find(|call| &call.id == id)
+                } else {
+                    None
+                }
+            })
+        });
         ConversationSummary {
             id: self.record.id.clone(),
             supports_compaction: provider.supports_compaction(&self.record.model),
@@ -228,18 +237,13 @@ impl State {
             resources: self.record.resources.clone(),
             operation: self.record.operation.clone(),
             active_tool_call_id: self.active_tool.clone(),
-            active_tool_name: self.active_tool.as_ref().and_then(|id| {
-                self.record.messages.iter().rev().find_map(|message| {
-                    if let Message::Assistant { calls, .. } = message {
-                        calls
-                            .iter()
-                            .find(|call| &call.id == id)
-                            .map(|call| call.name.clone())
-                    } else {
-                        None
-                    }
-                })
-            }),
+            active_tool_name: active_call.map(|call| call.name.clone()),
+            // Paged clients may not have the call. Only expose known display modes, never arbitrary arguments.
+            active_tool_mode: active_call
+                .filter(|call| call.name == "show_file")
+                .and_then(|call| call.arguments.get("mode")?.as_str())
+                .filter(|mode| matches!(*mode, "inspect" | "show"))
+                .map(str::to_owned),
             storage_error: self.storage_error.clone(),
         }
     }
@@ -3066,7 +3070,15 @@ mod tests {
                 id: new_id(),
                 text: String::new(),
                 status: MessageStatus::Completed,
-                calls: vec![policy_call("first", "one"), policy_call("second", "two")],
+                calls: vec![
+                    policy_call("first", "one"),
+                    policy_call("second", "two"),
+                    ToolCall {
+                        arguments: serde_json::from_value(serde_json::json!({"mode": "inspect"}))
+                            .unwrap(),
+                        ..policy_call("third", "show_file")
+                    },
+                ],
             });
             s.record.executing_tool_id = Some("second".into());
         }
@@ -3090,8 +3102,15 @@ mod tests {
                 .active_tool_name
                 .is_none()
         );
+        c.state().active_tool = Some("third".into());
+        let mut inspection = c.snapshot();
+        inspection.messages.clear();
+        let header = serde_json::to_value(inspection).unwrap();
+        assert_eq!(header["activeToolName"], "show_file");
+        assert_eq!(header["activeToolMode"], "inspect");
         c.state().active_tool = Some("first".into());
         assert_eq!(c.snapshot().active_tool_name.as_deref(), Some("one"));
+        assert!(c.snapshot().active_tool_mode.is_none());
         c.state().active_tool = None;
         assert!(c.snapshot().active_tool_name.is_none());
         assert!(

@@ -162,6 +162,25 @@ final class TranscriptProjectionTests: XCTestCase {
         XCTAssertEqual(images.flatMap { $0 }.map(\.aspectRatio), [2, 2])
     }
 
+    func testFileInspectionLabelsDoNotSuggestPublication() {
+        for mode in ["inspect", "show"] {
+            let inspection = mode == "inspect"
+            let assistant = plan("file", tool: "show_file", arguments: .object(["mode": .string(mode)]))
+            let call = assistant["calls"].array[0]
+            XCTAssertEqual(call.displayToolName, inspection ? "inspect_file" : "show_file")
+            XCTAssertEqual(call["name"].string, "show_file")
+            for loaded in [true, false] {
+                let active: RemoteJSON = .object([
+                    "operation": .object(["state": .string("running")]), "activeToolCallID": .string("file"),
+                    "activeToolName": .string("show_file"), "activeToolMode": loaded ? .null : .string(mode),
+                    "messages": .array(loaded ? [assistant] : [])
+                ])
+                XCTAssertEqual(RemoteTranscriptRow.toolActivityLabel(in: active), inspection ? "Inspecting file" : "Showing file")
+            }
+            if inspection { XCTAssertTrue(rows([assistant, result("file")]).isEmpty) }
+        }
+    }
+
     func testScreenshotListingsAreActivityOnlyAndCapturesStayInToolCards() {
         for target in ["list_windows", "desktop", "window"] {
             let isListing = target == "list_windows"

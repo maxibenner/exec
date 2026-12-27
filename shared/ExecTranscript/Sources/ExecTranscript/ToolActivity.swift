@@ -2,8 +2,8 @@ import Foundation
 
 /// Display-only status for the thinking indicator. Never use a command, prompt, or other payload as a fallback.
 public enum ToolActivity {
-    public static func label(name: String, description: String?, target: String? = nil) -> String {
-        switch name {
+    public static func label(name: String, description: String?, target: String? = nil, mode: String? = nil) -> String {
+        switch ToolDisplayMetadata.displayName(for: name, mode: mode) {
         case "shell":
             if let description, description.utf8.count <= 1024 {
                 let text = description.components(separatedBy: .whitespacesAndNewlines.union(.controlCharacters)).filter { !$0.isEmpty }.joined(separator: " ")

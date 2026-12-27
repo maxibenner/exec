@@ -966,6 +966,8 @@ pub struct ConversationSummary {
     pub active_tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tool_mode: Option<String>,
     pub storage_error: Option<String>,
 }
 impl ConversationSummary {
@@ -990,6 +992,7 @@ impl ConversationSummary {
             operation: self.operation,
             active_tool_call_id: self.active_tool_call_id,
             active_tool_name: self.active_tool_name,
+            active_tool_mode: self.active_tool_mode,
             storage_error: self.storage_error,
             messages,
             approval,
@@ -1030,6 +1033,8 @@ pub struct ConversationSnapshot {
     /// Derived from the executing call before catalog snapshots strip messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tool_mode: Option<String>,
     pub storage_error: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

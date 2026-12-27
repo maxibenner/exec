@@ -158,17 +158,23 @@ import AppKit
         fields["activeToolName"] = .string("show_file") // Entered call outside the loaded page wins.
         try apply()
         try expect(store.toolActivityLabel == "Showing file")
+        fields["activeToolMode"] = .string("inspect")
+        try apply()
+        try expect(store.toolActivityLabel == "Inspecting file")
 
         fields["generatingToolArguments"] = nil
         fields["activeToolCallID"] = .string("draw")
         fields["activeToolName"] = nil
-        let call: AgentJSON = .object(["id": .string("draw"), "name": .string("show_file"), "arguments": .object([
-            "path": .string("$SESSION/chart.html")])])
-        fields["messages"] = .array([.object(["id": .string(AgentIntegrationTests.assistantID.uuidString), "role": .string("assistant"),
-                                             "text": .string(""), "calls": .array([call])])])
-        try apply()
-        try expect(store.showsThinkingIndicator && store.toolActivityLabel == "Showing file")
-        try expect(!store.messages.contains(where: \.isVisibleInTranscript)) // No call-only assistant or pending tool row.
+        fields["activeToolMode"] = nil
+        for mode in ["show", "inspect"] {
+            let call: AgentJSON = .object(["id": .string("draw"), "name": .string("show_file"), "arguments": .object([
+                "path": .string("$SESSION/chart.html"), "mode": .string(mode)])])
+            fields["messages"] = .array([.object(["id": .string(AgentIntegrationTests.assistantID.uuidString), "role": .string("assistant"),
+                                                 "text": .string(""), "calls": .array([call])])])
+            try apply()
+            try expect(store.showsThinkingIndicator && store.toolActivityLabel == (mode == "inspect" ? "Inspecting file" : "Showing file"))
+            try expect(!store.messages.contains(where: \.isVisibleInTranscript)) // No call-only assistant or pending tool row.
+        }
     }
 
     func activeShellContinuity() throws {
