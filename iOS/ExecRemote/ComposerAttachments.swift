@@ -133,6 +133,7 @@ struct ComposerAttachmentStrip: View {
 }
 
 private struct ComposerAttachmentTile: View {
+    private static let height: CGFloat = 80
     let item: RemoteStore.DraftAttachment
     let remove: () -> Void
     @Environment(\.colorScheme) private var colorScheme
@@ -148,9 +149,9 @@ private struct ComposerAttachmentTile: View {
         .overlay(alignment: .topTrailing) {
             Button(action: remove) {
                 Image(systemName: "xmark")
-                    .font(.system(size: 5, weight: .semibold))
+                    .font(.system(size: 11, weight: .bold))
                     .foregroundStyle(.white)
-                    .frame(width: 13, height: 13)
+                    .frame(width: 22, height: 22)
                     .background(removeFill, in: Circle())
                     .padding(6)
                     .frame(width: ComposerRemoveLabel.hitSize, height: ComposerRemoveLabel.hitSize, alignment: .topTrailing)
@@ -167,13 +168,12 @@ private struct ComposerAttachmentTile: View {
 
     private var thumbnail: some View {
         let preview = item.preview.flatMap { UIImage(data: $0) }
-        let height: CGFloat = 80
-        let width = preview.map { min(240, max(ComposerRemoveLabel.hitSize, height * $0.size.width / $0.size.height)) } ?? 100
+        let width = preview.map { min(240, max(ComposerRemoveLabel.hitSize, Self.height * $0.size.width / $0.size.height)) } ?? 100
         return Group {
             if let preview { Image(uiImage: preview).resizable().scaledToFit() }
             else { Image(systemName: "photo").foregroundStyle(.secondary) }
         }
-        .frame(width: width, height: height)
+        .frame(width: width, height: Self.height)
         .background(Color.primary.opacity(0.06))
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .accessibilityLabel("Attached image: \(item.name)")
@@ -188,9 +188,9 @@ private struct ComposerAttachmentTile: View {
             Text(item.name).font(.callout).lineLimit(2).frame(maxWidth: 160, alignment: .leading)
                 .accessibilityLabel("Attached file: \(item.name)")
         }
-        .padding(.trailing, 12)
+        .padding(.trailing, 20)
         .padding(10)
-        .frame(minHeight: 60)
+        .frame(height: Self.height)
         .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
     }
 }
