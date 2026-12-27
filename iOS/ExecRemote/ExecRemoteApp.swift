@@ -595,21 +595,22 @@ private struct RemoteChatComposer: View {
                 }
             }
     }
+    private let editorShape = RoundedRectangle(cornerRadius: 26)
     private var editor: some View {
         VStack(alignment: .leading, spacing: 0) {
             if !store.draftAttachments.isEmpty {
-                // Align attachment tiles with the text while keeping the scroll viewport inside the rounded corners.
+                // Inset the content, not the viewport, so scrolling reaches the composer border.
                 ComposerAttachmentStrip(store: store)
-                    .contentMargins(.horizontal, 12, for: .scrollContent)
-                    .padding(.horizontal, 6)
+                    .contentMargins(.horizontal, 18, for: .scrollContent)
                     .padding(.top, 12)
             }
             // Keep the native field mounted and measure only its row for the side buttons.
             field
         }
+        .clipShape(editorShape)
     }
     private var outline: some View {
-        RoundedRectangle(cornerRadius: 26)
+        editorShape
             .strokeBorder(focused ? AppColors.blue : .clear, lineWidth: 1)
             .allowsHitTesting(false)
     }
@@ -651,7 +652,7 @@ private struct RemoteChatComposer: View {
                 HStack(alignment: .bottom, spacing: 8) {
                     addAttachments.buttonStyle(.glass).buttonBorderShape(.capsule)
                         .frame(width: sessionButtonSize, height: fieldHeight)
-                    editor.glassEffect(.regular, in: RoundedRectangle(cornerRadius: 26)).overlay { outline }
+                    editor.glassEffect(.regular, in: editorShape).overlay { outline }
                     action.buttonStyle(.glassProminent).frame(width: sessionButtonSize, height: fieldHeight)
                 }
             }
@@ -660,7 +661,7 @@ private struct RemoteChatComposer: View {
                 addAttachments.buttonStyle(.plain)
                     .frame(width: sessionButtonSize, height: fieldHeight)
                     .background(.regularMaterial, in: Capsule())
-                editor.background(.regularMaterial, in: RoundedRectangle(cornerRadius: 26)).overlay { outline }
+                editor.background(.regularMaterial, in: editorShape).overlay { outline }
                 action.buttonStyle(.plain).foregroundStyle(.white)
                     .frame(width: sessionButtonSize, height: fieldHeight)
                     .background(.tint, in: Capsule())
