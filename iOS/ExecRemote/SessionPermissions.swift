@@ -49,59 +49,6 @@ struct SessionPermissionsForm: View {
 
 private let terminalWarning = "Commands can change or delete files and run programs on the host without further approval in this session."
 
-struct SessionPermissionsSheet: View {
-    let store: RemoteStore
-    let conversationID: String
-    @Environment(\.dismiss) private var dismiss
-    @State private var original: ToolPermissions
-    @State private var draft: ToolPermissions
-
-    init(store: RemoteStore, conversationID: String) {
-        self.store = store
-        self.conversationID = conversationID
-        let permissions = ToolPermissions(snapshot: store.snapshot)
-        _original = State(initialValue: permissions)
-        _draft = State(initialValue: permissions)
-    }
-
-    var body: some View {
-        let snapshot = store.snapshot
-        let model = snapshot["configuration"]["model"].string ?? snapshot["model"].string ?? ""
-        let request = store.toolAvailabilityRequest(model: .object(["id": .string(model)]),
-                                                     settings: snapshot["configuration"]["settings"])
-        let editable = store.canEditPermissions(conversationID)
-        let stale = ToolPermissions(snapshot: snapshot) != original
-        NavigationStack {
-            SessionPermissionsForm(permissions: $draft,
-                                   availability: store.toolAvailability(for: request))
-                .disabled(!editable || stale)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("Cancel", role: .cancel) { dismiss() }
-                            .disabled(store.isUpdatingConversation(conversationID))
-                    }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Save") {
-                            let changes = draft
-                            Task { await store.savePermissions(changes, for: conversationID, replacing: original) { dismiss() } }
-                        }
-                        .disabled(!editable || stale || draft == original)
-                    }
-                }
-                .overlay(alignment: .bottom) {
-                    if stale {
-                        Text("Permissions changed on the host. Reopen to edit.")
-                            .padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
-                    } else {
-                        SessionNotice(message: Binding(get: { store.visibleError }, set: { _ in store.error = nil }))
-                    }
-                }
-        }
-        .interactiveDismissDisabled(store.isUpdatingConversation(conversationID))
-        .task(id: request) { await store.refreshToolAvailability(request) }
-    }
-}
-
 struct ApprovalActions: View {
     let store: RemoteStore
     let target: RemoteStore.ApprovalTarget?

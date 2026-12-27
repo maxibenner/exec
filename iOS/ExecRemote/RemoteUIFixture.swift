@@ -204,14 +204,6 @@ import ExecRemote
         if method == "POST", path == "/v1/conversations" {
             return try create(body ?? .null)
         }
-        if method == "PATCH", let index = created.firstIndex(where: { path == "/v1/conversations/\($0.id)" }),
-           case .object(var snapshot) = created[index], case .object(var metadata) = snapshot["metadata"],
-           case .object(let changes) = body, Set(changes.keys) == ["disabledTools", "askTools"] {
-            metadata.merge(changes) { _, value in value }
-            snapshot["metadata"] = .object(metadata)
-            created[index] = .object(snapshot)
-            return created[index]
-        }
         if method == "GET", path == "/v1/conversations" {
             if !deleted.isEmpty, ProcessInfo.processInfo.arguments.contains("--refresh-fails") {
                 throw RemoteFailure("Fixture refresh failed.")
@@ -301,6 +293,12 @@ import ExecRemote
             guard fields["disabledTools"] == .array(["shell", "temporarily_unavailable"].map(RemoteJSON.string)),
                   fields["settings"] == library["settings"] else {
                 throw RemoteFailure("Fixture creation must enable orchestration and preserve other host defaults.")
+            }
+        }
+        if ProcessInfo.processInfo.arguments.contains("--creation-permissions-fixture") {
+            let expected = Set(library["defaultAskTools"].array.compactMap(\.string)).union(ToolCapability.web.tools)
+            guard Set(body["askTools"].array.compactMap(\.string)) == expected else {
+                throw RemoteFailure("Fixture creation must apply the draft web permission.")
             }
         }
         let disabled: [RemoteJSON]

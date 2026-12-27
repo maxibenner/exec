@@ -1098,7 +1098,7 @@ import UIKit
         XCTAssertEqual(terminal.value as? String, "Allow")
     }
 
-    func testTerminalSessionGrantRequiresConfirmationAndReadsBackMetadata() {
+    func testTerminalSessionGrantStillRequiresConfirmation() {
         let app = launch(["--approval-fixture"])
         app.buttons["session-fixture-1"].tap()
         let grant = app.buttons["Allow for session"]
@@ -1111,13 +1111,11 @@ import UIKit
         grant.tap()
         app.alerts.buttons["Allow Terminal"].tap()
         wait(NSPredicate(format: "exists == false"), on: grant)
-        app.buttons["session-permissions"].tap()
-        app.collectionViews.firstMatch.swipeUp()
-        XCTAssertEqual(app.buttons["permission-terminal"].value as? String, "Allow")
+        XCTAssertFalse(app.buttons["session-permissions"].exists)
     }
 
-    func testSessionPermissionDraftSurvivesCreationAndPatch() {
-        let app = launch()
+    func testToolPermissionsCanOnlyBeEditedBeforeSessionCreation() {
+        let app = launch(["--creation-permissions-fixture"])
         app.buttons["New Session"].tap()
         openTools(app)
         let web = app.buttons["permission-web"]
@@ -1126,17 +1124,9 @@ import UIKit
         app.buttons["Ask"].tap()
         leaveTools(app)
         app.buttons["Create"].tap()
-        let edit = app.buttons["session-permissions"]
-        wait(NSPredicate(format: "exists == true AND enabled == true"), on: edit)
-        edit.tap()
-        wait(NSPredicate(format: "enabled == true"), on: web)
-        XCTAssertEqual(web.value as? String, "Ask")
-        web.tap()
-        app.buttons["Off"].tap()
-        app.buttons["Save"].tap()
-        XCTAssertTrue(edit.waitForExistence(timeout: 5))
-        edit.tap()
-        XCTAssertEqual(web.value as? String, "Off")
+        // The fixture only accepts creation if the request includes the draft edit.
+        XCTAssertTrue(app.navigationBars["New Session 1"].waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(app.buttons["session-permissions"].exists)
     }
 
     func testNewSessionCreationForcesOrchestrationActiveWithUntouchedHostDefaults() {

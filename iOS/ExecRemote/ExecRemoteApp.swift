@@ -435,7 +435,6 @@ struct ConversationScreen: View {
     @Bindable var store: RemoteStore
     let conversationID: String
     @State private var showsLoadingSpinner = false
-    @State private var showsPermissions = false
     @State private var bottomOverlayHeight: CGFloat = 68
     @State private var presentation: ConversationPresentation
     private struct TranscriptIdentity: Hashable {
@@ -498,15 +497,7 @@ struct ConversationScreen: View {
         .navigationTitle(current.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button("Permissions", systemImage: "slider.horizontal.3") { showsPermissions = true }
-                    .disabled(!store.canEditPermissions(conversationID))
-                    .accessibilityIdentifier("session-permissions")
-            }
             HostConnectionTitleSpace()
-        }
-        .sheet(isPresented: $showsPermissions) {
-            SessionPermissionsSheet(store: store, conversationID: conversationID)
         }
         .toolbarBackground(.automatic, for: .navigationBar)
         .toolbar(.hidden, for: .bottomBar)

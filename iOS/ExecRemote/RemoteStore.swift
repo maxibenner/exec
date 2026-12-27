@@ -512,17 +512,6 @@ struct PairingUpdate {
         guard canModifyHost, let id = selected, currentOperationID != nil, sending[id] == nil else { return false }
         return !mutations.contains(.conversation(id)) && !isCancelling(id)
     }
-    func canEditPermissions(_ id: String) -> Bool {
-        canModifyHost && selected == id && snapshot.id == id && conversationConnections[id] == connectionGeneration
-            && !isUpdatingConversation(id) && sending[id] == nil
-    }
-
-    func savePermissions(_ permissions: ToolPermissions, for id: String, replacing original: ToolPermissions,
-                         onSuccess: @escaping () -> Void) async {
-        guard canEditPermissions(id), ToolPermissions(snapshot: snapshot) == original, permissions != original else { return }
-        await mutate("PATCH", "/v1/conversations/\(id)", permissions.patch) { _ in onSuccess() }
-    }
-
     enum ApprovalChoice {
         case alwaysDeny, allowForSession, allowOnce
 

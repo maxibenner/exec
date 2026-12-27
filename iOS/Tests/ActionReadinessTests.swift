@@ -954,38 +954,6 @@ actor ActionReadinessTransport: RemoteTransport {
         XCTAssertEqual(commands.map(\.path), [turns])
     }
 
-    func testPermissionChangesPatchOnlyTheDisplayedSessionAndReadBackMetadata() async throws {
-        let transport = ActionReadinessTransport(), store = try makeStore(transport)
-        let original = ToolPermissions(disabled: ["shell"], ask: ["edit_file", "generate_image"], autoApprove: true)
-        var updated = original
-        updated[.web] = .ask
-        updated[.images] = .off
-        func session(_ permissions: ToolPermissions) -> RemoteJSON {
-            .object(["id": .string("session"), "messages": .array([]), "metadata": permissions.patch])
-        }
-        await ready(store, transport, snapshot: session(original))
-        XCTAssertTrue(store.canEditPermissions("session"))
-        await store.savePermissions(updated, for: "other", replacing: original) { XCTFail("Wrong session") }
-        await store.savePermissions(updated, for: "session", replacing: updated) { XCTFail("Stale draft") }
-        await transport.setSnapshot(session(updated))
-        var saved = false
-        await store.savePermissions(updated, for: "session", replacing: original) { saved = true }
-        XCTAssertTrue(saved)
-        let commands = await transport.commands
-        XCTAssertEqual(commands.map(\.key), ["PATCH /v1/conversations/session"])
-        XCTAssertEqual(commands.first?.body, updated.patch)
-        XCTAssertEqual(ToolPermissions(snapshot: store.snapshot), updated)
-        await transport.setSnapshot(snapshot(operation: "op"))
-        try await store.refresh()
-        XCTAssertTrue(store.canEditPermissions("session"))
-        let liveOriginal = ToolPermissions(snapshot: store.snapshot)
-        await store.savePermissions(updated, for: "session", replacing: liveOriginal) { saved = true }
-        let liveCommands = await transport.commands
-        XCTAssertEqual(liveCommands.map(\.key), Array(repeating: "PATCH /v1/conversations/session", count: 2))
-        XCTAssertEqual(liveCommands.last?.body, updated.patch)
-        XCTAssertTrue(store.canStop)
-    }
-
     func testApprovalChoicesSendBothFlagsAndRefreshRememberedPermissions() async throws {
         for choice in [RemoteStore.ApprovalChoice.allowForSession, .allowOnce] {
             let transport = ActionReadinessTransport(), store = try makeStore(transport)
