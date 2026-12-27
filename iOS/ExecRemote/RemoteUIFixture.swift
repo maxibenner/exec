@@ -240,6 +240,12 @@ import ExecRemote
               patch.keys.allSatisfy({ ["automaticTitles", "defaultModel", "settings", "defaultDisabledTools", "defaultAskTools"].contains($0) }) else {
             throw RemoteFailure("Invalid fixture settings patch.")
         }
+        if patch["defaultModel"] != nil, ProcessInfo.processInfo.arguments.contains("--slow-model-save") {
+            try await Task.sleep(for: .seconds(5))
+            if ProcessInfo.processInfo.arguments.contains("--model-save-fails") {
+                throw RemoteFailure("Fixture rejected the model.")
+            }
+        }
         if body["settings"]["systemPrompt"].string != nil {
             promptSaves += 1
             if ProcessInfo.processInfo.arguments.contains("--slow-settings-save") {

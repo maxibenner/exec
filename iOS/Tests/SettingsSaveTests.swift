@@ -6,6 +6,7 @@ private actor SettingsTransport: RemoteTransport {
     var isConnected = false
     var patches: [RemoteJSON] = []
     var library: RemoteJSON = .object([
+        "defaultModel": .string("fixture/reasoning"),
         "automaticTitles": .bool(true),
         "settings": .object(["systemPrompt": .string("Saved prompt"), "autoApprove": .bool(true)])
     ])
@@ -145,6 +146,40 @@ private actor SettingsTransport: RemoteTransport {
         XCTAssertFalse(store.settings.isPresented)
         let patches = await transport.patches
         XCTAssertTrue(patches.isEmpty)
+    }
+
+    func testDefaultModelSelectionIsImmediateAndSurvivesOlderLibraryReadsAndConfirmation() async throws {
+        let transport = SettingsTransport(), store = try await makeStore(transport)
+        await transport.holdNextSave()
+        let patch = try XCTUnwrap(store.setDefaultModel(""))
+        XCTAssertEqual(store.defaultModelID, "", "Automatic should be marked before the request starts.")
+        XCTAssertEqual(store.library["defaultModel"].string, "fixture/reasoning")
+        XCTAssertNil(store.setDefaultModel("fixture/basic"), "No concurrent library writes.")
+        await waitForSave(transport)
+        try await store.refresh()
+        XCTAssertEqual(store.defaultModelID, "", "An old library read must not undo the pending checkmark.")
+        await transport.rejectLibraryReads()
+        await transport.releaseSave()
+        await patch.value
+        XCTAssertEqual(store.defaultModelID, "")
+        XCTAssertEqual(store.library["defaultModel"], .null, "The PATCH receipt confirms the choice without a GET.")
+        let patches = await transport.patches
+        XCTAssertEqual(patches, [.object(["defaultModel": .null])])
+    }
+
+    func testRejectedDefaultModelSelectionRestoresConfirmedModelWithoutRetry() async throws {
+        let transport = SettingsTransport(), store = try await makeStore(transport)
+        await transport.holdNextSave()
+        await transport.rejectNextSave()
+        let patch = try XCTUnwrap(store.setDefaultModel("fixture/basic"))
+        XCTAssertEqual(store.defaultModelID, "fixture/basic")
+        await waitForSave(transport)
+        await transport.releaseSave()
+        await patch.value
+        XCTAssertEqual(store.defaultModelID, "fixture/reasoning")
+        XCTAssertTrue(store.canEditSharedSettings)
+        let patches = await transport.patches
+        XCTAssertEqual(patches, [.object(["defaultModel": .string("fixture/basic")])])
     }
 
     func testImmediateSaveControlDoesNotDirtyPromptOrSendAgainOnDone() async throws {

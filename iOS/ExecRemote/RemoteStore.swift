@@ -233,6 +233,8 @@ struct PairingUpdate {
     var isLoadingConversations: Bool { !hasLoadedConversations && (busy || error == nil) }
     var models: [RemoteJSON] = []
     var library: RemoteJSON = .null
+    private var pendingDefaultModelID: String?
+    var defaultModelID: String { pendingDefaultModelID ?? library["defaultModel"].string ?? "" }
     var settings = RemoteSettingsDraft()
     private var settingsSaveTask: Task<Void, Never>?
     var selected: String? {
@@ -1156,7 +1158,7 @@ struct PairingUpdate {
         syncStates = [:]; readTickets = [:]; loadingEarlier = [:]; loadingConversations = []
         pendingStops = [:]; cancelledAwaitingRead = [:]
         conversationConnections = [:]; acceptedOperations = [:]; cancellingOperations = [:]; uncertainSends = []
-        models = []; library = .null; hasLoadedLibrary = false
+        models = []; library = .null; hasLoadedLibrary = false; pendingDefaultModelID = nil
         optimisticMessages = [:]
         deletions = RemoteSessionDeletions(); deferredHistoryRefreshes = []
         snapshotGeneration += 1
@@ -1532,6 +1534,31 @@ struct PairingUpdate {
         refreshSettings()
         settings.isPresented = true
     }
+    @discardableResult func setDefaultModel(_ modelID: String) -> Task<Void, Never>? {
+        guard canEditSharedSettings, modelID != defaultModelID else { return nil }
+        let generation = hostGeneration, connection = connectionGeneration
+        let selection: RemoteJSON = modelID.isEmpty ? .null : .string(modelID)
+        mutations.insert(.library)
+        error = nil
+        pendingDefaultModelID = modelID
+        return Task {
+            var failure: Error?
+            do {
+                let value = try await client.request("PATCH", "/v1/library", body: .object(["defaultModel": selection]))
+                if generation == hostGeneration, case .object = value, value["defaultModel"] == selection {
+                    // A read started before the receipt must not undo the confirmed choice.
+                    catalogReadTicket += 1
+                    if library != value { toolAvailabilityRevision += 1 }
+                    library = value
+                }
+            } catch { failure = error }
+            mutations.remove(.library)
+            guard generation == hostGeneration else { return }
+            pendingDefaultModelID = nil
+            if let failure { await recordDisconnectedFailure(failure, connection: connection) }
+        }
+    }
+
     @discardableResult func finishSettings() -> Task<Void, Never>? {
         guard settings.isPresented else { return nil }
         guard hasLoadedLibrary, settings.hasUnsavedChanges else { settings.dismiss(); return nil }

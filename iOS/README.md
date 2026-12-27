@@ -76,7 +76,7 @@ The published directory is the unit of access. Scripts can read its files and se
 
 ## Settings
 
-Tap the gear on the sessions page to open Settings. **General** controls automatic session titles. **Default Model** and **System Prompt** have their own pages. Edits to shared settings require a connection.
+Tap the gear on the sessions page to open Settings. **General** controls automatic session titles. **Default Model** and **System Prompt** have their own pages. Edits to shared settings require a connection. A new default model is marked immediately and reverts if the host does not confirm the change.
 
 **Remote Hosts** lists your saved hosts. Tap **+** and choose **Pair via QR Code** for the camera or **Set Up Manually** to paste an invitation. Back out of the scanner or cancel manual entry to stay on Remote Hosts. Tap a host to switch, or use its **…** menu to rename or forget it; forgetting requires confirmation.
 

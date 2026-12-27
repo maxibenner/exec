@@ -45,7 +45,7 @@ struct SharedSettingsScreen: View {
         _path = State(initialValue: store.settings.hasUnsavedChanges ? [.prompt] : [])
     }
 
-    private var modelID: String { store.library["defaultModel"].string ?? "" }
+    private var modelID: String { store.defaultModelID }
     private var modelName: String {
         modelID.isEmpty ? "Automatic" : (store.models.first { $0.id == modelID }?["name"].string ?? modelID)
     }
@@ -183,15 +183,13 @@ struct SharedSettingsScreen: View {
                 .disabled(!store.canEditSharedSettings)
             case .model:
                 Section {
-                    Picker("Default model", selection: Binding(get: { modelID }, set: {
-                        patch(["defaultModel": $0.isEmpty ? .null : .string($0)])
-                    })) {
-                        Text("Automatic").tag("")
-                        ForEach(store.models, id: \.id) { model in Text(model["name"].string ?? model.id).tag(model.id) }
+                    modelRow("Automatic", id: "")
+                    ForEach(store.models, id: \.id) { model in
+                        modelRow(model["name"].string ?? model.id, id: model.id)
                     }
-                    .pickerStyle(.inline)
-                    .labelsHidden()
                 }
+                .buttonStyle(ModelSelectionButtonStyle())
+                .disabled(!store.canEditSharedSettings)
             case .prompt:
                 Section {
                     TextField("", text: $store.settings.prompt, axis: .vertical)
@@ -207,17 +205,42 @@ struct SharedSettingsScreen: View {
         .disabled(detailIsDisabled(page))
     }
 
+    private func modelRow(_ name: String, id: String) -> some View {
+        let selected = id == modelID
+        return Button {
+            store.setDefaultModel(id)
+        } label: {
+            HStack {
+                Text(name).foregroundStyle(.primary)
+                Spacer()
+                Image(systemName: "checkmark")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(AppColors.blue)
+                    .opacity(selected ? 1 : 0)
+                    .accessibilityHidden(true)
+            }
+            .contentShape(Rectangle())
+            .opacity(store.canModifyHost && store.hasLoadedLibrary ? 1 : 0.5)
+        }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
     private func detailIsDisabled(_ page: Page) -> Bool {
         switch page {
-        case .about, .general: false
+        case .about, .general, .model: false
         case .hosts: !workspace.canChangeHost
-        case .model, .permissions, .prompt: !store.canEditSharedSettings
+        case .permissions, .prompt: !store.canEditSharedSettings
         }
     }
 
     private func patch(_ value: [String: RemoteJSON]) {
         Task { await store.mutate("PATCH", "/v1/library", .object(value)) }
     }
+}
+
+// Only the checkmark changes on selection; locking an in-flight save never dims the row.
+private struct ModelSelectionButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { configuration.label }
 }
 
 private struct ClientInfoSection: View {

@@ -42,6 +42,28 @@ import XCTest
         app.descendants(matching: .any).matching(identifier: "settings-system-prompt").firstMatch
     }
 
+    private func checkOptimisticModelSelection(accepted: Bool) {
+        let app = launch(accepted ? ["--slow-model-save"] : ["--slow-model-save", "--model-save-fails"])
+        openSettings(app)
+        app.buttons["settings-link-Default Model"].tap()
+        let old = app.buttons["Fixture Reasoning"], selected = app.buttons["Fixture Basic"]
+        wait(NSPredicate(format: "enabled == true"), on: selected)
+        XCTAssertTrue(old.isSelected)
+        XCTAssertFalse(selected.isSelected)
+        let frame = selected.frame
+        selected.tap()
+        wait(NSPredicate(format: "enabled == false AND selected == true"), on: selected, timeout: 2)
+        XCTAssertFalse(old.isSelected)
+        XCTAssertEqual(selected.frame, frame)
+        wait(NSPredicate(format: "enabled == true"), on: selected)
+        XCTAssertEqual(selected.isSelected, accepted)
+        XCTAssertEqual(old.isSelected, !accepted)
+        XCTAssertEqual(selected.frame, frame)
+    }
+
+    func testDefaultModelCheckmarkStaysOnConfirmation() { checkOptimisticModelSelection(accepted: true) }
+    func testDefaultModelCheckmarkRevertsOnRejection() { checkOptimisticModelSelection(accepted: false) }
+
     func testPromptRowFitsItsTextAsLinesAreAddedAndRemoved() {
         let app = launch()
         openSettings(app)
