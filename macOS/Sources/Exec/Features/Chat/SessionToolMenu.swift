@@ -57,7 +57,6 @@ struct PermissionRows: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.menu)
-                    .buttonStyle(.borderless)
                     .fixedSize()
                     .accessibilityIdentifier("permission-\(capability.rawValue)")
                     .accessibilityValue(permissions.isMixed(capability) ? "Mixed" : permissions[capability].label)
