@@ -507,51 +507,57 @@ struct ConversationScreen: View {
         .onChange(of: store.displaySnapshot, initial: true) { _, snapshot in
             presentation.update(snapshot)
         }
-        .overlay(alignment: .bottom) {
-            VStack(spacing: 10) {
-                if !queued.isEmpty {
-                    QueuedMessageBubbles(messages: queued,
-                        localPreview: { rowID, asset in store.localImage(conversationID, rowID, asset)?.preview },
-                        canCancel: { store.canCancelQueuedMessage(rowID: $0, conversationID: conversationID) },
-                        cancel: { rowID in
-                            Task { await store.cancelQueuedMessage(rowID: rowID, conversationID: conversationID) }
-                        })
-                        .padding(.horizontal, TranscriptMessageStyle.rowInset)
-                }
-                if let failure = current.snapshot["operation"]["error"].string ?? current.snapshot["storageError"].string {
-                    Text(failure).font(.caption).foregroundStyle(.red).textSelection(.enabled)
-                        .padding(10)
-                        .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
-                        .background(Color(uiColor: .systemBackground), in: RoundedRectangle(cornerRadius: 12))
-                        .padding(.horizontal, bottomOverlayInset)
-                }
-                if current.snapshot["approval"] != .null {
-                    let target = RemoteStore.ApprovalTarget(snapshot: current.snapshot)
-                    VStack(spacing: 10) {
-                        Text(current.snapshot["approval"]["description"].string ?? "Approve tool execution?").font(.callout).textSelection(.enabled)
-                        DisclosureGroup {
-                            Text(String(decoding: (try? JSONEncoder().encode(current.snapshot["approval"]["call"])) ?? Data(), as: UTF8.self))
-                                .font(.caption.monospaced()).textSelection(.enabled).frame(maxHeight: 140)
-                        } label: {
-                            let tool = ToolDisplayMetadata(name: current.snapshot["approval"]["call"]["name"].string ?? "Tool")
-                            Label(tool.label, systemImage: tool.icon)
-                        }
-                        .accessibilityIdentifier("approval-tool-details")
-                        ApprovalActions(store: store, target: target,
-                                        isTerminal: current.snapshot["approval"]["call"]["name"].string == "shell")
-                            .id(target)
+        .overlay {
+            GeometryReader { viewport in
+                let height = viewport.size.height
+                VStack(spacing: 10) {
+                    if !queued.isEmpty {
+                        QueuedMessageBubbles(messages: queued,
+                            localPreview: { rowID, asset in store.localImage(conversationID, rowID, asset)?.preview },
+                            canCancel: { store.canCancelQueuedMessage(rowID: $0, conversationID: conversationID) },
+                            cancel: { rowID in
+                                Task { await store.cancelQueuedMessage(rowID: rowID, conversationID: conversationID) }
+                            })
+                            .padding(.horizontal, TranscriptMessageStyle.rowInset)
                     }
-                    .padding(12).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
-                    .disabled(target.map { store.canApprove($0) } != true)
-                    .padding(.horizontal, bottomOverlayInset)
+                    if let failure = current.snapshot["operation"]["error"].string ?? current.snapshot["storageError"].string {
+                        Text(failure).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+                            .padding(10)
+                            .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                            .background(Color(uiColor: .systemBackground), in: RoundedRectangle(cornerRadius: 12))
+                            .padding(.horizontal, bottomOverlayInset)
+                    }
+                    if current.snapshot["approval"] != .null {
+                        let target = RemoteStore.ApprovalTarget(snapshot: current.snapshot)
+                        VStack(spacing: 10) {
+                            Text(current.snapshot["approval"]["description"].string ?? "Approve tool execution?").font(.callout).textSelection(.enabled)
+                            DisclosureGroup {
+                                Text(String(decoding: (try? JSONEncoder().encode(current.snapshot["approval"]["call"])) ?? Data(), as: UTF8.self))
+                                    .font(.caption.monospaced()).textSelection(.enabled).frame(maxHeight: 140)
+                            } label: {
+                                let tool = ToolDisplayMetadata(name: current.snapshot["approval"]["call"]["name"].string ?? "Tool")
+                                Label(tool.label, systemImage: tool.icon)
+                            }
+                            .accessibilityIdentifier("approval-tool-details")
+                            ApprovalActions(store: store, target: target,
+                                            isTerminal: current.snapshot["approval"]["call"]["name"].string == "shell")
+                                .id(target)
+                        }
+                        .padding(12).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                        .disabled(target.map { store.canApprove($0) } != true)
+                        .padding(.horizontal, bottomOverlayInset)
+                    }
+                    RemoteChatComposer(store: store, horizontalInset: bottomOverlayInset)
                 }
-                RemoteChatComposer(store: store, horizontalInset: bottomOverlayInset)
+                .fixedSize(horizontal: false, vertical: true)
+                .disabled(store.selected != conversationID)
+                .padding(.vertical, 8)
+                // Bottom-align the full stack above the keyboard. Only the space
+                // below the navigation bar counts toward transcript clearance.
+                .onGeometryChange(for: CGFloat.self) { min($0.size.height, height) } action: { bottomOverlayHeight = $0 }
+                .frame(width: viewport.size.width, height: height, alignment: .bottom)
+                .clipped()
             }
-            .fixedSize(horizontal: false, vertical: true)
-            .disabled(store.selected != conversationID)
-            .padding(.vertical, 8)
-            // The queue and restored multiline drafts both affect scroll clearance.
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { bottomOverlayHeight = $0 }
         }
         .overlay(alignment: .bottom) {
             SessionNotice(message: Binding(get: { store.visibleError }, set: { store.error = $0 })).padding(.bottom, 72)

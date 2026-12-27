@@ -78,13 +78,22 @@ import ExecRemote
             start = tools ? 0 : max(0, messages.count - 32); end = messages.count; reset = true
         }
         let duration: TimeInterval = ProcessInfo.processInfo.arguments.contains("--transcript-follow") ? 30 : 20
-        let active = tools || turns[id].map { Date().timeIntervalSince($0.started) < duration } == true
+        let queueViewport = ProcessInfo.processInfo.arguments.contains("--transcript-queue-viewport")
+        let active = tools || queueViewport || turns[id].map { Date().timeIntervalSince($0.started) < duration } == true
+        let operationID = queueViewport ? "10000000-0000-4000-8000-000000000000"
+            : (turns[id] == nil ? "transcript-idle-\(id)" : "transcript-operation-\(id)")
         var snapshot: [String: RemoteJSON] = [
             "id": .string(id), "metadata": .object(["title": .string("Session \(id.split(separator: "-").last ?? "")")]),
             "messages": .array(Array(messages[start..<end])),
-            "operation": .object(["id": .string(turns[id] == nil ? "transcript-idle-\(id)" : "transcript-operation-\(id)"),
-                                   "state": .string(active ? "running" : "completed")])
+            "operation": .object(["id": .string(operationID), "state": .string(active ? "running" : "completed")])
         ]
+        if queueViewport {
+            snapshot["pendingInput"] = .array([36, 10].enumerated().map { index, lineCount in
+                let row = index + 1
+                let text = (1...lineCount).map { "Follow-up \(row), line \($0)" }.joined(separator: "\n")
+                return .object(["id": .string("10000000-0000-4000-8000-00000000000\(row)"), "role": .string("user"), "text": .string(text)])
+            })
+        }
         if pasteBadges {
             snapshot["pendingInput"] = .array([pasteMessage(id: "queued-paste", text: "Original queued paste\nSecond queued line")])
         }

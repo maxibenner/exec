@@ -1157,16 +1157,7 @@ struct QueuedMessageBubbles: View {
     let cancel: (String) -> Void
 
     var body: some View {
-        // Size the column once. The text view then measures at the actual bubble
-        // width, rather than taking 85% again when SwiftUI places it inside the frame.
-        ViewThatFits(in: .vertical) {
-            column
-            ScrollView { column }.defaultScrollAnchor(.bottom).frame(height: 180)
-        }
-        .frame(maxHeight: 180)
-    }
-
-    private var column: some View {
+        // Measure the full stack at the bubble width; the conversation viewport clips any top overflow.
         bubbles.containerRelativeFrame(.horizontal) { width, _ in
             TranscriptMessageStyle.outgoingWidth(in: TranscriptMessageStyle.contentWidth(in: width))
         }

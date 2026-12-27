@@ -129,6 +129,30 @@ import XCTest
         }
     }
 
+    func testActiveQueueStacksAboveKeyboardToNavigationBar() {
+        let app = launch(["--transcript-queue-viewport"])
+        let oldest = app.textViews["queued-message-10000000-0000-4000-8000-000000000001"]
+        let newest = app.textViews["queued-message-10000000-0000-4000-8000-000000000002"]
+        let cancelNewest = app.buttons["cancel-queued-message-10000000-0000-4000-8000-000000000002"]
+        XCTAssertTrue(newest.waitForExistence(timeout: 5))
+        app.descendants(matching: .any).matching(identifier: "message-composer").firstMatch.tap()
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+
+        let composer = app.descendants(matching: .any).matching(identifier: "chat-composer-controls").firstMatch
+        let navigationBar = app.navigationBars["Session 1"]
+        wait(NSPredicate { _, _ in cancelNewest.isHittable && composer.frame.maxY < keyboard.frame.minY }, on: cancelNewest)
+        XCTAssertGreaterThan(composer.frame.minY - cancelNewest.frame.minY, 180,
+                             "The newest bubble's cancel button must be visible above the former queue cap.")
+        XCTAssertGreaterThanOrEqual(cancelNewest.frame.minY, navigationBar.frame.maxY)
+        XCTAssertTrue(oldest.exists)
+        XCTAssertLessThanOrEqual(oldest.frame.minY, navigationBar.frame.maxY + 3,
+                                 "Only the top of the session viewport should occlude the oldest bubble.")
+        XCTAssertEqual(oldest.frame.maxY + 8, newest.frame.minY, accuracy: 3)
+        XCTAssertEqual(newest.frame.maxY + 10, composer.frame.minY, accuracy: 3)
+        XCTAssertTrue(navigationBar.buttons.firstMatch.isHittable)
+    }
+
     func testMarkdownUsesOneMultilineCodeSurfaceAndFullSizeScrollableTable() {
         let app = launch(["--transcript-markdown"])
         print("Markdown accessibility hierarchy before horizontal scrolling:\n\(app.debugDescription)")
