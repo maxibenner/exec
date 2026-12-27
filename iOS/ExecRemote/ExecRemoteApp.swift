@@ -595,6 +595,19 @@ private struct RemoteChatComposer: View {
                 }
             }
     }
+    private var editor: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if !store.draftAttachments.isEmpty {
+                // Align chips with the text while keeping the scroll viewport inside the rounded corners.
+                ComposerAttachmentStrip(store: store)
+                    .contentMargins(.horizontal, 12, for: .scrollContent)
+                    .padding(.horizontal, 6)
+                    .padding(.top, 12)
+            }
+            // Keep the native field mounted and measure only its row for the side buttons.
+            field
+        }
+    }
     private var outline: some View {
         RoundedRectangle(cornerRadius: 26)
             .strokeBorder(focused ? AppColors.blue : .clear, lineWidth: 1)
@@ -638,7 +651,7 @@ private struct RemoteChatComposer: View {
                 HStack(alignment: .bottom, spacing: 8) {
                     addAttachments.buttonStyle(.glass).buttonBorderShape(.capsule)
                         .frame(width: sessionButtonSize, height: fieldHeight)
-                    field.glassEffect(.regular, in: RoundedRectangle(cornerRadius: 26)).overlay { outline }
+                    editor.glassEffect(.regular, in: RoundedRectangle(cornerRadius: 26)).overlay { outline }
                     action.buttonStyle(.glassProminent).frame(width: sessionButtonSize, height: fieldHeight)
                 }
             }
@@ -647,7 +660,7 @@ private struct RemoteChatComposer: View {
                 addAttachments.buttonStyle(.plain)
                     .frame(width: sessionButtonSize, height: fieldHeight)
                     .background(.regularMaterial, in: Capsule())
-                field.background(.regularMaterial, in: RoundedRectangle(cornerRadius: 26)).overlay { outline }
+                editor.background(.regularMaterial, in: RoundedRectangle(cornerRadius: 26)).overlay { outline }
                 action.buttonStyle(.plain).foregroundStyle(.white)
                     .frame(width: sessionButtonSize, height: fieldHeight)
                     .background(.tint, in: Capsule())
@@ -656,16 +669,10 @@ private struct RemoteChatComposer: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if !store.draftAttachments.isEmpty {
-                ComposerAttachmentStrip(store: store)
-                    .contentMargins(.horizontal, horizontalInset, for: .scrollContent)
-            }
-            controls.padding(.horizontal, horizontalInset)
-        }
-        .onPreferenceChange(ComposerFieldHeightKey.self) { fieldHeight = $0 }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("chat-composer-controls")
+        controls.padding(.horizontal, horizontalInset)
+            .onPreferenceChange(ComposerFieldHeightKey.self) { fieldHeight = $0 }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("chat-composer-controls")
     }
 }
 

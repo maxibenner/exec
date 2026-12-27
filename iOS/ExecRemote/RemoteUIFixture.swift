@@ -1,6 +1,7 @@
 #if DEBUG && targetEnvironment(simulator)
 import Foundation
 import ExecRemote
+import UIKit
 
 /// Simulator-only data for UI regression checks. Inject a fake transport and
 /// in-memory host storage, exercising the real store lifecycle without Keychain
@@ -109,8 +110,38 @@ import ExecRemote
             store.snapshot = .object(cached)
             store.selected = nil
         }
-        if arguments.contains("--open-composer-fixture") { store.selected = "fixture-1" }
+        if arguments.contains("--open-composer-fixture") {
+            store.selected = "fixture-1"
+            if arguments.contains("--composer-photo-fixture"), let target = store.attachmentTarget {
+                let photo = Self.composerPhoto()
+                store.addAttachments([.init(kind: .photo, name: "Alpine.jpg", data: photo, preview: photo)], to: target)
+            }
+        }
         return store
+    }
+
+    private static func composerPhoto() -> Data {
+        let size = CGSize(width: 96, height: 96)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        return UIGraphicsImageRenderer(size: size, format: format).jpegData(withCompressionQuality: 0.9) { context in
+            UIColor.systemCyan.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+            UIColor.systemYellow.setFill()
+            UIBezierPath(ovalIn: CGRect(x: 61, y: 12, width: 23, height: 23)).fill()
+            UIColor.systemIndigo.setFill()
+            let ridge = UIBezierPath()
+            ridge.move(to: CGPoint(x: 0, y: 66))
+            ridge.addLine(to: CGPoint(x: 34, y: 23))
+            ridge.addLine(to: CGPoint(x: 56, y: 58))
+            ridge.addLine(to: CGPoint(x: 71, y: 44))
+            ridge.addLine(to: CGPoint(x: 96, y: 68))
+            ridge.addLine(to: CGPoint(x: 96, y: 96))
+            ridge.addLine(to: CGPoint(x: 0, y: 96))
+            ridge.close()
+            ridge.fill()
+        }
     }
 
     private static let activityTime = Date().timeIntervalSince1970 * 1000
@@ -339,6 +370,16 @@ import ExecRemote
                          "text": .string("I’ve added a first pass in \(demo.project) for review.")])
             ])
             return .object(fields)
+        }
+        if id == "fixture-1", ProcessInfo.processInfo.arguments.contains("--composer-photo-fixture") {
+            return .object([
+                "id": .string(id), "metadata": .object(["title": .string("Trail Guide")]),
+                "operation": .object(["state": .string("completed")]),
+                "messages": .array([
+                    .object(["id": .string("trail-request"), "role": .string("user"), "text": .string("Let’s update the trail guide.")]),
+                    .object(["id": .string("trail-reply"), "role": .string("assistant"), "text": .string("Which photo should go on the cover?")])
+                ])
+            ])
         }
         if ProcessInfo.processInfo.arguments.contains("--approval-fixture"), id == "fixture-1" {
             return .object([

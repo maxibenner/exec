@@ -713,6 +713,52 @@ import UIKit
         XCTAssertEqual(app.tables["native-transcript"].cells.count, 0)
     }
 
+    func testComposerPhotoAttachmentWithNativeKeyboard() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-fixture", "--open-composer-fixture", "--composer-photo-fixture"]
+        app.launch()
+
+        let editor = element("message-composer", in: app)
+        let remove = app.buttons["Remove Alpine.jpg"]
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(app.navigationBars["Trail Guide"].waitForExistence(timeout: 10))
+        XCTAssertTrue(remove.waitForExistence(timeout: 5))
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        editor.tap()
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        let draft = "Use this photo.\nCrop it for the cover."
+        editor.typeText(draft)
+        wait(NSPredicate(format: "value == %@", draft), on: editor)
+
+        let controls = "chat-composer-controls", field = "message-composer", paperclip = "add-attachments", send = "Send"
+        let targets: [String: XCUIElement.ElementType] = [controls: .any, field: .any, paperclip: .any, send: .button]
+        let withPhoto = try stableLayout(app, matching: targets)
+        XCTAssertTrue(keyboard.exists)
+        XCTAssertTrue(remove.isHittable)
+        let screenshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        screenshot.name = "composer-photo-native-keyboard"
+        screenshot.lifetime = .keepAlways
+        self.add(screenshot)
+
+        let editorFrame = try frame(field, in: withPhoto)
+        XCTAssertLessThan(remove.frame.maxY, editorFrame.minY)
+        XCTAssertLessThan(try frame(paperclip, in: withPhoto).maxX, remove.frame.minX)
+        XCTAssertLessThan(remove.frame.maxX, try frame(send, in: withPhoto).minX)
+        XCTAssertLessThanOrEqual(editorFrame.maxY, keyboard.frame.minY)
+
+        remove.tap()
+        wait(NSPredicate(format: "exists == false"), on: remove)
+        XCTAssertTrue(keyboard.exists, "Removing an attachment must not dismiss the keyboard.")
+        XCTAssertEqual(editor.value as? String, draft)
+        let withoutPhoto = try stableLayout(app, matching: targets)
+        for name in [field, paperclip, send] {
+            assertSameFrame(try frame(name, in: withoutPhoto), try frame(name, in: withPhoto))
+        }
+        XCTAssertGreaterThan(try frame(controls, in: withPhoto).height, try frame(controls, in: withoutPhoto).height)
+        editor.typeText(" Thanks!") // No re-tap: removal must leave the field focused.
+        XCTAssertEqual(editor.value as? String, draft + " Thanks!")
+    }
+
     func testCancelledQueueKeepsTheLastAssistantReplyReachableAboveAGrowingComposer() throws {
         let app = launch(["--offline-actions-fixture", "--queue-scroll-fixture"])
         app.buttons["session-fixture-1"].tap()
