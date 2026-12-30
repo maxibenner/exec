@@ -271,6 +271,26 @@ impl FileStore {
     }
 }
 
+// A live fork already has a checked descriptor. Clone that exact file on APFS
+// rather than reopening its path or reading a large attachment byte by byte.
+#[cfg(target_os = "macos")]
+fn clone_live_file(input: &fs::File, dest: &Path) -> bool {
+    use std::{ffi::CString, os::fd::AsRawFd};
+    let Ok(path) = CString::new(dest.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    const CLONE_NOOWNERCOPY: u32 = 0x0002; // <sys/clonefile.h>
+    // SAFETY: the source descriptor and NUL-terminated destination outlive the call.
+    unsafe {
+        libc::fclonefileat(
+            input.as_raw_fd(),
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            CLONE_NOOWNERCOPY,
+        ) == 0
+    }
+}
+
 /// Session files are never hard-linked across a fork. `fs::copy` uses the
 /// platform copy primitive (including macOS clonefile when available).
 fn copy_tree(from: &Path, to: &Path, live: bool) -> io::Result<()> {
@@ -292,6 +312,10 @@ fn copy_tree(from: &Path, to: &Path, live: bool) -> io::Result<()> {
             let metadata = input.metadata()?;
             if !metadata.is_file() {
                 return Err(io::Error::other("Session file changed during fork"));
+            }
+            #[cfg(target_os = "macos")]
+            if clone_live_file(&input, &dest) {
+                continue;
             }
             let mut output = fs::OpenOptions::new()
                 .write(true)
