@@ -312,7 +312,7 @@ struct ChatComposer: View {
     private var contextUsage: some View {
         let percent = store.current.contextUsage?.percent
         let label = percent.map { "\($0)% of context used" } ?? "Context usage has not been reported yet."
-        let radius: CGFloat = 7
+        let radius: CGFloat = 6
         let center = CGPoint(x: radius, y: radius)
         let slice = Path { path in
             guard let percent, percent > 0 else { return }
@@ -325,6 +325,7 @@ struct ChatComposer: View {
         return Color.secondary
             .frame(width: radius * 2, height: radius * 2)
             .mask { slice.fill(.white).overlay { Circle().strokeBorder(.white) } }
+            .padding(1)
             .contentShape(Rectangle())
             .help(label)
             .accessibilityElement(children: .ignore)
