@@ -310,11 +310,29 @@ struct ChatComposer: View {
     }
 
     private var contextUsage: some View {
-        let usage = store.current.contextUsage
-        return Text(usage.map { "Context \($0.percent)%" } ?? "Context 0%")
-            .monospacedDigit()
-            .help(usage.map { "Last reported context: \($0.tokens.formatted()) / \($0.limit.formatted()) tokens. Excludes unsent drafts and unfinished responses." } ?? "Context usage has not been reported yet.")
-            .accessibilityLabel(usage.map { "Context usage, \($0.percent) percent" } ?? "Context usage, 0 percent; not yet reported")
+        let percent = store.current.contextUsage?.percent
+        let label = percent.map { "\($0)% of context used" } ?? "Context usage has not been reported yet."
+        let radius: CGFloat = 7
+        let center = CGPoint(x: radius, y: radius)
+        return Circle()
+            .fill(Color.secondary.opacity(0.18))
+            .overlay {
+                if let percent, percent > 0 {
+                    Path { path in
+                        path.move(to: center)
+                        path.addArc(center: center, radius: radius, startAngle: .degrees(-90),
+                                    endAngle: .degrees(Double(percent) * 3.6 - 90), clockwise: false)
+                        path.closeSubpath()
+                    }
+                    .fill(Color.secondary)
+                }
+            }
+            .overlay { Circle().strokeBorder(Color.secondary, lineWidth: 1) }
+            .frame(width: radius * 2, height: radius * 2)
+            .contentShape(Rectangle())
+            .help(label)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(label)
     }
 
     private var palette: some View {
