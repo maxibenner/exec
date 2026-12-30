@@ -1,6 +1,8 @@
+import ExecTranscript
 import SwiftUI
 
 struct QueuedMessagesView: View {
+    @Environment(\.compactTranscript) private var compact
     let messages: [Message]
     var investigations: InvestigationController? = nil
     let canCancel: Bool
@@ -20,7 +22,7 @@ struct QueuedMessagesView: View {
         }
         .padding(.top, 8)
         .frame(maxWidth: TranscriptColumn.maxWidth)
-        .padding(.horizontal, TranscriptColumn.horizontalInset)
+        .padding(.horizontal, compact ? TranscriptColumn.compactInset : TranscriptColumn.horizontalInset)
         .frame(maxWidth: .infinity)
         .fixedSize(horizontal: false, vertical: true)
     }

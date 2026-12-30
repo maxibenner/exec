@@ -1,7 +1,9 @@
+import ExecTranscript
 import SwiftUI
 import UniformTypeIdentifiers
 
 struct ChatComposer: View {
+    @Environment(\.compactTranscript) private var compact
     @Bindable var store: ChatPanel
     @Environment(SessionWindows.self) private var windows: SessionWindows?
     @Environment(\.openSettings) private var openSettings
@@ -96,12 +98,13 @@ struct ChatComposer: View {
 
     var body: some View {
         let topInset = Self.topInset
+        let margin = compact ? TranscriptColumn.compactInset : TranscriptColumn.horizontalInset
         ZStack(alignment: .bottom) {
             VStack(spacing: 0) {
                 input
                     .anchorPreference(key: TranscriptCursorOverlayBounds.self, value: .bounds) { [$0] }
                     .frame(maxWidth: 820)
-                    .padding(.horizontal, 20).padding(.top, topInset)
+                    .padding(.horizontal, margin).padding(.top, topInset)
                     .frame(maxWidth: .infinity)
                 Color.clear.frame(height: Self.bottomInset).allowsHitTesting(false)
             }
@@ -116,7 +119,7 @@ struct ChatComposer: View {
                     .anchorPreference(key: TranscriptCursorOverlayBounds.self, value: .bounds) { [$0] }
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: 820)
-                    .padding(.horizontal, 20)
+                    .padding(.horizontal, margin)
                     .padding(.bottom, inputHeight - topInset + 8)
             }
         }
@@ -249,6 +252,12 @@ struct ChatComposer: View {
                 HStack(spacing: 6) { modelControls }
                 HStack(spacing: 6) { usageControls }
             }
+            VStack(alignment: .leading, spacing: 4) {
+                modelControls
+                contextUsage
+            }
+            .lineLimit(nil)
+            .fixedSize(horizontal: false, vertical: true)
         }
         .buttonStyle(.plain)
         .font(.caption).foregroundStyle(.secondary)
@@ -303,7 +312,7 @@ struct ChatComposer: View {
     private var contextUsage: some View {
         let usage = store.current.contextUsage
         return Text(usage.map { "Context \($0.percent)%" } ?? "Context 0%")
-            .monospacedDigit().fixedSize()
+            .monospacedDigit()
             .help(usage.map { "Last reported context: \($0.tokens.formatted()) / \($0.limit.formatted()) tokens. Excludes unsent drafts and unfinished responses." } ?? "Context usage has not been reported yet.")
             .accessibilityLabel(usage.map { "Context usage, \($0.percent) percent" } ?? "Context usage, 0 percent; not yet reported")
     }

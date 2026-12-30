@@ -1,5 +1,10 @@
 import SwiftUI
 
+public extension EnvironmentValues {
+    /// Set by narrow transcript hosts that cannot fit the inline card header.
+    @Entry var compactTranscript = false
+}
+
 public enum ToolCardAppearance {
     public static let cornerRadius: CGFloat = 8
 
@@ -68,6 +73,7 @@ public struct ToolRunDisclosure: View {
 /// Shared tool disclosure/header. Its owner keeps expansion state by stable row
 /// identity, so both AppKit and UIKit virtualized lists may recycle the view.
 public struct ToolCard<Content: View>: View {
+    @Environment(\.compactTranscript) private var compact
     let presentation: ToolPresentation
     @Binding var isExpanded: Bool
     let awaitingApproval: Bool
@@ -91,15 +97,22 @@ public struct ToolCard<Content: View>: View {
     }
     public var body: some View {
         let disclosure = DisclosureGroup(isExpanded: $isExpanded) { content } label: {
-            HStack(spacing: 8) {
-                ToolCallHeader(presentation: presentation)
-                Color.clear.frame(width: 16, height: 16).overlay {
-                    if isRunning {
-                        ProgressView().controlSize(.small)
-                            .accessibilityLabel("Running")
-                    } else if awaitingApproval {
-                        Image(systemName: "hand.raised").foregroundStyle(.secondary).accessibilityLabel("Awaiting approval")
+            if compact {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Image(systemName: presentation.icon)
+                        status
                     }
+                    Text(verbatim: presentation.title).fontWeight(.medium)
+                    if let detail = presentation.detail {
+                        ToolCallHeader(presentation: presentation).detailLabel(detail)
+                    }
+                }
+                .font(.callout)
+            } else {
+                HStack(spacing: 8) {
+                    ToolCallHeader(presentation: presentation)
+                    Color.clear.frame(width: 16, height: 16).overlay { status }
                 }
             }
         }
@@ -123,6 +136,14 @@ public struct ToolCard<Content: View>: View {
             }
         }
         .transaction { $0.animation = nil; $0.disablesAnimations = true }
+    }
+
+    @ViewBuilder private var status: some View {
+        if isRunning {
+            ProgressView().controlSize(.small).accessibilityLabel("Running")
+        } else if awaitingApproval {
+            Image(systemName: "hand.raised").foregroundStyle(.secondary).accessibilityLabel("Awaiting approval")
+        }
     }
 
     private func shape(roundsBottom: Bool) -> UnevenRoundedRectangle {
@@ -250,6 +271,7 @@ private struct InstantToolDisclosureStyle: DisclosureGroupStyle {
 }
 
 private struct ToolDisclosureHeader<Label: View>: View {
+    @Environment(\.compactTranscript) private var compact
     let label: Label
     let isExpanded: Bool
     let shape: UnevenRoundedRectangle?
@@ -259,7 +281,20 @@ private struct ToolDisclosureHeader<Label: View>: View {
 
     var body: some View {
         Group {
-            if let headerLink {
+            if compact {
+                VStack(alignment: .leading, spacing: 0) {
+                    disclosureButton {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(alignment: .top, spacing: 6) { chevron; label }
+                            if headerLink == nil, let summary = presentation.singleLineSummary {
+                                Text(verbatim: summary).font(.callout).foregroundStyle(.secondary)
+                                    .lineLimit(3).help(summary)
+                            }
+                        }
+                    }
+                    if let headerLink { headerLink.padding([.horizontal, .bottom], 8) }
+                }
+            } else if let headerLink {
                 linkedHeader(headerLink)
             } else {
                 disclosureButton {
@@ -291,7 +326,7 @@ private struct ToolDisclosureHeader<Label: View>: View {
         Button(action: toggle) {
             label()
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(12)
+                .padding(compact ? 8 : 12)
                 .background { if let shape { shape.fill(ToolCardAppearance.fill) } }
                 .contentShape(Rectangle())
         }

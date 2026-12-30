@@ -230,7 +230,7 @@ struct SessionChildRowContent: View {
         HStack(spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 SessionChildConnector()
-                Text(verbatim: child.title).lineLimit(1).truncationMode(.tail)
+                Text(verbatim: child.title).fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 0)
             Group {
@@ -251,7 +251,7 @@ struct SessionChildRowContent: View {
         }
         .font(.caption2).foregroundStyle(.secondary)
         // Status symbols must not change the child's layout height.
-        .frame(height: 22, alignment: .center)
+        .frame(minHeight: 22, alignment: .center)
     }
 }
 
@@ -417,7 +417,7 @@ struct SessionRow: View {
     }
 
     @ViewBuilder private var title: some View {
-        let text = Text(verbatim: session.title).font(.body.weight(.regular)).lineLimit(2)
+        let text = Text(verbatim: session.title).font(.body.weight(.regular))
         if let reflow, reflow.root != reflow.nested, reflow.nesting > 0, reflow.nesting < 1 {
             // Lay out both line breaks at their actual endpoint widths. Only the
             // title dissolves; subagents and metadata move together below it.

@@ -17,6 +17,7 @@ import ExecTranscript
     var followsLatest: Bool
     var jumpRequest = 0
     var trailingInset: CGFloat = 0
+    var compact = false
     var workspaceRoot: URL?
     private(set) var preview: ChatMediaPreview?
     var imagePreview: ChatImagePreview? { preview?.content }
@@ -92,6 +93,8 @@ import ExecTranscript
 enum TranscriptColumn {
     static let maxWidth: CGFloat = 820
     static let horizontalInset: CGFloat = 20
+    static let compactInset: CGFloat = 8
+    static let compactWidth: CGFloat = 180
 }
 
 struct TranscriptView: View {
@@ -749,9 +752,11 @@ private struct VirtualTranscript: NSViewRepresentable {
         // Match overlays to the actual viewport, not an assumed scrollbar style.
         // Publish outside the representable update/layout pass to avoid mutating
         // SwiftUI state while it is rendering. Read current geometry when delivered.
-        if state.trailingInset != max(0, self.bounds.width - size.width) {
+        let compact = size.width < TranscriptColumn.compactWidth
+        if state.compact != compact || state.trailingInset != max(0, self.bounds.width - size.width) {
             DispatchQueue.main.async { [weak self] in
                 guard let self, !self.detached else { return }
+                self.state.compact = self.contentSize.width < TranscriptColumn.compactWidth
                 self.state.trailingInset = max(0, self.bounds.width - self.contentSize.width)
             }
         }
@@ -769,7 +774,8 @@ private struct VirtualTranscript: NSViewRepresentable {
         updating = true
         refreshNeeded = false
         defer { updating = false }
-        let width = max(1, min(TranscriptColumn.maxWidth, size.width - 2 * TranscriptColumn.horizontalInset))
+        let inset = compact ? TranscriptColumn.compactInset : TranscriptColumn.horizontalInset
+        let width = max(1, min(TranscriptColumn.maxWidth, size.width - 2 * inset))
         if requestedScroll && state.followsLatest { navigationAnchor = nil }
         if let navigationAnchor, !isElastic, !items.contains(where: { $0.id == navigationAnchor.id }) {
             self.navigationAnchor = nil
@@ -990,6 +996,7 @@ private struct TranscriptRow: View {
         // A recycled host must draw its new item immediately, without an insertion fade.
         .transition(.identity)
         // Row hosts do not inherit the SwiftUI chat viewport's environment.
+        .environment(\.compactTranscript, width < TranscriptColumn.compactWidth)
         .environment(\.investigationScope, investigationScope)
         .environment(\.allowsDirectMarkdownImageReads, state.surface == .conversation)
         .environment(\.conversationImages, images)

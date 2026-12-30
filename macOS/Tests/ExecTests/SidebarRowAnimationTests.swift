@@ -23,7 +23,7 @@ import SwiftUI
                 .decoded(AgentSnapshot.self)
             try library.current.apply(snapshot)
             try expect(library.needsApproval(snapshot.id) == showsStatus)
-            for title in ["Sub-agent title", "A long child title that must truncate rather than wrap in a narrow sidebar"] {
+            for title in ["Sub-agent title", "A long child title that wraps in a narrow sidebar"] {
                 var child = SessionSummary(snapshot: snapshot)
                 child.title = title
                 // Measure text alone: a reference HStack with a Spacer introduces
@@ -47,12 +47,13 @@ import SwiftUI
                         host.frame.size = host.fittingSize
                         host.layoutSubtreeIfNeeded()
                         try expect(abs(host.fittingSize.width - width) < 0.1)
-                        try expect(abs(host.fittingSize.height - 22) < 0.1)
+                        let wraps = text.fittingSize.width + extraWidth > width
+                        try expect(wraps ? host.fittingSize.height > 22 : host.fittingSize.height == 22)
                         // Measure the row inside the imposed frame, not just the
                         // wrapper: content/status must retain the full hit width.
                         let frame = content.convert(content.bounds, to: host)
                         try expect(abs(frame.minX) < 0.1 && abs(frame.width - width) < 0.1)
-                        try expect(abs(frame.height - 22) < 0.1)
+                        try expect(abs(frame.height - host.fittingSize.height) < 0.1)
                     }
                 }
             }

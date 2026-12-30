@@ -13,7 +13,7 @@ import SwiftUI
             throw CheckFailure(description: "Expected synthetic conversation")
         }
         fields["messages"] = .array((0..<40).map { index in
-            .object(["id": .string(UUID().uuidString), "role": .string("assistant"),
+            .object(["id": .string(UUID().uuidString), "role": .string(index == 38 ? "user" : "assistant"),
                      "text": .string("Synthetic transcript row \(index) with enough ordinary words to wrap across several lines in a narrow pane."), "status": .string("complete")])
         })
         try library.current.apply(AgentJSON.object(fields).decoded(AgentSnapshot.self))
@@ -57,19 +57,25 @@ import SwiftUI
                     }
                 }
             }
-            split.setPosition(240, ofDividerAt: 0)
+            split.setPosition(320, ofDividerAt: 0)
             try await Task.sleep(for: .milliseconds(100))
-            let wideHeight = state.layout.heights.last!
+            let wideHeights = state.layout.heights.suffix(2)
             window.setContentSize(NSSize(width: SidebarLayoutMetrics.minimumSessionWidth, height: 600))
             try await Task.sleep(for: .milliseconds(250))
             content.layoutSubtreeIfNeeded()
-            let sidebar = split.arrangedSubviews[0]
-            let left = sidebar.convert(sidebar.bounds, to: content)
-            let right = transcript.convert(transcript.bounds, to: content)
-            guard left.minX >= -1, abs(left.width - 240) <= 1, right.maxX <= content.bounds.maxX + 1,
-                  state.layout.heights.last! > wideHeight else {
-                throw CheckFailure(description: "Narrow window: sidebar=\(left), transcript=\(right), bounds=\(content.bounds), heights=\(wideHeight) -> \(state.layout.heights.last!)")
+            func checkNarrowSplit() throws {
+                let sidebar = split.arrangedSubviews[0]
+                let left = sidebar.convert(sidebar.bounds, to: content)
+                let right = transcript.convert(transcript.bounds, to: content)
+                let heights = state.layout.heights.suffix(2)
+                guard abs(left.minX) <= 1, abs(left.width - 320) <= 1, abs(left.maxX - right.minX) <= 1,
+                      abs(right.maxX - content.bounds.maxX) <= 1, zip(heights, wideHeights).allSatisfy(>),
+                      let editor = views(content).first(where: { $0 is ComposerTextInput.EditorScrollView }),
+                      right.contains(editor.convert(editor.bounds, to: content)) else {
+                    throw CheckFailure(description: "Narrow window: sidebar=\(left), transcript=\(right), bounds=\(content.bounds), heights=\(wideHeights) -> \(heights)")
+                }
             }
+            try checkNarrowSplit()
             // The native toggle must not leave an oversized detail surface behind.
             for _ in 0..<2 {
                 splitController.toggleSidebar(nil)
@@ -77,6 +83,7 @@ import SwiftUI
                 content.layoutSubtreeIfNeeded()
                 let scroller = transcript.verticalScroller!
                 try expect(scroller.visibleRect.contains(scroller.rect(for: .knob)))
+                if !splitController.splitViewItems[0].isCollapsed { try checkNarrowSplit() }
             }
         }
     }

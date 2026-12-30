@@ -58,7 +58,7 @@ struct FolderHeading: View {
         HStack(spacing: SidebarLayoutMetrics.edgeInset) {
             Image(systemName: "folder.fill").frame(width: 16)
                 .foregroundStyle(prominence == .increased ? AnyShapeStyle(.white) : AnyShapeStyle(folder.tint.color.gradient))
-            Text(folder.name).fontWeight(.semibold).lineLimit(1)
+            Text(folder.name).fontWeight(.semibold).fixedSize(horizontal: false, vertical: true)
                 .foregroundStyle(prominence == .increased ? .white : titleColor)
             Spacer(minLength: 4)
         }

@@ -1,4 +1,5 @@
 import AppKit
+import ExecTranscript
 import SwiftUI
 
 /// Shared by the main detail pane and detached windows; no restoration or model
@@ -150,6 +151,7 @@ struct ConversationView: View {
                     guard let height = quickOverlayHeight, let controller = panel.window?.windowController as? QuickSessionController else { return }
                     controller.fitComposer(height: height)
                 }
+                .environment(\.compactTranscript, presentation.compact)
                 .padding(.trailing, presentation.trailingInset)
                 .environment(\.showVideo, presentation.showVideo)
                 .environment(\.showChatImage, { presentation.showImage($0, origin: $1) })

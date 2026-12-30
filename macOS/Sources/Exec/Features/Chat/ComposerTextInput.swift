@@ -107,7 +107,7 @@ struct ComposerTextInput: NSViewRepresentable {
 
         func height(for width: CGFloat) -> CGFloat {
             let font = editor.font ?? .preferredFont(forTextStyle: .body)
-            let text = editor.attributedString()
+            let text = editor.string.isEmpty ? editor.placeholderText : editor.attributedString()
             if !measurementStorage.isEqual(to: text) { measurementStorage.setAttributedString(text) }
             measurementContainer.containerSize = NSSize(width: max(1, width), height: CGFloat.greatestFiniteMagnitude)
             measurementLayout.ensureLayout(for: measurementContainer)
@@ -427,14 +427,16 @@ struct ComposerTextInput: NSViewRepresentable {
             return accepted
         }
 
+        var placeholderText: NSAttributedString {
+            NSAttributedString(string: placeholder, attributes: [
+                .font: font ?? NSFont.preferredFont(forTextStyle: .body),
+                .foregroundColor: NSColor.placeholderTextColor
+            ])
+        }
+
         override func draw(_ dirtyRect: NSRect) {
-            // Keep the placeholder underneath the insertion point.
-            if string.isEmpty {
-                (placeholder as NSString).draw(at: .zero, withAttributes: [
-                    .font: font ?? NSFont.preferredFont(forTextStyle: .body),
-                    .foregroundColor: NSColor.placeholderTextColor
-                ])
-            }
+            // Use the same wrapping width as the measured empty editor.
+            if string.isEmpty { placeholderText.draw(in: bounds) }
             super.draw(dirtyRect)
         }
     }

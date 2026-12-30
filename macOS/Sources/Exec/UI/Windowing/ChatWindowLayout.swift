@@ -2,8 +2,6 @@ import SwiftUI
 
 enum SidebarLayoutMetrics {
     static let minimumSessionWidth: CGFloat = 440
-    // Leave room for the default sidebar and native divider at minimum window size.
-    static let minimumDetailWidth: CGFloat = 196
     // Match the native toolbar's sidebar toggle gutter.
     static let edgeInset: CGFloat = 8
     // Align nested titles with the folder name after its icon and spacing.
@@ -55,8 +53,10 @@ struct ChatWindowLayout<Sidebar: View, Detail: View>: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 320)
         } detail: {
+            // A minimum here makes the split overflow both window edges when
+            // the user keeps a wide sidebar. Let the rows wrap instead.
             detail
-                .frame(minWidth: SidebarLayoutMetrics.minimumDetailWidth, maxWidth: .infinity, minHeight: 480, maxHeight: .infinity)
+                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 480, maxHeight: .infinity)
                 .background(.background)
                 .background(SidebarResizeBehavior { visible in
                     let actual: NavigationSplitViewVisibility = visible ? .all : .detailOnly

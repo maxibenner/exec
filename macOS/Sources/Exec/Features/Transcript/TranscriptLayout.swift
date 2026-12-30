@@ -126,9 +126,9 @@ struct TranscriptLayout {
         // Avoid mounting a screenful of browsers based on the short tool row estimate.
         if case .site(let site) = message.transcriptToolOutput { return site.estimatedHeight + 39 }
         if message.toolResult != nil || message.pendingTool != nil { return 80 }
-        // Match the bubble's 40pt spacer, 600pt cap and 24pt horizontal padding.
-        // Count graphemes rather than UTF-8 bytes, and never cap explicit lines.
-        let textWidth = message.role == .user ? min(600, width - 40) - 24 : width
+        // Match the bubble's spacer, 600pt cap and 24pt horizontal padding.
+        let spacer: CGFloat = width < TranscriptColumn.compactWidth ? 0 : 40
+        let textWidth = message.role == .user ? min(600, width - spacer) - 24 : width
         let charactersPerLine = max(1, Int(max(1, textWidth) / 7))
         func wrappedLines(_ count: Int) -> CGFloat {
             CGFloat(max(1, (count + charactersPerLine - 1) / charactersPerLine))

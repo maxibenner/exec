@@ -7,6 +7,7 @@ struct UserMessageBubble: View {
         let cancel: () -> Void
     }
 
+    @Environment(\.compactTranscript) private var compact
     let message: Message
     var queuedAction: QueuedAction?
 
@@ -16,7 +17,7 @@ struct UserMessageBubble: View {
 
     var body: some View {
         HStack {
-            Spacer(minLength: 40)
+            Spacer(minLength: compact ? 0 : 40)
             bubbleContents
                 .foregroundStyle(isQueued ? Color.primary : .white)
                 .background {
