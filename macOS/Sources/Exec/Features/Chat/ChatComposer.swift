@@ -321,8 +321,11 @@ struct ChatComposer: View {
                         endAngle: .degrees(Double(percent) * 3.6 - 90), clockwise: false)
             path.closeSubpath()
         }
-        .fill(Color.secondary.opacity(0.18))
+        .fill(Color.secondary)
         .frame(width: radius * 2, height: radius * 2)
+        .overlay { Circle().strokeBorder(Color.secondary, lineWidth: 1) }
+        .compositingGroup()
+        .opacity(0.18)
         .contentShape(Rectangle())
         .help(label)
         .accessibilityElement(children: .ignore)
