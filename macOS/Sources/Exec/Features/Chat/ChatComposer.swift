@@ -321,8 +321,8 @@ struct ChatComposer: View {
                         endAngle: .degrees(Double(percent) * 3.6 - 90), clockwise: false)
             path.closeSubpath()
         }
-        // Apply the translucent separator once, even where the slice meets the rim.
-        return ToolCardAppearance.outline
+        // Apply the color once, even where the slice meets the rim.
+        return Color.secondary
             .frame(width: radius * 2, height: radius * 2)
             .mask { slice.fill(.white).overlay { Circle().strokeBorder(.white) } }
             .contentShape(Rectangle())
