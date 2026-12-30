@@ -125,7 +125,12 @@ import SwiftUI
         try expect(cardExpansion() == [true, false, false])
     }
 
-    func recycledBadgeDrawsOnFirstDisplay() async throws {
+    func recycledRowsDrawOnFirstDisplay() async throws {
+        try await checkRecycledRow(expanded: false)
+        try await checkRecycledRow(expanded: true)
+    }
+
+    private func checkRecycledRow(expanded: Bool) async throws {
         _ = NSApplication.shared
         let state = TranscriptState()
         state.followsLatest = false
@@ -134,14 +139,22 @@ import SwiftUI
         func result(_ call: ToolCall, id: UUID = UUID()) -> Message {
             Message(id: id, role: .tool, text: "OK", toolResult: .init(call: call, text: "OK", outcome: "completed"))
         }
-        let plan = Message(role: .assistant, text: "One more check.", toolCalls: [call])
-        let history = [Message(role: .assistant, text: "", toolCalls: earlier)] + earlier.map { result($0) } + [plan]
+        // Reuse the detached host for either a new badge or the third card of an open run.
+        let previous = expanded ? [
+            ToolCall(id: "search", name: "search_text", arguments: "{}"),
+            ToolCall(id: "read", name: "read_file", arguments: "{}")
+        ] : []
+        let plan = Message(role: .assistant, text: "One more check.", toolCalls: previous + [call])
+        let history = [Message(role: .assistant, text: "", toolCalls: earlier)] + earlier.map { result($0) }
+            + [plan] + previous.map { result($0) }
         let pending = Message(role: .tool, text: "", status: .streaming, pendingTool: .init(call: call))
         let done = result(call, id: pending.id)
         let items = TranscriptItem.project(history + [done], expandedRuns: [])
-        guard case .run(let oldID, 8, false)? = items.first, case .run(let newID, 1, false)? = items.last else {
-            throw CheckFailure(description: "Expected separate eight-tool and one-tool badges")
+        guard case .run(let oldID, 8, false)? = items.first,
+              case .run(let newID, let count, false)? = items.last, count == previous.count + 1 else {
+            throw CheckFailure(description: "Expected two separate tool runs")
         }
+        if expanded { state.expandedRuns.insert(newID) }
 
         let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 700, height: 420),
                               styleMask: .borderless, backing: .buffered, defer: false)
@@ -159,7 +172,8 @@ import SwiftUI
         guard let scroll = state.scrollView, let doc = scroll.documentView else { throw CheckFailure(description: "No transcript") }
         let mounted = doc.subviews
         show(pending, activity: "Running shell")
-        try expect(state.layout.ids == [oldID, plan.id])
+        let initialIDs = state.layout.ids
+        try expect(initialIDs.count == (expanded ? 5 : 2) && initialIDs.starts(with: [oldID, plan.id]))
         guard let recycled = mounted.first(where: { $0.superview == nil }), let before = scroll.thinkingIndicatorFrame else {
             throw CheckFailure(description: "Expected a detached row and an activity footer")
         }
@@ -168,19 +182,23 @@ import SwiftUI
         try await Task.sleep(for: .milliseconds(80))
         show(done)
         let layout = state.layout
-        try expect(layout.ids == [oldID, plan.id, newID] && scroll.contentView.bounds.origin == origin)
+        try expect(layout.ids.dropLast() == initialIDs[...] && scroll.contentView.bounds.origin == origin)
+        try expect(layout.ids[2] == newID)
         func frame(_ index: Int) -> CGRect {
             CGRect(x: (doc.bounds.width - layout.width) / 2, y: layout.offsets[index] + scroll.topInset,
                    width: layout.width, height: layout.heights[index])
         }
-        let badge = frame(2)
-        try expect(recycled.superview === doc && recycled.frame == badge)
-        try expect(badge.minY == before.minY && scroll.thinkingIndicatorFrame?.minY == badge.maxY + TranscriptLayout.spacing)
-        for (row, label) in [(frame(0), "Ran 8 tools"), (badge, "Ran 1 tool")] {
+        let tail = frame(layout.ids.count - 1)
+        try expect(recycled.superview === doc && recycled.frame == tail)
+        let gap: CGFloat = expanded ? TranscriptLayout.spacing : 0
+        try expect(tail.minY == before.minY - gap && scroll.thinkingIndicatorFrame?.minY == tail.maxY + TranscriptLayout.spacing)
+        let labels = expanded ? [(frame(2), "Ran 3 tools", 11), (tail, "Shell", 56)]
+                              : [(frame(0), "Ran 8 tools", 11), (tail, "Ran 1 tool", 11)]
+        for (row, label, inset) in labels {
             try expect(doc.visibleRect.contains(row))
             // Crop the words only: neither the outline nor the chevron counts as a painted label.
-            let crop = CGRect(x: row.minX + 11, y: row.midY - 5, width: 46, height: 10)
-            guard let bitmap = doc.bitmapImageRepForCachingDisplay(in: crop) else { throw CheckFailure(description: "No badge bitmap") }
+            let crop = CGRect(x: row.minX + CGFloat(inset), y: row.midY - 5, width: 46, height: 10)
+            guard let bitmap = doc.bitmapImageRepForCachingDisplay(in: crop) else { throw CheckFailure(description: "No tool row bitmap") }
             doc.effectiveAppearance.performAsCurrentDrawingAppearance { doc.cacheDisplay(in: crop, to: bitmap) }
             var ink = 0
             for y in 0..<bitmap.pixelsHigh { for x in 0..<bitmap.pixelsWide {

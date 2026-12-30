@@ -979,7 +979,8 @@ private struct TranscriptRow: View {
             case .message(let message):
                 MessageView(message: message, state: state).equatable()
             case .run(let id, let count, let expanded):
-                // The outer transition alone leaves a recycled disclosure blank on first display.
+                // Apply identity transitions directly to the badge and each card. The outer
+                // transition alone can leave a reused host blank until its next update.
                 ToolRunDisclosure(count: count, expanded: expanded, earlier: state.surface == .investigation) {
                     state.scrollView?.toggleToolRun(id)
                 }
@@ -989,6 +990,7 @@ private struct TranscriptRow: View {
                 // per-call UUID comes from the persisted plan, not that transient ID or view position.
                 ToolHistoryCard(call: call, message: message, state: state, cardID: id,
                                 roundsTop: first, roundsBottom: last)
+                    .id(id).transition(.identity)
             case nil: EmptyView()
             }
         }
