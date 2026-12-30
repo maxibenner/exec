@@ -327,7 +327,6 @@ struct ChatComposer: View {
                     .fill(Color.secondary)
                 }
             }
-            .overlay { Circle().strokeBorder(Color.secondary, lineWidth: 1) }
             .frame(width: radius * 2, height: radius * 2)
             .contentShape(Rectangle())
             .help(label)
