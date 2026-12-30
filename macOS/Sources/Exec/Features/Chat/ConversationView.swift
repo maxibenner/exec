@@ -62,7 +62,7 @@ struct ConversationView: View {
         }
         .transcriptMediaOverlay(state: presentation, investigation: investigations.isPresented ? investigationTranscript : nil)
         .onChange(of: panel.current.investigationSessionID, initial: true) {
-            panel.current.bindInvestigations(investigations, mount: investigationMount)
+            panel.current.bindInvestigations(investigations, mount: investigationMount, library: panel.library)
         }
         .onExitCommand {
             if popupPresented { dismissPopup() }
@@ -100,20 +100,11 @@ struct ConversationView: View {
     }
 
     private func continuationAction(for item: InvestigationController.Presentation) -> (() -> Void)? {
-        let source = panel.current, library = panel.library, controller = presentation.investigations
-        guard case let .answer(record) = item.phase, source.investigationSessionID != nil,
-              library.canForkConversation(source) else { return nil }
-        return {
-            guard controller.presentation?.id == item.id, library.canForkConversation(source) else { return }
-            controller.continuationError = nil
-            let onFailure: @MainActor (String) -> Void = { message in
-                if controller.presentation?.id == item.id { controller.continuationError = message }
-            }
-            let onOpened: @MainActor () -> Void = {
-                if controller.presentation?.id == item.id { controller.dismiss() }
-            }
-            if let windows { windows.forkConversation(source, investigation: record, onOpened: onOpened, onFailure: onFailure) }
-            else { library.forkConversation(source, investigation: record, onOpened: onOpened, onFailure: onFailure) }
+        let controller = presentation.investigations
+        guard controller.canContinue else { return nil }
+        return { [weak windows] in
+            guard controller.presentation?.id == item.id else { return }
+            controller.continueInNewSession { windows?.showContinuedInvestigation() }
         }
     }
 

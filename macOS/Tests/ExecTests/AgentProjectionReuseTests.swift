@@ -39,9 +39,11 @@ import Foundation
         try expect(store.apply(state) == .reconstructed && store.messages[2].id == transient && transient != persisted)
         let anchor = InvestigationAnchor(messageID: store.messages[0].id, surface: "body", range: NSRange(location: 0, length: 3), quote: "Run")
         let controller = InvestigationController(), mount = UUID()
-        store.bindInvestigations(controller, mount: mount)
+        let fixture = try LifecycleFixture()
+        defer { fixture.close() }
+        store.bindInvestigations(controller, mount: mount, library: fixture.library)
         controller.bind(sessionID: state.snapshot.id, resolveResults: { _ in [] }) { _, _ in
-            .init(answer: "Fixture", references: .array([.string(persisted.uuidString)]))
+            .reply(.init(answer: "Fixture", references: .array([.string(persisted.uuidString)])))
         }
         controller.begin(anchor); controller.submit("Why?")
         try await SessionLifecycleTests.wait("answer for projection reuse") {
@@ -49,7 +51,7 @@ import Foundation
             return false
         }
         guard case let .answer(record) = controller.presentation?.phase else { throw CheckFailure(description: "Missing investigation") }
-        store.bindInvestigations(controller, mount: mount)
+        store.bindInvestigations(controller, mount: mount, library: fixture.library)
         // NFC -> NFD is a real wire edit despite Swift String/Message equality.
         for text in ["cafe\u{301}", "", " \n", "修正 👩🏽‍💻"] {
             f.tail["text"] = .string(text)

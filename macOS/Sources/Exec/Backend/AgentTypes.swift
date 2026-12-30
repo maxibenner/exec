@@ -323,6 +323,7 @@ struct AgentSnapshot: Decodable, Sendable, Equatable {
     let configuration: AgentConfiguration
     let metadata: AgentMetadata
     var messages: [AgentMessage]
+    let referencedResults: AgentJSON?
     let pendingInput: [AgentMessage]
     let operation: AgentOperation?
     let approval: AgentApproval?

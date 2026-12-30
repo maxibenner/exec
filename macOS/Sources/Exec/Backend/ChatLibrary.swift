@@ -691,10 +691,10 @@ import Observation
         canNavigate && !isDeleting(source) && source.canFork && hasConversation(source) && openConversations.contains { $0 === source }
     }
 
-    func forkConversation(_ source: ChatStore, investigation: InvestigationRecord? = nil,
+    func forkConversation(_ source: ChatStore,
                           onOpened: @escaping @MainActor () -> Void = {},
                           onFailure: (@MainActor (String) -> Void)? = nil) {
-        guard canForkConversation(source), investigation == nil || source.investigationSessionID != nil else { return }
+        guard canForkConversation(source) else { return }
         let commandDraft = source.composerDraft
         let sourceID = source.currentSessionID
         beginSelection()
@@ -705,18 +705,12 @@ import Observation
             }
             let next = try self.makeConversation()
             self.loading = next
-            try await next.copyConversation(from: source, investigation: investigation)
+            try await next.copyConversation(from: source)
             try Task.checkCancellation()
             self.remember(next)
-            if investigation != nil {
-                // The fork is already durable. A catalog failure must not invite a second fork.
-                do { try await self.checkpoint(next, forkedFrom: sourceID) }
-                catch { next.error = error.localizedDescription }
-            } else {
-                try await self.checkpoint(next, forkedFrom: sourceID)
-            }
+            try await self.checkpoint(next, forkedFrom: sourceID)
             try Task.checkCancellation()
-            if investigation == nil, source.composerDraft == commandDraft, let command = commandDraft.command,
+            if source.composerDraft == commandDraft, let command = commandDraft.command,
                command.page == .fork || (command.page == nil && ComposerCommand.Page.fork.matches(command.query)) {
                 source.draft = ""
             }
@@ -1039,12 +1033,19 @@ import Observation
         return session
     }
 
-    func continueQuickSession(_ session: ChatStore, onOpened: @escaping @MainActor () -> Void,
+    func newInvestigation(from source: ChatStore, quote: String, query: String) async throws -> ChatStore {
+        let session = try makeConversation(temporary: true)
+        try await session.copyConversation(from: source, investigation: (quote, query))
+        quickSessions.append(session)
+        return session
+    }
+
+    func continueQuickSession(_ session: ChatStore, forkedFrom sourceID: UUID? = nil, onOpened: @escaping @MainActor () -> Void,
                               onFailure: @escaping @MainActor (String) -> Void) {
         if removingProvider, let pending = accountTask {
             Task {
                 await pending.value
-                self.continueQuickSession(session, onOpened: onOpened, onFailure: onFailure)
+                self.continueQuickSession(session, forkedFrom: sourceID, onOpened: onOpened, onFailure: onFailure)
             }
             return
         }
@@ -1062,8 +1063,19 @@ import Observation
             if self.selectionRequest == request { self.activate(session) }
             else { self.remember(session) }
             // The promotion is already durable. A catalog failure must not undo the transfer.
-            do { try await session.didCheckpoint?() }
+            do { try await self.checkpoint(session, forkedFrom: sourceID) }
             catch { session.error = error.localizedDescription }
+        }
+    }
+
+    func discardInvestigation(_ session: ChatStore) {
+        Task {
+            do { try await discardQuickSession(session) }
+            catch {
+                // Unlike a Quick Assist window, a dismissed popup cannot retry deletion.
+                session.closePresentation()
+                quickSessions.removeAll { $0 === session }
+            }
         }
     }
 

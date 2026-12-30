@@ -31,10 +31,20 @@ private actor ForkSnapshotTransport: AgentTransport {
             try await responses.reply("/v1/conversations", .array(forkCreated ? [source, fork] : [source]))
         }
         if method == "POST", path == sourcePath + "/fork" {
-            forkCreated = true
+            forkCreated = fork["metadata"]["temporary"] != .bool(true)
             try await responses.reply(path, fork)
             try await responses.reply(forkPath, fork)
-            try await responses.reply("/v1/conversations", .array([source, fork]))
+            if forkCreated { try await responses.reply("/v1/conversations", .array([source, fork])) }
+        }
+        if method == "POST", path == forkPath + "/promote",
+           case .object(var fields) = fork, case .object(var metadata) = fields["metadata"] {
+            metadata["temporary"] = .bool(false)
+            fields["metadata"] = .object(metadata)
+            try await responses.reply(path, .object(fields))
+            let result = try await responses.request(method, path, body: body)
+            try await responses.reply(forkPath, .object(fields))
+            try await responses.reply("/v1/conversations", .array([source, .object(fields)]))
+            return result
         }
         return try await responses.request(method, path, body: body)
     }
@@ -128,51 +138,51 @@ private actor ForkSnapshotTransport: AgentTransport {
     }
 
     func investigationContinuesInAnIndependentSession() async throws {
-        let sourceSnapshot = try snapshot(id: sourceID, settings: sourceSettings)
-        guard case .object(var fields) = try snapshot(id: forkID, settings: sourceSettings) else {
-            throw CheckFailure(description: "Missing fork fixture")
+        for running in [true, false] {
+            let sourceSnapshot = try snapshot(id: sourceID, settings: sourceSettings)
+            let answer = "**Explanation.**", context = "Selected text:\nRun\n\nQuestion:\nWhy?"
+            let fork = try InvestigationIntegrationTests.snapshot(sourceSnapshot, id: forkID, answer: running ? nil : answer)
+            let sourcePath = AgentAPI.path(sourceID), forkPath = AgentAPI.path(forkID)
+            let transport = ForkSnapshotTransport(sourcePath: sourcePath, forkPath: forkPath, source: sourceSnapshot, fork: fork)
+            let suite = "exec-investigation-fork-\(UUID())", preferences = UserDefaults(suiteName: suite)!
+            defer { preferences.removePersistentDomain(forName: suite) }
+            let library = try await makeLibrary(transport, source: sourceSnapshot, preferences: preferences, inFolder: true)
+            defer { library.closePresentations() }
+            let source = library.current, controller = InvestigationController(), windows = SessionWindows(library: library)
+            source.draft = "/fork"
+            let anchor = InvestigationAnchor(messageID: source.messages[0].id, surface: "body", range: NSRange(location: 0, length: 3), quote: "Run")
+            source.bindInvestigations(controller, mount: UUID(), library: library)
+            if running { await transport.responses.failNext(forkPath + "/promote") }
+            controller.begin(anchor); controller.submit("Why?"); controller.submit("Duplicate")
+            if running {
+                // Queue one Continue before creation returns. A failed promotion keeps the same store.
+                controller.continueInNewSession()
+                controller.continueInNewSession()
+                try await SessionLifecycleTests.wait("failed promotion") { controller.continuationError != nil }
+                guard case .loading = controller.presentation?.phase else { throw CheckFailure(description: "Lost running investigation") }
+            } else {
+                try await SessionLifecycleTests.wait("finished investigation") { if case .answer = controller.presentation?.phase { true } else { false } }
+            }
+            guard let session = library.quickSessions.first else { throw CheckFailure(description: "Missing temporary session") }
+            try expect(session.isTemporary && session.busy == running && controller.canContinue)
+            try expect(library.current === source && !library.sessionList.contains { $0.id == forkID })
+            controller.continueInNewSession { windows.showContinuedInvestigation() }
+            controller.continueInNewSession()
+            await library.waitForNavigation()
+            try expect(windows.sidebarRevealRequest == 1 && windows.composerFocusRequest == 1)
+            let saved = try await transport.responses.libraryConfiguration()
+            try expect(saved.folders.first?.sessions == [forkID, sourceID])
+            try expect(library.organizer.membership[forkID] == saved.folders.first?.id)
+            try expect(!controller.isPresented && library.current === session && library.sidebarSelectionID == forkID)
+            try expect(!session.isTemporary && library.quickSessions.isEmpty && session.busy == running)
+            if running { try expect(session.summary?.operationID == AgentIntegrationTests.operationID) }
+            try expect(session.messages.suffix(running ? 1 : 2).map(\.text) == (running ? [context] : [context, answer]))
+            try expect(source.draft == "/fork")
+            try expectSnapshot(source, sourceSnapshot)
+            let writes = await transport.sessionWrites()
+            try expect(writes.map(\.path) == [sourcePath + "/fork"] + Array(repeating: forkPath + "/promote", count: running ? 2 : 1))
+            try expect(writes.allSatisfy { $0.method == "POST" })
         }
-        let quote = "Run", query = "Why?", answer = "**Explanation.**"
-        let context = "Selected text:\nRun\n\nQuestion:\nWhy?"
-        fields["messages"] = .array(fields["messages"]!.array + [("user", context), ("assistant", answer)].map { role, text in
-            .object(["id": .string(UUID().uuidString), "role": .string(role), "text": .string(text), "status": .string("completed")])
-        })
-        let sourcePath = AgentAPI.path(sourceID), forkPath = AgentAPI.path(forkID)
-        let transport = ForkSnapshotTransport(sourcePath: sourcePath, forkPath: forkPath, source: sourceSnapshot, fork: .object(fields))
-        let suite = "exec-investigation-fork-\(UUID())", preferences = UserDefaults(suiteName: suite)!
-        defer { preferences.removePersistentDomain(forName: suite) }
-        let library = try await makeLibrary(transport, source: sourceSnapshot, preferences: preferences, inFolder: true)
-        defer { library.closePresentations() }
-        let source = library.current
-        source.draft = "/fork"
-        let anchor = InvestigationAnchor(messageID: source.messages[0].id, surface: "body", range: NSRange(location: 0, length: 3), quote: quote)
-        let controller = InvestigationController()
-        let investigationPath = AgentAPI.path(sourceID, "/investigate")
-        try await transport.responses.reply(investigationPath, .object(["answer": .string(answer)]))
-        source.bindInvestigations(controller, mount: UUID())
-        controller.begin(anchor); controller.submit(query)
-        try await SessionLifecycleTests.wait("answer before dismissal") { if case .answer = controller.presentation?.phase { true } else { false } }
-        controller.dismiss()
-        let beforeFork = await transport.sessionWrites()
-        try expect(!controller.isPresented && beforeFork.map(\.path) == [investigationPath])
-
-        controller.begin(anchor); controller.submit(query)
-        try await SessionLifecycleTests.wait("answer before continuing") { if case .answer = controller.presentation?.phase { true } else { false } }
-        guard case let .answer(record) = controller.presentation?.phase else { throw CheckFailure(description: "Missing answer") }
-        var opened = false
-        library.forkConversation(source, investigation: record) { opened = true; controller.dismiss() }
-        await library.waitForNavigation()
-        let saved = try await transport.responses.libraryConfiguration()
-        try expect(saved.folders.first?.sessions == [forkID, sourceID])
-        try expect(library.organizer.membership[forkID] == saved.folders.first?.id)
-        try expect(opened && !controller.isPresented && library.currentSessionID == forkID)
-        try expect(library.current.messages.suffix(2).map(\.text) == [context, answer] && source.draft == "/fork")
-        try expectSnapshot(source, sourceSnapshot)
-        let writes = await transport.sessionWrites()
-        try expect(writes.map(\.path) == [investigationPath, investigationPath, sourcePath + "/fork"])
-        guard let payload = writes.last?.body else { throw CheckFailure(description: "Missing fork payload") }
-        try expect(try JSONDecoder().decode(AgentJSON.self, from: payload)["investigation"] == .object([
-            "quote": .string(quote), "query": .string(query), "answer": .string(answer)]))
     }
 
     func forkSavesPendingSourceConfigurationBeforeCopying() async throws {

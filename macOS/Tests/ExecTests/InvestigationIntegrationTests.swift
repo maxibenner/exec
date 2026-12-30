@@ -2,6 +2,30 @@ import AppKit
 import SwiftUI
 
 @MainActor struct InvestigationIntegrationTests {
+    static func snapshot(_ source: AgentJSON, id: UUID, quote: String = "Run", query: String = "Why?",
+                         answer: String? = nil, references: [AgentJSON] = [], failed: Bool = false) throws -> AgentJSON {
+        guard case .object(var fields) = source, case .object(var metadata) = fields["metadata"] else {
+            throw CheckFailure(description: "Missing investigation fixture")
+        }
+        fields["id"] = .string(id.uuidString)
+        metadata["temporary"] = .bool(true)
+        fields["metadata"] = .object(metadata)
+        fields["approval"] = .null
+        fields["operation"] = .object(["id": .string(AgentIntegrationTests.operationID.uuidString),
+            "state": .string(failed ? "failed" : answer == nil ? "running" : "completed"),
+            "error": failed ? .string("Failed turn") : .null])
+        var history = source["messages"].array
+        history.append(.object(["id": .string(UUID().uuidString), "role": .string("user"),
+                                "text": .string("Selected text:\n\(quote)\n\nQuestion:\n\(query)")]))
+        if let answer {
+            history.append(.object(["id": .string(UUID().uuidString), "role": .string("assistant"),
+                                    "text": .string(answer), "status": .string("completed")]))
+        }
+        fields["messages"] = .array(history)
+        if !references.isEmpty { fields["referencedResults"] = .array(references) }
+        return .object(fields)
+    }
+
     func cardFollowsMountedConversation() async throws {
         let fixture = try LifecycleFixture()
         defer { fixture.close() }
@@ -38,8 +62,11 @@ import SwiftUI
         try await SessionLifecycleTests.wait("Escape from the question field") { !controller.isPresented }
 
         controller.begin(anchor)
-        let path = AgentAPI.path(fixture.parentID, "/investigate")
-        try await fixture.transport.responses.reply(path, .object(["answer": .string("An answer.")]))
+        let forkID = UUID(), path = AgentAPI.path(fixture.parentID, "/fork")
+        let reply = try Self.snapshot(fixture.root, id: forkID, quote: anchor.quote, answer: "An answer.")
+        try await fixture.transport.responses.reply(path, reply)
+        try await fixture.transport.responses.reply(AgentAPI.path(forkID), reply)
+        try await fixture.transport.responses.reply(AgentAPI.path(forkID, "/temporary"), .object([:]))
         controller.submit("Why?")
         try await SessionLifecycleTests.wait("answer mounted in the same window") {
             if case .answer = controller.presentation?.phase { return answer(in: host) != nil }
@@ -60,20 +87,18 @@ import SwiftUI
 
         // Switch with an in-flight question. A departing card must neither resume
         // the request nor restore focus to the old transcript after unmounting.
-        var started = false, cancelled = false
-        controller.bind(sessionID: fixture.parentID) { _, _ in
-            started = true
-            do { try await Task.sleep(for: .seconds(30)) }
-            catch { cancelled = Task.isCancelled; throw error }
-            return "Unexpected late answer"
-        }
+        let runningID = UUID()
+        let running = try Self.snapshot(fixture.root, id: runningID, quote: anchor.quote, query: "Another question")
+        try await fixture.transport.responses.reply(path, running)
+        try await fixture.transport.responses.reply(AgentAPI.path(runningID), running)
+        try await fixture.transport.responses.reply(AgentAPI.path(runningID, "/temporary"), .object([:]))
         controller.begin(anchor)
         controller.submit("Another question")
-        try await SessionLifecycleTests.wait("in-flight investigation") { started }
+        try await SessionLifecycleTests.wait("in-flight investigation") { library.quickSessions.first?.currentSessionID == runningID }
         library.openSession(fixture.otherID)
         await library.waitForNavigation()
         try await SessionLifecycleTests.wait("switch cancels and unmounts the card") {
-            library.currentSessionID == fixture.otherID && cancelled && !controller.isPresented && answer(in: host) == nil
+            library.currentSessionID == fixture.otherID && library.quickSessions.isEmpty && !controller.isPresented && answer(in: host) == nil
         }
         controller.begin(anchor)
         try expect(!controller.isPresented && window.attachedSheet == nil)
@@ -82,8 +107,9 @@ import SwiftUI
         let id = UUID()
         let transport = FakeAgentTransport()
         let provider = AgentAccounts(api: AgentAPI(transport: transport))
-        let store = ChatStore(provider: provider)
-        defer { store.closePresentation() }
+        let suite = "exec-investigation-\(UUID())", preferences = UserDefaults(suiteName: suite)!
+        let library = ChatLibrary(provider: provider, preferences: preferences), store = library.current
+        defer { library.closePresentations(); preferences.removePersistentDomain(forName: suite) }
         guard case .object(var fields) = try AgentIntegrationTests.fixture() else {
             throw CheckFailure(description: "Missing snapshot fixture")
         }
@@ -93,13 +119,16 @@ import SwiftUI
         let messages = store.messages, queued = store.queuedMessages
         let anchor = InvestigationAnchor(messageID: messages[0].id, surface: "body", range: NSRange(location: 0, length: 3), quote: "Run")
         let query = "Why \"run\"?\n🌱", answer = "**An explanation.**"
-        let path = "/v1/conversations/\(id.uuidString.lowercased())/investigate"
-        try await transport.reply(path, .object(["answer": .string(answer)]))
+        let forkID = UUID(), path = AgentAPI.path(id, "/fork")
+        let reply = try Self.snapshot(.object(fields), id: forkID, query: query, answer: answer)
+        try await transport.reply(path, reply)
+        try await transport.reply(AgentAPI.path(forkID), reply)
+        store.systemPrompt = "Override"
 
         let controller = InvestigationController(), original = UUID(), detached = UUID()
-        store.bindInvestigations(controller, mount: original)
+        store.bindInvestigations(controller, mount: original, library: library)
         controller.begin(anchor)
-        store.bindInvestigations(controller, mount: detached)
+        store.bindInvestigations(controller, mount: detached, library: library)
         store.unbindInvestigations(controller, mount: original) // A late disappear cannot steal the new binding.
         try expect(!controller.isPresented && store.busy)
         controller.begin(anchor)
@@ -108,24 +137,28 @@ import SwiftUI
             if case .answer = controller.presentation?.phase { return true }
             return false
         }
-        let requests = await transport.requests
+        let requests = await transport.requests.filter { $0.method != "GET" }
         try expect(requests.count == 1 && requests[0].method == "POST" && requests[0].path == path)
         guard let body = requests[0].body else { throw CheckFailure(description: "Missing POST body") }
-        try expect(try JSONDecoder().decode(AgentJSON.self, from: body) == .object(["quote": .string(anchor.quote), "query": .string(query)]))
+        try expect(try JSONDecoder().decode(AgentJSON.self, from: body) == .object([
+            "systemPrompt": .string("Override"), "investigation": .object([
+                "quote": .string(anchor.quote), "query": .string(query), "temporary": .bool(true)])]))
         try expect(store.busy && store.messages == messages && store.queuedMessages == queued && store.error == nil)
         guard case let .answer(plain) = controller.presentation?.phase else { throw CheckFailure(description: "Missing text-only answer") }
         try expect(plain.referencedResults == nil && controller.transcriptMessages(for: plain).map(\.text) == [query, answer])
         store.unbindInvestigations(controller, mount: detached)
         controller.begin(anchor)
         try expect(!controller.isPresented)
-        try await referencedResultsWhileOpen()
+        try await SessionLifecycleTests.wait("temporary session released") { library.quickSessions.isEmpty }
+        let deletes = await transport.requests.filter { $0.method == "DELETE" }
+        try expect(deletes.map(\.path) == [AgentAPI.path(forkID, "/temporary")])
+        try await referencedResultsWhileOpen(library: library, transport: transport)
     }
 
-    private func referencedResultsWhileOpen() async throws {
+    private func referencedResultsWhileOpen(library: ChatLibrary, transport: FakeAgentTransport) async throws {
         let session = UUID(), shell = UUID(), list = UUID(), privateTool = UUID(), missing = UUID()
-        let transport = FakeAgentTransport(), path = AgentAPI.path(session, "/investigate")
-        let provider = AgentAccounts(api: AgentAPI(transport: transport))
-        let store = ChatStore(provider: provider), controller = InvestigationController()
+        let path = AgentAPI.path(session, "/fork"), controller = InvestigationController()
+        let store = ChatStore(provider: library.current.provider)
         defer { store.closePresentation() }
         guard case .object(var fields) = try AgentIntegrationTests.fixture() else { throw CheckFailure(description: "Missing fixture") }
         fields["id"] = .string(session.uuidString)
@@ -150,8 +183,10 @@ import SwiftUI
         try expect(store.messages[2].id == transient && transient != shell)
         let ids = [shell, shell, missing, list, privateTool, UUID()].map { AgentJSON.string($0.uuidString) }
         let malformed: [AgentJSON] = [.number(0), .string(privateTool.uuidString + "\0trailing bytes")]
-        try await transport.reply(path, .object(["answer": .string("**Explanation**"), "referencedResults": .array(malformed + ids)]))
-        store.bindInvestigations(controller, mount: UUID())
+        let forkID = UUID()
+        try await transport.reply(path, Self.snapshot(.object(fields), id: forkID))
+        try await transport.reply(AgentAPI.path(forkID), Self.snapshot(.object(fields), id: forkID, answer: "**Explanation**", references: malformed + ids))
+        store.bindInvestigations(controller, mount: UUID(), library: library)
         controller.begin(anchor); controller.submit("Why?")
         try await SessionLifecycleTests.wait("answer with references") { if case .answer = controller.presentation?.phase { true } else { false } }
         guard case let .answer(record) = controller.presentation?.phase else { throw CheckFailure(description: "Missing investigation") }
@@ -170,7 +205,8 @@ import SwiftUI
         controller.dismiss()
         controller.begin(anchor)
         guard case .question = controller.presentation?.phase else { throw CheckFailure(description: "Remounted previous answer") }
-        let requests = await transport.requests
-        try expect(requests.count == 1 && requests[0].path == path)
+        try await SessionLifecycleTests.wait("referenced session released") { library.quickSessions.isEmpty }
+        let writes = await transport.requests.filter { $0.method != "GET" }
+        try expect(writes.suffix(2).map(\.path) == [path, AgentAPI.path(forkID, "/temporary")])
     }
 }

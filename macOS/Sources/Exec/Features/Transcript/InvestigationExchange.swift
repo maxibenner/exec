@@ -57,8 +57,4 @@ struct InvestigationRecord: Identifiable, Equatable {
         [Message(id: Self.queryMessageID(for: id), role: .user, text: query),
          Message(id: id, role: .assistant, text: answer)]
     }
-
-    var forkPayload: AgentJSON {
-        .object(["quote": .string(anchor.quote), "query": .string(query), "answer": .string(answer)])
-    }
 }

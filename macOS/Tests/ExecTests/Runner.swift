@@ -101,7 +101,7 @@ import Foundation
         ]
         let allChecks: [(String, @MainActor () async throws -> Void)] = [
             ("Investigation controller discards closed answers and late replies", { try await InvestigationControllerTests().run() }),
-            ("Investigation continuation forks without mutating the source", { try await SessionForkTests().investigationContinuesInAnIndependentSession() }),
+            ("Investigation promotes the running or finished fork without mutating the source", { try await SessionForkTests().investigationContinuesInAnIndependentSession() }),
             ("Investigation routing reaches mounted transcript surfaces", { try await InvestigationRoutingTests().routesMountedText() }),
             ("Investigation stays independent of a busy parent and discards dismissed answers", { try await InvestigationIntegrationTests().busySessionRequestAndDismiss() }),
             ("Syntax highlighting metadata excludes prose and labels", { try CodeSyntaxTests().metadataKeepsCodeSeparateFromProseAndLabels() }),

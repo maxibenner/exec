@@ -6,6 +6,7 @@ import Foundation
     func run() async throws {
         try await completionAndDismissal()
         try await discardLateReplies()
+        try await discardTemporarySessions()
     }
 
     private func completionAndDismissal() async throws {
@@ -24,8 +25,8 @@ import Foundation
         controller.retry()
         try await until { if case .answer = controller.presentation?.phase { true } else { false } }
         guard case let .answer(record) = controller.presentation?.phase else { throw CheckFailure(description: "Missing answer") }
-        try expect(record.id == controller.presentation?.id && record.forkPayload == .object([
-            "quote": .string(anchor.quote), "query": .string("Why?"), "answer": .string("**Answer**")]))
+        try expect(record.id == controller.presentation?.id && record.anchor == anchor)
+        try expect(record.transcriptMessages.map(\.text) == ["Why?", "**Answer**"])
         controller.dismiss()
         try expect(!controller.isPresented)
         controller.begin(anchor)
@@ -66,6 +67,32 @@ import Foundation
         controller.bind(sessionID: nil) { _, _ in "Unbound" }
         controller.begin(anchor)
         try expect(!controller.isPresented)
+    }
+
+    private func discardTemporarySessions() async throws {
+        let fixture = try await SidebarCreationFixture()
+        defer { fixture.close() }
+        let controller = InvestigationController(), library = fixture.library, transport = fixture.transport
+        library.current.bindInvestigations(controller, mount: UUID(), library: library)
+        let failed = UUID(), late = UUID()
+        controller.begin(anchor); controller.submit("Why?")
+        try await fixture.waitForCreation()
+        try await transport.finishCreation(InvestigationIntegrationTests.snapshot(fixture.roots[0], id: failed, quote: anchor.quote, failed: true))
+        try await until { if case .failed(_, "Failed turn") = controller.presentation?.phase { true } else { false } }
+        controller.retry(); controller.retry()
+        try await fixture.waitForCreation()
+        controller.continueInNewSession()
+        controller.dismiss()
+        controller.begin(anchor)
+        try await transport.finishCreation(InvestigationIntegrationTests.snapshot(fixture.roots[0], id: late, quote: anchor.quote))
+        try await SessionLifecycleTests.wait("late temporary fork discarded") {
+            let deleted = await transport.responses.requests.contains { $0.path == AgentAPI.path(late, "/temporary") }
+            return deleted && library.quickSessions.isEmpty
+        }
+        let writes = await transport.responses.requests.filter { $0.method != "GET" }
+        try expect(writes.map(\.path) == [failed, late].map { AgentAPI.path($0, "/temporary") })
+        try expect(writes.allSatisfy { $0.method == "DELETE" } && library.quickSessions.isEmpty)
+        guard case .question = controller.presentation?.phase else { throw CheckFailure(description: "Resurrected old fork") }
     }
 
     private func until(_ ready: () -> Bool) async throws {

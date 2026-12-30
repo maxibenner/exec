@@ -58,17 +58,23 @@ import Observation
         showMainWindow()
     }
 
-    func forkConversation(_ source: ChatStore, investigation: InvestigationRecord? = nil,
+    func forkConversation(_ source: ChatStore,
                           onOpened: @escaping @MainActor () -> Void = {},
                           onFailure: (@MainActor (String) -> Void)? = nil) {
         let previousIDs = topLevelSessionIDs
-        library.forkConversation(source, investigation: investigation, onOpened: { [weak self] in
+        library.forkConversation(source, onOpened: { [weak self] in
             onOpened()
             guard let self else { return }
             self.revealSidebarAfterCreation(previousIDs: previousIDs)
             self.composerFocusRequest += 1
             self.showMainWindow()
         }, onFailure: onFailure)
+    }
+
+    func showContinuedInvestigation() {
+        sidebarRevealRequest += 1
+        composerFocusRequest += 1
+        showMainWindow()
     }
 
     private var topLevelSessionIDs: Set<UUID> {

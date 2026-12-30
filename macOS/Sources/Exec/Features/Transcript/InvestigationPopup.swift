@@ -69,7 +69,7 @@ private struct InvestigationContent: View {
                 questionField.padding(.horizontal, contentInset)
             } else {
                 transcriptView.padding(.horizontal, transcriptMargin)
-                if case .answer = item.phase, let continuationError {
+                if let continuationError {
                     Label {
                         Text(verbatim: continuationError).lineLimit(3)
                     } icon: {
@@ -148,11 +148,6 @@ private struct InvestigationContent: View {
         return false
     }
 
-    private var canContinue: Bool {
-        if case .answer = item.phase { return onContinue != nil }
-        return false
-    }
-
     private var actions: some View {
         HStack(spacing: 8) {
             switch item.phase {
@@ -169,7 +164,7 @@ private struct InvestigationContent: View {
             case .failed, .answer:
                 Spacer(minLength: 0)
                 if case .failed = item.phase {
-                    Button("Retry", action: controller.retry).keyboardShortcut(.defaultAction)
+                    Button("Retry", action: controller.retry).keyboardShortcut(.defaultAction).disabled(controller.isContinuing)
                 }
                 Button("Close", action: controller.dismiss).focused($focus, equals: .close)
                 continueButton
@@ -185,7 +180,7 @@ private struct InvestigationContent: View {
         Button("Continue in new session") { onContinue?() }
             .buttonStyle(.borderedProminent)
             .tint(AppColors.blue)
-            .disabled(!canContinue)
+            .disabled(onContinue == nil)
     }
 
     private func queryMessage(_ query: String) -> Message {

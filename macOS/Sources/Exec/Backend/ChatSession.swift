@@ -270,7 +270,7 @@ import CryptoKit
         canRequestCommands && !deletedRemotely && !deletionPending && clearTask == nil ? currentSessionID : nil
     }
 
-    func bindInvestigations(_ controller: InvestigationController, mount: UUID) {
+    func bindInvestigations(_ controller: InvestigationController, mount: UUID, library: ChatLibrary) {
         if investigationMount != mount { controller.dismiss() }
         investigationMount = mount
         let id = investigationSessionID
@@ -285,14 +285,18 @@ import CryptoKit
             }
         }) { [weak self] quote, query in
             guard let self, let id, investigationSessionID == id, investigationMount == mount else { throw CancellationError() }
-            // An investigation is independent of the active turn and never enters its queue.
-            let response = try await api.request("POST", AgentAPI.path(id, "/investigate"),
-                                                 .object(["quote": .string(quote), "query": .string(query)]))
-            try Task.checkCancellation()
-            guard investigationSessionID == id, investigationMount == mount else { throw CancellationError() }
-            guard let answer = response["answer"].string else { throw ExecError("The backend returned an invalid investigation answer.") }
-            return InvestigationReply(answer: answer, references: response["referencedResults"])
+            let session = try await library.newInvestigation(from: self, quote: quote, query: query)
+            return .temporary(library, session)
         }
+    }
+
+    func investigationReply() throws -> InvestigationReply {
+        if let failure = snapshot?.storageError ?? snapshot?.operation?.error { throw ExecError(failure) }
+        // Only the response after the appended question belongs in the popup.
+        guard let snapshot, snapshot.operation?.state == "completed" || snapshot.operation == nil,
+              let last = snapshot.messages.last, last.role == "assistant", last.status == nil || last.status == "completed",
+              snapshot.messages.dropLast().last?.role == "user" else { throw ExecError("No answer was returned.") }
+        return InvestigationReply(answer: last.text, references: snapshot.referencedResults ?? .null)
     }
 
     func unbindInvestigations(_ controller: InvestigationController, mount: UUID) {
@@ -1195,7 +1199,7 @@ import CryptoKit
         }
         return overrides
     }
-    func copyConversation(from source: ChatStore, investigation: InvestigationRecord? = nil) async throws {
+    func copyConversation(from source: ChatStore, investigation: (quote: String, query: String)? = nil) async throws {
         await source.waitForPendingSave()
         try Task.checkCancellation()
         if investigation == nil && !source.busy && !source.pendingForkOverrides.isEmpty {
@@ -1205,9 +1209,17 @@ import CryptoKit
         guard source.canFork, let id = source.currentSessionID else { throw ExecError("Cannot fork this conversation right now.") }
         guard investigation == nil || source.investigationSessionID == id else { throw CancellationError() }
         var overrides = source.pendingForkOverrides
-        overrides["investigation"] = investigation?.forkPayload
-        let value = try await api.request("POST", AgentAPI.path(id, "/fork"), .object(overrides))
-        try apply(value.decoded(AgentSnapshot.self))
+        if let investigation {
+            overrides["investigation"] = .object(["quote": .string(investigation.quote), "query": .string(investigation.query),
+                                                  "temporary": .bool(true)])
+        }
+        let fork = { [api, overrides] in try await api.request("POST", AgentAPI.path(id, "/fork"), .object(overrides)) }
+        // Once submitted, let a temporary fork return its ID even if the popup
+        // closes. The controller can then discard it instead of leaking a chat.
+        let value = if investigation != nil { try await Task { try await fork() }.value } else { try await fork() }
+        let saved = try value.decoded(AgentSnapshot.self)
+        if investigation != nil, saved.id == id { throw ExecError("The backend returned the original conversation.") }
+        try apply(saved)
         observe()
     }
     private func updateSleepActivity() {
