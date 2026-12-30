@@ -66,13 +66,19 @@ pub(crate) struct Host {
     handlers: tokio_util::task::TaskTracker,
     // Independent of TCP/tunnel lifetimes: accepted writes own their capacity.
     mutations: Arc<tokio::sync::Semaphore>,
-    investigations: tokio::sync::Semaphore,
+    investigations: Arc<tokio::sync::Semaphore>,
     markdown_images: MarkdownImages,
 }
 // Set only from the accepted TCP socket, never a request header.
 #[derive(Clone, Copy)]
 struct LoopbackPeer;
 impl Host {
+    fn investigation_slot(&self) -> ApiResult<tokio::sync::OwnedSemaphorePermit> {
+        self.investigations
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ApiError::rejected(503, "Investigation capacity is full."))
+    }
     pub(crate) fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<ChangeNotification> {
         self.options.manager.subscribe_changes()
     }
@@ -200,7 +206,7 @@ async fn start_service_with_remote(
         stop: stop.clone(),
         handlers: tokio_util::task::TaskTracker::new(),
         mutations: Arc::new(tokio::sync::Semaphore::new(64)),
-        investigations: tokio::sync::Semaphore::new(2),
+        investigations: Arc::new(tokio::sync::Semaphore::new(2)),
         markdown_images: MarkdownImages::new(workspace_tools),
     });
     let task = tokio::spawn(async move {
@@ -1387,10 +1393,7 @@ async fn handle(
                 "Investigate requires an authenticated local connection.",
             ));
         }
-        let _slot = host
-            .investigations
-            .try_acquire()
-            .map_err(|_| ApiError::rejected(503, "Investigation capacity is full."))?;
+        let _slot = host.investigation_slot()?;
         // Unlike a regular derived struct, a struct variant rejects positional arrays.
         #[derive(Deserialize)]
         #[serde(untagged, deny_unknown_fields)]
@@ -1494,12 +1497,16 @@ async fn handle(
         }
         ("POST", Some("fork")) => {
             let overrides: ForkOverrides = body(request, &request_cancel).await?;
-            if overrides.has_investigation() && !authenticated_local {
+            if overrides.investigation().is_some() && !authenticated_local {
                 return Err(ApiError::rejected(
                     403,
                     "Investigation continuation requires an authenticated local connection.",
                 ));
             }
+            let slot = match overrides.investigation() {
+                Some(InvestigationExchange::Temporary { .. }) => Some(host.investigation_slot()?),
+                _ => None,
+            };
             Ok(json_response(
                 201,
                 options
@@ -1509,6 +1516,7 @@ async fn handle(
                         options.provider.clone(),
                         options.tools.clone(),
                         Some(overrides),
+                        slot,
                     )
                     .await?
                     .snapshot(),
@@ -1810,7 +1818,7 @@ mod change_tests {
             stop: CancellationToken::new(),
             handlers: tokio_util::task::TaskTracker::new(),
             mutations: Arc::new(tokio::sync::Semaphore::new(64)),
-            investigations: tokio::sync::Semaphore::new(2),
+            investigations: Arc::new(tokio::sync::Semaphore::new(2)),
             markdown_images: MarkdownImages::new(false),
         });
         for (method, suffix) in [
@@ -1865,7 +1873,7 @@ mod change_tests {
                 stop: CancellationToken::new(),
                 handlers: tokio_util::task::TaskTracker::new(),
                 mutations: Arc::new(tokio::sync::Semaphore::new(1)),
-                investigations: tokio::sync::Semaphore::new(2),
+                investigations: Arc::new(tokio::sync::Semaphore::new(2)),
                 markdown_images: MarkdownImages::new(false),
             });
             let request = |body: &str| {
@@ -1882,19 +1890,23 @@ mod change_tests {
                 }
                 builder.body(Body::from(body.to_owned())).unwrap()
             };
-            let payload = r#"{"investigation":{"quote":"q","query":"q","answer":"a"}}"#;
-            assert_eq!(
-                dispatch(host.clone(), request(payload), CancellationToken::new())
-                    .await
-                    .status(),
-                expected
-            );
-            assert_eq!(
-                remote_request(host.clone(), request(payload))
-                    .await
-                    .status(),
-                403
-            );
+            for payload in [
+                r#"{"investigation":{"quote":"q","query":"q","answer":"a"}}"#,
+                r#"{"investigation":{"quote":"q","query":"q","temporary":true}}"#,
+            ] {
+                assert_eq!(
+                    dispatch(host.clone(), request(payload), CancellationToken::new())
+                        .await
+                        .status(),
+                    expected
+                );
+                assert_eq!(
+                    remote_request(host.clone(), request(payload))
+                        .await
+                        .status(),
+                    403
+                );
+            }
             assert_eq!(manager.list().unwrap().len(), 1);
             if expected == 403 {
                 assert_eq!(
@@ -1928,7 +1940,7 @@ mod change_tests {
             stop: CancellationToken::new(),
             handlers: tokio_util::task::TaskTracker::new(),
             mutations: Arc::new(tokio::sync::Semaphore::new(1)),
-            investigations: tokio::sync::Semaphore::new(2),
+            investigations: Arc::new(tokio::sync::Semaphore::new(2)),
             markdown_images: MarkdownImages::new(false),
         });
         let route = format!("/v1/conversations/{}/title", conversation.id);
@@ -2040,7 +2052,7 @@ mod change_tests {
             stop: CancellationToken::new(),
             handlers: tokio_util::task::TaskTracker::new(),
             mutations: Arc::new(tokio::sync::Semaphore::new(1)),
-            investigations: tokio::sync::Semaphore::new(2),
+            investigations: Arc::new(tokio::sync::Semaphore::new(2)),
             markdown_images: MarkdownImages::new(false),
         });
         let route = format!("/v1/conversations/{}/cancel-input", record.id);
@@ -2153,7 +2165,7 @@ mod change_tests {
                     stop: CancellationToken::new(),
                     handlers: tokio_util::task::TaskTracker::new(),
                     mutations: Arc::new(tokio::sync::Semaphore::new(64)),
-                    investigations: tokio::sync::Semaphore::new(2),
+                    investigations: Arc::new(tokio::sync::Semaphore::new(2)),
                     markdown_images: MarkdownImages::new(false),
                 });
                 if close_before {
@@ -2308,7 +2320,7 @@ mod change_tests {
             stop: CancellationToken::new(),
             handlers: tokio_util::task::TaskTracker::new(),
             mutations: Arc::new(tokio::sync::Semaphore::new(64)),
-            investigations: tokio::sync::Semaphore::new(2),
+            investigations: Arc::new(tokio::sync::Semaphore::new(2)),
             markdown_images: MarkdownImages::new(false),
         });
         let cancel = CancellationToken::new();

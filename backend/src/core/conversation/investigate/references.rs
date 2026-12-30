@@ -12,7 +12,7 @@ const FOOTER: &str = "Exec-Result-Refs:";
 pub(crate) struct InvestigationAnswer {
     pub(crate) answer: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    referenced_results: Vec<String>,
+    pub(super) referenced_results: Vec<String>,
 }
 
 pub(super) struct Candidate {

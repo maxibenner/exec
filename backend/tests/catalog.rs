@@ -389,6 +389,214 @@ async fn investigation_fork_saves_the_completed_exchange_with_the_pruned_history
 }
 
 #[tokio::test]
+async fn temporary_investigation_promotes_in_place_and_stays_busy_until_saved() {
+    let workspace = directory();
+    let entered = CancellationToken::new();
+    let release = CancellationToken::new();
+    let provider = FakeProvider::new(vec![
+        response(vec![call("pending"), ProviderEvent::Done]),
+        held_answer(entered.clone(), release.clone()),
+    ]);
+    let (service, client, source, store) = fork_fixture(workspace.path(), provider.clone()).await;
+    let source_path = format!("/v1/conversations/{}", source.id);
+    client
+        .call("PATCH", &source_path, Some(json!({"askTools":["change"]})))
+        .await
+        .unwrap();
+    client.submit(&source.id, "Source work").await.unwrap();
+    let before = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let snapshot = client.get(&source.id).await.unwrap();
+            if snapshot.approval.is_some() {
+                break snapshot;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("http://{}{source_path}/fork", service.address))
+        .bearer_auth(API_TOKEN)
+        .json(&json!({
+            "model":"fork-model", "systemPrompt":"fork prompt", "effort":"high",
+            "disabledTools":[], "askTools":[],
+            "investigation":{"quote":"passage", "query":"why?", "temporary":true}
+        }))
+        .timeout(std::time::Duration::from_secs(3))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 201);
+    let fork: ConversationSnapshot = response.json().await.unwrap();
+    let path = format!("/v1/conversations/{}", fork.id);
+    let op = fork.operation.as_ref().unwrap();
+    assert!(fork.metadata.temporary);
+    assert_eq!(op.state, OperationState::Running);
+    assert_eq!(fork.messages[0], before.messages[0]);
+    assert!(fork.approval.is_none());
+    assert!(matches!(&fork.messages[1], Message::Assistant { calls, .. } if calls.is_empty()));
+    assert_eq!(
+        fork.messages[2].text(),
+        "Selected text:\npassage\n\nQuestion:\nwhy?"
+    );
+    assert_eq!(client.list().await.unwrap().as_array().unwrap().len(), 1);
+    let saved = store
+        .load()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == fork.id)
+        .unwrap();
+    assert!(saved.metadata.temporary);
+    assert_eq!(saved.operation, fork.operation);
+    assert_eq!(saved.messages, fork.messages);
+    tokio::time::timeout(std::time::Duration::from_secs(3), entered.cancelled())
+        .await
+        .unwrap();
+    {
+        let requests = provider.requests.lock().unwrap();
+        let r = &requests[1];
+        assert_eq!(r.model, "fork-model");
+        assert_eq!(r.effort.as_deref(), Some("high"));
+        assert!(r.instructions.contains("fork prompt"));
+        assert_eq!(
+            r.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            ["fetch_content"]
+        );
+        assert_eq!(r.messages.len(), 3);
+        assert!(
+            matches!(&r.messages[1], ContextMessage::Assistant { calls, .. } if calls.is_empty())
+        );
+        let ContextMessage::User { text } = &r.messages[2] else {
+            panic!()
+        };
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(text).unwrap(),
+            json!({"quote":"passage","query":"why?"})
+        );
+    }
+    let promoted: ConversationSnapshot = serde_json::from_value(
+        client
+            .call("POST", &format!("{path}/promote"), Some(json!({})))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!promoted.metadata.temporary);
+    assert_eq!(promoted.id, fork.id);
+    assert_eq!(promoted.operation, fork.operation);
+    assert_eq!(promoted.messages, fork.messages);
+    assert_eq!(
+        client.steer(&fork.id, &op.id, "no").await,
+        Err(Error::Api(409))
+    );
+    assert_eq!(
+        client
+            .call("DELETE", &format!("{path}/temporary"), None)
+            .await,
+        Err(Error::Api(409))
+    );
+    let gate = store.gate(Write::Record);
+    release.cancel();
+    gated_store::entered(&gate).await;
+    assert_eq!(
+        client.get(&fork.id).await.unwrap().operation,
+        fork.operation
+    );
+    assert_eq!(
+        client.submit(&fork.id, "too early").await,
+        Err(Error::Api(409))
+    );
+    gate.release.cancel();
+    settled(&client, &fork.id).await;
+    let done = client.get(&fork.id).await.unwrap();
+    assert_eq!(done.operation.as_ref().unwrap().id, op.id);
+    assert_eq!(done.operation.unwrap().state, OperationState::Completed);
+    assert_eq!(done.messages[..3], fork.messages);
+    assert_eq!(done.messages[3].text(), "Before after");
+    assert_eq!(client.get(&source.id).await.unwrap(), before);
+    assert_eq!(provider.count(), 2);
+    service.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn temporary_investigations_share_capacity_and_cancel_on_discard_or_shutdown() {
+    let workspace = directory();
+    let first = CancellationToken::new();
+    let second = CancellationToken::new();
+    let provider = FakeProvider::new(vec![
+        waiting(first.clone()),
+        waiting(second.clone()),
+        response(vec![call("forbidden"), ProviderEvent::Done]),
+    ]);
+    let (service, client, source, store) = fork_fixture(workspace.path(), provider.clone()).await;
+    let path = format!("/v1/conversations/{}", source.id);
+    let route = format!("{path}/fork");
+    let create = || {
+        client.call(
+            "POST",
+            &route,
+            Some(json!({"investigation":{"quote":"x","query":"y","temporary":true}})),
+        )
+    };
+    let a: ConversationSnapshot = serde_json::from_value(create().await.unwrap()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), first.cancelled())
+        .await
+        .unwrap();
+    create().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), second.cancelled())
+        .await
+        .unwrap();
+    let tokens: Vec<_> = provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.cancel.clone())
+        .collect();
+    assert_eq!(create().await, Err(Error::Api(503)));
+    assert_eq!(
+        client
+            .call(
+                "POST",
+                &format!("{path}/investigate"),
+                Some(json!({"quote":"x","query":"y"}))
+            )
+            .await,
+        Err(Error::Api(503))
+    );
+    assert_eq!(store.load().await.unwrap().len(), 3);
+    client
+        .call(
+            "DELETE",
+            &format!("/v1/conversations/{}/temporary", a.id),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(tokens[0].is_cancelled());
+    assert!(!tokens[1].is_cancelled());
+    assert_eq!(client.get(&a.id).await, Err(Error::Api(404)));
+    assert_eq!(store.load().await.unwrap().len(), 2);
+    // An ordinary action is rejected without execution, a partial reply, or retry.
+    let denied: ConversationSnapshot = serde_json::from_value(create().await.unwrap()).unwrap();
+    settled(&client, &denied.id).await;
+    let failed = client.get(&denied.id).await.unwrap();
+    assert_eq!(failed.operation.unwrap().state, OperationState::Failed);
+    assert_eq!(failed.messages.len(), 1);
+    assert_eq!(provider.count(), 3);
+    assert_eq!(client.get(&source.id).await.unwrap(), source);
+    tokio::time::timeout(std::time::Duration::from_secs(3), service.close())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(tokens[1].is_cancelled());
+}
+
+#[tokio::test]
 async fn investigation_fork_of_empty_source_accepts_exact_utf8_limits() {
     let workspace = directory();
     fs::write(
@@ -404,6 +612,12 @@ async fn investigation_fork_of_empty_source_accepts_exact_utf8_limits() {
         json!(null),
         json!(["quote", "query", "answer"]),
         json!({"quote":"q", "query":"q"}),
+        json!({"quote":"q", "query":"q", "temporary":false}),
+        json!({"quote":"q", "query":"q", "temporary":true, "answer":"a"}),
+        json!({"quote":"q", "query":"q", "temporary":true, "answer":null}),
+        json!({"quote":"q", "query":"q", "temporary":true, "requestId":new_id()}),
+        json!({"quote":"q", "query":" ", "temporary":true}),
+        json!({"quote":format!("{quote}a"), "query":"q", "temporary":true}),
         json!({"quote":"q", "query":"q", "answer":"a", "referencedResults":[]}),
         json!({"quote":" ", "query":"q", "answer":"a"}),
         json!({"quote":"q", "query":"\0", "answer":"a"}),

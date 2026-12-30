@@ -7,7 +7,7 @@ use crate::{Error, ProviderFailure, Result, check_cancel};
 use async_trait::async_trait;
 use futures_util::{FutureExt, StreamExt};
 use inspection::{INSPECT_MEDIA, Inspections};
-pub(crate) use investigate::{InvestigationAnswer, InvestigationExchange};
+pub(crate) use investigate::{InvestigationAnswer, InvestigationExchange, PendingInvestigation};
 use media::ReplayMedia;
 pub(crate) use media::{AudioTarget, UNSUPPORTED_AUDIO};
 use permissions::Access;
@@ -62,6 +62,7 @@ impl ConversationOptions {
         }
     }
 }
+#[derive(Default)]
 struct Active {
     // Reply text from this turn may be finalized in memory before its checkpoint.
     prior_history_len: usize,
@@ -70,6 +71,7 @@ struct Active {
     cancel: CancellationToken,
     finishing: bool,
     compact_only: bool,
+    investigation: bool,
     // Invalidates the current decision's unstarted calls, even if we switch back.
     workspace_changed: bool,
     // Reservations survive child cleanup and compaction, but not consumed user input.
@@ -122,6 +124,8 @@ struct State {
     provider_edit: std::sync::Weak<ProviderEdit>,
     pending_providers: Vec<Option<String>>,
     investigation_epoch: CancellationToken,
+    // Popup cards belong only to the operation that produced them, never to the record.
+    investigation_results: Option<(String, Vec<String>)>,
     record: ConversationRecord,
     active: Option<Active>,
     pending: Option<Pending>,
@@ -195,11 +199,21 @@ impl State {
         provider: &dyn ChatProvider,
         range: std::ops::Range<usize>,
     ) -> ConversationSnapshot {
-        self.summary(provider).with_messages(
+        let mut snapshot = self.summary(provider).with_messages(
             self.record.messages[range].to_vec(),
             self.pending.as_ref().map(|p| p.approval.clone()),
             self.response_activity,
-        )
+        );
+        if snapshot.metadata.temporary
+            && let Some((id, results)) = &self.investigation_results
+            && snapshot
+                .operation
+                .as_ref()
+                .is_some_and(|op| op.id == *id && op.state == OperationState::Completed)
+        {
+            snapshot.referenced_results.clone_from(results);
+        }
+        snapshot
     }
     fn summary(&self, provider: &dyn ChatProvider) -> ConversationSummary {
         let active_call = self.active_tool.as_ref().and_then(|id| {
@@ -387,6 +401,7 @@ impl Conversation {
                 provider_edit: Default::default(),
                 pending_providers: vec![],
                 investigation_epoch: CancellationToken::new(),
+                investigation_results: None,
                 record,
                 active: None,
                 pending: None,
@@ -1570,11 +1585,7 @@ impl Conversation {
             prior_history_len: s.record.messages.len(),
             unrequested_from: s.record.messages.len(),
             cancel: cancel.clone(),
-            finishing: false,
-            compact_only: false,
-            workspace_changed: false,
-            delegated_agents: 0,
-            delegation_calls: HashSet::new(),
+            ..Default::default()
         });
         s.record.operation = Some(Operation {
             id: operation_id.clone(),
@@ -1630,11 +1641,8 @@ impl Conversation {
             prior_history_len: s.record.messages.len(),
             unrequested_from: s.record.messages.len(),
             cancel: cancel.clone(),
-            finishing: false,
             compact_only: true,
-            workspace_changed: false,
-            delegated_agents: 0,
-            delegation_calls: HashSet::new(),
+            ..Default::default()
         });
         s.record.operation = Some(Operation {
             id: operation_id.clone(),
@@ -1838,7 +1846,7 @@ impl Conversation {
                 .is_none_or(|op| op.id != operation_id)
             || s.active
                 .as_ref()
-                .is_none_or(|a| a.finishing || a.cancel.is_cancelled())
+                .is_none_or(|a| a.finishing || a.investigation || a.cancel.is_cancelled())
         {
             return Err(Error::Busy);
         }
@@ -2224,6 +2232,9 @@ impl Conversation {
         .catch_unwind()
         .await
         .unwrap_or(Err(Error::Internal));
+        self.finish_operation(&cancel, result).await
+    }
+    async fn finish_operation(&self, cancel: &CancellationToken, result: Result<()>) -> Operation {
         let mut terminal = match &result {
             Ok(()) => OperationState::Completed,
             Err(_) if cancel.is_cancelled() => OperationState::Interrupted,

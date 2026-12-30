@@ -278,17 +278,20 @@ async fn investigate_http_only_returns_ids_of_offered_persisted_results() {
     });
     let id = record.id.clone();
     store.save(record).await.unwrap();
-    let provider = FakeProvider::new(vec![response(vec![
-        ProviderEvent::Text("**Answer**\n\nExec-Result-Refs: R2 R1 R2".into()),
-        ProviderEvent::Done,
-    ])]);
+    let referenced = || {
+        response(vec![
+            ProviderEvent::Text("**Answer**\n\nExec-Result-Refs: R2 R1 R2".into()),
+            ProviderEvent::Done,
+        ])
+    };
+    let provider = FakeProvider::new(vec![referenced(), referenced()]);
     let manager = AgentManager::open(store, |_| (provider.clone(), vec![]))
         .await
         .unwrap();
     let c = manager.get(&id).unwrap();
     let before = c.record();
     let service = start_service(ServiceOptions {
-        manager,
+        manager: manager.clone(),
         provider: provider.clone(),
         access: http_access(),
         tools: vec![],
@@ -330,6 +333,53 @@ async fn investigate_http_only_returns_ids_of_offered_persisted_results() {
         assert!(!prompt.contains("R3:") && !prompt.contains("not-to-be-duplicated"));
         assert!(ids.iter().all(|id| !prompt.contains(id)));
     }
+    let client = client::AgentClient::new(service.address).unwrap();
+    let fork: ConversationSnapshot = serde_json::from_value(
+        client
+            .call(
+                "POST",
+                &format!("/v1/conversations/{id}/fork"),
+                Some(
+                    json!({"investigation":{"quote":"passage", "query":"why?", "temporary":true}}),
+                ),
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let session = manager.get(&fork.id).unwrap();
+    let done = until(&session, |s| {
+        s.operation.as_ref().is_some_and(|op| !op.state.active())
+    })
+    .await;
+    let path = format!("/v1/conversations/{}", fork.id);
+    let full = client.call("GET", &path, None).await.unwrap();
+    let page = client
+        .call("GET", &format!("{path}/sync"), None)
+        .await
+        .unwrap();
+    assert_eq!(full["referencedResults"], body["referencedResults"]);
+    assert_eq!(
+        page["snapshot"]["referencedResults"],
+        body["referencedResults"]
+    );
+    assert_eq!(done.messages.last().unwrap().text(), "**Answer**");
+    assert!(
+        serde_json::to_value(session.record())
+            .unwrap()
+            .get("referencedResults")
+            .is_none()
+    );
+    let promoted = client
+        .call("POST", &format!("{path}/promote"), Some(json!({})))
+        .await
+        .unwrap();
+    assert!(promoted.get("referencedResults").is_none());
+    assert_eq!(promoted["messages"], full["messages"]);
+    assert_eq!(promoted["operation"], full["operation"]);
+    assert_eq!(promoted["id"], fork.id);
+    assert_eq!(provider.count(), 2);
+    assert_eq!(c.record(), before);
     service.close().await.unwrap();
 }
 

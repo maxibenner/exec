@@ -332,7 +332,7 @@ The server bounds TCP connections to 64 and separately admits at most 64 non-GET
 | PUT | `/v1/conversations/:id/model` | `{model}` → saved idle snapshot |
 | PUT | `/v1/conversations/:id/workspace` | `{workspace}` → saved snapshot; available during active turns |
 | POST | `/v1/conversations/:id/clear` | `{}` → `200 ConversationSnapshot`, after cancellation, settlement and durable context/transcript reset in the same session |
-| POST | `/v1/conversations/:id/fork` | `{model?,systemPrompt?,effort?,searchModel?,disabledTools?,askTools?,investigation?:{quote,query,answer}}` → `201` independent saved snapshot, including during an active turn |
+| POST | `/v1/conversations/:id/fork` | `{model?,systemPrompt?,effort?,searchModel?,disabledTools?,askTools?,investigation?:{quote,query,answer} or {quote,query,temporary:true}}` → `201` independent saved snapshot, including during an active turn |
 | DELETE | `/v1/conversations/:id` | No body → `200 {deleted:true}` after cancelling and settling active work, then durably deleting the session and descendants; conflicting mutations return 409 |
 | GET | `/v1/conversations/:id/events` | Live NDJSON |
 | POST | `/v1/conversations/:id/turns` | `{text,images?,files?:[assetID],audio?:[assetID],pasteRanges?}` → `202 {operationID,messageID}` for the newly submitted user message |
@@ -417,10 +417,11 @@ Fork copies the session directory, including non-transcript files and subdirecto
 into a new independent directory. The working project remains shared, not copied. The
 fork has its own ID, title and lifetime. It inherits settings, tool selection and settled
 history. An active fork omits unfinished work, pending input and opaque continuation
-state. It does not start inference or replay a command. A running tool stays with the source;
+state. An ordinary fork does not start inference or replay a command. A running tool stays with the source;
 the next tool waits until the copy completes. Session files are copied as they exist
 during the fork, so an active command's log may be partial. Conflicting uploads or
-settings changes can still return 409. A copy failure is not a successful fork.
+settings changes can still return 409. Copying runs on a background worker and uses
+copy-on-write clones where supported on macOS. A copy failure is not a successful fork.
 
 With `{}`, a fork inherits the source's current settings, not the library defaults.
 To apply pending edits on the first save of the fork, supply only the changed fields:
@@ -430,7 +431,14 @@ their source values at the time of the fork. Auto mode always inherits the live 
 it is not an override. A model override clears the copied token usage. No override
 changes the source turn or consumes edits queued there.
 
-To continue an investigation, include `investigation: {quote, query, answer}` alongside
+To start a [temporary investigation](../backend/INVESTIGATE.md#temporary-investigation-chats),
+include `investigation: {quote, query, temporary: true}`. The fork is hidden from the
+catalog. It starts one read-only investigation and returns its snapshot without waiting
+for the answer. Use `/promote` on **the fork ID** to keep it, running or complete, or
+`DELETE /v1/conversations/:id/temporary` to discard it. Both investigation forms require
+an authenticated loopback connection and the same quote and query limits.
+
+To import a completed investigation, include `investigation: {quote, query, answer}` alongside
 any ordinary fork overrides. The member requires a loopback TCP peer and API bearer
 authentication, just like `/investigate`; forwarded headers do not establish locality.
 The object is optional but cannot be `null`. Its three strings must be nonblank and

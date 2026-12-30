@@ -405,7 +405,11 @@ async fn api_key_addition_and_replacement_can_overlap_an_unrelated_turn() {
 async fn http_removal_requires_explicit_consent_and_rejects_malformed_consent() {
     use exec_agent::service::{ServiceOptions, start_service};
     let entered = CancellationToken::new();
-    let a = Account::new("alpha", vec![waiting(entered.clone())]);
+    let researching = CancellationToken::new();
+    let a = Account::new(
+        "alpha",
+        vec![waiting(entered.clone()), waiting(researching.clone())],
+    );
     a.release.cancel();
     let provider = registry(a.clone(), Account::new("beta", vec![]));
     let manager = Arc::new(AgentManager::default());
@@ -427,6 +431,22 @@ async fn http_removal_requires_explicit_consent_and_rejects_malformed_consent() 
         .retry(reqwest::retry::never())
         .build()
         .unwrap();
+    let fork = client
+        .post(format!(
+            "http://{}/v1/conversations/{}/fork",
+            service.address, c.id
+        ))
+        .bearer_auth(API_TOKEN)
+        .json(&serde_json::json!({"investigation":{"quote":"q","query":"why?","temporary":true}}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<ConversationSnapshot>()
+        .await
+        .unwrap();
+    signal(&researching).await;
     let response = client
         .delete(&url)
         .bearer_auth(API_TOKEN)
@@ -465,6 +485,7 @@ async fn http_removal_requires_explicit_consent_and_rejects_malformed_consent() 
     );
     assert_eq!(a.writes.load(Ordering::SeqCst), 0);
     assert!(c.busy());
+    assert!(manager.get(&fork.id).unwrap().busy());
     assert_eq!(
         client
             .delete(&url)
@@ -477,6 +498,12 @@ async fn http_removal_requires_explicit_consent_and_rejects_malformed_consent() 
         200
     );
     assert_eq!(complete(run).await.state, OperationState::Interrupted);
+    let stopped = manager.snapshot(&fork.id).unwrap();
+    assert_eq!(
+        stopped.operation.unwrap().state,
+        OperationState::Interrupted
+    );
+    assert_eq!(stopped.messages, fork.messages);
     assert!(manager.get(&c.id).is_ok());
     assert_eq!(a.writes.load(Ordering::SeqCst), 1);
     service.close().await.unwrap();

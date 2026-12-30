@@ -995,6 +995,7 @@ impl ConversationSummary {
             active_tool_mode: self.active_tool_mode,
             storage_error: self.storage_error,
             messages,
+            referenced_results: vec![],
             approval,
             response_gap: response_activity == Some(ResponseActivity::Gap),
             generating_tool_arguments: response_activity == Some(ResponseActivity::ToolArguments),
@@ -1020,6 +1021,8 @@ pub struct ConversationSnapshot {
     /// Advisory eligibility; the mutation rechecks under the conversation lock.
     pub can_change_workspace: bool,
     pub messages: Vec<Message>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub referenced_results: Vec<String>,
     pub operation: Option<Operation>,
     pub approval: Option<Approval>,
     /// The provider explicitly signaled non-visible work between response items.

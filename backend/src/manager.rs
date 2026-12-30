@@ -39,17 +39,16 @@ fn present<'de, T: serde::Deserialize<'de>, D: serde::Deserializer<'de>>(
     T::deserialize(deserializer).map(Some)
 }
 impl ForkOverrides {
-    pub(crate) fn has_investigation(&self) -> bool {
-        matches!(
-            self,
-            Self::Fields {
-                investigation: Some(_),
-                ..
-            }
-        )
+    pub(crate) fn investigation(&self) -> Option<&InvestigationExchange> {
+        let Self::Fields { investigation, .. } = self;
+        investigation.as_ref()
     }
 
-    async fn apply(self, record: &mut ConversationRecord, tools: &[Arc<dyn Tool>]) -> Result<()> {
+    async fn apply(
+        self,
+        record: &mut ConversationRecord,
+        tools: &[Arc<dyn Tool>],
+    ) -> Result<Option<InvestigationExchange>> {
         let Self::Fields {
             model,
             system_prompt,
@@ -80,7 +79,7 @@ impl ForkOverrides {
             settings.search_model = search_model;
         }
         apply_explicit_tools(&mut record.metadata, disabled_tools, ask_tools, tools)?;
-        if let Some(investigation) = investigation {
+        if let Some(investigation) = &investigation {
             investigation.validate()?;
             // On an empty source this is the fork's first accepted turn. Freeze
             // instructions as on ordinary submission, without touching the parent.
@@ -89,9 +88,8 @@ impl ForkOverrides {
                     crate::workspace_instructions::load(record.workspace.clone()).await?;
                 configuration.instructions_frozen = true;
             }
-            investigation.append_to(record);
         }
-        Ok(())
+        Ok(investigation)
     }
 }
 fn apply_explicit_tools(
@@ -382,7 +380,7 @@ impl AgentManager {
             c.mutating.insert(conversation.id.clone());
         }
         let manager = self.clone();
-        tokio::spawn(async move { manager.save_conversation(conversation).await })
+        tokio::spawn(async move { manager.save_conversation(conversation, None).await })
             .await
             .map_err(|_| Error::Internal)?
     }
@@ -390,6 +388,7 @@ impl AgentManager {
     async fn save_conversation(
         &self,
         conversation: Arc<Conversation>,
+        investigation: Option<PendingInvestigation>,
     ) -> Result<Arc<Conversation>> {
         let saved = AssertUnwindSafe(async {
             {
@@ -418,6 +417,8 @@ impl AgentManager {
             // closed to work until explicit deletion or a profile reopen.
             conversation.dispose()?;
             c.uncertain_creations.insert(conversation.id.clone());
+        } else if let Some(investigation) = investigation {
+            conversation.start_investigation(investigation, c.investigation_shutdown.child_token());
         }
         conversation.attach_changes(&self.changes);
         c.conversations
@@ -1293,7 +1294,8 @@ impl AgentManager {
         provider: Arc<dyn ChatProvider>,
         tools: Vec<Arc<dyn Tool>>,
     ) -> Result<Arc<Conversation>> {
-        self.fork_with_overrides(id, provider, tools, None).await
+        self.fork_with_overrides(id, provider, tools, None, None)
+            .await
     }
     pub(crate) async fn fork_with_overrides(
         self: &Arc<Self>,
@@ -1301,6 +1303,7 @@ impl AgentManager {
         provider: Arc<dyn ChatProvider>,
         tools: Vec<Arc<dyn Tool>>,
         overrides: Option<ForkOverrides>,
+        slot: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<Arc<Conversation>> {
         // Wait only for tool entry or another copy. Never hold the catalog
         // across the await; recheck source identity and reservations afterwards.
@@ -1331,9 +1334,10 @@ impl AgentManager {
             let fork_id = record.id.clone();
             let result = AssertUnwindSafe(async {
                 let tools = manager.delegation_tools(provider.clone(), tools);
-                if let Some(overrides) = overrides {
-                    overrides.apply(&mut record, &tools).await?;
-                }
+                let investigation = match overrides {
+                    Some(overrides) => overrides.apply(&mut record, &tools).await?,
+                    None => None,
+                };
                 let mut options = ConversationOptions::new(
                     provider,
                     record.model.clone(),
@@ -1343,6 +1347,10 @@ impl AgentManager {
                 options.checkpoint = manager.store.clone().map(|s| s as Arc<dyn Checkpoint>);
                 // Construction validates the merged settings and metadata before the first save.
                 let conversation = Conversation::new(options, Some(record))?;
+                let pending = match investigation {
+                    Some(exchange) => exchange.append_to(&conversation, slot)?,
+                    None => None,
+                };
                 manager
                     .catalog
                     .lock()
@@ -1354,7 +1362,7 @@ impl AgentManager {
                 // Each fork owns a separate session tree. Only the source needs
                 // protection through the first checkpoint; tools may enter after copying.
                 drop(boundary);
-                let saved = manager.save_conversation(conversation).await;
+                let saved = manager.save_conversation(conversation, pending).await;
                 drop(reservation);
                 drop(write);
                 saved

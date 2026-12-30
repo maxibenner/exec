@@ -46,7 +46,7 @@ impl Fixture {
             stop: CancellationToken::new(),
             handlers: tokio_util::task::TaskTracker::new(),
             mutations: Arc::new(Semaphore::new(0)), // Read-only route has independent admission.
-            investigations: tokio::sync::Semaphore::new(2),
+            investigations: Arc::new(tokio::sync::Semaphore::new(2)),
             markdown_images: images,
         });
         Self {
